@@ -152,7 +152,109 @@ public struct DaemonInfo: Sendable, Codable, Hashable {
     }
 }
 
-// MARK: - Projects
+// MARK: - Projects & Multi-CoS Boundaries
+
+public struct ProjectCosConfig: Sendable, Codable, Hashable {
+    public let enabled: Bool
+    public let boundary: String
+    public let replicationScope: String?
+    public let pinnedNode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case boundary
+        case replicationScope = "replication_scope"
+        case pinnedNode = "pinned_node"
+    }
+
+    public init(
+        enabled: Bool = false,
+        boundary: String = "standard",
+        replicationScope: String? = nil,
+        pinnedNode: String? = nil
+    ) {
+        self.enabled = enabled
+        self.boundary = boundary
+        self.replicationScope = replicationScope
+        self.pinnedNode = pinnedNode
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.boundary = try c.decodeIfPresent(String.self, forKey: .boundary) ?? "standard"
+        self.replicationScope = try c.decodeIfPresent(String.self, forKey: .replicationScope)
+        self.pinnedNode = try c.decodeIfPresent(String.self, forKey: .pinnedNode)
+    }
+
+    public var isSealed: Bool {
+        boundary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "sealed"
+    }
+}
+
+public struct CosSummary: Sendable, Codable, Hashable, Identifiable {
+    public var id: String { cosId }
+    public let cosId: String
+    public let project: String?
+    public let label: String
+    public let boundary: String
+    public let replicationScope: String?
+    public let enabled: Bool
+    public let sessionId: String
+    public let pinnedNode: String?
+    public let epoch: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case cosId = "cos_id"
+        case project
+        case label
+        case boundary
+        case replicationScope = "replication_scope"
+        case enabled
+        case sessionId = "session_id"
+        case pinnedNode = "pinned_node"
+        case epoch
+    }
+
+    public init(
+        cosId: String,
+        project: String? = nil,
+        label: String = "",
+        boundary: String = "standard",
+        replicationScope: String? = nil,
+        enabled: Bool = true,
+        sessionId: String = "",
+        pinnedNode: String? = nil,
+        epoch: UInt64 = 0
+    ) {
+        self.cosId = cosId
+        self.project = project
+        self.label = label
+        self.boundary = boundary
+        self.replicationScope = replicationScope
+        self.enabled = enabled
+        self.sessionId = sessionId
+        self.pinnedNode = pinnedNode
+        self.epoch = epoch
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cosId = try c.decode(String.self, forKey: .cosId)
+        self.project = try c.decodeIfPresent(String.self, forKey: .project)
+        self.label = try c.decodeIfPresent(String.self, forKey: .label) ?? cosId
+        self.boundary = try c.decodeIfPresent(String.self, forKey: .boundary) ?? "standard"
+        self.replicationScope = try c.decodeIfPresent(String.self, forKey: .replicationScope)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        self.sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        self.pinnedNode = try c.decodeIfPresent(String.self, forKey: .pinnedNode)
+        self.epoch = try c.decodeIfPresent(UInt64.self, forKey: .epoch) ?? 0
+    }
+
+    public var isSealed: Bool {
+        boundary.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "sealed"
+    }
+}
 
 public struct ProjectRecord: Sendable, Codable, Hashable, Identifiable {
     public var id: String { slug }
@@ -166,6 +268,7 @@ public struct ProjectRecord: Sendable, Codable, Hashable, Identifiable {
     public let mcpConfigPath: String?
     public let createdAtMs: UInt64?
     public let updatedAtMs: UInt64?
+    public let cos: ProjectCosConfig?
 
     enum CodingKeys: String, CodingKey {
         case slug, title
@@ -177,6 +280,37 @@ public struct ProjectRecord: Sendable, Codable, Hashable, Identifiable {
         case mcpConfigPath = "mcp_config_path"
         case createdAtMs = "created_at_ms"
         case updatedAtMs = "updated_at_ms"
+        case cos
+    }
+
+    public init(
+        slug: String,
+        title: String? = nil,
+        repoPath: String = "",
+        canonicalGitRemote: String? = nil,
+        defaultModel: ModelConfig? = nil,
+        reflectionPolicy: String? = nil,
+        skillsPaths: [String]? = nil,
+        mcpConfigPath: String? = nil,
+        createdAtMs: UInt64? = nil,
+        updatedAtMs: UInt64? = nil,
+        cos: ProjectCosConfig? = nil
+    ) {
+        self.slug = slug
+        self.title = title
+        self.repoPath = repoPath
+        self.canonicalGitRemote = canonicalGitRemote
+        self.defaultModel = defaultModel
+        self.reflectionPolicy = reflectionPolicy
+        self.skillsPaths = skillsPaths
+        self.mcpConfigPath = mcpConfigPath
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+        self.cos = cos
+    }
+
+    public var isSealed: Bool {
+        cos?.isSealed ?? false
     }
 
     public var displayTitle: String {
@@ -870,6 +1004,7 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
     public let projects: [ProjectRecord]
     public let swarms: [SwarmRoster]
     public let sessions: [SessionSummary]
+    public let cosAgents: [CosSummary]
 
     enum CodingKeys: String, CodingKey {
         case peerId = "peer_id"
@@ -888,6 +1023,7 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
         case lastError = "last_error"
         case lastErrorCode = "last_error_code"
         case capabilities, projects, swarms, sessions
+        case cosAgents = "cos_agents"
     }
 
     public init(
@@ -909,7 +1045,8 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
         capabilities: NodeCapabilities? = nil,
         projects: [ProjectRecord] = [],
         swarms: [SwarmRoster] = [],
-        sessions: [SessionSummary] = []
+        sessions: [SessionSummary] = [],
+        cosAgents: [CosSummary] = []
     ) {
         self.peerId = peerId
         self.label = label
@@ -930,6 +1067,7 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
         self.projects = projects
         self.swarms = swarms
         self.sessions = sessions
+        self.cosAgents = cosAgents
     }
 
     public init(from decoder: any Decoder) throws {
@@ -953,6 +1091,7 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
         self.projects = try c.decodeIfPresent([ProjectRecord].self, forKey: .projects) ?? []
         self.swarms = try c.decodeIfPresent([SwarmRoster].self, forKey: .swarms) ?? []
         self.sessions = try c.decodeIfPresent([SessionSummary].self, forKey: .sessions) ?? []
+        self.cosAgents = try c.decodeIfPresent([CosSummary].self, forKey: .cosAgents) ?? []
     }
 
     public func withUpdatedSwarm(_ updated: SwarmRoster) -> MeshGatewayNode {
@@ -976,7 +1115,8 @@ public struct MeshGatewayNode: Sendable, Codable, Hashable, Identifiable {
             capabilities: capabilities,
             projects: projects,
             swarms: newSwarms,
-            sessions: sessions
+            sessions: sessions,
+            cosAgents: cosAgents
         )
     }
 }

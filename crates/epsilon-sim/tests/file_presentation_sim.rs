@@ -143,6 +143,8 @@ fn card_kind_artifact_v1_vs_v2_canonical_signing_and_gap3_traversal_rejection() 
         parent_card_id: None,
         to: Vec::new(),
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         kind: v2.clone(),
     };
     assert!(payload.validate().is_ok());
@@ -262,6 +264,8 @@ fn card_kind_artifact_v1_vs_v2_canonical_signing_and_gap3_traversal_rejection() 
             parent_card_id: None,
             to: Vec::new(),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: tampered_kind,
         };
         let mut tampered_bytes = Vec::new();

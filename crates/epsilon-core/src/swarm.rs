@@ -55,6 +55,23 @@ pub const BOARD_EVENT_TYPE_TAG: &str = "epsilon.board_event";
 /// Internal `CardKind::Custom::type_tag` hosting durable [`CardTriageOp`] entries (`OPP-06`).
 pub const CARD_TRIAGE_TYPE_TAG: &str = "epsilon.card_triage";
 
+/// Internal `CardKind::Custom::type_tag` hosting post-delivery confirmation of a `CardResponse`
+/// (`Recorded` -> `Resumed` ONLY after actual wake enqueue succeeds; never mutates or re-signs
+/// the owner's `CardResponse` entry).
+pub const CARD_DELIVERY_CONFIRM_TYPE_TAG: &str = "epsilon.card_delivery_confirm";
+
+/// Lightweight daemon/system delivery-confirmation record folded onto an existing `CardResponse`
+/// during deterministic Board/Card/Inbox projection (`PR-02` additive, never re-signs owner entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDeliveryConfirmOp {
+    pub card_id: String,
+    pub response_id: String,
+    pub delivery_status: epsilon_proto::CardAnswerDeliveryStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
+    pub confirmed_at_ms: u64,
+}
+
 /// Read-side upcast `CardKind::Custom::type_tag` for legacy `TaskCard` entries (`OPP-05`, `PR-02`).
 pub const LEGACY_TASK_CARD_TYPE_TAG: &str = "legacy.task_card";
 
@@ -186,14 +203,97 @@ pub fn is_authorized_system_actor_for_project(
     false
 }
 
-/// Returns `true` iff `payload` is an internal system meta-card (`epsilon.board_event` or
-/// `epsilon.card_triage`) rather than a user-facing Board [`Card`].
+/// Returns `true` iff `payload` is an internal system meta-card (`epsilon.board_event`,
+/// `epsilon.card_triage`, or `epsilon.card_delivery_confirm`) rather than a user-facing Board [`Card`].
 pub fn is_internal_board_meta_card(payload: &CardPayload) -> bool {
     matches!(
         &payload.kind,
         CardKind::Custom { type_tag, .. }
-            if type_tag == BOARD_EVENT_TYPE_TAG || type_tag == CARD_TRIAGE_TYPE_TAG
+            if type_tag == BOARD_EVENT_TYPE_TAG
+                || type_tag == CARD_TRIAGE_TYPE_TAG
+                || type_tag == CARD_DELIVERY_CONFIRM_TYPE_TAG
     )
+}
+
+/// Extract a durable [`CardDeliveryConfirmOp`] if `entry` is a system-authored post-delivery
+/// confirmation meta-card (`epsilon.card_delivery_confirm`).
+fn normalized_dedup_audience(to: &[String]) -> BTreeSet<String> {
+    to.iter()
+        .map(|target| target.trim().trim_start_matches('@').to_owned())
+        .filter(|target| !target.is_empty())
+        .collect()
+}
+
+fn card_kind_dedup_key(kind: &CardKind) -> (&'static str, Option<&str>) {
+    match kind {
+        CardKind::Question { .. } => ("question", None),
+        CardKind::Approval { .. } => ("approval", None),
+        CardKind::Alert { code, .. } => ("alert", Some(code.as_str())),
+        CardKind::Handoff { .. } => ("handoff", None),
+        CardKind::Review { .. } => ("review", None),
+        CardKind::Artifact { .. } => ("artifact", None),
+        CardKind::Custom { type_tag, .. } => ("custom", Some(type_tag.as_str())),
+        CardKind::Interactive { .. } => ("interactive", None),
+    }
+}
+
+/// Strict scoped dedup isolation predicate shared by Swarm Boards and standalone Scope Boards.
+///
+/// Two `Open` Cards deduplicate **if and only if**:
+/// 1. Both carry the exact same `dedup_key`;
+/// 2. Author authority/actor matches (`system` ONLY deduplicates against `system`; non-system
+///    callers ONLY deduplicate against the same normalized `from` actor);
+/// 3. `CardKind` discriminant matches (plus `code` for `Alert`, `type_tag` for `Custom`,
+///    `template` for `Interactive`);
+/// 4. Normalized recipient audience (`to`) set matches identically (so a coordinator-only card can
+///    never suppress an `@user`-directed card, and vice versa).
+pub fn card_matches_scoped_dedup(
+    existing: &Card,
+    dedup_key: &str,
+    candidate_from: &str,
+    candidate_kind: &CardKind,
+    candidate_to: &[String],
+) -> bool {
+    if existing.state != CardLifecycleState::Open
+        || existing.dedup_key.as_deref() != Some(dedup_key)
+    {
+        return false;
+    }
+    let existing_from = existing.from.trim().trim_start_matches('@');
+    let cand_from = candidate_from.trim().trim_start_matches('@');
+    let existing_is_system = existing_from == SYSTEM_ACTOR_NAME;
+    let cand_is_system = cand_from == SYSTEM_ACTOR_NAME;
+    if existing_is_system != cand_is_system {
+        return false;
+    }
+    if !cand_is_system && existing_from != cand_from {
+        return false;
+    }
+    if card_kind_dedup_key(&existing.kind) != card_kind_dedup_key(candidate_kind) {
+        return false;
+    }
+    normalized_dedup_audience(&existing.to) == normalized_dedup_audience(candidate_to)
+}
+
+pub fn extract_card_delivery_confirm(entry: &BoardEntry) -> Option<CardDeliveryConfirmOp> {
+    if entry.from != SYSTEM_ACTOR_NAME {
+        return None;
+    }
+    let Some(BoardPayload::Card(card)) = &entry.payload else {
+        return None;
+    };
+    let CardKind::Custom {
+        type_tag,
+        data_json: Some(val),
+        ..
+    } = &card.kind
+    else {
+        return None;
+    };
+    if type_tag != CARD_DELIVERY_CONFIRM_TYPE_TAG {
+        return None;
+    }
+    serde_json::from_value(val.clone()).ok()
 }
 
 /// Extract a typed [`BoardEventPayload`] if `entry` is a canonical Board `Event` (`OPP-05`, `OPP-13`).
@@ -330,6 +430,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
                 parent_card_id: entry.reply_to.clone(),
                 to: dedup_recipients(&entry.mentions, None),
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Question {
                     prompt: non_empty_summary(question, &entry.body),
                     choices,
@@ -343,6 +445,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Question {
                 prompt: non_empty_summary(&entry.body, "decision request"),
                 choices: Vec::new(),
@@ -364,6 +468,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, next_owner.as_deref()),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Handoff {
                 branch: branch.clone(),
                 commit: commit.clone(),
@@ -377,6 +483,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Handoff {
                 branch: None,
                 commit: None,
@@ -399,6 +507,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, owner.as_deref()),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: LEGACY_TASK_CARD_TYPE_TAG.to_owned(),
                 schema_version: 1,
@@ -418,6 +528,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: LEGACY_TASK_CARD_TYPE_TAG.to_owned(),
                 schema_version: 1,
@@ -445,6 +557,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
                 parent_card_id: entry.reply_to.clone(),
                 to: dedup_recipients(&entry.mentions, None),
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Review {
                     target_card_id,
                     verdict: *outcome,
@@ -457,6 +571,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Review {
                 target_card_id: entry
                     .reply_to
@@ -479,6 +595,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Alert {
                 severity: *severity,
                 code: code.clone(),
@@ -491,6 +609,8 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
             parent_card_id: entry.reply_to.clone(),
             to: dedup_recipients(&entry.mentions, None),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Alert {
                 severity: AlertSeverity::Warning,
                 code: "LEGACY_ALERT".to_owned(),
@@ -1329,10 +1449,104 @@ impl SwarmManager {
         self.validate_local_board_sender(actor).is_ok()
     }
 
+    /// Return `true` iff the swarm currently has an open `@user`-blocking `Question` or `Approval`
+    /// Card (`INV-W6` human-input exemption: a swarm legitimately waiting on owner input/approval
+    /// is NOT stalled and MUST NOT false-positive escalate).
+    pub fn has_open_user_blocking_card(&self) -> bool {
+        let now_ms = self.deps.clock.now_ms();
+        self.project_cards(now_ms).into_iter().any(|card| {
+            card.state == CardLifecycleState::Open
+                && match card.kind {
+                    CardKind::Approval { .. } => true,
+                    CardKind::Question { .. } => {
+                        card.to.iter().any(|target| target == OWNER_ACTOR_NAME)
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    /// Return `true` iff any live (non-killed) member has an `AgentDisposition` blocked on human
+    /// input, approval, or budget (`INV-W6`).
+    pub fn has_blocked_human_or_budget_member(&self) -> bool {
+        self.roster.members.values().any(|member| {
+            member.state != MemberState::Killed
+                && member
+                    .disposition
+                    .as_ref()
+                    .is_some_and(epsilon_proto::AgentDisposition::is_blocked_human_or_budget)
+        })
+    }
+
+    /// Return `true` iff this swarm is exempt from stall detection/escalation (`INV-W6`):
+    /// archived, waiting on an open `@user` Question/Approval Card, or blocked on human/budget.
+    pub fn is_stall_exempt(&self) -> bool {
+        self.roster.archived
+            || self.has_open_user_blocking_card()
+            || self.has_blocked_human_or_budget_member()
+    }
+
+    /// Return `true` iff this swarm has genuine evidence of unresolved work warranting 2nd-tier
+    /// `@user` stall escalation (rather than merely having an unstarted/inactive roster member
+    /// with zero tasks, cards, faults, barriers, or board work).
+    ///
+    /// Returns `false` whenever [`Self::is_stall_exempt`] holds.
+    pub fn has_unresolved_work_for_escalation(&self) -> bool {
+        if self.is_stall_exempt() {
+            return false;
+        }
+        let now_ms = self.deps.clock.now_ms();
+        // 1. Any open non-user-blocking, non-stall Card (e.g. open handoff, task, review, or alert).
+        let has_open_work_card = self.project_cards(now_ms).into_iter().any(|card| {
+            card.state == CardLifecycleState::Open
+                && !card
+                    .dedup_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("stall:"))
+        });
+        if has_open_work_card {
+            return true;
+        }
+        // 2. Any live non-killed member with unacked faults, non-human/budget block, or actual
+        //    non-coordinator dispatch (`dispatch_epoch > 0`).
+        let has_member_work = self.roster.members.iter().any(|(name, member)| {
+            if member.state == MemberState::Killed {
+                return false;
+            }
+            if member.fault_counters.fault_epoch > member.fault_counters.fault_acked_epoch {
+                return true;
+            }
+            if let Some(ref disp) = member.disposition
+                && (matches!(disp, epsilon_proto::AgentDisposition::Faulted { .. })
+                    || (matches!(disp, epsilon_proto::AgentDisposition::Blocked { .. })
+                        && !disp.is_blocked_human_or_budget()))
+            {
+                return true;
+            }
+            name != COORDINATOR_NAME && member.dispatch_epoch > 0
+        });
+        if has_member_work {
+            return true;
+        }
+        // 3. Any non-system, non-meta Board entry indicating real work posted on the swarm Board.
+        self.canonical_board_entries().iter().any(|entry| {
+            if entry.from == SYSTEM_ACTOR_NAME {
+                return false;
+            }
+            !matches!(
+                &entry.payload,
+                Some(BoardPayload::Card(card)) if is_internal_board_meta_card(card)
+            )
+        })
+    }
+
     /// Single-source-of-truth `(all_waiting, has_active_workers)` readiness calculation shared
     /// between `SwarmManager::check_stall` and `DaemonState::sync_swarm_stall_status` (`OPP-13`).
+    ///
+    /// Matches `CoordinatorStallGuard`'s `INV-W6` exemption: returns `(false, false)` when
+    /// [`Self::is_stall_exempt`] holds.
     pub fn stall_readiness(&self) -> (bool, bool) {
-        if self.roster.archived {
+        if self.is_stall_exempt() {
             return (false, false);
         }
         let mut has_active_workers = false;
@@ -2607,6 +2821,7 @@ impl SwarmManager {
     pub fn canonical_board_messages(&self) -> Vec<BoardMessage> {
         self.canonical_board_entries()
             .into_iter()
+            .filter(|e| extract_card_delivery_confirm(e).is_none())
             .map(|e| e.to_board_message())
             .collect()
     }
@@ -2847,6 +3062,8 @@ impl SwarmManager {
             parent_card_id: reply_to.clone(),
             to: Vec::new(),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
                 schema_version: 1,
@@ -2921,6 +3138,8 @@ impl SwarmManager {
             parent_card_id: Some(op.card_id.clone()),
             to: Vec::new(),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
                 schema_version: 1,
@@ -3516,11 +3735,19 @@ impl SwarmManager {
             self.persist_delivered_ops().await?;
         }
 
-        // Emitting a StallDetected event or a CardTriage snooze/unsnooze op is not worker/board
-        // progress and MUST NOT clear the one-shot stall latch (`OPP-06`, `OPP-13`).
-        let is_non_progress_meta = extract_card_triage(&entry).is_some()
-            || extract_board_event(&entry)
-                .is_some_and(|ev| ev.event_kind == BoardEventKind::StallDetected);
+        // Self-generated internal Board meta-cards (`BOARD_EVENT_TYPE_TAG`, `CARD_TRIAGE_TYPE_TAG`)
+        // and system stall escalation alert cards (`dedup_key` starting with `stall:`) are NOT
+        // worker/board progress and MUST NOT clear or re-arm the stall monitor (`OPP-06`, `OPP-13`).
+        let is_non_progress_meta = match &entry.payload {
+            Some(BoardPayload::Card(card)) => {
+                is_internal_board_meta_card(card)
+                    || card
+                        .dedup_key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("stall:"))
+            }
+            _ => false,
+        };
         if !is_non_progress_meta {
             self.notify_stall_activity();
         }
@@ -3547,7 +3774,7 @@ impl SwarmManager {
     pub fn board_tail(&self, since_seq: u64) -> Vec<BoardMessage> {
         self.board
             .iter()
-            .filter(|m| m.seq > since_seq)
+            .filter(|m| m.seq > since_seq && extract_card_delivery_confirm(m).is_none())
             .map(BoardEntry::to_board_message)
             .collect()
     }
@@ -3721,12 +3948,21 @@ impl SwarmManager {
         let mut order: Vec<String> = Vec::new();
         let mut pending_responses: BTreeMap<String, Vec<(Option<PeerId>, CardResponse)>> =
             BTreeMap::new();
+        let mut delivery_confirms: BTreeMap<(String, String), CardDeliveryConfirmOp> =
+            BTreeMap::new();
 
         for entry in &canonical {
             let entry_id = entry
                 .op_id
                 .clone()
                 .unwrap_or_else(|| format!("seq-{}", entry.seq));
+            if let Some(confirm) = extract_card_delivery_confirm(entry) {
+                delivery_confirms.insert(
+                    (confirm.card_id.clone(), confirm.response_id.clone()),
+                    confirm,
+                );
+                continue;
+            }
             match &entry.payload {
                 Some(BoardPayload::Card(payload)) => {
                     if is_internal_board_meta_card(payload) {
@@ -3755,6 +3991,8 @@ impl SwarmManager {
                         state: CardLifecycleState::Open,
                         created_at_ms: entry.ts_ms,
                         expires_at_ms: effective_expires,
+                        dedup_key: payload.dedup_key.clone(),
+                        reply_to_member: payload.reply_to_member.clone(),
                         responses: Vec::new(),
                     };
                     if !cards_by_id.contains_key(&entry_id) {
@@ -3779,6 +4017,8 @@ impl SwarmManager {
                                 text: resp.text.clone(),
                                 data_json: resp.data_json.clone(),
                                 next_state: resp.next_state,
+                                delivery_status: resp.delivery_status,
+                                resumed_targets: resp.resumed_targets.clone(),
                                 created_at_ms: entry.ts_ms,
                             },
                         ));
@@ -3800,6 +4040,8 @@ impl SwarmManager {
                             state: CardLifecycleState::Open,
                             created_at_ms: entry.ts_ms,
                             expires_at_ms: payload.expires_at_ms,
+                            dedup_key: payload.dedup_key,
+                            reply_to_member: payload.reply_to_member,
                             responses: Vec::new(),
                         };
                         if !cards_by_id.contains_key(&entry_id) {
@@ -3819,12 +4061,18 @@ impl SwarmManager {
             let card_origin_peer = card_origin_peers.get(&card.card_id).cloned().flatten();
             let is_approval_card = matches!(card.kind, CardKind::Approval { .. });
             if let Some(resps) = pending_responses.remove(&card.card_id) {
-                for (resp_origin_peer, resp) in resps {
+                for (resp_origin_peer, mut resp) in resps {
                     // Defense-in-depth (`OPP-04`, `[D68]`/`[D70]`): ignore any response to a
                     // receiver-admitted `CardKind::Approval` whose `origin_peer` does not match
                     // the card's admitting peer.
                     if is_approval_card && resp_origin_peer != card_origin_peer {
                         continue;
+                    }
+                    if let Some(confirm) =
+                        delivery_confirms.get(&(card.card_id.clone(), resp.response_id.clone()))
+                    {
+                        resp.delivery_status = Some(confirm.delivery_status);
+                        resp.resumed_targets = confirm.resumed_targets.clone();
                     }
                     if !card.state.is_terminal() {
                         match resp.next_state {
@@ -3873,6 +4121,26 @@ impl SwarmManager {
         self.project_cards(now_ms)
             .into_iter()
             .find(|c| c.card_id == card_id)
+    }
+
+    /// Find the first currently `Open` projected [`Card`] matching `dedup_key` within the exact
+    /// scoped dedup isolation boundary (same author authority/actor, same `CardKind` discriminant
+    /// & alert `code`, and same normalized recipient audience `to`).
+    ///
+    /// Guarantees that an ordinary caller, a different `CardKind`, or a non-owner audience can
+    /// NEVER accidentally or adversarially suppress an internal daemon/system `Alert` or
+    /// owner-directed `Question`, while keeping legitimate duplicates strictly idempotent.
+    pub fn find_open_card_by_dedup_key(
+        &self,
+        dedup_key: &str,
+        candidate_from: &str,
+        candidate_kind: &CardKind,
+        candidate_to: &[String],
+        now_ms: u64,
+    ) -> Option<Card> {
+        self.project_cards(now_ms).into_iter().find(|c| {
+            card_matches_scoped_dedup(c, dedup_key, candidate_from, candidate_kind, candidate_to)
+        })
     }
 
     /// Return all direct child [`Card`]s nested under `parent_card_id` in causal order (`[D78]`).
@@ -4325,6 +4593,8 @@ impl SwarmManager {
             parent_card_id: None,
             to: Vec::new(),
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
                 schema_version: 1,
@@ -4822,6 +5092,42 @@ fn scan_mentions_in_paragraph(para: &str, targets: &mut BTreeSet<String>) {
                 }
                 if end > start {
                     let token = para[start..end].to_ascii_lowercase();
+                    if token == "cos" && end < bytes.len() && bytes[end] == b'/' {
+                        // Phase 1 `@cos/<slug>` mention parsing: match `cos/` followed by a valid
+                        // slug `[a-zA-Z0-9][a-zA-Z0-9_-]*` with no trailing slash or second slash.
+                        // Strictly parsing only — zero automatic agent wakeups!
+                        let slug_start = end + 1;
+                        let mut slug_end = slug_start;
+                        if slug_start < bytes.len() && bytes[slug_start].is_ascii_alphanumeric() {
+                            slug_end += 1;
+                            while slug_end < bytes.len()
+                                && (bytes[slug_end].is_ascii_alphanumeric()
+                                    || bytes[slug_end] == b'-'
+                                    || bytes[slug_end] == b'_')
+                            {
+                                slug_end += 1;
+                            }
+                        }
+                        let has_extra_slash = slug_end < bytes.len() && bytes[slug_end] == b'/';
+                        if slug_end > slug_start && !has_extra_slash {
+                            targets.insert(para[start..slug_end].to_ascii_lowercase());
+                            i = slug_end;
+                            continue;
+                        }
+                        // Malformed `@cos/`, `@cos/foo/bar`, or `@cos/-bad`: consume slash chain
+                        // without truncating to `"cos"`.
+                        let mut skip = end + 1;
+                        while skip < bytes.len()
+                            && (bytes[skip].is_ascii_alphanumeric()
+                                || bytes[skip] == b'-'
+                                || bytes[skip] == b'_'
+                                || bytes[skip] == b'/')
+                        {
+                            skip += 1;
+                        }
+                        i = skip;
+                        continue;
+                    }
                     targets.insert(token);
                     i = end;
                     continue;
@@ -5358,6 +5664,8 @@ mod tests {
                     parent_card_id: None,
                     to: vec!["user".to_owned()],
                     expires_at_ms: Some(99_000),
+                    dedup_key: None,
+                    reply_to_member: None,
                     kind: CardKind::Approval {
                         approval_id: "a1".to_owned(),
                         dispatch_id: "d1".to_owned(),
@@ -5395,6 +5703,8 @@ mod tests {
                     parent_card_id: None,
                     to: vec!["user".to_owned()],
                     expires_at_ms: None,
+                    dedup_key: None,
+                    reply_to_member: None,
                     kind: CardKind::Question {
                         prompt: "Q?".to_owned(),
                         choices: vec![],
@@ -5430,6 +5740,8 @@ mod tests {
                         text: Some("yes".to_owned()),
                         data_json: None,
                         next_state: Some(CardLifecycleState::Responded),
+                        delivery_status: None,
+                        resumed_targets: Vec::new(),
                     },
                 ))),
                 resolves_op_id: None,
@@ -5460,6 +5772,8 @@ mod tests {
                         text: Some("reopen".to_owned()),
                         data_json: None,
                         next_state: Some(CardLifecycleState::Open),
+                        delivery_status: None,
+                        resumed_targets: Vec::new(),
                     },
                 ))),
                 resolves_op_id: None,
@@ -5579,6 +5893,8 @@ mod tests {
                 title: Some("Routing @all question".to_owned()),
                 parent_card_id: None,
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
             };
             let (entry, env, wake_ups) = sw_a
                 .post_board_v2_signed(
@@ -5840,6 +6156,8 @@ mod tests {
                 ),
                 data_json: None,
                 next_state: Some(CardLifecycleState::Responded),
+                delivery_status: None,
+                resumed_targets: Vec::new(),
             };
             let (entry_c, env_c, wakes_c) = sw_a
                 .post_board_v2_signed(
@@ -5887,6 +6205,8 @@ mod tests {
                 text: Some("Acknowledged @all and @worker-1 prose mention leak".to_owned()),
                 data_json: None,
                 next_state: Some(CardLifecycleState::Resolved),
+                delivery_status: None,
+                resumed_targets: Vec::new(),
             };
             let (entry_u, env_u, wakes_u) = sw_a
                 .post_board_v2_signed(
@@ -6292,6 +6612,8 @@ mod tests {
                 parent_card_id: None,
                 to: vec!["user".to_owned()],
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Question {
                     prompt: "Ship now?".to_owned(),
                     choices: vec![],
@@ -6486,6 +6808,8 @@ mod tests {
                         parent_card_id: None,
                         to: vec!["user".to_owned()],
                         expires_at_ms: Some(90_000),
+                        dedup_key: None,
+                        reply_to_member: None,
                         kind: CardKind::Approval {
                             approval_id: "appr-spoof".to_owned(),
                             dispatch_id: "disp-spoof".to_owned(),
@@ -6546,6 +6870,8 @@ mod tests {
                         parent_card_id: None,
                         to: vec!["user".to_owned()],
                         expires_at_ms: None,
+                        dedup_key: None,
+                        reply_to_member: None,
                         kind: CardKind::Question {
                             prompt: "Approve?".to_owned(),
                             choices: vec![],
@@ -6614,6 +6940,8 @@ mod tests {
                         parent_card_id: Some("op-card-1".to_owned()),
                         to: vec![],
                         expires_at_ms: None,
+                        dedup_key: None,
+                        reply_to_member: None,
                         kind: CardKind::Custom {
                             type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
                             schema_version: 1,
@@ -6775,6 +7103,8 @@ mod tests {
                         parent_card_id: None,
                         to: vec!["user".to_owned()],
                         expires_at_ms: Some(90_000),
+                        dedup_key: None,
+                        reply_to_member: None,
                         kind: CardKind::Approval {
                             approval_id: "appr-local-1".to_owned(),
                             dispatch_id: "disp-1".to_owned(),
@@ -6813,6 +7143,8 @@ mod tests {
                             text: None,
                             data_json: None,
                             next_state: Some(CardLifecycleState::Resolved),
+                            delivery_status: None,
+                            resumed_targets: Vec::new(),
                         },
                     ))),
                     delegated_by: None,
@@ -6879,6 +7211,8 @@ mod tests {
                         text: None,
                         data_json: None,
                         next_state: Some(CardLifecycleState::Resolved),
+                        delivery_status: None,
+                        resumed_targets: Vec::new(),
                     },
                 ))),
                 resolves_op_id: None,
@@ -6949,6 +7283,8 @@ mod tests {
                             text: None,
                             data_json: None,
                             next_state: Some(CardLifecycleState::Resolved),
+                            delivery_status: None,
+                            resumed_targets: Vec::new(),
                         },
                     ))),
                     local_peer,
@@ -7583,5 +7919,60 @@ mod tests {
             "chief-of-staff",
             None
         ));
+    }
+
+    #[test]
+    fn parse_mentions_supports_cos_slug_without_truncation_or_auto_wakes() {
+        assert_eq!(
+            parse_mentions("FYI @cos/alpha and @COS/My-Proj_1, cc @worker-1.", &[]),
+            vec!["cos/alpha", "cos/my-proj_1", "worker-1"]
+        );
+        // Plain `@cos` (not followed by `/`) keeps existing behavior.
+        assert_eq!(parse_mentions("ping @cos please", &[]), vec!["cos"]);
+        // Malformed slash variants must not truncate to `"cos"` or produce invalid slugs.
+        assert!(parse_mentions("bad @cos/ trailing", &[]).is_empty());
+        assert!(parse_mentions("bad @cos/alpha/extra second slash", &[]).is_empty());
+        assert!(parse_mentions("bad @cos/-leading-dash", &[]).is_empty());
+        assert!(parse_mentions("bad @cos/_leading_under", &[]).is_empty());
+        // Code spans still suppress mentions.
+        assert!(parse_mentions("ignore `@cos/alpha` in code", &[]).is_empty());
+
+        // Posting a swarm board message mentioning `@cos/alpha` produces ZERO automatic agent wakeups!
+        futures::executor::block_on(async {
+            let fs = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(77))),
+                fs,
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-cos-mention")),
+                    title: "CoS mention".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-cos-mention".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: Some(ProjectSlug::from("alpha")),
+                },
+            )
+            .await
+            .expect("create swarm");
+            let (_msg, wakes) = sw
+                .post_board(
+                    COORDINATOR_NAME,
+                    "Status update for @cos/alpha — no wakeups should fire.",
+                    &[],
+                    false,
+                )
+                .await
+                .expect("post_board");
+            assert!(
+                wakes.is_empty(),
+                "mentioning @cos/<slug> must produce ZERO automatic wakeups, got: {wakes:?}"
+            );
+        });
     }
 }

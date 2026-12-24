@@ -760,6 +760,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         state: CardLifecycleState::Open,
         created_at_ms: 2_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
 
@@ -784,6 +786,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         state: CardLifecycleState::Resolved,
         created_at_ms: 3_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
 
@@ -810,6 +814,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
         state: CardLifecycleState::Open,
         created_at_ms: 1_000,
         expires_at_ms: Some(50_000),
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
 
@@ -885,6 +891,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
             state: CardLifecycleState::Open,
             created_at_ms: 1_000 + i,
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             responses: vec![],
         });
     }
@@ -911,6 +919,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
             state: CardLifecycleState::Open,
             created_at_ms: 2_000 + i,
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             responses: vec![],
         });
         triage_ops.push(CardTriageOp {
@@ -945,6 +955,8 @@ fn inbox_snapshot_sorts_by_urgency_projects_expiry_and_hides_raw_hex_titles() {
             state: CardLifecycleState::Resolved,
             created_at_ms: 100 + i,
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             responses: vec![],
         });
     }
@@ -1801,6 +1813,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 2_000,
         expires_at_ms: Some(60_000),
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
 
@@ -1828,6 +1842,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 1_500,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let q_newer_woken = Card {
@@ -1850,6 +1866,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 2_500,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![CardResponse {
             response_id: "resp-wake".to_owned(),
             card_id: "card-q-woken".to_owned(),
@@ -1860,6 +1878,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
             text: Some("Added new diagnostic evidence".to_owned()),
             data_json: None,
             next_state: None,
+            delivery_status: None,
+            resumed_targets: Vec::new(),
             created_at_ms: 12_000, // > triage.updated_at_ms (10_000) -> WAKE ON ACTIVITY!
         }],
     };
@@ -1883,6 +1903,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 1_800,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let snoozed_soon = Card {
@@ -1905,6 +1927,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 3_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let snoozed_later = Card {
@@ -1928,6 +1952,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Open,
         created_at_ms: 1_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let resolved_older = Card {
@@ -1951,6 +1977,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Resolved,
         created_at_ms: 1_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let resolved_newer = Card {
@@ -1974,6 +2002,8 @@ fn canonical_inbox_projection_passthrough_and_fallback_parity_5_tiers() {
         state: CardLifecycleState::Responded,
         created_at_ms: 4_000,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
 

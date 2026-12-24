@@ -44,6 +44,45 @@ pub const MAX_CARD_INTERACTIVE_TIER: u8 = 3;
 /// Maximum UTF-8 byte length for `CardKind::Interactive::title` (`PR-08`, ADR 0026).
 pub const MAX_CARD_INTERACTIVE_TITLE_BYTES: usize = 512;
 
+/// Maximum UTF-8 byte length for `CardPayload::dedup_key` (`PR-02`, `PR-08`).
+pub const MAX_CARD_DEDUP_KEY_BYTES: usize = 256;
+
+/// Maximum UTF-8 byte length for `CardPayload::reply_to_member` (`PR-02`, `PR-08`).
+pub const MAX_CARD_REPLY_TO_MEMBER_BYTES: usize = 256;
+
+/// Delivery outcome of an owner or agent [`CardResponse`] (`PR-02`).
+///
+/// Distinguishes an answer that was merely persisted to the causal Board/Card (`Recorded`)
+/// from an answer that deterministically woke at least one live target (`Resumed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardAnswerDeliveryStatus {
+    Recorded,
+    Resumed,
+}
+
+impl CardAnswerDeliveryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Recorded => "recorded",
+            Self::Resumed => "resumed",
+        }
+    }
+
+    pub fn tag_byte(&self) -> u8 {
+        match self {
+            Self::Recorded => 1,
+            Self::Resumed => 2,
+        }
+    }
+}
+
+impl fmt::Display for CardAnswerDeliveryStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Append-only causal lifecycle state of a Board [`Card`] (`[D78]`, ADR 0020).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -669,6 +708,12 @@ pub struct CardPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
     pub kind: CardKind,
+    /// Optional idempotency/deduplication key for open Cards in the same scope (`PR-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    /// Optional explicit swarm member target to resume when an owner responds to this Card (`PR-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_member: Option<String>,
 }
 
 impl CardPayload {
@@ -683,15 +728,53 @@ impl CardPayload {
         {
             return Err("card 'parent_card_id' must not be empty when set".to_owned());
         }
+        if let Some(dedup_key) = &self.dedup_key {
+            let trimmed = dedup_key.trim();
+            if trimmed.is_empty() {
+                return Err("card 'dedup_key' must not be empty when set".to_owned());
+            }
+            if dedup_key.len() > MAX_CARD_DEDUP_KEY_BYTES {
+                return Err(format!(
+                    "card 'dedup_key' exceeds max {MAX_CARD_DEDUP_KEY_BYTES} bytes"
+                ));
+            }
+            if dedup_key.chars().any(char::is_control) {
+                return Err("card 'dedup_key' must not contain control characters".to_owned());
+            }
+        }
+        if let Some(reply_to) = &self.reply_to_member {
+            let trimmed = reply_to.trim();
+            if trimmed.is_empty() {
+                return Err("card 'reply_to_member' must not be empty when set".to_owned());
+            }
+            if reply_to.len() > MAX_CARD_REPLY_TO_MEMBER_BYTES {
+                return Err(format!(
+                    "card 'reply_to_member' exceeds max {MAX_CARD_REPLY_TO_MEMBER_BYTES} bytes"
+                ));
+            }
+            if reply_to.chars().any(char::is_control) {
+                return Err("card 'reply_to_member' must not contain control characters".to_owned());
+            }
+        }
         self.kind.validate()
     }
 
+    /// Deterministic canonical encoding preserving byte-identical signatures when `dedup_key`
+    /// and `reply_to_member` are both `None` (`PR-01`, `PR-02`).
     pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
         write_opt_str(buf, self.title.as_deref());
         write_opt_str(buf, self.parent_card_id.as_deref());
         write_str_vec(buf, &self.to);
         write_opt_u64(buf, self.expires_at_ms);
         self.kind.write_canonical_into(buf);
+        if let Some(ref key) = self.dedup_key {
+            buf.push(0x01);
+            write_len_prefixed_str(buf, key);
+        }
+        if let Some(ref member) = self.reply_to_member {
+            buf.push(0x02);
+            write_len_prefixed_str(buf, member);
+        }
     }
 }
 
@@ -709,6 +792,12 @@ pub struct CardResponsePayload {
     pub data_json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_state: Option<CardLifecycleState>,
+    /// Deterministic answer delivery status (`Recorded` vs `Resumed`, `PR-02`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<CardAnswerDeliveryStatus>,
+    /// Live targets actually woken/resumed by this response (`PR-02`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
 }
 
 impl CardResponsePayload {
@@ -745,9 +834,22 @@ impl CardResponsePayload {
                     .to_owned(),
             );
         }
+        for target in &self.resumed_targets {
+            if target.trim().is_empty()
+                || target.len() > MAX_CARD_REPLY_TO_MEMBER_BYTES
+                || target.chars().any(char::is_control)
+            {
+                return Err(
+                    "card response 'resumed_targets' entries must be non-empty, <= 256 bytes, and contain no control characters"
+                        .to_owned(),
+                );
+            }
+        }
         Ok(())
     }
 
+    /// Deterministic canonical encoding preserving byte-identical signatures when
+    /// `delivery_status` is `None` and `resumed_targets` is empty (`PR-01`, `PR-02`).
     pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
         write_len_prefixed_str(buf, &self.card_id);
         write_str_vec(buf, &self.selected_choices);
@@ -760,6 +862,14 @@ impl CardResponsePayload {
                 buf.push(s.tag_byte());
             }
             None => buf.push(0),
+        }
+        if let Some(status) = self.delivery_status {
+            buf.push(0x01);
+            buf.push(status.tag_byte());
+        }
+        if !self.resumed_targets.is_empty() {
+            buf.push(0x02);
+            write_str_vec(buf, &self.resumed_targets);
         }
     }
 }
@@ -784,6 +894,10 @@ pub struct CardResponse {
     pub data_json: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_state: Option<CardLifecycleState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_status: Option<CardAnswerDeliveryStatus>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
     pub created_at_ms: u64,
 }
 
@@ -816,6 +930,10 @@ pub struct Card {
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedup_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to_member: Option<String>,
     #[serde(default)]
     pub responses: Vec<CardResponse>,
 }
@@ -1132,6 +1250,8 @@ mod tests {
                 text: Some("try regress".to_owned()),
                 data_json: None,
                 next_state: Some(forbidden),
+                delivery_status: None,
+                resumed_targets: Vec::new(),
             };
             assert!(
                 resp.validate().is_err(),
@@ -1151,12 +1271,109 @@ mod tests {
                 text: Some("ok".to_owned()),
                 data_json: None,
                 next_state: allowed,
+                delivery_status: None,
+                resumed_targets: Vec::new(),
             };
             assert!(
                 resp.validate().is_ok(),
                 "next_state={allowed:?} must be accepted"
             );
         }
+    }
+
+    #[test]
+    fn card_and_response_canonical_bytes_are_pr02_backward_compatible() {
+        let base_kind = CardKind::Alert {
+            severity: AlertSeverity::Warning,
+            code: "stall".to_owned(),
+            summary: "Swarm stalled".to_owned(),
+            details: BTreeMap::new(),
+        };
+        let legacy_card = CardPayload {
+            title: Some("Stall".to_owned()),
+            parent_card_id: None,
+            to: vec!["user".to_owned()],
+            expires_at_ms: Some(9_000),
+            kind: base_kind.clone(),
+            dedup_key: None,
+            reply_to_member: None,
+        };
+        assert!(legacy_card.validate().is_ok());
+
+        // Compute expected legacy bytes manually (exact pre-additive encoding).
+        let mut expected_legacy = Vec::new();
+        write_opt_str(&mut expected_legacy, legacy_card.title.as_deref());
+        write_opt_str(&mut expected_legacy, legacy_card.parent_card_id.as_deref());
+        write_str_vec(&mut expected_legacy, &legacy_card.to);
+        write_opt_u64(&mut expected_legacy, legacy_card.expires_at_ms);
+        legacy_card.kind.write_canonical_into(&mut expected_legacy);
+
+        let mut actual_legacy = Vec::new();
+        legacy_card.write_canonical_into(&mut actual_legacy);
+        assert_eq!(
+            actual_legacy, expected_legacy,
+            "CardPayload canonical bytes MUST be byte-identical when dedup_key and reply_to_member are None"
+        );
+
+        // With additive fields, canonical bytes append tagged extensions cleanly.
+        let extended_card = CardPayload {
+            dedup_key: Some("stall:sw-1:100".to_owned()),
+            reply_to_member: Some("coordinator".to_owned()),
+            ..legacy_card.clone()
+        };
+        assert!(extended_card.validate().is_ok());
+        let mut actual_ext = Vec::new();
+        extended_card.write_canonical_into(&mut actual_ext);
+        assert!(actual_ext.starts_with(&expected_legacy));
+        assert_ne!(actual_ext, expected_legacy);
+
+        // Validation fails closed on empty, oversized, or control-char values.
+        for bad in ["   ", &"x".repeat(MAX_CARD_DEDUP_KEY_BYTES + 1), "bad\nkey"] {
+            let mut c1 = legacy_card.clone();
+            c1.dedup_key = Some(bad.to_owned());
+            assert!(c1.validate().is_err());
+            let mut c2 = legacy_card.clone();
+            c2.reply_to_member = Some(bad.to_owned());
+            assert!(c2.validate().is_err());
+        }
+
+        // CardResponsePayload canonical backward compatibility.
+        let legacy_resp = CardResponsePayload {
+            card_id: "card-9".to_owned(),
+            selected_choices: vec!["yes".to_owned()],
+            action: Some("reply".to_owned()),
+            text: Some("Proceed".to_owned()),
+            data_json: None,
+            next_state: Some(CardLifecycleState::Responded),
+            delivery_status: None,
+            resumed_targets: Vec::new(),
+        };
+        let mut expected_resp = Vec::new();
+        write_len_prefixed_str(&mut expected_resp, &legacy_resp.card_id);
+        write_str_vec(&mut expected_resp, &legacy_resp.selected_choices);
+        write_opt_str(&mut expected_resp, legacy_resp.action.as_deref());
+        write_opt_str(&mut expected_resp, legacy_resp.text.as_deref());
+        write_opt_json(&mut expected_resp, legacy_resp.data_json.as_ref());
+        expected_resp.push(1);
+        expected_resp.push(CardLifecycleState::Responded.tag_byte());
+
+        let mut actual_resp = Vec::new();
+        legacy_resp.write_canonical_into(&mut actual_resp);
+        assert_eq!(
+            actual_resp, expected_resp,
+            "CardResponsePayload canonical bytes MUST be byte-identical when delivery_status=None and resumed_targets is empty"
+        );
+
+        let resumed_resp = CardResponsePayload {
+            delivery_status: Some(CardAnswerDeliveryStatus::Resumed),
+            resumed_targets: vec!["coordinator".to_owned()],
+            ..legacy_resp
+        };
+        assert!(resumed_resp.validate().is_ok());
+        let mut actual_resumed = Vec::new();
+        resumed_resp.write_canonical_into(&mut actual_resumed);
+        assert!(actual_resumed.starts_with(&expected_resp));
+        assert_ne!(actual_resumed, expected_resp);
     }
 
     #[test]

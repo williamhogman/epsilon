@@ -353,8 +353,21 @@ impl WasmHostBridge {
                         "reason": reason,
                     }));
                 }
+                UiEffect::NotifyUser {
+                    id,
+                    title,
+                    body,
+                    urgent,
+                } => {
+                    self.host_effects.push(json!({
+                        "effect": "notify_user",
+                        "id": id,
+                        "title": title,
+                        "body": body,
+                        "urgent": urgent,
+                    }));
+                }
                 UiEffect::PersistPref { .. }
-                | UiEffect::NotifyUser { .. }
                 | UiEffect::HapticFeedback { .. }
                 | UiEffect::Voice { .. } => {}
             }
@@ -2313,6 +2326,85 @@ mod tests {
         assert_eq!(
             challenge_out["challenge_b64url"],
             compute_webauthn_approval_challenge_b64url(&expected_digest)
+        );
+    }
+
+    #[test]
+    fn wasm_abi_forwards_notify_user_host_effect_with_redaction_and_dedup() {
+        use epsilon_proto::{
+            Card, CardKind, CardLifecycleState, DaemonEvent, EventEnvelope, EventScope, ScopeId,
+            ServerFrame, SwarmId,
+        };
+
+        let mut bridge = WasmHostBridge::default();
+        // Live CardUpserted for an unknown/unloaded project must emit redacted notify_user host effect.
+        let frame = ServerFrame::Event(Box::new(EventEnvelope {
+            scope: EventScope::Global,
+            seq: 10,
+            event: DaemonEvent::CardUpserted {
+                scope_id: ScopeId::from("project:unloaded-secret"),
+                card: Box::new(Card {
+                    card_id: "c-live-1".to_owned(),
+                    swarm_id: SwarmId::from(""),
+                    scope_id: Some(ScopeId::from("project:unloaded-secret")),
+                    seq: 1,
+                    from: "worker".to_owned(),
+                    delegated_by: None,
+                    to: vec!["@user".to_owned()],
+                    parent_card_id: None,
+                    thread_id: None,
+                    title: Some("Top Secret Question".to_owned()),
+                    kind: CardKind::Question {
+                        prompt: "Sensitive body".to_owned(),
+                        choices: vec![],
+                        multi_select: false,
+                        allow_freeform: true,
+                    },
+                    state: CardLifecycleState::Open,
+                    created_at_ms: 1_700_000_000_010,
+                    expires_at_ms: None,
+                    dedup_key: None,
+                    reply_to_member: None,
+                    responses: vec![],
+                }),
+            },
+        }));
+        let frame_json = serde_json::to_string(&frame).expect("serialize ServerFrame::Event");
+        bridge
+            .handle_server_frame_str(&frame_json)
+            .expect("live frame accepted");
+        let effects: Vec<serde_json::Value> =
+            serde_json::from_str(bridge.take_host_effects_json_buf()).expect("valid json");
+        let notify = effects
+            .iter()
+            .find(|e| e.get("effect").and_then(|v| v.as_str()) == Some("notify_user"))
+            .expect("notify_user host effect emitted");
+        let expected_id = epsilon_ui_model::opaque_redacted_notification_id("c-live-1");
+        assert_eq!(notify["id"], expected_id);
+        assert!(
+            !notify["id"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("c-live-1"),
+            "redacted notify_user id must be opaque: {notify}"
+        );
+        assert_eq!(
+            notify["title"],
+            epsilon_ui_model::REDACTED_NOTIFICATION_TITLE
+        );
+        assert_eq!(notify["body"], epsilon_ui_model::REDACTED_NOTIFICATION_BODY);
+        assert_eq!(notify["urgent"], true);
+
+        // Replaying the same frame emits ZERO duplicate notify_user effects!
+        bridge
+            .handle_server_frame_str(&frame_json)
+            .expect("replay accepted");
+        let replay_effects: Vec<serde_json::Value> =
+            serde_json::from_str(bridge.take_host_effects_json_buf()).expect("valid json");
+        assert!(
+            !replay_effects
+                .iter()
+                .any(|e| e.get("effect").and_then(|v| v.as_str()) == Some("notify_user"))
         );
     }
 }

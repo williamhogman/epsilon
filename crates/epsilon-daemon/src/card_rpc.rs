@@ -17,11 +17,11 @@ use epsilon_core::{
 use epsilon_proto::reflection::is_valid_commit_ref;
 use epsilon_proto::{
     ApprovalDecisionKind, ApprovalStatus, ArtifactProvenance, ArtifactRetention, BoardEntry,
-    BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card, CardChoice,
-    CardKind, CardLifecycleState, CardPayload, CardRefRole, CardResponse, CardResponsePayload,
-    CardTransitionParams, CardTriageOp, DaemonEvent, EventScope, FilePresentationRef,
-    MeshErrorKind, NodeTrustTier, PeerId, ProjectSlug, RpcError, ScopeId, SessionId,
-    SignedMobileApprovalDecision, SwarmId, WebAuthnApprovalAssertion,
+    BoardEntryKind, BoardPayload, BoardResolution, BoardResolutionStatus, Card,
+    CardAnswerDeliveryStatus, CardChoice, CardKind, CardLifecycleState, CardPayload, CardRefRole,
+    CardResponse, CardResponsePayload, CardTransitionParams, CardTriageOp, DaemonEvent, EventScope,
+    FilePresentationRef, MemberState, MeshErrorKind, NodeTrustTier, PeerId, ProjectSlug, RpcError,
+    ScopeId, SessionId, SignedMobileApprovalDecision, SwarmId, WebAuthnApprovalAssertion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -64,6 +64,10 @@ struct CardPostParams {
     attach_to_session: Option<SessionId>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    #[serde(default)]
+    dedup_key: Option<String>,
+    #[serde(default)]
+    reply_to_member: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +103,10 @@ struct CardAskParams {
     attach_to_session: Option<SessionId>,
     #[serde(default)]
     tool_call_id: Option<String>,
+    #[serde(default)]
+    dedup_key: Option<String>,
+    #[serde(default)]
+    reply_to_member: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -492,6 +500,8 @@ impl DaemonState {
             delegated_by: None,
             attach_to_session: None,
             tool_call_id: None,
+            dedup_key: None,
+            reply_to_member: None,
         };
         let res = self
             .post_card_inner(&crate::state::CallerKind::HumanOperator, params)
@@ -608,6 +618,8 @@ impl DaemonState {
             delegated_by: params.delegated_by,
             attach_to_session: params.attach_to_session,
             tool_call_id: params.tool_call_id,
+            dedup_key: params.dedup_key,
+            reply_to_member: params.reply_to_member,
         };
         self.post_card_inner(&caller, post).await
     }
@@ -645,6 +657,12 @@ impl DaemonState {
             format!("scope '{scope_id}' not found")
         };
         let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        if Self::caller_project_cos_slug(caller).is_some()
+            && target_project.is_none()
+            && !self.is_known_scope(&scope_id).await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
         self.enforce_single_voice_and_project_boundary(
             caller,
             target_project.as_ref(),
@@ -685,6 +703,8 @@ impl DaemonState {
             parent_card_id: params.parent_card_id.clone(),
             to: to.clone(),
             expires_at_ms: params.expires_at_ms,
+            dedup_key: params.dedup_key.clone(),
+            reply_to_member: params.reply_to_member.clone(),
             kind: params.kind,
         };
         if is_internal_board_meta_card(&payload) {
@@ -745,6 +765,11 @@ impl DaemonState {
             ));
         }
 
+        let is_non_progress_meta = epsilon_core::is_internal_board_meta_card(&payload)
+            || payload
+                .dedup_key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("stall:"));
         let (entry, card, wake_ups, emitted_swarm_id) = if let Some(swarm_arc) = existing_swarm {
             let bus_kp = self.load_or_generate_bus_identity_key().await?;
             let author_peer = bus_kp.peer_id();
@@ -752,6 +777,23 @@ impl DaemonState {
 
             let (entry, card, wake_ups, member_meta, wakeup_guards) = {
                 let mut swarm = swarm_arc.lock().await;
+                if let Some(ref dkey) = payload.dedup_key
+                    && let Some(existing) = swarm.find_open_card_by_dedup_key(
+                        dkey,
+                        &params.from,
+                        &payload.kind,
+                        &payload.to,
+                        now_ms,
+                    )
+                {
+                    return Ok(json!({
+                        "card_id": existing.card_id,
+                        "scope_id": scope_id,
+                        "card": existing,
+                        "wake_ups": [],
+                        "deduplicated": true,
+                    }));
+                }
                 let resolved_thread_id = if let Some(tid) = params.thread_id {
                     Some(tid)
                 } else if let Some(ref parent_id) = params.parent_card_id {
@@ -829,7 +871,9 @@ impl DaemonState {
             .map_err(map_core_err)?;
 
             self.flush_swarm_events(&candidate_swarm_id).await;
-            self.notify_swarm_activity(&candidate_swarm_id).await;
+            if !is_non_progress_meta {
+                self.notify_swarm_activity(&candidate_swarm_id).await;
+            }
             self.sync_swarm_stall_status(&candidate_swarm_id).await;
             (entry, card, wake_ups, Some(candidate_swarm_id))
         } else {
@@ -842,6 +886,27 @@ impl DaemonState {
             let (entry, card) = {
                 let _lock = self.scope_board_lock().lock().await;
                 let mut existing_entries = self.load_scope_board_entries(&scope_id).await?;
+                if let Some(ref dkey) = payload.dedup_key {
+                    let (existing_cards, _) =
+                        project_scope_cards(&scope_id, &existing_entries, now_ms);
+                    if let Some(existing) = existing_cards.into_iter().find(|c| {
+                        epsilon_core::card_matches_scoped_dedup(
+                            c,
+                            dkey.as_str(),
+                            &params.from,
+                            &payload.kind,
+                            &payload.to,
+                        )
+                    }) {
+                        return Ok(json!({
+                            "card_id": existing.card_id,
+                            "scope_id": scope_id,
+                            "card": existing,
+                            "wake_ups": [],
+                            "deduplicated": true,
+                        }));
+                    }
+                }
                 let next_seq = existing_entries
                     .iter()
                     .map(|e| e.seq)
@@ -1545,6 +1610,12 @@ impl DaemonState {
             _ => {}
         }
 
+        // Phase 1 Deliverable 6 (Delivery Honesty): NEVER persist `Resumed` optimistically prior
+        // to confirmed actual wake delivery! Always persist the owner's `CardResponse` entry
+        // honestly with `delivery_status = Recorded` and `resumed_targets = []` first, and ONLY
+        // after actual wake enqueue confirms `!actually_delivered.is_empty()` append a separate
+        // lightweight `epsilon.card_delivery_confirm` meta-card (never mutating or re-signing the
+        // owner's `CardResponse` entry and never resending).
         let resp_payload = CardResponsePayload {
             card_id: params.card_id.clone(),
             selected_choices,
@@ -1552,6 +1623,8 @@ impl DaemonState {
             text: params.text.clone(),
             data_json: params.data_json.clone(),
             next_state: effective_next_state,
+            delivery_status: Some(CardAnswerDeliveryStatus::Recorded),
+            resumed_targets: Vec::new(),
         };
         resp_payload
             .validate()
@@ -1559,21 +1632,43 @@ impl DaemonState {
 
         let body = format_card_response_body(&params.card_id, &resp_payload);
 
-        let (entry, updated_card, response, wake_ups, emitted_swarm_id) =
-            if let Some(swarm_arc) = existing_swarm {
+        let (entry, mut updated_card, mut response, wake_ups, mut actually_delivered) =
+            if let Some(ref swarm_arc) = existing_swarm {
                 let bus_kp = self.load_or_generate_bus_identity_key().await?;
                 let author_peer = bus_kp.peer_id();
                 let urgent = params.urgent.unwrap_or(false);
 
                 let (entry, updated_card, response, wake_ups, member_meta, wakeup_guards) = {
                     let mut swarm = swarm_arc.lock().await;
-                    let mut explicit_to = Vec::new();
-                    if target_card.from != params.from
-                        && target_card.from != "user"
-                        && swarm.member(&target_card.from).is_some()
+                    // Exclude remote proxies (`host_peer.is_some()`), killed roster members, and
+                    // killed sessions inside the same swarm lock!
+                    let is_locally_deliverable = |name: &str| -> bool {
+                        swarm.member(name).is_some_and(|m| {
+                            m.host_peer.is_none()
+                                && m.state != MemberState::Killed
+                                && !self.is_session_killed_pub(&m.session_id)
+                        })
+                    };
+                    let swarm_live_target: Option<String> = if let Some(ref reply_to) =
+                        target_card.reply_to_member
+                        && reply_to != &params.from
+                        && reply_to != "user"
+                        && is_locally_deliverable(reply_to)
                     {
-                        explicit_to.push(target_card.from.clone());
-                    }
+                        Some(reply_to.clone())
+                    } else if target_card.from != params.from
+                        && target_card.from != "user"
+                        && is_locally_deliverable(&target_card.from)
+                    {
+                        Some(target_card.from.clone())
+                    } else if params.from != epsilon_core::COORDINATOR_NAME
+                        && is_locally_deliverable(epsilon_core::COORDINATOR_NAME)
+                    {
+                        Some(epsilon_core::COORDINATOR_NAME.to_owned())
+                    } else {
+                        None
+                    };
+                    let explicit_to: Vec<String> = swarm_live_target.into_iter().collect();
 
                     let thread_id = target_card
                         .thread_id
@@ -1583,7 +1678,7 @@ impl DaemonState {
                     let (entry, _env, wakes) = swarm
                         .post_board_v2_delegated_signed(
                             &params.from,
-                            body,
+                            body.clone(),
                             &explicit_to,
                             urgent,
                             BoardEntryKind::CardResponse,
@@ -1631,27 +1726,32 @@ impl DaemonState {
                     (entry, updated_card, response, wakes, meta, guards)
                 };
 
-                self.deliver_board_wakeups(
-                    &candidate_swarm_id,
-                    &params.from,
-                    entry.seq,
-                    &wake_ups,
-                    &member_meta,
-                    wakeup_guards,
-                )
-                .await
-                .map_err(map_core_err)?;
+                let delivered = match self
+                    .deliver_board_wakeups_reporting(
+                        &candidate_swarm_id,
+                        &params.from,
+                        entry.seq,
+                        &wake_ups,
+                        &member_meta,
+                        wakeup_guards,
+                    )
+                    .await
+                {
+                    Ok(targets) => targets,
+                    Err(err) => {
+                        tracing::warn!(
+                            swarm_id = %candidate_swarm_id,
+                            card_id = %updated_card.card_id,
+                            "card.respond wake delivery failed; keeping honest Recorded status: {err}"
+                        );
+                        Vec::new()
+                    }
+                };
 
                 self.flush_swarm_events(&candidate_swarm_id).await;
                 self.notify_swarm_activity(&candidate_swarm_id).await;
                 self.sync_swarm_stall_status(&candidate_swarm_id).await;
-                (
-                    entry,
-                    updated_card,
-                    response,
-                    wake_ups,
-                    Some(candidate_swarm_id),
-                )
+                (entry, updated_card, response, wake_ups, delivered)
             } else {
                 let author_peer = self
                     .load_or_generate_bus_identity_key()
@@ -1678,7 +1778,7 @@ impl DaemonState {
                         from: params.from.clone(),
                         delegated_by,
                         mentions: Vec::new(),
-                        body,
+                        body: body.clone(),
                         ts_ms: now_ms,
                         op_id: Some(op_id),
                         origin_peer: author_peer,
@@ -1711,8 +1811,197 @@ impl DaemonState {
                     })?;
                     (entry, updated_card, response)
                 };
-                (entry, updated_card, response, Vec::new(), None)
+                (entry, updated_card, response, Vec::new(), Vec::new())
             };
+
+        // If no local swarm member was resumed, attempt local enabled `cos.<slug>` / `user-agent`
+        // delivery ONLY on owner-initiated replies, confirming actual enqueue before marking Resumed.
+        if actually_delivered.is_empty()
+            && let Some((cos_label, cos_record)) = self
+                .resolve_live_local_cos_card_target(&caller_kind, &scope_id, &target_card.from)
+                .await
+            && self.deliver_card_response_to_cos_session(
+                cos_record,
+                &scope_id,
+                &updated_card.card_id,
+                &params.from,
+                body,
+            )
+        {
+            actually_delivered.push(cos_label);
+        }
+
+        // ONLY AFTER actual delivery succeeded, append a separate lightweight system delivery
+        // confirmation record (never mutating or re-signing the owner's CardResponse entry).
+        let delivery_status = if !actually_delivered.is_empty() {
+            let confirm_op = epsilon_core::CardDeliveryConfirmOp {
+                card_id: updated_card.card_id.clone(),
+                response_id: response.response_id.clone(),
+                delivery_status: CardAnswerDeliveryStatus::Resumed,
+                resumed_targets: actually_delivered.clone(),
+                confirmed_at_ms: self.clock().now_ms(),
+            };
+            let confirm_payload = CardPayload {
+                title: None,
+                parent_card_id: Some(updated_card.card_id.clone()),
+                to: Vec::new(),
+                expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
+                kind: CardKind::Custom {
+                    type_tag: epsilon_core::CARD_DELIVERY_CONFIRM_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: format!(
+                        "delivery confirmed for response '{}' -> {:?}",
+                        confirm_op.response_id, confirm_op.resumed_targets
+                    ),
+                    data_json: serde_json::to_value(&confirm_op).ok(),
+                    actions: Vec::new(),
+                },
+            };
+            let confirm_ok = if let Some(ref swarm_arc) = existing_swarm {
+                match self.load_or_generate_bus_identity_key().await {
+                    Ok(bus_kp) => {
+                        let author_peer = bus_kp.peer_id();
+                        let mut swarm = swarm_arc.lock().await;
+                        match swarm
+                            .post_board_v2_signed(
+                                epsilon_core::SYSTEM_ACTOR_NAME,
+                                "[card:delivery_confirm]",
+                                &[],
+                                false,
+                                BoardEntryKind::Card,
+                                updated_card.thread_id.clone(),
+                                Some(response.response_id.clone()),
+                                Some(BoardPayload::Card(Box::new(confirm_payload))),
+                                author_peer,
+                                &bus_kp,
+                                &Ed25519Verifier,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                if let Some(proj) =
+                                    swarm.project_card(&updated_card.card_id, self.clock().now_ms())
+                                {
+                                    if let Some(proj_resp) = proj
+                                        .responses
+                                        .iter()
+                                        .find(|r| r.response_id == response.response_id)
+                                        .cloned()
+                                    {
+                                        response = proj_resp;
+                                    }
+                                    updated_card = proj;
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    card_id = %updated_card.card_id,
+                                    "failed to persist card delivery confirmation on swarm board: {err}"
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            card_id = %updated_card.card_id,
+                            "failed to load bus identity key for delivery confirmation: {}",
+                            err.message
+                        );
+                        false
+                    }
+                }
+            } else {
+                let author_peer = self
+                    .load_or_generate_bus_identity_key()
+                    .await
+                    .ok()
+                    .map(|kp| kp.peer_id());
+                let _lock = self.scope_board_lock().lock().await;
+                match self.load_scope_board_entries(&scope_id).await {
+                    Ok(mut entries) => {
+                        let next_seq = entries
+                            .iter()
+                            .map(|e| e.seq)
+                            .max()
+                            .unwrap_or(0)
+                            .saturating_add(1);
+                        let confirm_id = self.rng().next_id("confirm");
+                        let confirm_entry = BoardEntry {
+                            seq: next_seq,
+                            swarm_id: SwarmId::default(),
+                            from: epsilon_core::SYSTEM_ACTOR_NAME.to_owned(),
+                            delegated_by: None,
+                            mentions: Vec::new(),
+                            body: "[card:delivery_confirm]".to_owned(),
+                            ts_ms: confirm_op.confirmed_at_ms,
+                            op_id: Some(confirm_id),
+                            origin_peer: author_peer,
+                            lamport_ts: Some(next_seq),
+                            kind: BoardEntryKind::Card,
+                            thread_id: updated_card.thread_id.clone(),
+                            reply_to: Some(response.response_id.clone()),
+                            payload: Some(BoardPayload::Card(Box::new(confirm_payload))),
+                            resolves_op_id: None,
+                            resolution: None,
+                        };
+                        match self
+                            .append_scope_board_entry_unlocked(&scope_id, &confirm_entry)
+                            .await
+                        {
+                            Ok(()) => {
+                                entries.push(confirm_entry);
+                                let (cards, _) =
+                                    project_scope_cards(&scope_id, &entries, self.clock().now_ms());
+                                if let Some(proj) = cards
+                                    .into_iter()
+                                    .find(|c| c.card_id == updated_card.card_id)
+                                {
+                                    if let Some(proj_resp) = proj
+                                        .responses
+                                        .iter()
+                                        .find(|r| r.response_id == response.response_id)
+                                        .cloned()
+                                    {
+                                        response = proj_resp;
+                                    }
+                                    updated_card = proj;
+                                }
+                                true
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    card_id = %updated_card.card_id,
+                                    "failed to append card delivery confirmation on scope board: {}",
+                                    err.message
+                                );
+                                false
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            card_id = %updated_card.card_id,
+                            "failed to reload scope board for delivery confirmation: {}",
+                            err.message
+                        );
+                        false
+                    }
+                }
+            };
+            if confirm_ok {
+                CardAnswerDeliveryStatus::Resumed
+            } else {
+                actually_delivered.clear();
+                CardAnswerDeliveryStatus::Recorded
+            }
+        } else {
+            CardAnswerDeliveryStatus::Recorded
+        };
+        let resumed_targets = actually_delivered;
 
         if updated_card.state == CardLifecycleState::Resolved
             && let Err(err) = self
@@ -1729,7 +2018,6 @@ impl DaemonState {
             );
         }
 
-        let _ = emitted_swarm_id;
         self.events().publish(
             EventScope::Scope(scope_id.clone()),
             DaemonEvent::CardUpserted {
@@ -1745,6 +2033,8 @@ impl DaemonState {
             "card": updated_card,
             "entry": entry,
             "wake_ups": wake_ups,
+            "delivery_status": delivery_status,
+            "resumed_targets": resumed_targets,
         }))
     }
 
@@ -1812,6 +2102,14 @@ impl DaemonState {
             true,
             "card.triage",
             Some(&not_found_msg),
+        )
+        .await?;
+        self.enforce_card_triage_policy(
+            &caller_kind,
+            target_project.as_ref(),
+            params.recommendation.is_some(),
+            params.snoozed_until_ms.is_some(),
+            &not_found_msg,
         )
         .await?;
         let (mut bound_actor, delegated_by) = self.authorize_and_bind_actor_and_delegation(
@@ -1937,6 +2235,8 @@ impl DaemonState {
                 parent_card_id: Some(params.card_id.clone()),
                 to: Vec::new(),
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Custom {
                     type_tag: epsilon_core::CARD_TRIAGE_TYPE_TAG.to_owned(),
                     schema_version: 1,
@@ -2179,8 +2479,9 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
+            // CardTriageOp (snooze/unsnooze) is NOT worker/board progress and MUST NOT clear
+            // or re-arm swarm stall monitors (`OPP-06`, `OPP-13`).
             self.flush_swarm_events(&candidate_swarm_id).await;
-            self.notify_swarm_activity(&candidate_swarm_id).await;
             self.sync_swarm_stall_status(&candidate_swarm_id).await;
             (entry, card, Some(candidate_swarm_id))
         } else {
@@ -2300,7 +2601,7 @@ impl DaemonState {
 
     pub(crate) async fn rpc_card_list(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_is_agent = matches!(caller, crate::state::CallerKind::Agent(_));
         let params: CardListParams = parse_optional_params(params)?;
         let state_filter = match params.state.as_deref() {
             Some(s) => Some(
@@ -2345,7 +2646,7 @@ impl DaemonState {
         let mut triage_map: BTreeMap<String, CardTriageState> = BTreeMap::new();
 
         let caller_project_cos = Self::caller_project_cos_slug(&caller);
-        let sealed_slugs = if caller_is_global_cos {
+        let sealed_slugs = if caller_is_agent {
             self.sealed_project_slugs().await
         } else {
             BTreeSet::new()
@@ -2361,13 +2662,20 @@ impl DaemonState {
                     format!("swarm '{sw}' not found"),
                 ));
             }
+            let target_project = if caller_is_agent {
+                self.scope_owning_project_including_cos(scope_id).await
+            } else {
+                None
+            };
             if caller_project_cos.is_some() {
-                let target_project = self.scope_owning_project_including_cos(scope_id).await;
                 let not_found_msg = if explicit_swarm_id.is_some() {
                     format!("swarm '{candidate_swarm_id}' not found")
                 } else {
                     format!("scope '{scope_id}' not found")
                 };
+                if target_project.is_none() && !self.is_known_scope(scope_id).await {
+                    return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+                }
                 self.enforce_single_voice_and_project_boundary(
                     &caller,
                     target_project.as_ref(),
@@ -2377,7 +2685,18 @@ impl DaemonState {
                 )
                 .await?;
             }
-            if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
+            let denied_sealed = if caller_is_agent {
+                if let Some(ref slug) = target_project {
+                    !self
+                        .caller_can_access_project(&caller, slug, &sealed_slugs)
+                        .await
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if denied_sealed {
                 if explicit_swarm_id.is_some() {
                     return Err(RpcError::new(
                         error_codes::NOT_FOUND,
@@ -2412,32 +2731,48 @@ impl DaemonState {
             let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
                 self.swarms_map().lock().await.values().cloned().collect();
             for swarm_arc in swarm_arcs {
-                let swarm = swarm_arc.lock().await;
-                if let Some(ref owner_slug) = caller_project_cos
-                    && swarm.roster().project.as_ref() != Some(owner_slug)
+                let (proj, sw_cards, sw_triage) = {
+                    let swarm = swarm_arc.lock().await;
+                    let proj = swarm.roster().project.clone();
+                    if let Some(ref owner_slug) = caller_project_cos
+                        && proj.as_ref() != Some(owner_slug)
+                    {
+                        continue;
+                    }
+                    (
+                        proj,
+                        swarm.project_cards(now_ms),
+                        swarm.project_card_triage_map(now_ms),
+                    )
+                };
+                if caller_is_agent
+                    && let Some(ref slug) = proj
+                    && !self
+                        .caller_can_access_project(&caller, slug, &sealed_slugs)
+                        .await
                 {
                     continue;
                 }
-                if caller_is_global_cos
-                    && swarm
-                        .roster()
-                        .project
-                        .as_ref()
-                        .is_some_and(|slug| sealed_slugs.contains(slug))
-                {
-                    continue;
-                }
-                cards.extend(swarm.project_cards(now_ms));
-                triage_map.extend(swarm.project_card_triage_map(now_ms));
+                cards.extend(sw_cards);
+                triage_map.extend(sw_triage);
             }
             for sc in self.list_all_non_swarm_scope_ids().await? {
+                let sc_proj = if caller_is_agent {
+                    self.scope_owning_project_including_cos(&sc).await
+                } else {
+                    None
+                };
                 if let Some(ref owner_slug) = caller_project_cos
-                    && self.scope_owning_project_including_cos(&sc).await.as_ref()
-                        != Some(owner_slug)
+                    && sc_proj.as_ref() != Some(owner_slug)
                 {
                     continue;
                 }
-                if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
+                if caller_is_agent
+                    && let Some(ref slug) = sc_proj
+                    && !self
+                        .caller_can_access_project(&caller, slug, &sealed_slugs)
+                        .await
+                {
                     continue;
                 }
                 if let Ok(entries) = self.load_scope_board_entries(&sc).await {
@@ -2524,7 +2859,7 @@ impl DaemonState {
 
     pub(crate) async fn rpc_card_show(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_is_agent = matches!(caller, crate::state::CallerKind::Agent(_));
         let mut params: CardShowParams = parse_params(params)?;
         let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if bare_card_id.is_empty() {
@@ -2540,15 +2875,35 @@ impl DaemonState {
         let now_ms = self.clock().now_ms();
 
         let caller_project_cos = Self::caller_project_cos_slug(&caller);
+        let sealed_slugs = if caller_is_agent {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
+
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
-            if caller_project_cos.is_some() {
+            if let Some(sw) = explicit_swarm_id
+                && !self.swarms_map().lock().await.contains_key(sw)
+            {
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("swarm '{sw}' not found"),
+                ));
+            }
+            if caller_is_agent {
                 let target_project = self.scope_owning_project_including_cos(scope_id).await;
                 let not_found_msg = if explicit_swarm_id.is_some() {
                     format!("swarm '{candidate_swarm_id}' not found")
                 } else {
                     format!("card '{}' not found", params.card_id)
                 };
+                if caller_project_cos.is_some()
+                    && target_project.is_none()
+                    && !self.is_known_scope(scope_id).await
+                {
+                    return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+                }
                 self.enforce_single_voice_and_project_boundary(
                     &caller,
                     target_project.as_ref(),
@@ -2557,18 +2912,6 @@ impl DaemonState {
                     Some(&not_found_msg),
                 )
                 .await?;
-            }
-            if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
-                if explicit_swarm_id.is_some() {
-                    return Err(RpcError::new(
-                        error_codes::NOT_FOUND,
-                        format!("swarm '{}' not found", candidate_swarm_id),
-                    ));
-                }
-                return Err(RpcError::new(
-                    error_codes::NOT_FOUND,
-                    format!("card '{}' not found", params.card_id),
-                ));
             }
             let existing_swarm = self
                 .swarms_map()
@@ -2614,30 +2957,27 @@ impl DaemonState {
             ));
         }
 
-        let sealed_slugs = if caller_is_global_cos {
-            self.sealed_project_slugs().await
-        } else {
-            BTreeSet::new()
-        };
-
         let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
             self.swarms_map().lock().await.values().cloned().collect();
         for swarm_arc in swarm_arcs {
-            let swarm = swarm_arc.lock().await;
+            let proj = {
+                let swarm = swarm_arc.lock().await;
+                swarm.roster().project.clone()
+            };
             if let Some(ref owner_slug) = caller_project_cos
-                && swarm.roster().project.as_ref() != Some(owner_slug)
+                && proj.as_ref() != Some(owner_slug)
             {
                 continue;
             }
-            if caller_is_global_cos
-                && swarm
-                    .roster()
-                    .project
-                    .as_ref()
-                    .is_some_and(|slug| sealed_slugs.contains(slug))
+            if caller_is_agent
+                && let Some(ref slug) = proj
+                && !self
+                    .caller_can_access_project(&caller, slug, &sealed_slugs)
+                    .await
             {
                 continue;
             }
+            let swarm = swarm_arc.lock().await;
             if let Some(card) = swarm.project_card(&params.card_id, now_ms) {
                 let children = swarm.child_cards(&card.card_id, now_ms);
                 let triage = swarm.project_card_triage(&card.card_id, now_ms);
@@ -2650,12 +2990,22 @@ impl DaemonState {
         }
 
         for sc in self.list_all_non_swarm_scope_ids().await? {
+            let sc_proj = if caller_is_agent {
+                self.scope_owning_project_including_cos(&sc).await
+            } else {
+                None
+            };
             if let Some(ref owner_slug) = caller_project_cos
-                && self.scope_owning_project_including_cos(&sc).await.as_ref() != Some(owner_slug)
+                && sc_proj.as_ref() != Some(owner_slug)
             {
                 continue;
             }
-            if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
+            if caller_is_agent
+                && let Some(ref slug) = sc_proj
+                && !self
+                    .caller_can_access_project(&caller, slug, &sealed_slugs)
+                    .await
+            {
                 continue;
             }
             if let Ok(entries) = self.load_scope_board_entries(&sc).await {
@@ -2750,6 +3100,18 @@ impl DaemonState {
                 ),
             ));
         }
+        if let Some(ref dst_slug) = target_project
+            && self.is_project_sealed(dst_slug).await
+            && source_project.as_ref() != Some(dst_slug)
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "cannot promote card '{}' from '{}' into Sealed project '{}' scope '{}'",
+                    params.card_id, params.source_scope_id, dst_slug, params.target_scope_id
+                ),
+            ));
+        }
 
         let source_card = self
             .find_card_in_scopes(&params.card_id, Some(&params.source_scope_id))
@@ -2839,6 +3201,8 @@ impl DaemonState {
             delegated_by: None,
             attach_to_session: params.attach_to_session,
             tool_call_id: None,
+            dedup_key: None,
+            reply_to_member: None,
         };
         let mut val = self.post_card_inner(&caller_kind, post).await?;
         if let Some(obj) = val.as_object_mut() {
@@ -2937,6 +3301,12 @@ impl DaemonState {
             "card '{}' not found in scope '{}'",
             params.card_id, params.scope_id
         );
+        if Self::caller_project_cos_slug(&caller_kind).is_some()
+            && target_project.is_none()
+            && !self.is_known_scope(&params.scope_id).await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -2981,6 +3351,32 @@ impl DaemonState {
             "role": role,
             "entry_id": entry_id,
         }))
+    }
+
+    /// Return `true` iff `scope_id` refers to a known non-project scope (mesh root, `user-agent`,
+    /// loaded swarm, or registered `ScopeStore` node). Used by Project-CoS anti-oracle guards so
+    /// nonexistent `scope_id`s return the exact same `NOT_FOUND` (`-32004`) as `Sealed` scopes
+    /// instead of leaking `INVALID_STATE` (`-32010`).
+    async fn is_known_scope(&self, scope_id: &ScopeId) -> bool {
+        if scope_id.as_str() == epsilon_core::DEFAULT_MESH_SCOPE_ID
+            || scope_id.as_str() == epsilon_core::USER_AGENT_SCOPE_ID
+        {
+            return true;
+        }
+        let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+        if self
+            .swarms_map()
+            .lock()
+            .await
+            .contains_key(&candidate_swarm_id)
+        {
+            return true;
+        }
+        self.scope_store()
+            .lock()
+            .await
+            .get_scope(scope_id)
+            .is_some()
     }
 
     // -------------------------------------------------------------------------
@@ -3037,7 +3433,7 @@ impl DaemonState {
         Ok(entries)
     }
 
-    async fn append_scope_board_entry_unlocked(
+    pub(crate) async fn append_scope_board_entry_unlocked(
         &self,
         scope_id: &ScopeId,
         entry: &BoardEntry,
@@ -3202,6 +3598,8 @@ pub(crate) fn project_scope_cards(
     let mut resolutions: BTreeMap<String, BoardResolution> = BTreeMap::new();
     let mut responses: BTreeMap<String, Vec<CardResponse>> = BTreeMap::new();
     let mut triage_ops: BTreeMap<String, CardTriageOp> = BTreeMap::new();
+    let mut delivery_confirms: BTreeMap<(String, String), epsilon_core::CardDeliveryConfirmOp> =
+        BTreeMap::new();
 
     for entry in entries {
         let entry_id = entry
@@ -3210,6 +3608,13 @@ pub(crate) fn project_scope_cards(
             .unwrap_or_else(|| format!("seq-{}", entry.seq));
         if let (Some(target), Some(res)) = (&entry.resolves_op_id, &entry.resolution) {
             resolutions.insert(target.clone(), res.clone());
+        }
+        if let Some(confirm) = epsilon_core::extract_card_delivery_confirm(entry) {
+            delivery_confirms.insert(
+                (confirm.card_id.clone(), confirm.response_id.clone()),
+                confirm,
+            );
+            continue;
         }
         match &entry.payload {
             Some(BoardPayload::Card(payload)) => {
@@ -3246,6 +3651,8 @@ pub(crate) fn project_scope_cards(
                     state: CardLifecycleState::Open,
                     created_at_ms: entry.ts_ms,
                     expires_at_ms: payload.expires_at_ms,
+                    dedup_key: payload.dedup_key.clone(),
+                    reply_to_member: payload.reply_to_member.clone(),
                     responses: Vec::new(),
                 };
                 if !cards_by_id.contains_key(&entry_id) {
@@ -3267,6 +3674,8 @@ pub(crate) fn project_scope_cards(
                         text: resp.text.clone(),
                         data_json: resp.data_json.clone(),
                         next_state: resp.next_state,
+                        delivery_status: resp.delivery_status,
+                        resumed_targets: resp.resumed_targets.clone(),
                         created_at_ms: entry.ts_ms,
                     });
             }
@@ -3280,8 +3689,14 @@ pub(crate) fn project_scope_cards(
         let Some(mut card) = cards_by_id.remove(&id) else {
             continue;
         };
-        if let Some(resps) = responses.remove(&id) {
-            for r in &resps {
+        if let Some(mut resps) = responses.remove(&id) {
+            for r in &mut resps {
+                if let Some(confirm) =
+                    delivery_confirms.get(&(card.card_id.clone(), r.response_id.clone()))
+                {
+                    r.delivery_status = Some(confirm.delivery_status);
+                    r.resumed_targets = confirm.resumed_targets.clone();
+                }
                 if let Some(next) = r.next_state {
                     card.state = next;
                 } else if card.state == CardLifecycleState::Open {

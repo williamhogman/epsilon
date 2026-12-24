@@ -18,7 +18,12 @@ struct EpsilonMacApp: App {
             .task {
                 notificationManager.configureIfBundled()
                 store.onNewUrgentInboxItems = { items in
-                    notificationManager.notifyUrgentItems(items)
+                    let boundaries = store.projectBoundarySets
+                    notificationManager.notifyUrgentItems(
+                        items,
+                        knownStandardProjectSlugs: boundaries.standard,
+                        knownSealedProjectSlugs: boundaries.sealed
+                    )
                 }
                 await store.start()
             }

@@ -76,6 +76,7 @@ public final class EpsilonStore {
     // MARK: - Projects & User Agent
 
     public var localProjects: [ProjectRecord] = []
+    public var localCosAgents: [CosSummary] = []
     public var userAgent: UserAgentRecord?
 
     // MARK: - Attention Inbox
@@ -91,7 +92,7 @@ public final class EpsilonStore {
     }
     public var inboxCardErrors: [String: String] = [:]
     public var inboxBusyCardIds: Set<String> = []
-    public var onNewUrgentInboxItems: (([InboxProjectionItem]) -> Void)?
+    public var onNewUrgentInboxItems: (@MainActor ([InboxProjectionItem]) -> Void)?
 
     // MARK: - Active Session (Chat / Chief of Staff)
 
@@ -179,6 +180,61 @@ public final class EpsilonStore {
             }
         }
         return seen.values.sorted { $0.slug.localizedCaseInsensitiveCompare($1.slug) == .orderedAscending }
+    }
+
+    public var allCosAgents: [CosSummary] {
+        var seen: [String: CosSummary] = [:]
+        for cos in localCosAgents { seen[cos.cosId] = cos }
+        for node in meshNodes {
+            for cos in node.cosAgents where seen[cos.cosId] == nil {
+                seen[cos.cosId] = cos
+            }
+        }
+        return seen.values.sorted { $0.cosId.localizedCaseInsensitiveCompare($1.cosId) == .orderedAscending }
+    }
+
+    public var projectBoundarySets: (standard: Set<String>, sealed: Set<String>) {
+        InboxNotificationPolicy.partitionProjectBoundaries(
+            projects: projects,
+            cosAgents: allCosAgents
+        )
+    }
+
+    public func projectCos(for slug: String) -> CosSummary? {
+        let trimmed = slug.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return allCosAgents.first {
+            $0.project == trimmed || $0.cosId == "cos.\(trimmed)"
+        }
+    }
+
+    private func resolvedProjectSlug(for item: InboxProjectionItem) -> String? {
+        if let raw = item.projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return raw
+        }
+        if let metaSlug = (item.metadata["project_slug"] ?? item.metadata["project"])?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !metaSlug.isEmpty {
+            return metaSlug
+        }
+        // Peer-qualified swarm lookup ONLY — NEVER cross-match a remote item's bare swarmId
+        // against a local swarm or another peer's swarm!
+        if let swarmId = item.swarmId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !swarmId.isEmpty {
+            let itemPeer = item.peerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isRemoteItem = itemPeer.map { !$0.isEmpty && isRemotePeer($0) } ?? false
+            let matched = allSwarms.first(where: { pair in
+                guard pair.swarm.swarmId == swarmId else { return false }
+                if isRemoteItem {
+                    return pair.node.peerId == itemPeer
+                }
+                return pair.node.isLocal || (itemPeer != nil && pair.node.peerId == itemPeer)
+            })?.swarm.project?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let matched, !matched.isEmpty {
+                return matched
+            }
+        }
+        return nil
     }
 
     public var allSwarms: [NodeSwarmPair] {
@@ -920,10 +976,89 @@ public final class EpsilonStore {
         await triageInbox(item: item, snoozedUntilMs: nil)
     }
 
-    /// Bug #13 fix: Opens Chief of Staff and prefills `composerDraft` with editable discussion
-    /// context (matching WebUI's canonical `DiscussCardWithCos`). NEVER auto-sends without user
-    /// confirmation!
+    /// Single-Voice & fail-closed Discuss routing (`Upward Escalation Phase 1`, Bug #13):
+    /// - Evaluates `Sealed` / `project_sealed=true` / unknown-project boundary FIRST, before
+    ///   changing `selection` or touching Global CoS.
+    /// - Routes directly to enabled & online `cos.<slug>` (Single-Voice).
+    /// - Fails closed with a calm banner on `Sealed` / unknown projects (NEVER switches to
+    ///   `.chiefOfStaff` and NEVER leaks card title/IDs/summary into Global CoS).
+    /// - Prefills editable `composerDraft` without auto-sending.
     public func discussWithChiefOfStaff(item: InboxProjectionItem) async {
+        let projectSlug = resolvedProjectSlug(for: item)
+        let boundaries = projectBoundarySets
+        let cos = projectSlug.flatMap { projectCos(for: $0) }
+
+        let itemPeer = item.peerId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isRemoteItem = itemPeer.map { !$0.isEmpty && isRemotePeer($0) } ?? false
+        let hasSwarm = !(item.swarmId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasScope = !(item.scopeId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasUnverifiedScope = (projectSlug == nil) && (isRemoteItem || hasSwarm || hasScope)
+
+        let decision = InboxNotificationPolicy.resolveDiscussRouting(
+            projectSlug: projectSlug,
+            isSealedHint: item.isSealedHint,
+            knownStandardProjectSlugs: boundaries.standard,
+            knownSealedProjectSlugs: boundaries.sealed,
+            projectCos: cos,
+            hasUnverifiedScope: hasUnverifiedScope,
+            isPinnedNodeOnline: { peerId in
+                if !isRemotePeer(peerId) { return true }
+                return node(for: peerId)?.online ?? false
+            },
+            pinnedNodeLabel: { peerId in
+                if let label = node(for: peerId)?.label, !label.isEmpty {
+                    return label
+                }
+                return peerId
+            }
+        )
+
+        switch decision {
+        case .failClosed(let banner):
+            // FAIL CLOSED: never switch to `.chiefOfStaff`, never open Global CoS, never prefill draft!
+            inboxCardErrors[item.actionTargetId] = banner
+            sessionError = banner
+            return
+
+        case .routeToProjectCos(let slug, let sessionId, let pinnedPeerId):
+            let targetPeer = pinnedPeerId ?? localPeerId ?? "local"
+            let cosTitle = "cos.\(slug)"
+            inboxCardErrors[item.actionTargetId] = nil
+            selection = .session(peerId: targetPeer, sessionId: sessionId, title: cosTitle)
+            await openSession(peerId: targetPeer, sessionId: sessionId, title: cosTitle)
+            guard sessionError == nil, activeSessionId == sessionId else { return }
+            composerDraft = Self.formatDiscussBrief(for: item)
+            return
+
+        case .routeToGlobalCos:
+            break
+        }
+
+        // Check Rust `UiModel` fail-closed guard BEFORE touching Global CoS if bridge is active.
+        var rustDraft: String?
+        if let uiModel {
+            let prevToast = toastsView?.active?.message
+            if let update = try? uiModel.dispatchUiEvent(.object([
+                "type": .string("discuss_card_with_cos"),
+                "card_id": .string(item.cardId ?? item.approvalId ?? item.id),
+                "is_approval": .bool(item.isApproval),
+            ])) {
+                pullDirtySections(update.dirty.union([.composer, .toasts]))
+                if let newToast = toastsView?.active?.message,
+                   newToast != prevToast,
+                   Self.isFailClosedPrivacyBanner(newToast) {
+                    // Respect Rust UiModel fail-closed block — NEVER override with Swift fallback!
+                    inboxCardErrors[item.actionTargetId] = newToast
+                    sessionError = newToast
+                    return
+                }
+                if let text = composerView?.text,
+                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    rustDraft = text
+                }
+            }
+        }
+
         selection = .chiefOfStaff
         await openChiefOfStaff()
         guard sessionError == nil,
@@ -933,19 +1068,24 @@ public final class EpsilonStore {
             return
         }
 
-        if let uiModel,
-           let update = try? uiModel.dispatchUiEvent(.object([
-               "type": .string("discuss_card_with_cos"),
-               "card_id": .string(item.cardId ?? item.approvalId ?? item.id),
-               "is_approval": .bool(item.isApproval),
-           ])) {
-            pullDirtySections(update.dirty.union(.composer))
-            if let rustDraft = composerView?.text, !rustDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                composerDraft = rustDraft
-                return
-            }
+        if let rustDraft {
+            composerDraft = rustDraft
+            return
         }
 
+        composerDraft = Self.formatDiscussBrief(for: item)
+    }
+
+    private static func isFailClosedPrivacyBanner(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("sealed")
+            || lower.contains("privacy boundary")
+            || lower.contains("cannot view")
+            || lower.contains("offline")
+            || lower.contains("session is currently unavailable")
+    }
+
+    private static func formatDiscussBrief(for item: InboxProjectionItem) -> String {
         var lines: [String] = [
             "Let's discuss this Attention Inbox item:",
             "- Title: \(item.displayTitle)",
@@ -969,7 +1109,7 @@ public final class EpsilonStore {
             lines.append("Summary:")
             lines.append(item.summary)
         }
-        composerDraft = lines.joined(separator: "\n")
+        return lines.joined(separator: "\n")
     }
 
     // MARK: - Chat & Chief of Staff Actions
@@ -2160,14 +2300,26 @@ public final class EpsilonStore {
         inboxItems = orderedItems
         inboxCounts = response.projection?.counts ?? InboxTierCounts.compute(from: orderedItems)
 
-        let urgentItems = orderedItems.filter(\.isUrgent)
+        let boundaries = projectBoundarySets
+        let notifiableItems = orderedItems.filter { item in
+            InboxNotificationPolicy.buildLocalNotification(
+                for: item,
+                knownStandardProjectSlugs: boundaries.standard,
+                knownSealedProjectSlugs: boundaries.sealed
+            ) != nil
+        }
         if !hasCompletedInitialInboxLoad {
             hasCompletedInitialInboxLoad = true
-            seenUrgentInboxIds.formUnion(urgentItems.map(\.id))
+            seenUrgentInboxIds.formUnion(notifiableItems.map(\.notificationDedupKey))
         } else {
-            let newlyArrived = urgentItems.filter { !seenUrgentInboxIds.contains($0.id) }
+            var newlyArrived: [InboxProjectionItem] = []
+            for item in notifiableItems {
+                let key = item.notificationDedupKey
+                if seenUrgentInboxIds.insert(key).inserted {
+                    newlyArrived.append(item)
+                }
+            }
             if !newlyArrived.isEmpty {
-                seenUrgentInboxIds.formUnion(newlyArrived.map(\.id))
                 onNewUrgentInboxItems?(newlyArrived)
             }
         }

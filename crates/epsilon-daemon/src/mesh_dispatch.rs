@@ -631,8 +631,6 @@ impl DaemonState {
         mut params: Value,
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
-        let exclude_sealed = Self::is_global_cos_caller(&caller);
-        let project_filter = Self::caller_project_cos_slug(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
         let include_snoozed = params.include_snoozed.unwrap_or(true);
@@ -644,13 +642,7 @@ impl DaemonState {
             .transpose()?;
 
         let collected = self
-            .collect_local_inbox_state(
-                pending_only,
-                include_snoozed,
-                include_resolved,
-                exclude_sealed,
-                project_filter.as_ref(),
-            )
+            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved, &caller)
             .await?;
         let mut items = collected.items;
         let mut projection = collected.local_snapshot;
@@ -678,6 +670,22 @@ impl DaemonState {
             );
         }
 
+        let visible_non_sealed_slugs: BTreeSet<ProjectSlug> = projection
+            .items
+            .iter()
+            .filter(|item| {
+                item.metadata
+                    .get(epsilon_core::META_PROJECT_SEALED)
+                    .is_none_or(|v| v != "true")
+            })
+            .filter_map(|item| item.project_slug.clone())
+            .collect();
+        let verified_standard_projects: Vec<ProjectSlug> = collected
+            .verified_standard_projects
+            .into_iter()
+            .filter(|slug| visible_non_sealed_slugs.contains(slug))
+            .collect();
+
         let open_cards_count = collected.open_cards.len();
         Ok(json!({
             "approvals": collected.approvals,
@@ -691,6 +699,8 @@ impl DaemonState {
             "remote_nodes": Vec::<RemoteInboxNodeStatus>::new(),
             "local_peer_id": collected.local_peer_id,
             "local_node_label": collected.local_node_label,
+            "boundary_classified": true,
+            "verified_standard_projects": verified_standard_projects,
         }))
     }
 
@@ -699,16 +709,27 @@ impl DaemonState {
         pending_only: bool,
         include_snoozed: bool,
         include_resolved: bool,
-        exclude_sealed: bool,
-        project_filter: Option<&ProjectSlug>,
+        caller: &crate::state::CallerKind,
     ) -> Result<LocalInboxState, RpcError> {
         // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
         let _ = self.poll_inbound_dispatch_frames().await;
 
-        let sealed_slugs = if exclude_sealed {
-            self.sealed_project_slugs().await
+        let sealed_slugs = self.sealed_project_slugs().await;
+        let caller_is_agent = matches!(caller, crate::state::CallerKind::Agent(_));
+        let project_filter = Self::caller_project_cos_slug(caller);
+        let caller_owner = if caller_is_agent {
+            self.caller_owning_project(caller).await
         } else {
-            BTreeSet::new()
+            None
+        };
+        let can_see_project = |slug: &ProjectSlug| -> bool {
+            if let Some(ref only_proj) = project_filter {
+                return slug == only_proj;
+            }
+            if caller_is_agent && sealed_slugs.contains(slug) {
+                return caller_owner.as_ref() == Some(slug);
+            }
+            true
         };
 
         let (local_peer_id, local_node_label) = self.local_inbox_identity().await;
@@ -722,13 +743,9 @@ impl DaemonState {
             let now_ms = self.clock().now_ms();
             let mut approvals = store.list(pending_only, now_ms);
             let mut all_approvals = store.list(false, now_ms);
-            if let Some(only_proj) = project_filter {
-                approvals.retain(|r| &r.project == only_proj);
-                all_approvals.retain(|r| &r.project == only_proj);
-            }
-            if exclude_sealed && !sealed_slugs.is_empty() {
-                approvals.retain(|r| !sealed_slugs.contains(&r.project));
-                all_approvals.retain(|r| !sealed_slugs.contains(&r.project));
+            if caller_is_agent {
+                approvals.retain(|r| can_see_project(&r.project));
+                all_approvals.retain(|r| can_see_project(&r.project));
             }
             let pending_count = all_approvals
                 .iter()
@@ -761,20 +778,21 @@ impl DaemonState {
         let mut open_cards = Vec::new();
         let mut user_cards = Vec::new();
         let mut swarm_projects = BTreeMap::new();
+        let mut scope_projects = BTreeMap::new();
         let mut activity_timestamps: BTreeMap<String, u64> = BTreeMap::new();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
             let roster = swarm.roster();
-            if let Some(only_proj) = project_filter
+            if let Some(ref only_proj) = project_filter
                 && roster.project.as_ref() != Some(only_proj)
             {
                 continue;
             }
-            if exclude_sealed
+            if caller_is_agent
                 && roster
                     .project
                     .as_ref()
-                    .is_some_and(|slug| sealed_slugs.contains(slug))
+                    .is_some_and(|slug| !can_see_project(slug))
             {
                 continue;
             }
@@ -855,13 +873,21 @@ impl DaemonState {
         // Also include standalone non-Swarm scoped Cards (`CARD-01`) so Questions and Cards posted
         // via `--scope <id>` appear in the Attention Inbox alongside Swarm-scoped Cards.
         for sc in self.list_all_non_swarm_scope_ids().await? {
-            if let Some(only_proj) = project_filter
-                && self.scope_owning_project_including_cos(&sc).await.as_ref() != Some(only_proj)
+            let scope_proj = self.scope_owning_project_including_cos(&sc).await;
+            if let Some(ref only_proj) = project_filter
+                && scope_proj.as_ref() != Some(only_proj)
             {
                 continue;
             }
-            if exclude_sealed && self.is_scope_in_sealed_project(&sc).await {
+            if caller_is_agent
+                && scope_proj
+                    .as_ref()
+                    .is_some_and(|slug| !can_see_project(slug))
+            {
                 continue;
+            }
+            if let Some(slug) = scope_proj {
+                scope_projects.insert(sc.clone(), slug);
             }
             let Ok(entries) = self.load_scope_board_entries(&sc).await else {
                 continue;
@@ -929,6 +955,7 @@ impl DaemonState {
         let open_decisions_count = open_decisions.len();
         let open_alerts_count = open_alerts.len();
 
+        let known_standard_slugs = self.standard_project_slugs().await;
         let local_snapshot = project_inbox(InboxProjectionInput {
             approvals: all_approvals,
             cards: user_cards,
@@ -936,6 +963,8 @@ impl DaemonState {
             open_alerts: open_alerts.clone(),
             triage_ops: triage_ops.clone(),
             swarm_projects: swarm_projects.clone(),
+            scope_projects,
+            sealed_projects: sealed_slugs,
             swarm_scopes: BTreeMap::new(),
             activity_timestamps,
             peer_id: local_peer_id.clone(),
@@ -946,6 +975,23 @@ impl DaemonState {
             revision: 0,
             cursor: None,
         });
+
+        // Positive authoritative `Standard` attestation ONLY for projects already appearing as
+        // non-sealed items in `local_snapshot` AND affirmatively verified as `Standard` in
+        // `project_store`. Mixed-version older peers omit this field, so remote agent callers fail
+        // closed instead of inferring `Standard` from absent `project_sealed`.
+        let verified_standard_projects: BTreeSet<ProjectSlug> = local_snapshot
+            .items
+            .iter()
+            .filter(|item| {
+                item.metadata
+                    .get(epsilon_core::META_PROJECT_SEALED)
+                    .is_none_or(|v| v != "true")
+            })
+            .filter_map(|item| item.project_slug.as_ref())
+            .filter(|slug| known_standard_slugs.contains(*slug))
+            .cloned()
+            .collect();
 
         let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
         for card in &open_cards {
@@ -972,6 +1018,7 @@ impl DaemonState {
             items,
             triage_ops,
             local_snapshot,
+            verified_standard_projects,
         })
     }
 
@@ -1002,7 +1049,7 @@ impl DaemonState {
         default_include_remote: bool,
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
-        let exclude_sealed = Self::is_global_cos_caller(&caller);
+        let caller_is_agent = matches!(caller, crate::state::CallerKind::Agent(_));
         let project_filter = Self::caller_project_cos_slug(&caller);
         let params: InboxListParams = parse_optional_params(params)?;
         let pending_only = params.pending_only.unwrap_or(true);
@@ -1032,14 +1079,9 @@ impl DaemonState {
             mut items,
             triage_ops,
             local_snapshot,
+            mut verified_standard_projects,
         } = self
-            .collect_local_inbox_state(
-                pending_only,
-                include_snoozed,
-                include_resolved,
-                exclude_sealed,
-                project_filter.as_ref(),
-            )
+            .collect_local_inbox_state(pending_only, include_snoozed, include_resolved, &caller)
             .await?;
 
         // Cross-node Personal Mesh inbox aggregation (#235): fan out read-only queries
@@ -1094,7 +1136,36 @@ impl DaemonState {
                         .cmp(&(b.status.peer_id.as_str(), b.status.node_label.as_str()))
                 });
 
-                for outcome in fetched {
+                let agent_filter_ctx = if let crate::state::CallerKind::Agent(ref id) = caller {
+                    let sealed_slugs = self.sealed_project_slugs().await;
+                    let caller_owner = self.caller_owning_project(&caller).await;
+                    let is_global_cos = id.scope_id.as_str() == epsilon_core::USER_AGENT_SCOPE_ID
+                        && caller_owner.is_none();
+                    Some((sealed_slugs, caller_owner, is_global_cos))
+                } else {
+                    None
+                };
+
+                for mut outcome in fetched {
+                    // Fail-closed pre-count containment for ALL Agent callers BEFORE recording
+                    // `remote_nodes[].item_count`, `pending_count`, approvals, cards, or items:
+                    // - Drop all items from non-authoritative PR-02/card.list fallbacks;
+                    // - Require affirmative `project_slug = Some(slug)` classification;
+                    // - Never allow `None == None` match on `project_sealed = "true"`;
+                    // - Recompute `outcome.status.item_count` and `remote_pending_approvals`
+                    //   strictly AFTER containment filtering.
+                    if let Some((ref sealed_slugs, ref caller_owner, is_global_cos)) =
+                        agent_filter_ctx
+                    {
+                        filter_remote_inbox_fetch_for_agent(
+                            &mut outcome,
+                            sealed_slugs,
+                            caller_owner.as_ref(),
+                            is_global_cos,
+                        );
+                    }
+                    verified_standard_projects
+                        .extend(outcome.verified_standard_projects.iter().cloned());
                     remote_nodes.push(outcome.status);
                     if let Some(snap) = outcome.snapshot {
                         snapshots_to_merge.push(snap);
@@ -1123,95 +1194,125 @@ impl DaemonState {
                 .then_with(|| a.source_peer.cmp(&b.source_peer))
         });
 
-        if exclude_sealed {
+        if caller_is_agent {
             let sealed_slugs = self.sealed_project_slugs().await;
-            if !sealed_slugs.is_empty() {
-                approvals.retain(|r| !sealed_slugs.contains(&r.project));
-                pending_count = approvals
-                    .iter()
-                    .filter(|r| r.status == ApprovalStatus::Pending)
-                    .count();
+            let caller_owner = self.caller_owning_project(&caller).await;
+            let excluded_sealed: BTreeSet<ProjectSlug> = sealed_slugs
+                .into_iter()
+                .filter(|slug| caller_owner.as_ref() != Some(slug))
+                .collect();
 
-                let mut dropped_card_ids: BTreeSet<String> = BTreeSet::new();
-                let mut dropped_scope_ids: BTreeSet<String> = BTreeSet::new();
+            approvals.retain(|r| !excluded_sealed.contains(&r.project));
+            pending_count = approvals
+                .iter()
+                .filter(|r| r.status == ApprovalStatus::Pending)
+                .count();
 
-                let mut kept_items = Vec::with_capacity(items.len());
-                for item in items {
-                    if item
+            let mut dropped_card_ids: BTreeSet<String> = BTreeSet::new();
+            let mut dropped_scope_ids: BTreeSet<String> = BTreeSet::new();
+
+            let mut kept_items = Vec::with_capacity(items.len());
+            for item in items {
+                let matches_caller_owner = matches!(
+                    (item.project.as_ref(), caller_owner.as_ref()),
+                    (Some(p), Some(owner)) if p == owner
+                );
+                let is_remote_sealed = item
+                    .metadata
+                    .get(epsilon_core::META_PROJECT_SEALED)
+                    .is_some_and(|v| v == "true")
+                    && !matches_caller_owner;
+                if is_remote_sealed
+                    || item
                         .project
                         .as_ref()
-                        .is_some_and(|slug| sealed_slugs.contains(slug))
-                    {
-                        dropped_card_ids.insert(item.item_id.clone());
-                        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.item_id);
-                        if !bare.is_empty() {
-                            dropped_card_ids.insert(bare);
-                        }
-                        if let Some(ref sw) = item.swarm_id {
-                            dropped_scope_ids.insert(sw.as_str().to_owned());
-                        }
-                    } else {
-                        kept_items.push(item);
+                        .is_some_and(|slug| excluded_sealed.contains(slug))
+                {
+                    dropped_card_ids.insert(item.item_id.clone());
+                    let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.item_id);
+                    if !bare.is_empty() {
+                        dropped_card_ids.insert(bare);
                     }
+                    if let Some(ref sw) = item.swarm_id {
+                        dropped_scope_ids.insert(sw.as_str().to_owned());
+                    }
+                } else {
+                    kept_items.push(item);
                 }
-                items = kept_items;
+            }
+            items = kept_items;
 
-                let mut filtered_proj = Vec::with_capacity(projection.items.len());
-                for item in projection.items {
-                    if item
+            let mut filtered_proj = Vec::with_capacity(projection.items.len());
+            for item in projection.items {
+                let matches_caller_owner = matches!(
+                    (item.project_slug.as_ref(), caller_owner.as_ref()),
+                    (Some(p), Some(owner)) if p == owner
+                );
+                let is_remote_sealed = item
+                    .metadata
+                    .get(epsilon_core::META_PROJECT_SEALED)
+                    .is_some_and(|v| v == "true")
+                    && !matches_caller_owner;
+                if is_remote_sealed
+                    || item
                         .project_slug
                         .as_ref()
-                        .is_some_and(|slug| sealed_slugs.contains(slug))
-                    {
-                        dropped_card_ids.insert(item.id.clone());
-                        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.id);
-                        if !bare.is_empty() {
-                            dropped_card_ids.insert(bare);
-                        }
-                        if let Some(ref cid) = item.card_id {
-                            dropped_card_ids.insert(cid.clone());
-                        }
-                        if let Some(ref sc) = item.scope_id {
-                            dropped_scope_ids.insert(sc.as_str().to_owned());
-                        }
-                        if let Some(ref sw) = item.swarm_id {
-                            dropped_scope_ids.insert(sw.as_str().to_owned());
-                        }
-                    } else {
-                        filtered_proj.push(item);
+                        .is_some_and(|slug| excluded_sealed.contains(slug))
+                {
+                    dropped_card_ids.insert(item.id.clone());
+                    let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.id);
+                    if !bare.is_empty() {
+                        dropped_card_ids.insert(bare);
                     }
+                    if let Some(ref cid) = item.card_id {
+                        dropped_card_ids.insert(cid.clone());
+                    }
+                    if let Some(ref sc) = item.scope_id {
+                        dropped_scope_ids.insert(sc.as_str().to_owned());
+                    }
+                    if let Some(ref sw) = item.swarm_id {
+                        dropped_scope_ids.insert(sw.as_str().to_owned());
+                    }
+                } else {
+                    filtered_proj.push(item);
                 }
-                projection = InboxProjectionSnapshot::from_items(
-                    filtered_proj,
-                    projection.generated_at_ms,
-                    projection.revision,
-                    projection.cursor,
-                );
-
-                let mut kept_cards = Vec::with_capacity(open_cards.len());
-                for card in open_cards {
-                    let scope_str = card.effective_scope_id();
-                    let mut is_sealed_card = dropped_card_ids.contains(&card.card_id)
-                        || dropped_scope_ids.contains(scope_str);
-                    if !is_sealed_card && let Ok(sc) = epsilon_proto::ScopeId::new(scope_str) {
-                        is_sealed_card = epsilon_core::parse_project_cos_scope_id(&sc)
-                            .is_some_and(|s| sealed_slugs.contains(&s))
-                            || ProjectSlug::parse(sc.as_str())
-                                .ok()
-                                .is_some_and(|s| sealed_slugs.contains(&s))
-                            || sc
-                                .as_str()
-                                .strip_prefix("project-")
-                                .and_then(|s| ProjectSlug::parse(s).ok())
-                                .is_some_and(|s| sealed_slugs.contains(&s))
-                            || self.is_scope_in_sealed_project(&sc).await;
-                    }
-                    if !is_sealed_card {
-                        kept_cards.push(card);
-                    }
-                }
-                open_cards = kept_cards;
             }
+            projection = InboxProjectionSnapshot::from_items(
+                filtered_proj,
+                projection.generated_at_ms,
+                projection.revision,
+                projection.cursor,
+            );
+
+            let mut kept_cards = Vec::with_capacity(open_cards.len());
+            for card in open_cards {
+                let scope_str = card.effective_scope_id();
+                let mut is_sealed_card = dropped_card_ids.contains(&card.card_id)
+                    || dropped_scope_ids.contains(scope_str);
+                if !is_sealed_card
+                    && !excluded_sealed.is_empty()
+                    && let Ok(sc) = epsilon_proto::ScopeId::new(scope_str)
+                {
+                    is_sealed_card = epsilon_core::parse_project_cos_scope_id(&sc)
+                        .is_some_and(|s| excluded_sealed.contains(&s))
+                        || ProjectSlug::parse(sc.as_str())
+                            .ok()
+                            .is_some_and(|s| excluded_sealed.contains(&s))
+                        || sc
+                            .as_str()
+                            .strip_prefix("project-")
+                            .and_then(|s| ProjectSlug::parse(s).ok())
+                            .is_some_and(|s| excluded_sealed.contains(&s))
+                        || self
+                            .scope_owning_project_including_cos(&sc)
+                            .await
+                            .is_some_and(|s| excluded_sealed.contains(&s));
+                }
+                if !is_sealed_card {
+                    kept_cards.push(card);
+                }
+            }
+            open_cards = kept_cards;
         }
 
         if let Some(filter_kind) = kind_filter {
@@ -1229,6 +1330,23 @@ impl DaemonState {
             );
         }
 
+        // Intersect `verified_standard_projects` with surviving non-sealed projection items so
+        // this additive attestation never mentions any filtered-out or unrelated project slug.
+        let visible_non_sealed_slugs: BTreeSet<ProjectSlug> = projection
+            .items
+            .iter()
+            .filter(|item| {
+                item.metadata
+                    .get(epsilon_core::META_PROJECT_SEALED)
+                    .is_none_or(|v| v != "true")
+            })
+            .filter_map(|item| item.project_slug.clone())
+            .collect();
+        let verified_standard_projects: Vec<ProjectSlug> = verified_standard_projects
+            .into_iter()
+            .filter(|slug| visible_non_sealed_slugs.contains(slug))
+            .collect();
+
         let open_cards_count = open_cards.len();
 
         Ok(json!({
@@ -1243,6 +1361,8 @@ impl DaemonState {
             "remote_nodes": remote_nodes,
             "local_peer_id": local_peer_id,
             "local_node_label": local_node_label,
+            "boundary_classified": true,
+            "verified_standard_projects": verified_standard_projects,
         }))
     }
 
@@ -1284,18 +1404,18 @@ impl DaemonState {
             .await?;
 
         if matches!(target_node, InboxTargetNode::Remote(_))
-            && Self::caller_project_cos_slug(&caller).is_some()
+            && matches!(caller, crate::state::CallerKind::Agent(_))
         {
             return Err(RpcError::new(
                 error_codes::INVALID_STATE,
-                "project CoS cannot triage remote mesh inbox items ([D58])",
+                "agent callers cannot triage remote mesh inbox items ([D58])",
             ));
         }
 
         // Fail closed when triaging a missing local Card / Inbox item (`CARD-05`) and enforce
         // Single-Voice / project boundary / Sealed containment.
+        let not_found_msg = format!("card or inbox item '{card_id}' not found");
         let target_project = if matches!(target_node, InboxTargetNode::Local) {
-            let not_found_msg = format!("card or inbox item '{card_id}' not found");
             let Some(proj) = self
                 .local_inbox_triage_target_project(&card_id, updated_at_ms)
                 .await?
@@ -1314,6 +1434,16 @@ impl DaemonState {
         } else {
             None
         };
+
+        // Phase 1 anti-suppression & authentic CoS-only advisory triage enforcement (`[D68]`, `[D70]`).
+        self.enforce_card_triage_policy(
+            &caller,
+            target_project.as_ref(),
+            params.recommendation.is_some(),
+            params.snoozed_until_ms.is_some(),
+            &not_found_msg,
+        )
+        .await?;
 
         let (mut actor, _delegated_by) = self.authorize_and_bind_actor_and_delegation(
             &caller,
@@ -1560,10 +1690,10 @@ impl DaemonState {
                 self.rpc_card_respond(caller, card_params).await
             }
             InboxTargetNode::Remote(peer) => {
-                if Self::caller_project_cos_slug(&caller_kind).is_some() {
+                if matches!(caller_kind, crate::state::CallerKind::Agent(_)) {
                     return Err(RpcError::new(
                         error_codes::INVALID_STATE,
-                        "project CoS cannot route inbox.respond to remote mesh peers ([D58])",
+                        "agent callers cannot route inbox.respond to remote mesh peers ([D58])",
                     ));
                 }
                 // Native mesh-first iroh `/epsilon/rpc/1` routing (ADR 0024): call `card.respond`
@@ -4407,6 +4537,7 @@ struct LocalInboxState {
     items: Vec<InboxItem>,
     triage_ops: Vec<CardTriageOp>,
     local_snapshot: InboxProjectionSnapshot,
+    verified_standard_projects: BTreeSet<ProjectSlug>,
 }
 
 enum InboxTargetNode {
@@ -4421,6 +4552,13 @@ struct RemotePeerInboxFetch {
     remote_pending_approvals: usize,
     open_cards: Vec<Card>,
     legacy_items: Vec<InboxItem>,
+    /// True ONLY when `snapshot` was decoded from a remote `InboxProjectionSnapshot` AND the peer
+    /// positively attested boundary classification via `verified_standard_projects` (false on
+    /// mixed-version older peers and PR-02/card.list fallbacks, which MUST fail closed for Agent
+    /// callers so remote-only `Sealed` projects on older peers are never inferred as `Standard`).
+    has_boundary_attestation: bool,
+    /// Projects positively attested as `Standard` by the remote peer's `project_store`.
+    verified_standard_projects: BTreeSet<ProjectSlug>,
 }
 
 impl RemotePeerInboxFetch {
@@ -4438,8 +4576,133 @@ impl RemotePeerInboxFetch {
             remote_pending_approvals: 0,
             open_cards: Vec::new(),
             legacy_items: Vec::new(),
+            has_boundary_attestation: false,
+            verified_standard_projects: BTreeSet::new(),
         }
     }
+}
+
+/// Fail-closed pre-count containment filter applied per remote peer fetch for ALL `CallerKind::Agent`
+/// callers BEFORE `remote_nodes[].item_count`, `pending_count`, approvals, cards, legacy items, or
+/// merged projections are exposed.
+///
+/// Enforces:
+/// 1. Unclassified / PR-02 fallback responses (`!is_authoritative_projection`) are dropped completely.
+/// 2. Remote items missing `project_slug` are fail-closed dropped.
+/// 3. Items tagged `project_sealed = "true"` are permitted ONLY when `caller_owner == Some(slug)`
+///    (strictly `Some == Some`, never `None == None`, so Global CoS NEVER sees remote Sealed items).
+/// 4. Global CoS (`is_global_cos`) may view only affirmatively classified non-Sealed (`Standard`)
+///    project items; project-scoped Agents may view only their own project's items; unscoped
+///    non-Global-CoS Agents see zero remote items.
+/// 5. Remote raw `approvals`, `open_cards`, and `legacy_items` are retained ONLY when backed by an
+///    affirmatively authorized item in the filtered remote `InboxProjectionSnapshot`.
+fn filter_remote_inbox_fetch_for_agent(
+    outcome: &mut RemotePeerInboxFetch,
+    local_sealed_slugs: &BTreeSet<ProjectSlug>,
+    caller_owner: Option<&ProjectSlug>,
+    is_global_cos: bool,
+) {
+    if !outcome.has_boundary_attestation {
+        outcome.snapshot = None;
+        outcome.approvals.clear();
+        outcome.remote_pending_approvals = 0;
+        outcome.open_cards.clear();
+        outcome.legacy_items.clear();
+        outcome.verified_standard_projects.clear();
+        outcome.status.item_count = 0;
+        return;
+    }
+
+    let mut allowed_approval_ids: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_card_ids: BTreeSet<String> = BTreeSet::new();
+    let mut allowed_item_ids: BTreeSet<String> = BTreeSet::new();
+
+    if let Some(snap) = outcome.snapshot.take() {
+        let mut kept_items = Vec::with_capacity(snap.items.len());
+        for item in snap.items {
+            let Some(ref item_proj) = item.project_slug else {
+                continue;
+            };
+            let is_sealed_hint = item
+                .metadata
+                .get(epsilon_core::META_PROJECT_SEALED)
+                .is_some_and(|v| v == "true");
+            let matches_owner = caller_owner.is_some_and(|owner| owner == item_proj);
+            let positively_standard = !is_sealed_hint
+                && !local_sealed_slugs.contains(item_proj)
+                && outcome.verified_standard_projects.contains(item_proj);
+            let allowed = if matches_owner {
+                true
+            } else {
+                is_global_cos && positively_standard
+            };
+            if !allowed {
+                continue;
+            }
+            allowed_item_ids.insert(item.id.clone());
+            let (bare_id, _) = crate::card_rpc::parse_qualified_card_id(&item.id);
+            if !bare_id.is_empty() {
+                allowed_item_ids.insert(bare_id);
+            }
+            if let Some(ref aid) = item.approval_id {
+                allowed_approval_ids.insert(aid.clone());
+            }
+            if let Some(ref cid) = item.card_id {
+                allowed_card_ids.insert(cid.clone());
+                let (bare_cid, _) = crate::card_rpc::parse_qualified_card_id(cid);
+                if !bare_cid.is_empty() {
+                    allowed_card_ids.insert(bare_cid);
+                }
+            }
+            kept_items.push(item);
+        }
+        let filtered_snap = InboxProjectionSnapshot::from_items(
+            kept_items,
+            snap.generated_at_ms,
+            snap.revision,
+            snap.cursor,
+        );
+        outcome.status.item_count = filtered_snap.items.len();
+        outcome.snapshot = Some(filtered_snap);
+    } else {
+        outcome.status.item_count = 0;
+    }
+
+    outcome
+        .approvals
+        .retain(|rec| allowed_approval_ids.contains(&rec.approval_id));
+    outcome.remote_pending_approvals = outcome
+        .approvals
+        .iter()
+        .filter(|r| r.status == ApprovalStatus::Pending)
+        .count();
+    outcome.open_cards.retain(|card| {
+        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&card.card_id);
+        allowed_card_ids.contains(&card.card_id)
+            || (!bare.is_empty() && allowed_card_ids.contains(&bare))
+    });
+    outcome.legacy_items.retain(|item| {
+        let (bare, _) = crate::card_rpc::parse_qualified_card_id(&item.item_id);
+        let backed = allowed_item_ids.contains(&item.item_id)
+            || allowed_card_ids.contains(&item.item_id)
+            || allowed_approval_ids.contains(&item.item_id)
+            || (!bare.is_empty()
+                && (allowed_item_ids.contains(&bare)
+                    || allowed_card_ids.contains(&bare)
+                    || allowed_approval_ids.contains(&bare)));
+        if !backed {
+            return false;
+        }
+        let is_sealed_hint = item
+            .metadata
+            .get(epsilon_core::META_PROJECT_SEALED)
+            .is_some_and(|v| v == "true");
+        let matches_owner = matches!(
+            (item.project.as_ref(), caller_owner),
+            (Some(p), Some(owner)) if p == owner
+        );
+        !is_sealed_hint || matches_owner
+    });
 }
 
 fn fallback_local_node_label() -> String {
@@ -4510,32 +4773,54 @@ fn parse_remote_inbox_response(
             .or_insert_with(|| peer.label.clone());
     }
 
-    let snapshot = if let Some(proj_val) = remote_val.get("projection")
+    let boundary_classified = remote_val
+        .get("boundary_classified")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let (has_verified_standard_array, verified_standard_projects) =
+        match remote_val.get("verified_standard_projects") {
+            Some(Value::Array(arr)) => {
+                let slugs = arr
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(|s| ProjectSlug::parse(s).ok())
+                    .collect::<BTreeSet<_>>();
+                (true, slugs)
+            }
+            _ => (false, BTreeSet::new()),
+        };
+
+    let (snapshot, has_boundary_attestation) = if let Some(proj_val) = remote_val.get("projection")
         && let Ok(mut snap) = serde_json::from_value::<InboxProjectionSnapshot>(proj_val.clone())
     {
         for item in &mut snap.items {
             item.peer_id = Some(peer.peer_id.clone());
             item.node_label = Some(peer.label.clone());
         }
-        snap
+        (snap, boundary_classified && has_verified_standard_array)
     } else {
-        project_inbox(InboxProjectionInput {
-            approvals: approvals.clone(),
-            cards: open_cards.clone(),
-            open_decisions: Vec::new(),
-            open_alerts: Vec::new(),
-            triage_ops: Vec::new(),
-            swarm_projects: BTreeMap::new(),
-            swarm_scopes: BTreeMap::new(),
-            activity_timestamps: BTreeMap::new(),
-            peer_id: Some(peer.peer_id.clone()),
-            node_label: Some(peer.label.clone()),
-            now_ms,
-            include_snoozed,
-            include_resolved,
-            revision: 0,
-            cursor: None,
-        })
+        (
+            project_inbox(InboxProjectionInput {
+                approvals: approvals.clone(),
+                cards: open_cards.clone(),
+                open_decisions: Vec::new(),
+                open_alerts: Vec::new(),
+                triage_ops: Vec::new(),
+                swarm_projects: BTreeMap::new(),
+                scope_projects: BTreeMap::new(),
+                sealed_projects: BTreeSet::new(),
+                swarm_scopes: BTreeMap::new(),
+                activity_timestamps: BTreeMap::new(),
+                peer_id: Some(peer.peer_id.clone()),
+                node_label: Some(peer.label.clone()),
+                now_ms,
+                include_snoozed,
+                include_resolved,
+                revision: 0,
+                cursor: None,
+            }),
+            false,
+        )
     };
 
     let item_count = snapshot.items.len();
@@ -4552,6 +4837,8 @@ fn parse_remote_inbox_response(
         remote_pending_approvals,
         open_cards,
         legacy_items,
+        has_boundary_attestation,
+        verified_standard_projects,
     }
 }
 
@@ -4594,6 +4881,8 @@ fn parse_remote_card_list_fallback(
         open_alerts: Vec::new(),
         triage_ops: Vec::new(),
         swarm_projects: BTreeMap::new(),
+        scope_projects: BTreeMap::new(),
+        sealed_projects: BTreeSet::new(),
         swarm_scopes: BTreeMap::new(),
         activity_timestamps: BTreeMap::new(),
         peer_id: Some(peer.peer_id.clone()),
@@ -4619,6 +4908,8 @@ fn parse_remote_card_list_fallback(
         remote_pending_approvals: 0,
         open_cards,
         legacy_items,
+        has_boundary_attestation: false,
+        verified_standard_projects: BTreeSet::new(),
     }
 }
 
@@ -7069,5 +7360,160 @@ mod tests {
             }
             other => panic!("expected Denied for cross-project scoped OwnerDevice, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn filter_remote_inbox_fetch_fails_closed_on_pr02_fallback_and_none_eq_none_sealed() {
+        let peer_id = PeerId::parse("11".repeat(32)).unwrap();
+        let make_item = |id: &str, slug: Option<&str>, sealed: bool| {
+            let mut metadata = BTreeMap::new();
+            if sealed {
+                metadata.insert(
+                    epsilon_core::META_PROJECT_SEALED.to_owned(),
+                    "true".to_owned(),
+                );
+            }
+            epsilon_proto::InboxProjectionItem {
+                id: id.to_owned(),
+                card_id: Some(id.to_owned()),
+                approval_id: None,
+                tier: epsilon_proto::InboxTier::Questions,
+                item_kind: Some(epsilon_proto::InboxItemKind::Card),
+                card_kind: Some("question".to_owned()),
+                scope_id: None,
+                swarm_id: None,
+                project_slug: slug.map(|s| ProjectSlug::parse(s).unwrap()),
+                peer_id: Some(peer_id.clone()),
+                node_label: Some("peer-b".to_owned()),
+                title: format!("title-{id}"),
+                summary: String::new(),
+                from: Some("coordinator".to_owned()),
+                delegated_by: None,
+                thread_id: None,
+                target_op_id: None,
+                status: "open".to_owned(),
+                snoozed_until_ms: None,
+                wake_on_activity: false,
+                created_at_ms: 1000,
+                updated_at_ms: 1000,
+                expires_at_ms: None,
+                metadata,
+            }
+        };
+
+        // 1. Mixed-version older (e.g. 1e87907c) peer returning `"projection"` with `project_slug`
+        //    on a remote-only `Sealed` project, WITHOUT `project_sealed` and WITHOUT
+        //    `verified_standard_projects`: MUST fail closed for Global CoS & ordinary agents while
+        //    HumanOperator retains full visibility!
+        let kp = Ed25519KeyPair::generate();
+        let old_peer_id = kp.peer_id();
+        let cert = epsilon_core::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "c-old".to_owned(),
+                peer_id: old_peer_id.clone(),
+                label: "old-peer".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: 100,
+                expires_at_ms: 999_999,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            },
+            &kp,
+        )
+        .expect("cert");
+        let old_peer = PeerRecord {
+            peer_id: old_peer_id,
+            label: "old-peer".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: false,
+            cert,
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            capabilities: epsilon_proto::NodeCapabilities::default(),
+            revoked: false,
+            enrolled_by_cert_id: None,
+            paired_at_ms: 1000,
+            last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
+        };
+        let old_peer_remote_val = json!({
+            "projection": InboxProjectionSnapshot::from_items(
+                vec![make_item("card-old-remote-sealed", Some("remote-only-vault"), false)],
+                1000,
+                1,
+                None,
+            ),
+            "open_cards": [],
+            "approvals": [],
+            "items": [],
+        });
+        let human_old =
+            parse_remote_inbox_response(&old_peer, &old_peer_remote_val, 1000, true, false);
+        assert_eq!(
+            human_old.status.item_count, 1,
+            "HumanOperator still sees old peer items"
+        );
+        assert!(!human_old.has_boundary_attestation);
+
+        let mut agent_old = human_old;
+        filter_remote_inbox_fetch_for_agent(&mut agent_old, &BTreeSet::new(), None, true);
+        assert_eq!(
+            agent_old.status.item_count, 0,
+            "Global CoS MUST fail closed on mixed-version peer lacking positive Standard attestation"
+        );
+        assert!(agent_old.snapshot.is_none());
+
+        // 2. Authoritative Phase-1+ snapshot containing:
+        //    - positive `project_sealed = "true"` with `project_slug = None` (None == None trap!)
+        //    - positive `project_sealed = "true"` with `project_slug = Some("vault")`
+        //    - unclassified `project_slug = None`
+        //    - unattested `project_slug = Some("ghost-proj")` (not in verified_standard_projects)
+        //    - positively attested `Standard` `project_slug = Some("open-proj")` (project_sealed absent!)
+        //    Global CoS (`caller_owner = None, is_global_cos = true`) MUST see ONLY `open-proj`
+        //    and `item_count == 1`!
+        let mut verified_std = BTreeSet::new();
+        verified_std.insert(ProjectSlug::parse("open-proj").unwrap());
+        let mut auth_fetch = RemotePeerInboxFetch {
+            status: RemoteInboxNodeStatus {
+                peer_id: peer_id.clone(),
+                node_label: "peer-b".to_owned(),
+                ok: true,
+                error: None,
+                item_count: 5,
+            },
+            snapshot: Some(InboxProjectionSnapshot::from_items(
+                vec![
+                    make_item("card-sealed-none", None, true),
+                    make_item("card-sealed-vault", Some("vault"), true),
+                    make_item("card-unclassified", None, false),
+                    make_item("card-ghost-unattested", Some("ghost-proj"), false),
+                    make_item("card-standard-open", Some("open-proj"), false),
+                ],
+                1000,
+                1,
+                None,
+            )),
+            approvals: Vec::new(),
+            remote_pending_approvals: 0,
+            open_cards: Vec::new(),
+            legacy_items: Vec::new(),
+            has_boundary_attestation: true,
+            verified_standard_projects: verified_std,
+        };
+        filter_remote_inbox_fetch_for_agent(&mut auth_fetch, &BTreeSet::new(), None, true);
+        assert_eq!(auth_fetch.status.item_count, 1);
+        let kept_ids: Vec<&str> = auth_fetch
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert_eq!(kept_ids, vec!["card-standard-open"]);
     }
 }

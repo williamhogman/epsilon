@@ -452,6 +452,90 @@ struct MobileInboxItem: Codable, Sendable, Equatable, Identifiable, Hashable {
         }
         return "delegated by \(delegatedBy)"
     }
+
+    var inboxTier: InboxTier {
+        if let parsed = InboxTier(rawValue: tierName) {
+            return parsed
+        }
+        switch tier {
+        case 0: return .needsApproval
+        case 1: return .questions
+        case 2: return .alertsAndUpdates
+        case 3: return .snoozed
+        default: return .resolved
+        }
+    }
+
+    /// Positive `project_sealed=true` hint from daemon metadata (NEVER treat `false` as Standard!).
+    var isSealedHint: Bool {
+        metadata["project_sealed"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+    }
+
+    var dedupKey: String? {
+        guard let raw = metadata["dedup_key"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var notificationDedupKey: String {
+        dedupKey ?? id
+    }
+
+    var isQuietHandoff: Bool {
+        let kind = (card?.cardKind ?? itemKind).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return kind == "handoff"
+            || metadata["quiet_handoff"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+    }
+
+    var cosTriageRecommendation: String? {
+        guard let raw = metadata["cos_triage_recommendation"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    var cosTriageBy: String? {
+        guard cosTriageRecommendation != nil else { return nil }
+        let raw = metadata["cos_triage_by"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty { return raw }
+        return "cos"
+    }
+
+    var answerDeliveryStatus: String? {
+        guard let raw = metadata["answer_delivery_status"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw.lowercased()
+    }
+
+    var answerResumedTargets: [String] {
+        guard let raw = metadata["answer_resumed_targets"], !raw.isEmpty else { return [] }
+        return raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    var answerDeliveryDisplayText: String? {
+        guard let status = answerDeliveryStatus else { return nil }
+        if status == "recorded" {
+            return "Answer recorded (target not resumed)"
+        }
+        if status == "resumed" {
+            if answerResumedTargets.isEmpty {
+                return "Answer delivered"
+            }
+            let targets = answerResumedTargets
+                .map { "@\($0.hasPrefix("@") ? String($0.dropFirst()) : $0)" }
+                .joined(separator: ", ")
+            return "Answer delivered · resumed \(targets)"
+        }
+        return "Answer \(status)"
+    }
 }
 
 struct MobileInboxProjection: Codable, Sendable, Equatable {

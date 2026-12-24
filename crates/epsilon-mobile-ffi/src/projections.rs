@@ -1647,6 +1647,8 @@ pub fn build_card_response_payload(request_json: &str) -> Result<BuiltCardRespon
         text: req.text,
         data_json: req.data_json,
         next_state: req.next_state,
+        delivery_status: None,
+        resumed_targets: Vec::new(),
     };
     payload
         .validate()

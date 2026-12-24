@@ -64,6 +64,19 @@ struct CardDetailView: View {
                 VStack(alignment: .leading, spacing: Theme.Spacing.lg) {
                     headerSection
                     bodySection
+                    if item.isQuietHandoff {
+                        quietHandoffBadge
+                    }
+                    if let advisoryBy = item.cosTriageBy,
+                       let advisoryRec = item.cosTriageRecommendation {
+                        advisoryTriageStrip(by: advisoryBy, recommendation: advisoryRec)
+                    }
+                    if let deliveryText = item.answerDeliveryDisplayText {
+                        answerDeliveryBadge(
+                            text: deliveryText,
+                            isRecorded: item.answerDeliveryStatus == "recorded"
+                        )
+                    }
                     contextBlock
 
                     if isActionable {
@@ -712,6 +725,59 @@ struct CardDetailView: View {
         }
     }
 
+    // MARK: - Advisory Pre-Triage & Answer Delivery Status
+
+    private var quietHandoffBadge: some View {
+        Label("Quiet handoff", systemImage: "checkmark.circle")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Theme.textMuted)
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, Theme.Spacing.xs)
+            .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderSubtle)
+    }
+
+    private func advisoryTriageStrip(by actor: String, recommendation: String) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.xs) {
+            Text("Advisory · \(actor)")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+                .padding(.horizontal, Theme.Spacing.sm)
+                .padding(.vertical, 2)
+                .companionCapsule(fill: Theme.bgSubtle, borderColor: Theme.borderDefault)
+            Text(recommendation)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(Theme.Spacing.md)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionSurface(
+            fill: Theme.bgSubtle,
+            cornerRadius: Theme.Radius.row,
+            borderColor: Theme.borderSubtle
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Advisory from \(actor): \(recommendation)")
+    }
+
+    private func answerDeliveryBadge(text: String, isRecorded: Bool) -> some View {
+        let fg = isRecorded ? Theme.statusWarn : Theme.statusOnline
+        let bg = isRecorded ? Theme.statusWarnSoft : Theme.statusOnlineSoft
+        let icon = isRecorded ? "clock.arrow.circlepath" : "checkmark.circle.fill"
+        return Label(text, systemImage: icon)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(fg)
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .companionSurface(
+                fill: bg,
+                cornerRadius: Theme.Radius.row,
+                borderColor: fg.opacity(0.28)
+            )
+            .accessibilityLabel(text)
+    }
+
     // MARK: - Context Handoff Actions
 
     private var cosHandoffButton: some View {
@@ -741,7 +807,7 @@ struct CardDetailView: View {
             }
 
             Button {
-                store.handoffToChiefOfStaff(item)
+                _ = store.discussItem(item)
             } label: {
                 Label("Discuss with Chief of Staff", systemImage: "bubble.left.and.text.bubble.right")
                     .font(.subheadline.weight(.medium))

@@ -3799,6 +3799,8 @@ async fn tui_wires_unified_agent_card_and_board_v2_threads_rpcs_and_renders() {
         state: CardLifecycleState::Open,
         created_at_ms: 200,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let sample_thread = BoardThreadSummary {

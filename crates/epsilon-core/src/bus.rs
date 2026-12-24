@@ -1613,6 +1613,8 @@ impl MemoryConflict {
             parent_card_id: None,
             to: vec!["user".to_owned()],
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Alert {
                 severity: AlertSeverity::Warning,
                 code: "memory_conflict".to_owned(),

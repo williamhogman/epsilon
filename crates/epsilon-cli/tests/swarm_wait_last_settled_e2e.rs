@@ -377,6 +377,7 @@ async fn late_swarm_wait_after_faulted_turn_and_recovery_exposes_distinct_last_s
             .env_remove("EPSILON_SWARM")
             .env_remove("EPSILON_SOCK")
             .env_remove("EPSILON_SESSION")
+            .env_remove("EPSILON_CALLER_TOKEN")
             .arg("--sock")
             .arg(&cli_sock)
             .args([

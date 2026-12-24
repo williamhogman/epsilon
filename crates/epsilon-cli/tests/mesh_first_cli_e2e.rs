@@ -287,6 +287,13 @@ async fn enroll_and_pair_loopback(
 
 #[tokio::test]
 async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e() {
+    // Strip any host-swarm caller token before constructing in-process `DaemonTransport::IrohMesh`
+    // connectors so tests run hermetically inside live Epsilon agent shells.
+    // SAFETY: This integration test binary contains a single `#[tokio::test]` and no child
+    // processes or concurrent env-reading tasks have been spawned yet.
+    unsafe {
+        std::env::remove_var("EPSILON_CALLER_TOKEN");
+    }
     let tmp = TempDir::new().expect("tempdir");
 
     // Spin up 3 isolated loopback daemons: peer-a (OwnerDevice Root CA), peer-b (DevServer),

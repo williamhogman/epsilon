@@ -2235,13 +2235,19 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                     .snoozed_until_ms
                     .map(|ts| format!(" [snoozed:{ts}]"))
                     .unwrap_or_default();
+                let quiet_badge = if epsilon_ui_model::is_quiet_handoff_item(item) {
+                    " [quiet handoff]"
+                } else {
+                    ""
+                };
                 let label = if !item.title.trim().is_empty() {
                     item.title.as_str()
                 } else {
                     item.summary.as_str()
                 };
-                let text =
-                    format!("{marker} {origin_tag}{actor}{delegated_badge}: {label}{snooze_badge}");
+                let text = format!(
+                    "{marker} {origin_tag}{actor}{delegated_badge}: {label}{snooze_badge}{quiet_badge}"
+                );
                 let style = if is_selected {
                     Style::default()
                         .fg(Color::Black)
@@ -2254,11 +2260,48 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 if let Some(triage) = epsilon_ui_model::extract_cos_triage(&item.metadata) {
                     lines.push(Line::from(Span::styled(
                         format!(
-                            "    {} recommends: {}",
+                            "    Advisory · {} recommends: {}",
                             sanitize_tui_single_line(&triage.by),
                             sanitize_tui_single_line(&triage.recommendation)
                         ),
                         Style::default().fg(Color::DarkGray),
+                    )));
+                }
+                if let Some(delivery) = epsilon_ui_model::extract_answer_delivery(&item.metadata) {
+                    let (delivery_text, delivery_color) = if delivery.is_recorded_not_resumed() {
+                        (
+                            "    [answer: recorded (target not resumed)]".to_owned(),
+                            Color::Yellow,
+                        )
+                    } else if delivery.is_resumed() {
+                        if delivery.resumed_targets.is_empty() {
+                            ("    [answer: resumed]".to_owned(), Color::Green)
+                        } else {
+                            let targets = delivery
+                                .resumed_targets
+                                .iter()
+                                .map(|t| {
+                                    format!(
+                                        "@{}",
+                                        sanitize_tui_single_line(t.trim_start_matches('@'))
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            (format!("    [answer: resumed {targets}]"), Color::Green)
+                        }
+                    } else {
+                        (
+                            format!(
+                                "    [answer: {}]",
+                                sanitize_tui_single_line(&delivery.status)
+                            ),
+                            Color::DarkGray,
+                        )
+                    };
+                    lines.push(Line::from(Span::styled(
+                        delivery_text,
+                        Style::default().fg(delivery_color),
                     )));
                 }
                 flat_idx += 1;

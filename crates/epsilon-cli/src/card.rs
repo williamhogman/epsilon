@@ -751,11 +751,17 @@ pub fn format_card_detail_with_node(
                 .as_deref()
                 .map(|d| format!(" [delegated by {d}]"))
                 .unwrap_or_default();
+            let delivery_suffix = r
+                .data_json
+                .as_ref()
+                .and_then(format_response_delivery_suffix)
+                .unwrap_or_default();
             out.push(format!(
-                "  - {} [{}]{}: {}",
+                "  - {} [{}]{}{}: {}",
                 r.response_id,
                 r.from,
                 resp_delegated_suffix,
+                delivery_suffix,
                 parts.join(" | ")
             ));
         }
@@ -773,6 +779,227 @@ pub fn format_card_detail_with_node(
         }
     }
     out.join("\n")
+}
+
+fn extract_resumed_targets_from_json(val: &Value) -> Vec<String> {
+    let Some(rt) = val
+        .get("resumed_targets")
+        .or_else(|| val.get("answer_resumed_targets"))
+    else {
+        return Vec::new();
+    };
+    match rt {
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Value::String(s) => s
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn format_response_delivery_suffix(val: &Value) -> Option<String> {
+    let status = val
+        .get("delivery_status")
+        .or_else(|| val.get("answer_delivery_status"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let targets = extract_resumed_targets_from_json(val);
+    if status.eq_ignore_ascii_case("recorded") {
+        Some(" [answer: recorded (not resumed)]".to_owned())
+    } else if status.eq_ignore_ascii_case("resumed") {
+        if targets.is_empty() {
+            Some(" [answer: resumed]".to_owned())
+        } else {
+            let formatted = targets
+                .iter()
+                .map(|t| format!("@{}", t.trim_start_matches('@')))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!(" [answer: resumed {formatted}]"))
+        }
+    } else {
+        Some(format!(" [answer: {status}]"))
+    }
+}
+
+fn extract_show_triage_advisory(val: &Value) -> Option<(String, String)> {
+    if let Some(triage) = val.get("triage") {
+        if let Some(obj) = triage.as_object()
+            && let Some(rec) = obj
+                .get("recommendation")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let actor = obj
+                .get("actor")
+                .or_else(|| obj.get("by"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cos");
+            return Some((actor.to_owned(), rec.to_owned()));
+        }
+        if let Some(arr) = triage.as_array() {
+            for entry in arr.iter().rev() {
+                if let Some(rec) = entry
+                    .get("recommendation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let actor = entry
+                        .get("actor")
+                        .or_else(|| entry.get("by"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("cos");
+                    return Some((actor.to_owned(), rec.to_owned()));
+                }
+            }
+        }
+    }
+    let meta = val
+        .get("card")
+        .and_then(|c| c.get("metadata"))
+        .or_else(|| val.get("metadata"))
+        .and_then(Value::as_object)?;
+    let rec = meta
+        .get("cos_triage_recommendation")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let actor = meta
+        .get("cos_triage_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("cos");
+    Some((actor.to_owned(), rec.to_owned()))
+}
+
+/// Format a `card.show` JSON response for human output, including optional `Advisory · <actor>: <rec>`
+/// pre-triage note and per-response `delivery_status` (`recorded` vs `resumed`) + `resumed_targets`.
+pub fn format_card_show_human(val: &Value, remote_label: Option<&str>) -> CliResult<String> {
+    let card: Card = serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
+        .map_err(|err| CliError::Usage(format!("invalid card.show response: {err}")))?;
+    let children: Vec<Card> = val
+        .get("children")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let label = val
+        .get("node_label")
+        .and_then(Value::as_str)
+        .or(remote_label);
+
+    let mut base = format_card_detail_with_node(&card, &children, label);
+
+    // Annotate any response whose top-level JSON carried `delivery_status` / `resumed_targets`
+    // (when not already present inside `data_json`).
+    if let Some(raw_resps) = val
+        .get("card")
+        .and_then(|c| c.get("responses"))
+        .and_then(Value::as_array)
+    {
+        let mut lines: Vec<String> = base.lines().map(str::to_owned).collect();
+        for raw_r in raw_resps {
+            let Some(resp_id) = raw_r.get("response_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(suffix) = format_response_delivery_suffix(raw_r) else {
+                continue;
+            };
+            let prefix = format!("  - {resp_id} ");
+            for line in &mut lines {
+                if line.starts_with(&prefix) && !line.contains("[answer:") {
+                    if let Some(colon_idx) = line.find(": ") {
+                        line.insert_str(colon_idx, &suffix);
+                    } else {
+                        line.push_str(&suffix);
+                    }
+                }
+            }
+        }
+        base = lines.join("\n");
+    }
+
+    if let Some((actor, rec)) = extract_show_triage_advisory(val) {
+        let mut lines: Vec<String> = base.lines().map(str::to_owned).collect();
+        let insert_idx = lines
+            .iter()
+            .position(|l| l.starts_with("summary:"))
+            .map(|i| i + 1)
+            .unwrap_or(lines.len());
+        lines.insert(insert_idx, format!("Advisory · {actor}: {rec}"));
+        base = lines.join("\n");
+    }
+
+    Ok(base)
+}
+
+/// Format a `card.respond` / `inbox.respond` JSON response for human output, clearly displaying
+/// `recorded (target not resumed)` vs `resumed (@target1, ...)` when present and degrading
+/// gracefully when older daemons omit `delivery_status`.
+pub fn format_card_respond_human(card_id: &str, val: &Value, node_label: Option<&str>) -> String {
+    let st = val
+        .get("card")
+        .and_then(|c| c.get("state"))
+        .and_then(Value::as_str)
+        .unwrap_or("responded");
+    let delivery_src = if val.get("delivery_status").is_some() {
+        Some(val)
+    } else {
+        val.get("response")
+            .filter(|r| r.get("delivery_status").is_some())
+    };
+    let delivery_part = delivery_src.and_then(|src| {
+        let status = src
+            .get("delivery_status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let targets = extract_resumed_targets_from_json(src);
+        if status.eq_ignore_ascii_case("recorded") {
+            Some("recorded (target not resumed)".to_owned())
+        } else if status.eq_ignore_ascii_case("resumed") {
+            if targets.is_empty() {
+                Some("resumed".to_owned())
+            } else {
+                let formatted = targets
+                    .iter()
+                    .map(|t| format!("@{}", t.trim_start_matches('@')))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(format!("resumed ({formatted})"))
+            }
+        } else {
+            Some(status.to_owned())
+        }
+    });
+
+    if let Some(label) = node_label.filter(|l| !l.trim().is_empty()) {
+        if let Some(delivery) = delivery_part {
+            format!("responded to card {card_id} on node {label} (state={st}, delivery={delivery})")
+        } else {
+            format!("responded to card {card_id} on node {label}")
+        }
+    } else if let Some(delivery) = delivery_part {
+        format!("responded to card {card_id} (state={st}, delivery={delivery})")
+    } else {
+        format!("responded to card {card_id} (state={st})")
+    }
 }
 
 pub async fn run_card_command(
@@ -1076,7 +1303,10 @@ pub async fn run_card_command(
                     if json_out {
                         print_json(&val)?;
                     } else {
-                        println!("responded to card {card_id} on node {label}");
+                        println!(
+                            "{}",
+                            format_card_respond_human(&card_id, &val, Some(label.as_str()))
+                        );
                     }
                     return Ok(());
                 }
@@ -1156,12 +1386,7 @@ pub async fn run_card_command(
             if json_out {
                 print_json(&val)?;
             } else {
-                let st = val
-                    .get("card")
-                    .and_then(|c| c.get("state"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("responded");
-                println!("responded to card {card_id} (state={st})");
+                println!("{}", format_card_respond_human(&card_id, &val, None));
             }
         }
         CardCommands::Snooze {
@@ -1396,21 +1621,7 @@ pub async fn run_card_command(
             if json_out {
                 print_json(&val)?;
             } else {
-                let card: Card =
-                    serde_json::from_value(val.get("card").cloned().unwrap_or(Value::Null))
-                        .map_err(|err| {
-                            CliError::Usage(format!("invalid card.show response: {err}"))
-                        })?;
-                let children: Vec<Card> = val
-                    .get("children")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                let label = val
-                    .get("node_label")
-                    .and_then(Value::as_str)
-                    .or(remote_label);
-                println!("{}", format_card_detail_with_node(&card, &children, label));
+                println!("{}", format_card_show_human(&val, remote_label)?);
             }
         }
         CardCommands::Await {
@@ -1717,5 +1928,98 @@ mod tests {
             super::parse_qualified_card_id("card:scope:demo:card-42"),
             ("card-42".to_owned(), Some("scope:demo".to_owned()))
         );
+    }
+
+    #[test]
+    fn card_show_and_respond_render_advisory_and_recorded_vs_resumed_delivery() {
+        let show_payload = json!({
+            "card": {
+                "card_id": "card-1",
+                "swarm_id": "sw-1",
+                "seq": 2,
+                "from": "maker-1",
+                "to": ["@user"],
+                "title": "Confirm schema",
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Use v2?",
+                    "choices": [],
+                    "multi_select": false,
+                    "allow_freeform": true
+                },
+                "state": "responded",
+                "created_at_ms": 100,
+                "responses": [
+                    {
+                        "response_id": "r-1",
+                        "card_id": "card-1",
+                        "from": "user",
+                        "selected_choices": [],
+                        "text": "Yes",
+                        "created_at_ms": 110,
+                        "delivery_status": "recorded"
+                    },
+                    {
+                        "response_id": "r-2",
+                        "card_id": "card-1",
+                        "from": "user",
+                        "selected_choices": [],
+                        "text": "Proceed",
+                        "created_at_ms": 120,
+                        "delivery_status": "resumed",
+                        "resumed_targets": ["coordinator", "maker-1"]
+                    }
+                ]
+            },
+            "triage": {
+                "actor": "cos.atlas",
+                "recommendation": "Schema v2 is backwards compatible."
+            },
+            "children": []
+        });
+        let shown = super::format_card_show_human(&show_payload, None).expect("format show");
+        assert!(
+            shown.contains("Advisory · cos.atlas: Schema v2 is backwards compatible."),
+            "shown:\n{shown}"
+        );
+        assert!(
+            shown.contains("r-1 [user] [answer: recorded (not resumed)]: Yes"),
+            "shown:\n{shown}"
+        );
+        assert!(
+            shown.contains("r-2 [user] [answer: resumed @coordinator, @maker-1]: Proceed"),
+            "shown:\n{shown}"
+        );
+
+        let recorded_resp = super::format_card_respond_human(
+            "card-1",
+            &json!({ "card": { "state": "responded" }, "delivery_status": "recorded" }),
+            None,
+        );
+        assert!(
+            recorded_resp.contains("recorded (target not resumed)"),
+            "recorded_resp: {recorded_resp}"
+        );
+
+        let resumed_resp = super::format_card_respond_human(
+            "card-1",
+            &json!({
+                "card": { "state": "responded" },
+                "delivery_status": "resumed",
+                "resumed_targets": ["coordinator"]
+            }),
+            None,
+        );
+        assert!(
+            resumed_resp.contains("resumed (@coordinator)"),
+            "resumed_resp: {resumed_resp}"
+        );
+
+        let legacy_resp = super::format_card_respond_human(
+            "card-1",
+            &json!({ "card": { "state": "responded" } }),
+            None,
+        );
+        assert_eq!(legacy_resp, "responded to card card-1 (state=responded)");
     }
 }

@@ -382,6 +382,464 @@ public struct InboxProjectionItem: Sendable, Codable, Hashable, Identifiable {
         return actionTargetId
     }
 
+    /// Positive `project_sealed=true` hint from daemon metadata.
+    /// NEVER treat `false` as affirmative `Standard`! Always combine with fail-closed boundary checks.
+    public var isSealedHint: Bool {
+        metadata["project_sealed"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+    }
+
+    /// Optional deterministic incident deduplication key from daemon metadata.
+    public var dedupKey: String? {
+        guard let raw = metadata["dedup_key"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Canonical notification deduplication key (`dedupKey` if non-empty, else `actionTargetId`).
+    public var notificationDedupKey: String {
+        dedupKey ?? actionTargetId
+    }
+
+    /// True iff this item is a quiet `CardKind::Handoff` completion that must NEVER fire noisy alerts.
+    public var isQuietHandoff: Bool {
+        cardKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "handoff"
+            || metadata["quiet_handoff"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+    }
+
+    /// Advisory CoS pre-triage actor (e.g. `"cos.atlas"`), if present.
+    public var cosTriageBy: String? {
+        guard cosTriageRecommendation != nil else { return nil }
+        let raw = metadata["cos_triage_by"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let raw, !raw.isEmpty { return raw }
+        return "cos"
+    }
+
+    /// Advisory CoS pre-triage recommendation text (strictly untrusted advisory, never mutates controls).
+    public var cosTriageRecommendation: String? {
+        guard let raw = metadata["cos_triage_recommendation"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Structured answer delivery status (`"recorded"` or `"resumed"`), if present.
+    public var answerDeliveryStatus: String? {
+        guard let raw = metadata["answer_delivery_status"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw.lowercased()
+    }
+
+    /// Target agent names resumed by an answer (parsed from comma-separated `answer_resumed_targets`).
+    public var answerResumedTargets: [String] {
+        guard let raw = metadata["answer_resumed_targets"], !raw.isEmpty else { return [] }
+        return raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Human-readable delivery status badge label, or `nil` when no answer delivery metadata is present.
+    public var answerDeliveryDisplayText: String? {
+        guard let status = answerDeliveryStatus else { return nil }
+        if status == "recorded" {
+            return "Answer recorded (target not resumed)"
+        }
+        if status == "resumed" {
+            if answerResumedTargets.isEmpty {
+                return "Answer delivered"
+            }
+            let targets = answerResumedTargets
+                .map { "@\($0.hasPrefix("@") ? String($0.dropFirst()) : $0)" }
+                .joined(separator: ", ")
+            return "Answer delivered · resumed \(targets)"
+        }
+        return "Answer \(status)"
+    }
+}
+
+// MARK: - Shared Fail-Closed Privacy Boundary, Local Notifications & Discuss Routing
+
+/// Canonical redacted local notification copy for `Sealed` or unknown-boundary items (`PR-08`).
+public enum RedactedNotificationCopy {
+    public static let title = "Private item requires attention"
+    public static let body = "Open Epsilon to view details"
+    public static let threadIdentifier = "epsilon-private"
+}
+
+/// Fail-closed privacy boundary classification shared identically across macOS and iOS.
+public enum ProjectPrivacyBoundary: String, Sendable, Equatable {
+    /// Item has no project scope and no `project_sealed=true` hint.
+    case noProject
+    /// Project is loaded locally and affirmatively `Standard` (with `project_sealed != "true"`).
+    case knownStandard
+    /// Project is known `Sealed` OR carries `project_sealed=true`.
+    case sealed
+    /// Item carries a `project_slug` whose boundary is NOT loaded locally (offline/stale/older daemon).
+    /// MUST FAIL CLOSED!
+    case unknownProject
+
+    public var mustFailClosed: Bool {
+        self == .sealed || self == .unknownProject
+    }
+}
+
+/// Local-only notification payload prepared for `UNUserNotificationCenter` (zero APNs).
+public struct LocalNotificationPayload: Sendable, Equatable {
+    public let dedupKey: String
+    public let identifier: String
+    public let title: String
+    public let subtitle: String
+    public let body: String
+    public let threadIdentifier: String
+    public let categoryIdentifier: String
+    public let isRedacted: Bool
+    public let urgent: Bool
+
+    public init(
+        dedupKey: String,
+        identifier: String,
+        title: String,
+        subtitle: String,
+        body: String,
+        threadIdentifier: String,
+        categoryIdentifier: String,
+        isRedacted: Bool,
+        urgent: Bool
+    ) {
+        self.dedupKey = dedupKey
+        self.identifier = identifier
+        self.title = title
+        self.subtitle = subtitle
+        self.body = body
+        self.threadIdentifier = threadIdentifier
+        self.categoryIdentifier = categoryIdentifier
+        self.isRedacted = isRedacted
+        self.urgent = urgent
+    }
+}
+
+/// Single-Voice & fail-closed Discuss routing outcome shared across macOS and iOS.
+public enum DiscussRoutingDecision: Sendable, Equatable {
+    case routeToProjectCos(slug: String, sessionId: String, pinnedPeerId: String?)
+    case routeToGlobalCos
+    case failClosed(banner: String)
+}
+
+/// Pure shared policy engine for fail-closed `Sealed`/unknown boundary classification,
+/// local notification payload redaction/dedup/suppression, and Single-Voice Discuss routing.
+public enum InboxNotificationPolicy {
+    /// Partition loaded `ProjectRecord`s and `CosSummary`s into `(standard, sealed)` slug sets.
+    /// Any slug marked `Sealed` in either source is strictly placed in `sealed`.
+    public static func partitionProjectBoundaries(
+        projects: [ProjectRecord],
+        cosAgents: [CosSummary] = []
+    ) -> (standard: Set<String>, sealed: Set<String>) {
+        var sealed = Set<String>()
+        var allKnown = Set<String>()
+        for project in projects {
+            let slug = project.slug.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !slug.isEmpty else { continue }
+            allKnown.insert(slug)
+            if project.isSealed {
+                sealed.insert(slug)
+            }
+        }
+        for cos in cosAgents {
+            guard let slug = cos.project?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !slug.isEmpty else { continue }
+            allKnown.insert(slug)
+            if cos.isSealed {
+                sealed.insert(slug)
+            }
+        }
+        let standard = allKnown.subtracting(sealed)
+        return (standard: standard, sealed: sealed)
+    }
+
+    /// Deterministic opaque OS-facing notification identifier for redacted (`Sealed` or
+    /// unknown-boundary) items: contains ZERO plaintext project slugs, swarm IDs, or card IDs!
+    public static func opaqueRedactedIdentifier(for internalDedupKey: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        let prefix = "epsilon-private-notify-v1:"
+        for byte in prefix.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        for byte in internalDedupKey.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        let hex = String(hash, radix: 16, uppercase: false)
+        let padded = String(repeating: "0", count: max(0, 16 - hex.count)) + hex
+        return "epsilon-private-\(padded)"
+    }
+
+    /// Classify an item's privacy boundary fail-closed.
+    /// - Absent `isSealedHint` is NEVER treated as affirmative `Standard` when `projectSlug` is unknown.
+    /// - Any unverified remote or swarm-scoped item lacking a `projectSlug` (`hasUnverifiedScope == true`)
+    ///   resolves to `.unknownProject` and MUST fail closed!
+    public static func classifyBoundary(
+        projectSlug: String?,
+        isSealedHint: Bool,
+        knownStandardProjectSlugs: Set<String>,
+        knownSealedProjectSlugs: Set<String>,
+        hasUnverifiedScope: Bool = false
+    ) -> ProjectPrivacyBoundary {
+        if isSealedHint {
+            return .sealed
+        }
+        guard let slug = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !slug.isEmpty else {
+            return hasUnverifiedScope ? .unknownProject : .noProject
+        }
+        if knownSealedProjectSlugs.contains(slug) {
+            return .sealed
+        }
+        if knownStandardProjectSlugs.contains(slug) {
+            return .knownStandard
+        }
+        return .unknownProject
+    }
+
+    /// Build a redacted-when-needed local notification payload, or `nil` if suppressed
+    /// (quiet handoff, snoozed, resolved, or non-alert update).
+    public static func buildLocalNotification(
+        tier: InboxTier,
+        isApproval: Bool,
+        isQuietHandoff: Bool,
+        cardKind: String?,
+        itemKind: String?,
+        dedupKey: String,
+        title: String,
+        summary: String,
+        nodeLabel: String?,
+        projectSlug: String?,
+        swarmId: String?,
+        isSealedHint: Bool,
+        metadata: [String: String],
+        knownStandardProjectSlugs: Set<String>,
+        knownSealedProjectSlugs: Set<String>,
+        peerId: String? = nil,
+        scopeId: String? = nil
+    ) -> LocalNotificationPayload? {
+        guard tier.isActive, !isQuietHandoff else { return nil }
+        let trimmedKey = dedupKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedKey.isEmpty else { return nil }
+
+        let urgent: Bool
+        let titlePrefix: String
+        let categoryIdentifier: String
+
+        switch tier {
+        case .needsApproval:
+            urgent = true
+            titlePrefix = "Approval Needed"
+            categoryIdentifier = "epsilon.inbox.approval"
+        case .questions:
+            urgent = true
+            titlePrefix = "Question"
+            categoryIdentifier = "epsilon.inbox.question"
+        case .alertsAndUpdates:
+            if isApproval {
+                urgent = true
+                titlePrefix = "Approval Needed"
+                categoryIdentifier = "epsilon.inbox.approval"
+            } else {
+                let isAlert = cardKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "alert"
+                    || itemKind?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "alert"
+                guard isAlert else { return nil }
+                if metadata["quiet"]?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true" {
+                    return nil
+                }
+                let sev = (metadata["alert_severity"] ?? metadata["severity"] ?? "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                if sev == "quiet" { return nil }
+                urgent = (sev == "error" || sev == "critical")
+                titlePrefix = "Alert"
+                categoryIdentifier = "epsilon.inbox.alert"
+            }
+        case .snoozed, .resolved:
+            return nil
+        }
+
+        // Treat any unverified remote or swarm/scope-tagged item without a project slug as unknown!
+        let hasSwarm = !(swarmId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasNode = !(nodeLabel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let trimmedPeer = peerId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let hasPeer = !trimmedPeer.isEmpty && trimmedPeer != "local"
+        let hasScope = !(scopeId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasUnverifiedScope = hasSwarm || hasNode || hasPeer || hasScope
+
+        let boundary = classifyBoundary(
+            projectSlug: projectSlug,
+            isSealedHint: isSealedHint,
+            knownStandardProjectSlugs: knownStandardProjectSlugs,
+            knownSealedProjectSlugs: knownSealedProjectSlugs,
+            hasUnverifiedScope: hasUnverifiedScope
+        )
+        if boundary.mustFailClosed {
+            return LocalNotificationPayload(
+                dedupKey: trimmedKey,
+                identifier: opaqueRedactedIdentifier(for: trimmedKey),
+                title: RedactedNotificationCopy.title,
+                subtitle: "",
+                body: RedactedNotificationCopy.body,
+                threadIdentifier: RedactedNotificationCopy.threadIdentifier,
+                categoryIdentifier: categoryIdentifier,
+                isRedacted: true,
+                urgent: urgent
+            )
+        }
+
+        let displayTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? trimmedKey
+            : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fullTitle = "\(titlePrefix) — \(displayTitle)"
+        let subtitleParts: [String] = [nodeLabel, projectSlug, swarmId]
+            .compactMap { raw in
+                guard let raw else { return nil }
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                return trimmed.isEmpty ? nil : trimmed
+            }
+        let subtitle = subtitleParts.joined(separator: " · ")
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseBody = trimmedSummary.isEmpty ? displayTitle : trimmedSummary
+        let singleLine = baseBody
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let body = singleLine.count > 240 ? String(singleLine.prefix(239)) + "…" : singleLine
+        let threadIdentifier = swarmId.flatMap { $0.isEmpty ? nil : $0 }
+            ?? nodeLabel.flatMap { $0.isEmpty ? nil : $0 }
+            ?? "epsilon-inbox"
+
+        return LocalNotificationPayload(
+            dedupKey: trimmedKey,
+            identifier: "epsilon.inbox.\(trimmedKey)",
+            title: fullTitle,
+            subtitle: subtitle,
+            body: body,
+            threadIdentifier: threadIdentifier,
+            categoryIdentifier: categoryIdentifier,
+            isRedacted: false,
+            urgent: urgent
+        )
+    }
+
+    /// Convenience overload for `InboxProjectionItem`.
+    public static func buildLocalNotification(
+        for item: InboxProjectionItem,
+        knownStandardProjectSlugs: Set<String>,
+        knownSealedProjectSlugs: Set<String>
+    ) -> LocalNotificationPayload? {
+        buildLocalNotification(
+            tier: item.tier,
+            isApproval: item.isApproval,
+            isQuietHandoff: item.isQuietHandoff,
+            cardKind: item.cardKind,
+            itemKind: item.itemKind,
+            dedupKey: item.notificationDedupKey,
+            title: item.displayTitle,
+            summary: item.summary,
+            nodeLabel: item.nodeLabel,
+            projectSlug: item.projectSlug,
+            swarmId: item.swarmId,
+            isSealedHint: item.isSealedHint,
+            metadata: item.metadata,
+            knownStandardProjectSlugs: knownStandardProjectSlugs,
+            knownSealedProjectSlugs: knownSealedProjectSlugs,
+            peerId: item.peerId,
+            scopeId: item.scopeId
+        )
+    }
+
+    /// Resolve Single-Voice & fail-closed Discuss routing identically across macOS and iOS.
+    ///
+    /// - Strict Single-Voice: whenever an enabled `cos.<slug>` owns the route and its pinned
+    ///   node is offline (or missing session), ALWAYS blocks with a calm visible offline banner
+    ///   and NEVER falls back to Global CoS (for both `Sealed` AND `Standard` projects).
+    /// - Fail-closed privacy: `Sealed`, `project_sealed=true`, unknown projects, and unverified
+    ///   remote/swarm scopes (`hasUnverifiedScope == true`) ALWAYS fail closed.
+    public static func resolveDiscussRouting(
+        projectSlug: String?,
+        isSealedHint: Bool,
+        knownStandardProjectSlugs: Set<String>,
+        knownSealedProjectSlugs: Set<String>,
+        projectCos: CosSummary?,
+        hasUnverifiedScope: Bool = false,
+        isPinnedNodeOnline: (String) -> Bool = { _ in false },
+        pinnedNodeLabel: (String) -> String = { $0 }
+    ) -> DiscussRoutingDecision {
+        let trimmedSlug = projectSlug?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSlug = (trimmedSlug?.isEmpty == false) ? trimmedSlug : nil
+        let boundary = classifyBoundary(
+            projectSlug: effectiveSlug,
+            isSealedHint: isSealedHint,
+            knownStandardProjectSlugs: knownStandardProjectSlugs,
+            knownSealedProjectSlugs: knownSealedProjectSlugs,
+            hasUnverifiedScope: hasUnverifiedScope
+        )
+
+        if let slug = effectiveSlug, let cos = projectCos, cos.enabled {
+            let pinned = cos.pinnedNode?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLocalOrUnset = (pinned == nil || pinned?.isEmpty == true || pinned == "local")
+            let online = isLocalOrUnset || (pinned.map(isPinnedNodeOnline) ?? false)
+            if online && !cos.sessionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .routeToProjectCos(
+                    slug: slug,
+                    sessionId: cos.sessionId,
+                    pinnedPeerId: isLocalOrUnset ? nil : pinned
+                )
+            }
+            // Strict Single-Voice: enabled Project CoS owns the route — ZERO Global CoS fallback!
+            if !online {
+                let nodeName = pinned.map(pinnedNodeLabel) ?? "remote node"
+                if boundary.mustFailClosed {
+                    return .failClosed(
+                        banner: "cos.\(slug)'s pinned node (\(nodeName)) is offline, and Global Chief of Staff cannot view Sealed project items."
+                    )
+                }
+                return .failClosed(
+                    banner: "cos.\(slug)'s pinned node (\(nodeName)) is offline. Reconnect \(nodeName) to discuss this project's items with cos.\(slug)."
+                )
+            }
+            return .failClosed(
+                banner: "cos.\(slug)'s session is currently unavailable. Retry once cos.\(slug) is ready."
+            )
+        } else if boundary.mustFailClosed {
+            switch boundary {
+            case .unknownProject:
+                if let slugLabel = effectiveSlug {
+                    return .failClosed(
+                        banner: "Cannot verify privacy boundary for project '\(slugLabel)' (project metadata not loaded). Global Chief of Staff handoff is blocked to protect Sealed items."
+                    )
+                }
+                return .failClosed(
+                    banner: "Cannot verify privacy boundary for this remote or swarm-scoped item. Global Chief of Staff handoff is blocked to protect Sealed items."
+                )
+            case .sealed:
+                if let slug = effectiveSlug {
+                    return .failClosed(
+                        banner: "Global Chief of Staff cannot view Sealed project '\(slug)' items. Enable cos.\(slug) to discuss privately."
+                    )
+                }
+                return .failClosed(
+                    banner: "Global Chief of Staff cannot view Sealed project items."
+                )
+            case .noProject, .knownStandard:
+                break
+            }
+        }
+
+        return .routeToGlobalCos
+    }
 }
 
 public struct InboxProjectionSnapshot: Sendable, Codable, Hashable {

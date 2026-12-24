@@ -997,7 +997,15 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         }
         let agent = cos_to_agent_record(record, AgentLifecycleState::Idle);
         let agent_id = agent.agent_id.clone();
-        store.upsert_scope(cos_to_scope_node(record))?;
+        let mut cos_node = cos_to_scope_node(record);
+        if let Some(existing) = store.get_scope(&record.cos_id) {
+            let mut merged = existing.policy.clone();
+            merged.default_model = cos_node.policy.default_model;
+            merged.allow_repo_skills = cos_node.policy.allow_repo_skills;
+            merged.persistent = cos_node.policy.persistent;
+            cos_node.policy = merged;
+        }
+        store.upsert_scope(cos_node)?;
         store.upsert_agent(agent)?;
         store.set_agent_scope(&agent_id, record.cos_id.clone())?;
         if store.agent_boot_skills(&agent_id).is_empty() {
@@ -3874,6 +3882,72 @@ Second body line.
                 "ProjectStore::delete must clean up cos/meta.json"
             );
             assert!(registry.list().await.unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn cos_store_sync_scope_store_preserves_token_budget_override_across_model_switch() {
+        use epsilon_proto::TokenBudget;
+
+        futures::executor::block_on(async {
+            let fs = Arc::new(FaultInjectingFs::default());
+            let clock: Arc<dyn Clock> =
+                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000)));
+            let rng: Arc<dyn RngSource> = Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1)));
+            let home_dir = "/home/epsilon-budget-test";
+
+            let registry = CosRegistryStore::new(home_dir, fs.clone(), clock, rng);
+            let ua = registry.mesh_cos();
+            let rec = ua
+                .init_pinned_cos(
+                    "Chief of Staff",
+                    "srv-a",
+                    ModelConfig::new("gemini-3.1-pro-preview"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+
+            // Persist a custom `policy.token_budget` override on the `user-agent` scope on disk.
+            let budget = TokenBudget {
+                max_total_tokens: Some(42_000),
+                ..TokenBudget::default()
+            };
+            let scope_path = ua.scope_store_path();
+            let mut scopes = ScopeStore::load_or_new(fs.as_ref(), &scope_path)
+                .await
+                .unwrap();
+            let mut node = scopes
+                .get_scope(&rec.cos_id)
+                .expect("user-agent scope exists")
+                .clone();
+            node.policy.token_budget = Some(budget.clone());
+            scopes.upsert_scope(node).unwrap();
+            scopes.save(fs.as_ref(), &scope_path).await.unwrap();
+
+            // Switch CoS model (triggers `CosInstanceStore::sync_scope_store`) and reload `ScopeStore`.
+            let new_model = ModelConfig::new("gpt-5.4");
+            ua.update_model(new_model.clone()).await.unwrap();
+
+            let reloaded = ScopeStore::load_or_new(fs.as_ref(), &scope_path)
+                .await
+                .unwrap();
+            let updated_node = reloaded
+                .get_scope(&rec.cos_id)
+                .expect("user-agent scope still exists after model switch");
+            assert_eq!(
+                updated_node.policy.token_budget.as_ref(),
+                Some(&budget),
+                "CosInstanceStore::sync_scope_store must preserve policy.token_budget override on disk"
+            );
+            assert_eq!(
+                updated_node.policy.default_model.as_ref(),
+                Some(&new_model),
+                "CosInstanceStore::sync_scope_store must propagate updated default_model"
+            );
+            assert_eq!(updated_node.policy.allow_repo_skills, Some(false));
+            assert_eq!(updated_node.policy.persistent, Some(true));
         });
     }
 }

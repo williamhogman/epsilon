@@ -618,6 +618,45 @@ private struct InboxItemRow: View {
                 if let delegation = item.delegationBadgeLabel {
                     delegationBadge(delegation)
                 }
+
+                if item.isQuietHandoff {
+                    Text("Quiet handoff")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.textMuted)
+                }
+
+                if let advisoryBy = item.cosTriageBy,
+                   let advisoryRec = item.cosTriageRecommendation {
+                    HStack(spacing: Theme.Spacing.xs) {
+                        Text("Advisory · \(advisoryBy)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Theme.textPrimary)
+                        Text(advisoryRec)
+                            .font(.caption2)
+                            .foregroundStyle(Theme.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, Theme.Spacing.sm)
+                    .padding(.vertical, 3)
+                    .companionSurface(
+                        fill: Theme.bgSubtle,
+                        cornerRadius: Theme.Radius.badge,
+                        borderColor: Theme.borderSubtle
+                    )
+                }
+
+                if let deliveryText = item.answerDeliveryDisplayText {
+                    let isRecorded = item.answerDeliveryStatus == "recorded"
+                    let fg = isRecorded ? Theme.statusWarn : Theme.statusOnline
+                    let bg = isRecorded ? Theme.statusWarnSoft : Theme.statusOnlineSoft
+                    Label(deliveryText, systemImage: isRecorded ? "clock.arrow.circlepath" : "checkmark.circle.fill")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(fg)
+                        .lineLimit(1)
+                        .padding(.horizontal, Theme.Spacing.sm)
+                        .padding(.vertical, 3)
+                        .companionCapsule(fill: bg, borderColor: fg.opacity(0.28))
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 

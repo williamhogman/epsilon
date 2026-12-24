@@ -559,15 +559,78 @@ pub(crate) fn format_attention_inbox_human(
         } else {
             format!("\t{}", item.status)
         };
+        let is_quiet_handoff = item
+            .card_kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("handoff"))
+            || item
+                .metadata
+                .get("quiet_handoff")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        let quiet_tag = if is_quiet_handoff {
+            " [quiet handoff]"
+        } else {
+            ""
+        };
+        let delivery_tag = format_inbox_answer_delivery_tag(&item.metadata);
         lines.push(format!(
-            "{node_tag}{}\t[{}]{status_suffix}\t{}{delegated}\t{}",
+            "{node_tag}{}\t[{}]{status_suffix}\t{}{delegated}\t{}{quiet_tag}{delivery_tag}",
             item.id,
             item.tier,
             item.from.as_deref().unwrap_or("-"),
             item.title,
         ));
+        if let Some(rec) = item
+            .metadata
+            .get("cos_triage_recommendation")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let actor = item
+                .metadata
+                .get("cos_triage_by")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("cos");
+            lines.push(format!("  Advisory · {actor}: {rec}"));
+        }
     }
     lines.join("\n")
+}
+
+fn format_inbox_answer_delivery_tag(
+    metadata: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let Some(status) = metadata
+        .get("answer_delivery_status")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    if status.eq_ignore_ascii_case("recorded") {
+        return " [answer: recorded (not resumed)]".to_owned();
+    }
+    if status.eq_ignore_ascii_case("resumed") {
+        let targets: Vec<String> = metadata
+            .get("answer_resumed_targets")
+            .map(|raw| {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|t| format!("@{}", t.trim_start_matches('@')))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return " [answer: resumed]".to_owned();
+        }
+        return format!(" [answer: resumed {}]", targets.join(", "));
+    }
+    format!(" [answer: {status}]")
 }
 
 fn print_policy_human(val: &Value) {
@@ -961,5 +1024,76 @@ mod tests {
             let mode = fs::metadata(&out_path).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn format_attention_inbox_human_renders_advisory_answer_delivery_and_quiet_handoff() {
+        use epsilon_proto::{InboxProjectionItem, InboxProjectionSnapshot, InboxTier};
+        use std::collections::BTreeMap;
+
+        let mut q_meta = BTreeMap::new();
+        q_meta.insert("cos_triage_by".to_owned(), "cos.atlas".to_owned());
+        q_meta.insert(
+            "cos_triage_recommendation".to_owned(),
+            "Safe to merge after green verify.".to_owned(),
+        );
+        q_meta.insert("answer_delivery_status".to_owned(), "recorded".to_owned());
+
+        let mut h_meta = BTreeMap::new();
+        h_meta.insert("quiet_handoff".to_owned(), "true".to_owned());
+        h_meta.insert("answer_delivery_status".to_owned(), "resumed".to_owned());
+        h_meta.insert(
+            "answer_resumed_targets".to_owned(),
+            "coordinator, maker-1".to_owned(),
+        );
+
+        let snap = InboxProjectionSnapshot::from_items(
+            vec![
+                InboxProjectionItem {
+                    id: "card-q".to_owned(),
+                    tier: InboxTier::Questions,
+                    card_kind: Some("question".to_owned()),
+                    title: "Ship Phase 1?".to_owned(),
+                    from: Some("maker-1".to_owned()),
+                    status: "responded".to_owned(),
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                    metadata: q_meta,
+                    ..InboxProjectionItem::default()
+                },
+                InboxProjectionItem {
+                    id: "card-h".to_owned(),
+                    tier: InboxTier::AlertsAndUpdates,
+                    card_kind: Some("handoff".to_owned()),
+                    title: "Slice complete".to_owned(),
+                    from: Some("maker-2".to_owned()),
+                    status: "open".to_owned(),
+                    created_at_ms: 200,
+                    updated_at_ms: 200,
+                    metadata: h_meta,
+                    ..InboxProjectionItem::default()
+                },
+            ],
+            300,
+            1,
+            None,
+        );
+        let rendered = format_attention_inbox_human(&json!({ "projection": snap }), &[], None);
+        assert!(
+            rendered.contains("[answer: recorded (not resumed)]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Advisory · cos.atlas: Safe to merge after green verify."),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[quiet handoff]"),
+            "rendered:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("[answer: resumed @coordinator, @maker-1]"),
+            "rendered:\n{rendered}"
+        );
     }
 }

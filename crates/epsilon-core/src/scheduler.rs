@@ -307,6 +307,16 @@ pub enum SchedulerTrigger {
         stalled_for_ms: u64,
         fired_at_ms: u64,
     },
+    /// 2nd-tier deterministic upward escalation emitted when a swarm remains stalled with open
+    /// work for another `timeout_ms` after coordinator-first `SwarmStallCheck` (Phase 1, zero
+    /// automatic upward LLM wakes).
+    SwarmStallEscalation {
+        swarm_id: SwarmId,
+        coordinator_session_id: SessionId,
+        waiting_since_ms: u64,
+        stalled_for_ms: u64,
+        fired_at_ms: u64,
+    },
 }
 
 impl SchedulerTrigger {
@@ -314,7 +324,9 @@ impl SchedulerTrigger {
     pub const fn board_event_kind(&self) -> BoardEventKind {
         match self {
             Self::ScheduleFired { .. } => BoardEventKind::ScheduleFired,
-            Self::SwarmStallCheck { .. } => BoardEventKind::StallDetected,
+            Self::SwarmStallCheck { .. } | Self::SwarmStallEscalation { .. } => {
+                BoardEventKind::StallDetected
+            }
         }
     }
 
@@ -359,6 +371,30 @@ impl SchedulerTrigger {
                     details,
                 )
             }
+            Self::SwarmStallEscalation {
+                swarm_id,
+                coordinator_session_id,
+                waiting_since_ms,
+                stalled_for_ms,
+                fired_at_ms,
+            } => {
+                details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+                details.insert(
+                    "coordinator_session_id".to_owned(),
+                    coordinator_session_id.as_str().to_owned(),
+                );
+                details.insert("waiting_since_ms".to_owned(), waiting_since_ms.to_string());
+                details.insert("stalled_for_ms".to_owned(), stalled_for_ms.to_string());
+                details.insert("fired_at_ms".to_owned(), fired_at_ms.to_string());
+                details.insert("escalated_to_user".to_owned(), "true".to_owned());
+                (
+                    BoardEventKind::StallDetected,
+                    format!(
+                        "Swarm '{swarm_id}' remains stalled ({stalled_for_ms}ms) after coordinator check; escalated to @user"
+                    ),
+                    details,
+                )
+            }
         }
     }
 }
@@ -376,6 +412,25 @@ pub struct StallMonitorEntry {
     /// re-arm endlessly while idle until genuine new board or worker activity occurs.
     #[serde(default)]
     pub fired: bool,
+    /// Timestamp when coordinator-first `SwarmStallCheck` was emitted for the current stall episode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_notified_at_ms: Option<u64>,
+    /// Set to `true` once 2nd-tier deterministic `@user` escalation has fired for this stall episode.
+    #[serde(default)]
+    pub escalated_to_user: bool,
+    /// Original `waiting_since_ms` that initiated the current stall episode (used as deterministic
+    /// `dedup_key` suffix `stall:<swarm_id>:<waiting_since>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_waiting_since_ms: Option<u64>,
+    /// Snapshot of whether the swarm is currently all-waiting with open work (prevents escalating
+    /// if the swarm finished work or is actively running).
+    #[serde(default)]
+    pub currently_waiting_with_open_work: bool,
+    /// True iff the swarm currently has genuine unresolved work (open non-user-blocking cards,
+    /// active/dispatched workers, unacked faults, or non-system board work) warranting 2nd-tier
+    /// `@user` escalation. Unstarted idle workers with zero evidence of work stay `false`.
+    #[serde(default)]
+    pub escalation_eligible: bool,
 }
 
 impl StallMonitorEntry {
@@ -396,36 +451,106 @@ impl StallMonitorEntry {
             timeout_ms,
             waiting_since_ms: None,
             fired: false,
+            coordinator_notified_at_ms: None,
+            escalated_to_user: false,
+            initial_waiting_since_ms: None,
+            currently_waiting_with_open_work: false,
+            escalation_eligible: false,
         })
     }
 
-    /// Clear the one-shot `fired` latch and waiting timer upon genuine new swarm activity.
+    /// Clear the one-shot `fired` and `escalated_to_user` latches upon genuine new swarm activity.
     pub fn notify_activity(&mut self) {
         self.fired = false;
+        self.waiting_since_ms = None;
+        self.coordinator_notified_at_ms = None;
+        self.escalated_to_user = false;
+        self.initial_waiting_since_ms = None;
+        self.currently_waiting_with_open_work = false;
+        self.escalation_eligible = false;
+    }
+
+    /// Mark the current stall episode as escalated to `@user` so subsequent ticks never re-emit.
+    pub fn mark_escalated(&mut self) {
+        self.fired = true;
+        self.escalated_to_user = true;
         self.waiting_since_ms = None;
     }
 
     /// Arm or disarm the stall timer according to whether all active members are waiting with open
-    /// work. Never re-arms while `fired == true`.
+    /// work. Never re-arms `SwarmStallCheck` while `fired == true`.
+    ///
+    /// Fails closed on 2nd-tier `@user` escalation (`escalation_eligible = false`); callers that
+    /// have verified genuine unresolved work must call [`Self::report_waiting_with_escalation`].
     pub fn report_waiting(&mut self, all_waiting: bool, has_open_work: bool, now_ms: u64) {
+        self.report_waiting_with_escalation(all_waiting, has_open_work, false, now_ms);
+    }
+
+    /// Arm or disarm the stall timer and explicitly specify whether the swarm has genuine
+    /// unresolved work eligible for 2nd-tier `@user` escalation.
+    pub fn report_waiting_with_escalation(
+        &mut self,
+        all_waiting: bool,
+        has_open_work: bool,
+        escalation_eligible: bool,
+        now_ms: u64,
+    ) {
+        self.currently_waiting_with_open_work = all_waiting && has_open_work;
+        self.escalation_eligible = all_waiting && has_open_work && escalation_eligible;
         if all_waiting && has_open_work {
             if !self.fired && self.waiting_since_ms.is_none() {
                 self.waiting_since_ms = Some(now_ms);
             }
         } else {
             self.waiting_since_ms = None;
+            if !has_open_work {
+                self.coordinator_notified_at_ms = None;
+                self.initial_waiting_since_ms = None;
+            }
         }
     }
 
-    /// Evaluate the monitor against `now_ms`. When elapsed waiting time reaches `timeout_ms`,
-    /// latches `fired = true`, clears `waiting_since_ms`, and returns `Some(elapsed_ms)`.
+    /// Evaluate the 1st-tier coordinator stall check against `now_ms`. When elapsed waiting time
+    /// reaches `timeout_ms`, latches `fired = true`, records `coordinator_notified_at_ms = Some(now_ms)`,
+    /// clears `waiting_since_ms`, and returns `Some(elapsed_ms)`.
     pub fn check_elapsed(&mut self, now_ms: u64) -> Option<u64> {
         let since_ms = self.waiting_since_ms?;
         let elapsed = now_ms.saturating_sub(since_ms);
         if elapsed >= self.timeout_ms {
             self.waiting_since_ms = None;
             self.fired = true;
+            self.coordinator_notified_at_ms = Some(now_ms);
+            self.initial_waiting_since_ms = Some(since_ms);
             Some(elapsed)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate the 2nd-tier deterministic `@user` escalation against `now_ms`.
+    ///
+    /// Deliberately **read-only** for crash/restart durability: does NOT set `escalated_to_user = true`
+    /// inside `tick()`. Callers MUST append the durable deduplicated `@user` Alert Card FIRST and
+    /// ONLY call [`Self::mark_escalated`] + persist `scheduler.json` AFTER the durable Card append
+    /// succeeds. If a crash happens before Card append, restart retries cleanly; if a crash happens
+    /// between Card append and scheduler save, restart retries and `dedup_key` prevents duplicates.
+    ///
+    /// Returns `Some((waiting_since_ms, total_stalled_ms))`.
+    pub fn check_escalation(&self, now_ms: u64) -> Option<(u64, u64)> {
+        if !self.fired
+            || self.escalated_to_user
+            || !self.currently_waiting_with_open_work
+            || !self.escalation_eligible
+        {
+            return None;
+        }
+        let notified_at = self.coordinator_notified_at_ms?;
+        if now_ms.saturating_sub(notified_at) >= self.timeout_ms {
+            let waiting_since = self
+                .initial_waiting_since_ms
+                .unwrap_or_else(|| notified_at.saturating_sub(self.timeout_ms));
+            let total_stalled = now_ms.saturating_sub(waiting_since);
+            Some((waiting_since, total_stalled))
         } else {
             None
         }
@@ -694,6 +819,26 @@ impl Scheduler {
         }
     }
 
+    /// Return `true` iff `swarm_id` has a persisted, unescalated 2nd-tier stall episode (`fired == true`
+    /// && `!escalated_to_user` && `coordinator_notified_at_ms.is_some()` && `currently_waiting_with_open_work`).
+    pub fn has_pending_stall_escalation(&self, swarm_id: &SwarmId) -> bool {
+        self.stall_monitors.get(swarm_id).is_some_and(|mon| {
+            mon.fired
+                && !mon.escalated_to_user
+                && mon.coordinator_notified_at_ms.is_some()
+                && mon.currently_waiting_with_open_work
+                && mon.escalation_eligible
+        })
+    }
+
+    /// Mark a swarm's current stall episode as already escalated to `@user` (for example when the
+    /// coordinator session was killed/unavailable during the 1st-tier `SwarmStallCheck`).
+    pub fn mark_stall_escalated(&mut self, swarm_id: &SwarmId) {
+        if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
+            mon.mark_escalated();
+        }
+    }
+
     /// Report whether all active members of a swarm are currently `Waiting` while open work exists.
     ///
     /// Once a `SwarmStallCheck` fires (`fired == true`), this method will NOT re-arm the stall
@@ -707,6 +852,25 @@ impl Scheduler {
         let now_ms = self.clock.now_ms();
         if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
             mon.report_waiting(all_waiting, has_open_work, now_ms);
+        }
+    }
+
+    /// Report waiting status AND explicit 2nd-tier unresolved-work escalation eligibility.
+    pub fn report_swarm_waiting_with_escalation(
+        &mut self,
+        swarm_id: &SwarmId,
+        all_waiting: bool,
+        has_open_work: bool,
+        escalation_eligible: bool,
+    ) {
+        let now_ms = self.clock.now_ms();
+        if let Some(mon) = self.stall_monitors.get_mut(swarm_id) {
+            mon.report_waiting_with_escalation(
+                all_waiting,
+                has_open_work,
+                escalation_eligible,
+                now_ms,
+            );
         }
     }
 
@@ -767,13 +931,22 @@ impl Scheduler {
         }
 
         // Evaluate swarm stall monitors in deterministic SwarmId order using the unified
-        // `StallMonitorEntry::check_elapsed` state machine (`OPP-13`).
+        // `StallMonitorEntry` 2-tier state machine (`OPP-13`, Phase 1 Upward Escalation).
         for mon in self.stall_monitors.values_mut() {
             if let Some(elapsed) = mon.check_elapsed(now_ms) {
                 triggers.push(SchedulerTrigger::SwarmStallCheck {
                     swarm_id: mon.swarm_id.clone(),
                     coordinator_session_id: mon.coordinator_session_id.clone(),
                     stalled_for_ms: elapsed,
+                    fired_at_ms: now_ms,
+                });
+            } else if let Some((waiting_since_ms, total_stalled_ms)) = mon.check_escalation(now_ms)
+            {
+                triggers.push(SchedulerTrigger::SwarmStallEscalation {
+                    swarm_id: mon.swarm_id.clone(),
+                    coordinator_session_id: mon.coordinator_session_id.clone(),
+                    waiting_since_ms,
+                    stalled_for_ms: total_stalled_ms,
                     fired_at_ms: now_ms,
                 });
             }
@@ -965,6 +1138,8 @@ mod tests {
                 parent_card_id: Some("card-1".to_owned()),
                 to: vec![],
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Custom {
                     type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
                     schema_version: 1,
@@ -998,6 +1173,8 @@ mod tests {
                 parent_card_id: None,
                 to: vec![],
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Custom {
                     type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
                     schema_version: 1,
@@ -1030,6 +1207,8 @@ mod tests {
                 parent_card_id: None,
                 to: vec![],
                 expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
                 kind: CardKind::Custom {
                     type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
                     schema_version: 1,
@@ -1117,5 +1296,92 @@ mod tests {
         let rolled = sched.get(&once_info.id).unwrap();
         assert_eq!(rolled.runs, 0);
         assert!(!rolled.active);
+    }
+
+    #[test]
+    fn stall_monitor_two_tier_escalation_and_legacy_serde_compat() {
+        // Legacy JSON without new fields deserializes cleanly (PR-02).
+        let legacy: StallMonitorEntry = serde_json::from_str(
+            r#"{
+                "swarm_id": "sw-legacy",
+                "coordinator_session_id": "sess-c",
+                "timeout_ms": 5000,
+                "waiting_since_ms": 1000,
+                "fired": false
+            }"#,
+        )
+        .expect("legacy StallMonitorEntry deserializes");
+        assert_eq!(legacy.coordinator_notified_at_ms, None);
+        assert!(!legacy.escalated_to_user);
+
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let rng = Arc::new(TestRng(AtomicU64::new(1)));
+        let mut sched = Scheduler::new(clock.clone(), rng);
+        let swid = SwarmId::from("sw-2tier");
+        sched
+            .register_stall_monitor(swid.clone(), SessionId::from("sess-coord"), 5_000)
+            .expect("register");
+        sched.report_swarm_waiting_with_escalation(&swid, true, true, true);
+
+        // 1st timeout_ms -> SwarmStallCheck (coordinator-first).
+        clock.0.store(6_000, Ordering::SeqCst);
+        let t1 = sched.tick();
+        assert_eq!(t1.len(), 1);
+        assert!(matches!(t1[0], SchedulerTrigger::SwarmStallCheck { .. }));
+        assert_eq!(
+            sched
+                .stall_monitor(&swid)
+                .unwrap()
+                .coordinator_notified_at_ms,
+            Some(6_000)
+        );
+        assert!(!sched.stall_monitor(&swid).unwrap().escalated_to_user);
+
+        // Before 2nd timeout_ms -> nothing.
+        clock.0.store(10_999, Ordering::SeqCst);
+        assert!(sched.tick().is_empty());
+
+        // At 2nd timeout_ms (still waiting with open work, no notify_activity) -> 1 SwarmStallEscalation.
+        clock.0.store(11_000, Ordering::SeqCst);
+        let t2 = sched.tick();
+        assert_eq!(t2.len(), 1);
+        assert!(matches!(
+            t2[0],
+            SchedulerTrigger::SwarmStallEscalation {
+                waiting_since_ms: 1_000,
+                stalled_for_ms: 10_000,
+                fired_at_ms: 11_000,
+                ..
+            }
+        ));
+        // Crash/restart ordering: tick() does NOT latch escalated_to_user until durable Card append
+        // succeeds and caller calls mark_stall_escalated(&swid).
+        assert!(!sched.stall_monitor(&swid).unwrap().escalated_to_user);
+        let retry = sched.tick();
+        assert_eq!(retry.len(), 1);
+        assert!(matches!(
+            retry[0],
+            SchedulerTrigger::SwarmStallEscalation {
+                waiting_since_ms: 1_000,
+                ..
+            }
+        ));
+
+        // Caller marks escalated ONLY after durable Card append succeeds.
+        sched.mark_stall_escalated(&swid);
+        assert!(sched.stall_monitor(&swid).unwrap().escalated_to_user);
+
+        // Subsequent ticks produce zero duplicate escalations until genuine activity occurs.
+        for step in 1..=5 {
+            clock.0.store(11_000 + step * 5_000, Ordering::SeqCst);
+            assert!(sched.tick().is_empty());
+        }
+
+        // Genuine activity clears both latches cleanly.
+        sched.notify_swarm_activity(&swid);
+        let mon = sched.stall_monitor(&swid).unwrap();
+        assert!(!mon.fired);
+        assert!(!mon.escalated_to_user);
+        assert_eq!(mon.coordinator_notified_at_ms, None);
     }
 }

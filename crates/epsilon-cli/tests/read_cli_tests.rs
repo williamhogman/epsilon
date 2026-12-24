@@ -19,6 +19,7 @@ const HERMETIC_STRIP_ENV_VARS: &[&str] = &[
     "EPSILON_SESSION",
     "EPSILON_MODEL",
     "EPSILON_SSH_BIN",
+    "EPSILON_CALLER_TOKEN",
 ];
 
 fn run_epsilon_read(args: &[&str]) -> Output {

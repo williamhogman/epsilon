@@ -244,11 +244,23 @@ impl DaemonState {
             .list()
             .await
             .map_err(map_core_err)?;
-        if let Some(owner_slug) = Self::caller_project_cos_slug(&caller) {
-            projects.retain(|p| p.slug == owner_slug);
-        } else if Self::is_global_cos_caller(&caller) {
-            let sealed = self.sealed_project_slugs().await;
-            projects.retain(|p| !p.is_sealed() && !sealed.contains(&p.slug));
+        if matches!(caller, CallerKind::Agent(_)) {
+            let mut sealed = self.sealed_project_slugs().await;
+            for p in &projects {
+                if p.is_sealed() {
+                    sealed.insert(p.slug.clone());
+                }
+            }
+            let mut visible = Vec::with_capacity(projects.len());
+            for p in projects {
+                if self
+                    .caller_can_access_project(&caller, &p.slug, &sealed)
+                    .await
+                {
+                    visible.push(p);
+                }
+            }
+            projects = visible;
         }
         Ok(json!({ "projects": projects }))
     }
@@ -279,10 +291,17 @@ impl DaemonState {
             Some(&not_found_msg),
         )
         .await?;
-        if Self::is_global_cos_caller(&caller)
-            && (project.is_sealed() || self.is_project_sealed(&project.slug).await)
-        {
-            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        if matches!(caller, CallerKind::Agent(_)) {
+            let mut sealed = self.sealed_project_slugs().await;
+            if project.is_sealed() {
+                sealed.insert(project.slug.clone());
+            }
+            if !self
+                .caller_can_access_project(&caller, &project.slug, &sealed)
+                .await
+            {
+                return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+            }
         }
         Ok(json!({ "project": project }))
     }
@@ -1899,6 +1918,12 @@ impl DaemonState {
                 .map_err(map_core_err)?;
         }
 
+        // Fail closed on any configured `user-agent` / `mesh` ScopePolicy token budget before
+        // enqueuing (zero new default caps; preserves existing owner paths when unset).
+        self.check_session_project_budget(&record)
+            .await
+            .map_err(map_core_err)?;
+
         let mode = params.mode.unwrap_or(PromptMode::Normal);
         let wait = params.wait.unwrap_or(true);
         let (done_tx, done_rx) = if wait {
@@ -2010,8 +2035,8 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CosListParams = parse_optional_params(params)?;
         let include_disabled = params.include_disabled.unwrap_or(false);
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
-        let sealed_slugs = if caller_is_global_cos {
+        let caller_is_agent = matches!(caller, CallerKind::Agent(_));
+        let mut sealed_slugs = if caller_is_agent {
             self.sealed_project_slugs().await
         } else {
             BTreeSet::new()
@@ -2024,26 +2049,39 @@ impl DaemonState {
             .list()
             .await
             .map_err(map_core_err)?;
+        if caller_is_agent {
+            for rec in &records {
+                if rec.boundary == CosBoundaryPolicy::Sealed
+                    && let Some(ref slug) = rec.project
+                {
+                    sealed_slugs.insert(slug.clone());
+                }
+            }
+        }
         let caller_project_cos = Self::caller_project_cos_slug(&caller);
-        let summaries: Vec<_> = records
-            .iter()
-            .filter(|rec| include_disabled || rec.enabled)
-            .filter(|rec| {
-                if let Some(ref owner_slug) = caller_project_cos {
-                    return rec.project.as_ref() == Some(owner_slug);
+        let mut summaries = Vec::with_capacity(records.len());
+        for rec in &records {
+            if !(include_disabled || rec.enabled) {
+                continue;
+            }
+            if let Some(ref owner_slug) = caller_project_cos {
+                if rec.project.as_ref() != Some(owner_slug) {
+                    continue;
                 }
-                if !caller_is_global_cos {
-                    return true;
+            } else if caller_is_agent {
+                if let Some(ref slug) = rec.project {
+                    if !self
+                        .caller_can_access_project(&caller, slug, &sealed_slugs)
+                        .await
+                    {
+                        continue;
+                    }
+                } else if rec.boundary == CosBoundaryPolicy::Sealed {
+                    continue;
                 }
-                if rec.boundary == CosBoundaryPolicy::Sealed {
-                    return false;
-                }
-                rec.project
-                    .as_ref()
-                    .is_none_or(|slug| !sealed_slugs.contains(slug))
-            })
-            .map(cos_to_summary)
-            .collect();
+            }
+            summaries.push(cos_to_summary(rec));
+        }
         Ok(json!({ "cos_agents": summaries }))
     }
 
@@ -2253,35 +2291,38 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CosStatusParams = parse_optional_params(params)?;
         let target_cos_id = Self::resolve_cos_target_id(params.cos_id, params.project)?;
+        let not_found_msg = format!("project CoS '{target_cos_id}' not found");
+        let not_found_err = || RpcError::new(error_codes::NOT_FOUND, not_found_msg.clone());
 
         let target_project_opt = parse_project_cos_scope_id(&target_cos_id);
-        if Self::caller_project_cos_slug(&caller).is_some() {
+        if matches!(caller, CallerKind::Agent(_)) {
             self.enforce_single_voice_and_project_boundary(
                 &caller,
                 target_project_opt.as_ref(),
                 false,
                 "cos.status",
-                None,
+                Some(&not_found_msg),
             )
             .await?;
         }
 
         if let Some(slug) = parse_project_cos_scope_id(&target_cos_id) {
             let proj_res = self.project_store.lock().await.get(slug.as_str()).await;
-            let not_found_err = || {
-                RpcError::new(
-                    error_codes::NOT_FOUND,
-                    format!("project CoS '{target_cos_id}' not found"),
-                )
-            };
             let proj = match proj_res {
                 Ok(p) => p,
                 Err(CoreError::NotFound(_)) => return Err(not_found_err()),
                 Err(err) => return Err(map_core_err(err)),
             };
-            if Self::is_global_cos_caller(&caller) && proj.is_sealed() {
-                // Uniform NOT_FOUND: zero existence oracle for Global CoS.
-                return Err(not_found_err());
+            if matches!(caller, CallerKind::Agent(_)) && proj.is_sealed() {
+                let mut sealed = self.sealed_project_slugs().await;
+                sealed.insert(proj.slug.clone());
+                if !self
+                    .caller_can_access_project(&caller, &proj.slug, &sealed)
+                    .await
+                {
+                    // Uniform NOT_FOUND: zero existence oracle for any non-owning Agent caller.
+                    return Err(not_found_err());
+                }
             }
         }
 
@@ -2292,15 +2333,20 @@ impl DaemonState {
             .get(&target_cos_id)
             .await
             .map_err(map_core_err)?;
-        if Self::is_global_cos_caller(&caller)
-            && record
-                .as_ref()
-                .is_some_and(|r| r.boundary == CosBoundaryPolicy::Sealed)
+        if matches!(caller, CallerKind::Agent(_))
+            && let Some(ref rec) = record
+            && rec.boundary == CosBoundaryPolicy::Sealed
         {
-            return Err(RpcError::new(
-                error_codes::NOT_FOUND,
-                format!("project CoS '{target_cos_id}' not found"),
-            ));
+            let allowed = if let Some(ref slug) = rec.project {
+                let mut sealed = self.sealed_project_slugs().await;
+                sealed.insert(slug.clone());
+                self.caller_can_access_project(&caller, slug, &sealed).await
+            } else {
+                false
+            };
+            if !allowed {
+                return Err(not_found_err());
+            }
         }
 
         Ok(json!({
@@ -2335,7 +2381,7 @@ impl DaemonState {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: CosDigestParams = parse_optional_params(params)?;
         let include_memory = params.include_memory.unwrap_or(true);
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let caller_is_agent = matches!(caller, CallerKind::Agent(_));
         let now_ms = self.clock.now_ms();
 
         // Projects from ProjectStore::list() are already deterministically sorted by slug ASC (`PR-01`).
@@ -2347,15 +2393,21 @@ impl DaemonState {
             .await
             .map_err(map_core_err)?;
 
-        let caller_project_cos = Self::caller_project_cos_slug(&caller);
-        let sealed = if caller_is_global_cos {
+        let mut sealed = if caller_is_agent {
             self.sealed_project_slugs().await
         } else {
             BTreeSet::new()
         };
+        if caller_is_agent {
+            for p in &all_projects {
+                if p.is_sealed() {
+                    sealed.insert(p.slug.clone());
+                }
+            }
+        }
         let projects: Vec<ProjectRecord> = if let Some(ref filter_slug) = params.project {
             validate_project_slug(filter_slug.as_str()).map_err(map_core_err)?;
-            if caller_project_cos.is_some() {
+            if caller_is_agent {
                 self.enforce_single_voice_and_project_boundary(
                     &caller,
                     Some(filter_slug),
@@ -2365,29 +2417,34 @@ impl DaemonState {
                 )
                 .await?;
             }
-            let found = all_projects
-                .into_iter()
-                .find(|p| &p.slug == filter_slug)
-                .filter(|p| !caller_is_global_cos || (!p.is_sealed() && !sealed.contains(&p.slug)));
+            let found = all_projects.into_iter().find(|p| &p.slug == filter_slug);
             match found {
-                Some(p) => vec![p],
-                None => {
+                Some(p)
+                    if !caller_is_agent
+                        || self
+                            .caller_can_access_project(&caller, &p.slug, &sealed)
+                            .await =>
+                {
+                    vec![p]
+                }
+                _ => {
                     return Err(RpcError::new(
                         error_codes::NOT_FOUND,
                         format!("project '{filter_slug}' not found"),
                     ));
                 }
             }
-        } else if let Some(ref owner_slug) = caller_project_cos {
-            all_projects
-                .into_iter()
-                .filter(|p| &p.slug == owner_slug)
-                .collect()
-        } else if caller_is_global_cos {
-            all_projects
-                .into_iter()
-                .filter(|p| !p.is_sealed() && !sealed.contains(&p.slug))
-                .collect()
+        } else if caller_is_agent {
+            let mut visible = Vec::with_capacity(all_projects.len());
+            for p in all_projects {
+                if self
+                    .caller_can_access_project(&caller, &p.slug, &sealed)
+                    .await
+                {
+                    visible.push(p);
+                }
+            }
+            visible
         } else {
             all_projects
         };
@@ -3167,7 +3224,15 @@ impl DaemonState {
         {
             let mut scopes = self.scope_store.lock().await;
             scopes.ensure_mesh_root(record.created_at_ms);
-            scopes.upsert_scope(cos_to_scope_node(record))?;
+            let mut cos_node = cos_to_scope_node(record);
+            if let Some(existing) = scopes.get_scope(&record.cos_id) {
+                let mut merged = existing.policy.clone();
+                merged.default_model = cos_node.policy.default_model;
+                merged.allow_repo_skills = cos_node.policy.allow_repo_skills;
+                merged.persistent = cos_node.policy.persistent;
+                cos_node.policy = merged;
+            }
+            scopes.upsert_scope(cos_node)?;
             scopes.upsert_agent(cos_to_agent_record(record, AgentLifecycleState::Idle))?;
             scopes.set_agent_scope(&agent_id, record.cos_id.clone())?;
             if scopes.agent_boot_skills(&agent_id).is_empty() {
@@ -3275,7 +3340,11 @@ impl DaemonState {
             .summary
             .workspace_path
             .clone();
-        if record.swarm_id.is_none() && record.project_slug.is_none() {
+        let is_user_agent = record
+            .cos_id
+            .as_ref()
+            .is_some_and(|cid| cid.as_str() == USER_AGENT_SCOPE_ID);
+        if !is_user_agent && record.swarm_id.is_none() && record.project_slug.is_none() {
             let has_projects = !self
                 .project_repo_index
                 .lock()
@@ -3289,8 +3358,226 @@ impl DaemonState {
             state: Arc::downgrade(self),
             swarm_id: record.swarm_id.clone(),
             project_slug: record.project_slug.clone(),
+            cos_id: record.cos_id.clone(),
             workspace_path,
         }))
+    }
+
+    /// Fail-closed ScopeStore token budget check for Global CoS (`user-agent` and root `mesh`
+    /// scopes, Pillar d). Backward-compatible no-op when neither scope has a `token_budget` cap.
+    /// Emits 1 deduplicated `@user` Alert Card on `user-agent` scope when an existing configured
+    /// budget is exceeded.
+    pub(super) async fn check_user_agent_scope_budget(&self) -> CoreResult<()> {
+        let exceeded = {
+            let scopes = self.scope_store.lock().await;
+            let mut hit = None;
+            for scope_str in [USER_AGENT_SCOPE_ID, epsilon_core::DEFAULT_MESH_SCOPE_ID] {
+                let sid = ScopeId::from(scope_str);
+                if let Some(node) = scopes.get_scope(&sid)
+                    && let Some(ref budget) = node.policy.token_budget
+                    && let Some(reason) = budget.exceeded()
+                {
+                    hit = Some((scope_str, reason));
+                    break;
+                }
+            }
+            hit
+        };
+        if let Some((scope_str, reason)) = exceeded {
+            let ua_scope = ScopeId::from(USER_AGENT_SCOPE_ID);
+            let dedup_key = format!("budget:{USER_AGENT_SCOPE_ID}:{scope_str}");
+            let mut details = BTreeMap::new();
+            details.insert("scope_id".to_owned(), scope_str.to_owned());
+            details.insert("reason".to_owned(), reason.clone());
+            let _ = self
+                .emit_deduplicated_escalation_card(
+                    &ua_scope,
+                    &dedup_key,
+                    "user_agent_token_budget_exhausted",
+                    epsilon_proto::AlertSeverity::Warning,
+                    Some(format!("Global CoS token budget exceeded ({scope_str})")),
+                    format!("Global CoS execution paused because scope '{scope_str}' {reason}."),
+                    details,
+                    None,
+                )
+                .await;
+            return Err(CoreError::InvalidState(format!(
+                "scope '{scope_str}' {reason}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Durably record turn token usage into configured `user-agent` and `mesh` ScopeStore
+    /// `policy.token_budget` caps (Pillar d). Fails closed if persistence fails.
+    pub(super) async fn record_user_agent_scope_usage(&self, usage: TokenUsage) -> CoreResult<()> {
+        if usage == TokenUsage::default() {
+            return Ok(());
+        }
+        let mut mutated = false;
+        {
+            let mut scopes = self.scope_store.lock().await;
+            for scope_str in [USER_AGENT_SCOPE_ID, epsilon_core::DEFAULT_MESH_SCOPE_ID] {
+                let sid = ScopeId::from(scope_str);
+                if let Some(mut node) = scopes.get_scope(&sid).cloned()
+                    && let Some(ref mut budget) = node.policy.token_budget
+                {
+                    budget.saturating_record(usage);
+                    let _ = scopes.upsert_scope(node);
+                    mutated = true;
+                }
+            }
+        }
+        if mutated {
+            self.persist_scope_store().await?;
+        }
+        Ok(())
+    }
+
+    /// Resolve a live local enabled `cos.<slug>` session target for an owner-initiated
+    /// `card.respond` reply to a `cos/<slug>`-authored Card (Phase 1 Deliverable 6).
+    ///
+    /// Strictly requires `CallerKind::HumanOperator` (never agent-initiated — zero auto-wake
+    /// loops). Returns `None` if `cos.<slug>` is disabled, remote/fenced to another peer,
+    /// killed, or cannot be loaded locally.
+    pub(crate) async fn resolve_live_local_cos_card_target(
+        self: &Arc<Self>,
+        caller_kind: &CallerKind,
+        scope_id: &ScopeId,
+        card_from: &str,
+    ) -> Option<(String, Arc<SessionRecord>)> {
+        if !matches!(caller_kind, CallerKind::HumanOperator) {
+            return None;
+        }
+        let trimmed = card_from.trim().trim_start_matches('@');
+        // Owner reply on non-swarm `user-agent` scope -> resume live local `user-agent` session.
+        if scope_id.as_str() == USER_AGENT_SCOPE_ID
+            && matches!(trimmed, "chief-of-staff" | "user-agent")
+        {
+            let ua_scope = ScopeId::from(USER_AGENT_SCOPE_ID);
+            let (ua_rec, session_path) = {
+                let store = self.cos_registry.lock().await.instance(&ua_scope).ok()?;
+                let rec = store.status().await.ok().flatten()?;
+                if !rec.enabled {
+                    return None;
+                }
+                (rec, store.session_path())
+            };
+            let pinned_server = match &ua_rec.placement {
+                UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+            };
+            if is_ed25519_peer_id_hex(pinned_server) {
+                let local_peer = self
+                    .load_or_generate_bus_identity_key()
+                    .await
+                    .ok()?
+                    .peer_id();
+                let store = self.cos_registry.lock().await.instance(&ua_scope).ok()?;
+                if store
+                    .assert_active_home_writer(local_peer.as_str())
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+            }
+            if self.is_session_killed(&ua_rec.session_id) {
+                return None;
+            }
+            let record = self
+                .ensure_cos_session_loaded(&ua_rec, &session_path)
+                .await
+                .ok()?;
+            if self.is_session_killed(&record.session_id) {
+                return None;
+            }
+            return Some((USER_AGENT_SCOPE_ID.to_owned(), record));
+        }
+        let slug_str = trimmed
+            .strip_prefix("cos/")
+            .or_else(|| trimmed.strip_prefix("cos."))?;
+        let slug = ProjectSlug::parse(slug_str).ok()?;
+        let cos_id = project_cos_scope_id(&slug).ok()?;
+
+        let (cos_record, session_path) = {
+            let store = self.cos_registry.lock().await.instance(&cos_id).ok()?;
+            let rec = store.status().await.ok().flatten()?;
+            if !rec.enabled {
+                return None;
+            }
+            (rec, store.session_path())
+        };
+
+        let pinned_server = match &cos_record.placement {
+            UserAgentPlacement::Pinned { server_id } => server_id.as_str(),
+        };
+        if is_ed25519_peer_id_hex(pinned_server) {
+            let local_peer = self
+                .load_or_generate_bus_identity_key()
+                .await
+                .ok()?
+                .peer_id();
+            let store = self.cos_registry.lock().await.instance(&cos_id).ok()?;
+            if store
+                .assert_active_home_writer(local_peer.as_str())
+                .await
+                .is_err()
+            {
+                return None;
+            }
+        }
+
+        if self.is_session_killed(&cos_record.session_id) {
+            return None;
+        }
+
+        let record = self
+            .ensure_cos_session_loaded(&cos_record, &session_path)
+            .await
+            .ok()?;
+        if self.is_session_killed(&record.session_id) {
+            return None;
+        }
+        Some((format!("cos/{slug}"), record))
+    }
+
+    /// Enqueue a `CardResponse` system notice onto a live local `cos.<slug>` or `user-agent`
+    /// session for an owner-initiated `card.respond` reply. Returns `true` ONLY when work was
+    /// actually enqueued onto a live, non-killed session.
+    pub(crate) fn deliver_card_response_to_cos_session(
+        self: &Arc<Self>,
+        record: Arc<SessionRecord>,
+        scope_id: &ScopeId,
+        card_id: &str,
+        from: &str,
+        body: String,
+    ) -> bool {
+        if self.is_session_killed(&record.session_id) {
+            return false;
+        }
+        let wakeup = self.begin_session_wakeup(&record.session_id);
+        let mut metadata = BTreeMap::new();
+        metadata.insert("kind".to_owned(), "card_response".to_owned());
+        metadata.insert("scope_id".to_owned(), scope_id.as_str().to_owned());
+        metadata.insert("card_id".to_owned(), card_id.to_owned());
+        metadata.insert("from".to_owned(), from.to_owned());
+        let notice = super::QueuedSystemNotice {
+            kind: epsilon_proto::SystemNoticeKind::SwarmMention,
+            source: format!("card:{scope_id}:{card_id}"),
+            body,
+            metadata,
+        };
+        self.enqueue_session_work_with_wakeup(
+            record,
+            PendingSessionWork::Notice {
+                notice,
+                done_tx: None,
+                idempotency_key: None,
+            },
+            false,
+            Some(wakeup),
+        );
+        true
     }
 
     pub(super) async fn check_target_project_budget(
@@ -3305,15 +3592,43 @@ impl DaemonState {
         else {
             return Ok(None);
         };
-        let store = self.project_store.lock().await;
-        match store.check_budget(project_slug.as_str()).await {
+        let check_res = {
+            let store = self.project_store.lock().await;
+            store.check_budget(project_slug.as_str()).await
+        };
+        match check_res {
             Ok(_) => Ok(Some(project_slug)),
             Err(CoreError::NotFound(_)) if inferred_from_workspace => {
                 // Project was deleted concurrently between index snapshot and store lock.
                 self.unindex_project_repo(&project_slug);
                 Ok(None)
             }
-            Err(err) => Err(err),
+            Err(err) => {
+                if let Some(swid) = swarm_id
+                    && matches!(err, CoreError::InvalidState(_))
+                    && let Ok(scope_id) = ScopeId::new(swid.as_str())
+                {
+                    let dedup_key = format!("budget:{swid}:{project_slug}");
+                    let mut details = BTreeMap::new();
+                    details.insert("swarm_id".to_owned(), swid.as_str().to_owned());
+                    details.insert("project".to_owned(), project_slug.as_str().to_owned());
+                    let _ = self
+                        .emit_deduplicated_escalation_card(
+                            &scope_id,
+                            &dedup_key,
+                            "token_budget_exhausted",
+                            epsilon_proto::AlertSeverity::Critical,
+                            Some(format!(
+                                "Token budget exhausted for project '{project_slug}'"
+                            )),
+                            err.to_string(),
+                            details,
+                            Some(epsilon_core::COORDINATOR_NAME.to_owned()),
+                        )
+                        .await;
+                }
+                Err(err)
+            }
         }
     }
 
@@ -3351,6 +3666,13 @@ impl DaemonState {
         &self,
         record: &SessionRecord,
     ) -> CoreResult<Option<ProjectSlug>> {
+        if record
+            .cos_id
+            .as_ref()
+            .is_some_and(|cid| cid.as_str() == USER_AGENT_SCOPE_ID)
+        {
+            self.check_user_agent_scope_budget().await?;
+        }
         // Acquire and release `record.snapshot` before touching `project_repo_index` or disk.
         let workspace_path = record
             .snapshot
@@ -3372,6 +3694,7 @@ struct DaemonProjectBudgetHook {
     state: Weak<DaemonState>,
     swarm_id: Option<SwarmId>,
     project_slug: Option<ProjectSlug>,
+    cos_id: Option<ScopeId>,
     workspace_path: String,
 }
 
@@ -3383,6 +3706,13 @@ impl TokenBudgetHook for DaemonProjectBudgetHook {
                 "daemon state dropped before project token budget could be checked".to_owned(),
             ));
         };
+        if self
+            .cos_id
+            .as_ref()
+            .is_some_and(|cid| cid.as_str() == USER_AGENT_SCOPE_ID)
+        {
+            state.check_user_agent_scope_budget().await?;
+        }
         state
             .check_target_project_budget(
                 self.swarm_id.as_ref(),
@@ -3399,6 +3729,13 @@ impl TokenBudgetHook for DaemonProjectBudgetHook {
                 "daemon state dropped before project token usage could be recorded".to_owned(),
             ));
         };
+        if self
+            .cos_id
+            .as_ref()
+            .is_some_and(|cid| cid.as_str() == USER_AGENT_SCOPE_ID)
+        {
+            state.record_user_agent_scope_usage(usage).await?;
+        }
         state
             .record_target_project_usage(
                 self.swarm_id.as_ref(),

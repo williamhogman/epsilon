@@ -1102,6 +1102,8 @@ mod tests {
             parent_card_id: None,
             to: vec![],
             expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
             kind: CardKind::Custom {
                 type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
                 schema_version: 1,

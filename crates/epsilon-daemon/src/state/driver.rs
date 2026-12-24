@@ -1886,7 +1886,10 @@ impl DaemonState {
             drop(agent);
 
             // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
-            // on the swarm's durable board so crashed workers never silently hang in `waiting`.
+            // on the swarm's durable board (or emit a deduplicated `@user` `worker_orphaned_fault`
+            // Alert Card when no live parent/coordinator exists) so crashed workers never silently
+            // hang in `waiting`, while preserving P0.4's contract that coordinator `TurnError`s
+            // never recursively post board entries.
             if let Some(err_text) = worker_fault_alert_msg
                 && !is_system_or_reflector_excluded
                 && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
@@ -2241,6 +2244,32 @@ impl DaemonState {
         let post_outcome = {
             let mut swarm = swarm_arc.lock().await;
             let Some(parent_target) = resolve_worker_parent_target(&swarm, member_name) else {
+                drop(swarm);
+                // Phase 1 failure reporting: orphaned worker with NO live parent/coordinator MUST
+                // NOT silently drop an unrecoverable turn error — emit 1 deduplicated @user Alert Card.
+                if let Ok(scope_id) = epsilon_proto::ScopeId::new(swarm_id.as_str()) {
+                    let dedup_key = format!("orphan_fault:{swarm_id}:{member_name}");
+                    let mut details = BTreeMap::new();
+                    details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+                    details.insert("member".to_owned(), member_name.to_owned());
+                    details.insert("session_id".to_owned(), session_id.as_str().to_owned());
+                    let _ = self
+                        .emit_deduplicated_escalation_card(
+                            &scope_id,
+                            &dedup_key,
+                            "worker_orphaned_fault",
+                            epsilon_proto::AlertSeverity::Error,
+                            Some(format!(
+                                "Worker '{member_name}' faulted with no live coordinator"
+                            )),
+                            format!(
+                                "Worker '{member_name}' (session '{session_id}') in swarm '{swarm_id}' hit an unrecoverable turn error with no live parent or coordinator: {sanitized}"
+                            ),
+                            details,
+                            Some(member_name.to_owned()),
+                        )
+                        .await;
+                }
                 return;
             };
             let body = format!(

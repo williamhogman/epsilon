@@ -876,6 +876,8 @@ pub struct UiModel {
     compact_nav_stack: Vec<UiRoute>,
     revision: u64,
     known_urgent_inbox_ids: BTreeSet<String>,
+    inbox_hydration_seeded: bool,
+    awaiting_reconnect_inbox_seed: bool,
     iui: IuiManager,
     onboarding: OnboardingState,
     pending_model_rpcs: BTreeMap<u64, PendingModelRpc>,
@@ -894,6 +896,8 @@ impl UiModel {
             compact_nav_stack: Vec::new(),
             revision: 0,
             known_urgent_inbox_ids: BTreeSet::new(),
+            inbox_hydration_seeded: false,
+            awaiting_reconnect_inbox_seed: false,
             iui: IuiManager::new(),
             onboarding: OnboardingState::default(),
             pending_model_rpcs: BTreeMap::new(),
@@ -1850,6 +1854,13 @@ impl UiModel {
                     _ => None,
                 };
 
+                let is_inbox_list_ok_response = matches!(
+                    &frame,
+                    ServerFrame::Response(resp)
+                        if matches!(resp.outcome, epsilon_proto::RpcOutcome::Ok(_))
+                            && self.state.is_pending_inbox_list(&resp.id)
+                );
+
                 let mut transport =
                     QueueTransport::new(TransportKind::LocalWebSocket, PlaintextJsonCodec);
                 let frame_applied = self.state.apply_server_frame(frame);
@@ -1907,16 +1918,56 @@ impl UiModel {
                     }
                 }
 
-                // Emit NotifyUser effects for newly arrived urgent inbox approvals (`OPP-07`).
-                for item in &self.state.inbox_projection.items {
-                    if item.tier == epsilon_proto::InboxTier::NeedsApproval
-                        && self.known_urgent_inbox_ids.insert(item.id.clone())
-                    {
+                // Quietly seed `known_urgent_inbox_ids` on first `inbox.list` hydration and on
+                // reconnect catch-up so pre-existing/offline items never trigger a notification
+                // burst (`Upward Escalation P1`, iOS/macOS/Web parity). Live `ServerFrame::Event`
+                // updates and subsequent post-hydration `inbox.list` snapshots continue to emit
+                // `UiEffect::NotifyUser` for genuinely new urgent items.
+                let seed_inbox_quietly = frame_applied
+                    && is_inbox_list_ok_response
+                    && (!self.inbox_hydration_seeded || self.awaiting_reconnect_inbox_seed);
+                if seed_inbox_quietly {
+                    for item in &self.state.inbox_projection.items {
+                        if classify_notification_urgency(item).is_some() {
+                            self.known_urgent_inbox_ids
+                                .insert(crate::state::notification_dedup_key(item));
+                        }
+                    }
+                    self.inbox_hydration_seeded = true;
+                    self.awaiting_reconnect_inbox_seed = false;
+                } else {
+                    // Emit NotifyUser effects for newly arrived urgent/actionable inbox items
+                    // (Approvals, Questions, and non-quiet Alerts), suppressing quiet Handoffs,
+                    // Snoozed, and Resolved items, deduplicating by `dedup_key ?? item.id`, and
+                    // enforcing fail-closed Sealed/unknown-project redaction (`Upward Escalation P1`).
+                    for item in &self.state.inbox_projection.items {
+                        let Some(urgent) = classify_notification_urgency(item) else {
+                            continue;
+                        };
+                        let dedup_id = crate::state::notification_dedup_key(item);
+                        if !self.known_urgent_inbox_ids.insert(dedup_id.clone()) {
+                            continue;
+                        }
+                        let boundary = self.state.classify_item_boundary(item);
+                        let (public_id, title, body) = if boundary.must_fail_closed() {
+                            (
+                                crate::state::opaque_redacted_notification_id(&dedup_id),
+                                crate::state::REDACTED_NOTIFICATION_TITLE.to_owned(),
+                                crate::state::REDACTED_NOTIFICATION_BODY.to_owned(),
+                            )
+                        } else {
+                            let t = if !item.title.trim().is_empty() {
+                                item.title.clone()
+                            } else {
+                                item.id.clone()
+                            };
+                            (dedup_id, t, item.summary.clone())
+                        };
                         effects.push(UiEffect::NotifyUser {
-                            id: item.id.clone(),
-                            title: item.title.clone(),
-                            body: item.summary.clone(),
-                            urgent: true,
+                            id: public_id,
+                            title,
+                            body,
+                            urgent,
                         });
                     }
                 }
@@ -1954,6 +2005,12 @@ impl UiModel {
                 status,
                 transport_path,
             } => {
+                if matches!(
+                    status,
+                    ConnectionStatus::Disconnected { .. } | ConnectionStatus::Reconnecting { .. }
+                ) {
+                    self.awaiting_reconnect_inbox_seed = true;
+                }
                 let mut effects = Vec::new();
                 if peer_id.is_none() {
                     let prev = self.state.connection.clone();
@@ -3895,6 +3952,46 @@ pub fn sort_inbox_snapshot(snapshot: &mut InboxProjectionSnapshot) {
         .items
         .sort_by(epsilon_proto::cmp_inbox_projection_items);
     snapshot.counts = InboxTierCounts::from_items(&snapshot.items);
+}
+
+/// Classify whether an [`InboxProjectionItem`] should emit [`UiEffect::NotifyUser`], returning
+/// `Some(urgent)` if eligible or `None` if suppressed (quiet handoffs, snoozed, resolved,
+/// non-alert updates).
+fn classify_notification_urgency(item: &InboxProjectionItem) -> Option<bool> {
+    if !item.tier.is_active() || crate::state::is_quiet_handoff_item(item) {
+        return None;
+    }
+    match item.tier {
+        epsilon_proto::InboxTier::NeedsApproval | epsilon_proto::InboxTier::Questions => Some(true),
+        epsilon_proto::InboxTier::AlertsAndUpdates => {
+            let is_alert = item
+                .card_kind
+                .as_deref()
+                .is_some_and(|k| k.trim().eq_ignore_ascii_case("alert"))
+                || item.item_kind == Some(epsilon_proto::InboxItemKind::Alert);
+            if !is_alert {
+                return None;
+            }
+            if item
+                .metadata
+                .get("quiet")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+            {
+                return None;
+            }
+            let severity = item
+                .metadata
+                .get("alert_severity")
+                .or_else(|| item.metadata.get("severity"))
+                .map(|s| s.trim().to_ascii_lowercase());
+            match severity.as_deref() {
+                Some("quiet") => None,
+                Some("error") | Some("critical") => Some(true),
+                _ => Some(false),
+            }
+        }
+        epsilon_proto::InboxTier::Snoozed | epsilon_proto::InboxTier::Resolved => None,
+    }
 }
 
 fn session_state_rank(state: SessionState) -> u8 {
@@ -6341,5 +6438,729 @@ mod tests {
                 && method == "inbox.approve_signed"
                 && params.get("peer_id").is_none()
         )));
+    }
+
+    #[test]
+    fn upward_p1_live_card_upserted_notify_parity_dedup_reconnect_and_fail_closed_redaction() {
+        use epsilon_proto::{
+            AlertSeverity, Card, CardKind, CardLifecycleState, CardResponse, CosBoundaryPolicy,
+            DaemonEvent, EventEnvelope, EventScope, ProjectCosConfig, ProjectKind, ProjectRecord,
+            ProjectSlug, ScopeId, SwarmId,
+        };
+
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_700_000_000_000);
+        // Load one known Standard project (`atlas`) and one known Sealed project (`vault`).
+        // Deliberately leave `unloaded-proj` ABSENT to test fail-closed unknown-project redaction!
+        model.state_mut().projects = vec![
+            ProjectRecord {
+                slug: ProjectSlug::from("atlas"),
+                title: "Atlas".to_owned(),
+                repo_path: "/atlas".to_owned(),
+                kind: ProjectKind::Repo,
+                area_uuid: None,
+                canonical_git_remote: None,
+                default_model: None,
+                token_budget: None,
+                mcp_config_path: None,
+                inherit_global_mcp: None,
+                skills_paths: vec![],
+                reflection_policy: Default::default(),
+                direnv_mode: None,
+                cos: Some(ProjectCosConfig {
+                    enabled: false,
+                    boundary: CosBoundaryPolicy::Standard,
+                    ..Default::default()
+                }),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+            ProjectRecord {
+                slug: ProjectSlug::from("vault"),
+                title: "Vault".to_owned(),
+                repo_path: "/vault".to_owned(),
+                kind: ProjectKind::Area,
+                area_uuid: None,
+                canonical_git_remote: None,
+                default_model: None,
+                token_budget: None,
+                mcp_config_path: None,
+                inherit_global_mcp: None,
+                skills_paths: vec![],
+                reflection_policy: Default::default(),
+                direnv_mode: None,
+                cos: Some(ProjectCosConfig {
+                    enabled: false,
+                    boundary: CosBoundaryPolicy::Sealed,
+                    ..Default::default()
+                }),
+                created_at_ms: 1,
+                updated_at_ms: 1,
+            },
+        ];
+
+        // 1. Live CardUpserted targeting @user updates inbox_projection in place, marks DIRTY_INBOX,
+        //    and emits UiEffect::NotifyUser immediately!
+        let make_card_event = |seq: u64, scope: &str, card: Card| UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                scope: EventScope::Global,
+                seq,
+                event: DaemonEvent::CardUpserted {
+                    scope_id: ScopeId::from(scope),
+                    card: Box::new(card),
+                },
+            })),
+        };
+
+        let atlas_q = Card {
+            card_id: "card-atlas-q".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:atlas")),
+            seq: 1,
+            from: "maker-1".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Pick API shape".to_owned()),
+            kind: CardKind::Question {
+                prompt: "REST or RPC?".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 100,
+            expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd1 = model.apply_wire(make_card_event(1, "project:atlas", atlas_q.clone()));
+        assert!(upd1.dirty.contains(DirtySections::INBOX));
+        assert!(
+            model
+                .state()
+                .inbox_projection
+                .items
+                .iter()
+                .any(|it| it.id == "card-atlas-q" && it.tier == InboxTier::Questions)
+        );
+        assert!(upd1.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::NotifyUser { id, title, body, urgent }
+            if id == "card-atlas-q" && title == "Pick API shape" && body == "REST or RPC?" && *urgent
+        )));
+
+        // 2. Quiet Handoff card updates inbox_projection but emits ZERO NotifyUser!
+        let quiet_handoff = Card {
+            card_id: "card-handoff-1".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:atlas")),
+            seq: 2,
+            from: "maker-1".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Slice finished".to_owned()),
+            kind: CardKind::Handoff {
+                branch: Some("feat/p1".to_owned()),
+                commit: Some("abc1234".to_owned()),
+                tree: None,
+                checks: vec!["nextest".to_owned()],
+                summary: "All green".to_owned(),
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 101,
+            expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd2 = model.apply_wire(make_card_event(2, "project:atlas", quiet_handoff));
+        assert!(upd2.dirty.contains(DirtySections::INBOX));
+        assert!(
+            !upd2
+                .effects
+                .iter()
+                .any(|e| matches!(e, UiEffect::NotifyUser { .. }))
+        );
+
+        // 3. Sealed project live Alert card -> REDACTED notification + dedup_key respected!
+        let mut vault_details = BTreeMap::new();
+        vault_details.insert("dedup_key".to_owned(), "inc:vault:99".to_owned());
+        let vault_alert = Card {
+            card_id: "card-vault-alert".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:vault")),
+            seq: 3,
+            from: "cos.vault".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Private bank token expired".to_owned()),
+            kind: CardKind::Alert {
+                severity: AlertSeverity::Error,
+                code: "token_expired".to_owned(),
+                summary: "Vault credentials need renewal".to_owned(),
+                details: vault_details,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 102,
+            expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd3 = model.apply_wire(make_card_event(3, "project:vault", vault_alert.clone()));
+        let expected_vault_opaque = crate::state::opaque_redacted_notification_id("inc:vault:99");
+        assert!(!expected_vault_opaque.contains("vault"));
+        assert!(upd3.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::NotifyUser { id, title, body, urgent }
+            if id == &expected_vault_opaque
+                && !id.contains("vault")
+                && title == crate::state::REDACTED_NOTIFICATION_TITLE
+                && body == crate::state::REDACTED_NOTIFICATION_BODY
+                && *urgent
+        )));
+
+        // 4. Unknown/unloaded project (absent project_sealed!) -> FAIL CLOSED redacted + opaque ID!
+        let unknown_q = Card {
+            card_id: "card-unknown-q".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:unloaded-proj")),
+            seq: 4,
+            from: "worker".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Secret unloaded project title".to_owned()),
+            kind: CardKind::Question {
+                prompt: "Confidential details".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 103,
+            expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd4 = model.apply_wire(make_card_event(4, "project:unloaded-proj", unknown_q));
+        let expected_unknown_opaque =
+            crate::state::opaque_redacted_notification_id("card-unknown-q");
+        assert!(upd4.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::NotifyUser { id, title, body, urgent }
+            if id == &expected_unknown_opaque
+                && !id.contains("unknown")
+                && title == crate::state::REDACTED_NOTIFICATION_TITLE
+                && body == crate::state::REDACTED_NOTIFICATION_BODY
+                && *urgent
+        )));
+
+        // 5. Disconnect + reconnect + replay of same dedup_key (even with new card_id) -> ZERO duplicate NotifyUser!
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Disconnected {
+                reason: "network drop".to_owned(),
+            },
+            transport_path: Some(TransportPath::Local),
+        });
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Connected,
+            transport_path: Some(TransportPath::Local),
+        });
+        let mut replayed_vault = vault_alert;
+        replayed_vault.card_id = "card-vault-alert-replay".to_owned();
+        let upd5 = model.apply_wire(make_card_event(5, "project:vault", replayed_vault));
+        assert!(
+            !upd5
+                .effects
+                .iter()
+                .any(|e| matches!(e, UiEffect::NotifyUser { .. }))
+        );
+
+        // 6. CardUpserted with Responded + delivery_status="recorded" keeps card ACTIVE in Inbox!
+        let mut recorded_card = atlas_q;
+        recorded_card.state = CardLifecycleState::Responded;
+        recorded_card.responses.push(CardResponse {
+            response_id: "resp-1".to_owned(),
+            card_id: "card-atlas-q".to_owned(),
+            from: "user".to_owned(),
+            delegated_by: None,
+            selected_choices: vec![],
+            action: None,
+            text: Some("Use RPC".to_owned()),
+            data_json: Some(json!({ "delivery_status": "recorded" })),
+            next_state: Some(CardLifecycleState::Responded),
+            delivery_status: Some(epsilon_proto::CardAnswerDeliveryStatus::Recorded),
+            resumed_targets: Vec::new(),
+            created_at_ms: 200,
+        });
+        let _ = model.apply_wire(make_card_event(6, "project:atlas", recorded_card));
+        let updated_atlas = model
+            .state()
+            .inbox_projection
+            .items
+            .iter()
+            .find(|it| it.id == "card-atlas-q")
+            .expect("atlas card present");
+        assert_eq!(updated_atlas.tier, InboxTier::Questions);
+        assert_eq!(
+            updated_atlas
+                .metadata
+                .get("answer_delivery_status")
+                .map(String::as_str),
+            Some("recorded")
+        );
+
+        // 7. Fail-closed DiscussCardWithCos on unknown/unloaded project NEVER opens Global CoS!
+        model.state_mut().active_view = WebView::Inbox;
+        model.state_mut().composer_text = "keep-clean".to_owned();
+        let discuss_upd = model.dispatch(UiIntent::Ui(UiEvent::DiscussCardWithCos {
+            card_id: "card-unknown-q".to_owned(),
+            is_approval: false,
+        }));
+        assert_eq!(model.state().active_view, WebView::Inbox);
+        assert_eq!(model.state().composer_text, "keep-clean");
+        assert!(
+            model
+                .state()
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("privacy boundary"))
+        );
+        assert!(!discuss_upd.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall { method, .. } if method == "user_agent.init" || method == "session.open"
+        )));
+
+        // 8. Defect #1 regression: Known Standard project with enabled OFFLINE pinned cos.<slug>
+        //    MUST block with calm offline banner and ZERO Global CoS fallback!
+        let offline_peer = PeerId::from("peer-offline");
+        model.state_mut().local_peer_id = Some(PeerId::from("peer-local"));
+        model.state_mut().cos_instances.insert(
+            ScopeId::from("cos.atlas"),
+            epsilon_proto::CosSummary {
+                cos_id: ScopeId::from("cos.atlas"),
+                project: Some(ProjectSlug::from("atlas")),
+                label: "Atlas CoS".to_owned(),
+                boundary: CosBoundaryPolicy::Standard,
+                replication_scope: epsilon_proto::ReplicationScope::MeshWide,
+                enabled: true,
+                session_id: SessionId::from("sess-cos-atlas"),
+                pinned_node: Some(offline_peer.clone()),
+                epoch: 1,
+            },
+        );
+        let offline_discuss = model.dispatch(UiIntent::Ui(UiEvent::DiscussCardWithCos {
+            card_id: "card-atlas-q".to_owned(),
+            is_approval: false,
+        }));
+        assert_eq!(model.state().active_view, WebView::Inbox);
+        assert_eq!(model.state().composer_text, "keep-clean");
+        assert!(
+            model
+                .state()
+                .status_banner
+                .as_deref()
+                .is_some_and(|b| b.contains("offline"))
+        );
+        assert!(!offline_discuss.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall { method, .. } if method == "user_agent.init" || method == "session.open"
+        )));
+
+        // 9. Defect #3 regression: Remote item with node + swarm and project_slug == None
+        //    MUST NOT cross-match a local Standard swarm with the same bare swarm_id,
+        //    MUST emit a redacted notification with an opaque ID, and MUST fail closed on Discuss!
+        model
+            .state_mut()
+            .swarms
+            .push(crate::state::WebSwarmSummary {
+                swarm_id: SwarmId::from("shared-swarm"),
+                title: "Local Atlas".to_owned(),
+                member_count: 1,
+                project: Some(ProjectSlug::from("atlas")),
+                host_peer: None,
+            });
+        let remote_item = InboxProjectionItem {
+            id: "card-remote-bare".to_owned(),
+            card_id: Some("card-remote-bare".to_owned()),
+            tier: InboxTier::Questions,
+            card_kind: Some("question".to_owned()),
+            swarm_id: Some(SwarmId::from("shared-swarm")),
+            project_slug: None,
+            peer_id: Some(offline_peer),
+            node_label: Some("glamdring".to_owned()),
+            title: "Remote private title".to_owned(),
+            summary: "Remote private summary".to_owned(),
+            status: "open".to_owned(),
+            metadata: BTreeMap::from([(
+                "dedup_key".to_owned(),
+                "swarm:secret-remote-slug:q1".to_owned(),
+            )]),
+            ..InboxProjectionItem::default()
+        };
+        assert_eq!(model.state().inbox_item_project_slug(&remote_item), None);
+        assert!(
+            model
+                .state()
+                .classify_item_boundary(&remote_item)
+                .must_fail_closed()
+        );
+
+        model.state_mut().inbox_projection.items.push(remote_item);
+        let remote_discuss = model.dispatch(UiIntent::Ui(UiEvent::DiscussCardWithCos {
+            card_id: "card-remote-bare".to_owned(),
+            is_approval: false,
+        }));
+        assert_eq!(model.state().active_view, WebView::Inbox);
+        assert_eq!(model.state().composer_text, "keep-clean");
+        assert!(!remote_discuss.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall { method, .. } if method == "user_agent.init" || method == "session.open"
+        )));
+
+        // 10. Unverified local swarm-scoped item with project_slug == None (e.g. unassigned or
+        //     unhydrated swarm) MUST ALSO fail closed on Discuss (matching classify_item_boundary)!
+        let local_unverified_swarm = InboxProjectionItem {
+            id: "card-local-unverified".to_owned(),
+            card_id: Some("card-local-unverified".to_owned()),
+            tier: InboxTier::Questions,
+            card_kind: Some("question".to_owned()),
+            swarm_id: Some(SwarmId::from("unhydrated-swarm")),
+            project_slug: None,
+            peer_id: None,
+            node_label: None,
+            title: "Unverified local swarm card".to_owned(),
+            summary: "Must fail closed on Discuss too".to_owned(),
+            status: "open".to_owned(),
+            ..InboxProjectionItem::default()
+        };
+        assert!(
+            model
+                .state()
+                .classify_item_boundary(&local_unverified_swarm)
+                .must_fail_closed()
+        );
+        model
+            .state_mut()
+            .inbox_projection
+            .items
+            .push(local_unverified_swarm);
+        let unverified_discuss = model.dispatch(UiIntent::Ui(UiEvent::DiscussCardWithCos {
+            card_id: "card-local-unverified".to_owned(),
+            is_approval: false,
+        }));
+        assert_eq!(model.state().active_view, WebView::Inbox);
+        assert_eq!(model.state().composer_text, "keep-clean");
+        assert!(!unverified_discuss.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::RpcCall { method, .. } if method == "user_agent.init" || method == "session.open"
+        )));
+    }
+
+    #[test]
+    fn phase1_inbox_hydration_and_reconnect_seed_quietly_while_live_events_notify() {
+        use epsilon_proto::{
+            Card, CardAnswerDeliveryStatus, CardKind, CardLifecycleState, CardResponse,
+            CosBoundaryPolicy, DaemonEvent, EventEnvelope, EventScope, ProjectCosConfig,
+            ProjectKind, ProjectRecord, ProjectSlug, RpcId, RpcResponse, ScopeId, ServerFrame,
+            SwarmId,
+        };
+
+        let make_standard_atlas_project = || ProjectRecord {
+            slug: ProjectSlug::from("atlas"),
+            title: "Atlas".to_owned(),
+            repo_path: "/tmp/atlas".to_owned(),
+            kind: ProjectKind::Repo,
+            area_uuid: None,
+            canonical_git_remote: None,
+            default_model: None,
+            token_budget: None,
+            mcp_config_path: None,
+            inherit_global_mcp: None,
+            skills_paths: vec![],
+            reflection_policy: Default::default(),
+            direnv_mode: None,
+            cos: Some(ProjectCosConfig {
+                enabled: false,
+                boundary: CosBoundaryPolicy::Standard,
+                ..Default::default()
+            }),
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let issue_inbox_list = |model: &mut UiModel| -> u64 {
+            let upd = model.dispatch(UiIntent::Ui(UiEvent::RefreshInbox));
+            upd.effects
+                .into_iter()
+                .find_map(|eff| match eff {
+                    UiEffect::RpcCall { id, method, .. } if method == "inbox.list" => Some(id),
+                    _ => None,
+                })
+                .expect("RefreshInbox must emit an inbox.list RpcCall")
+        };
+
+        let make_inbox_item = |id: &str, title: &str, dedup_key: Option<&str>| {
+            let mut metadata = BTreeMap::new();
+            if let Some(dk) = dedup_key {
+                metadata.insert("dedup_key".to_owned(), dk.to_owned());
+            }
+            InboxProjectionItem {
+                id: id.to_owned(),
+                card_id: Some(id.to_owned()),
+                tier: InboxTier::Questions,
+                card_kind: Some("question".to_owned()),
+                project_slug: Some(ProjectSlug::from("atlas")),
+                title: title.to_owned(),
+                summary: format!("Summary for {id}"),
+                status: "open".to_owned(),
+                metadata,
+                ..InboxProjectionItem::default()
+            }
+        };
+
+        let make_inbox_response = |req_id: u64, items: Vec<InboxProjectionItem>, rev: u64| {
+            let snap = InboxProjectionSnapshot::from_items(items, 1_000 + rev, rev, None);
+            UiWireInput::ServerFrame {
+                peer_id: None,
+                frame: ServerFrame::Response(RpcResponse::ok(
+                    RpcId::from(req_id),
+                    json!({ "projection": snap }),
+                )),
+            }
+        };
+
+        let make_card_event = |seq: u64, scope: &str, card: Card| UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Event(Box::new(EventEnvelope {
+                scope: EventScope::Global,
+                seq,
+                event: DaemonEvent::CardUpserted {
+                    scope_id: ScopeId::from(scope),
+                    card: Box::new(card),
+                },
+            })),
+        };
+
+        // --- Part A: Hydrated model lifecycle ---
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 1_000);
+        model.state_mut().projects = vec![make_standard_atlas_project()];
+
+        // 1. First inbox.list hydration with pre-existing urgent items seeds quietly -> ZERO NotifyUser!
+        let req1 = issue_inbox_list(&mut model);
+        let init_items = vec![
+            make_inbox_item("card-old-1", "Existing Q1", Some("dk:old:1")),
+            make_inbox_item("card-old-2", "Existing Q2", None),
+        ];
+        let upd_init = model.apply_wire(make_inbox_response(req1, init_items.clone(), 1));
+        assert!(
+            !upd_init
+                .effects
+                .iter()
+                .any(|e| matches!(e, UiEffect::NotifyUser { .. })),
+            "first inbox.list hydration must seed quietly with zero NotifyUser burst"
+        );
+        assert_eq!(model.state().inbox_projection.items.len(), 2);
+
+        // 2a. Subsequent live CardUpserted with typed Card.dedup_key -> emits NotifyUser immediately!
+        let live_card = Card {
+            card_id: "card-live-1".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:atlas")),
+            seq: 10,
+            from: "maker-1".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Live Question".to_owned()),
+            kind: CardKind::Question {
+                prompt: "Approve rollout?".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 1_100,
+            expires_at_ms: None,
+            dedup_key: Some("dk:live:1".to_owned()),
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd_live = model.apply_wire(make_card_event(1, "project:atlas", live_card.clone()));
+        assert!(upd_live.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::NotifyUser { id, title, body, urgent }
+            if id == "dk:live:1" && title == "Live Question" && body == "Approve rollout?" && *urgent
+        )));
+        let projected_live = model
+            .state()
+            .inbox_projection
+            .items
+            .iter()
+            .find(|it| it.id == "card-live-1")
+            .expect("live card projected");
+        assert_eq!(
+            projected_live.metadata.get("dedup_key").map(String::as_str),
+            Some("dk:live:1")
+        );
+
+        // 2b. Typed CardResponse delivery_status / resumed_targets project cleanly on live CardUpserted!
+        let mut resumed_card = live_card;
+        resumed_card.state = CardLifecycleState::Responded;
+        resumed_card.responses.push(CardResponse {
+            response_id: "resp-live-1".to_owned(),
+            card_id: "card-live-1".to_owned(),
+            from: "user".to_owned(),
+            delegated_by: None,
+            selected_choices: vec![],
+            action: None,
+            text: Some("Ship it".to_owned()),
+            data_json: None,
+            next_state: Some(CardLifecycleState::Responded),
+            delivery_status: Some(CardAnswerDeliveryStatus::Resumed),
+            resumed_targets: vec!["coordinator".to_owned(), "maker-1".to_owned()],
+            created_at_ms: 1_200,
+        });
+        let _ = model.apply_wire(make_card_event(2, "project:atlas", resumed_card));
+        let projected_resumed = model
+            .state()
+            .inbox_projection
+            .items
+            .iter()
+            .find(|it| it.id == "card-live-1")
+            .expect("resumed card projected");
+        assert_eq!(
+            projected_resumed
+                .metadata
+                .get("answer_delivery_status")
+                .map(String::as_str),
+            Some("resumed")
+        );
+        assert_eq!(
+            projected_resumed
+                .metadata
+                .get("answer_resumed_targets")
+                .map(String::as_str),
+            Some("coordinator,maker-1")
+        );
+
+        // 2c. Subsequent post-hydration inbox.list with a genuinely NEW item -> emits NotifyUser ONCE!
+        let req2 = issue_inbox_list(&mut model);
+        let mut post_items = init_items.clone();
+        post_items.push(make_inbox_item(
+            "card-poll-new",
+            "Post-hydration Question",
+            None,
+        ));
+        let upd_post = model.apply_wire(make_inbox_response(req2, post_items.clone(), 2));
+        let post_notifies: Vec<_> = upd_post
+            .effects
+            .iter()
+            .filter(|e| matches!(e, UiEffect::NotifyUser { .. }))
+            .collect();
+        assert_eq!(post_notifies.len(), 1);
+        assert!(matches!(
+            post_notifies[0],
+            UiEffect::NotifyUser { id, title, .. }
+            if id == "card-poll-new" && title == "Post-hydration Question"
+        ));
+
+        // 3. Disconnect -> reconnect -> inbox.list catchup (including offline items) seeds quietly -> ZERO NotifyUser burst!
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Disconnected {
+                reason: "wifi drop".to_owned(),
+            },
+            transport_path: Some(TransportPath::Local),
+        });
+        let _ = model.apply_wire(UiWireInput::ConnectionChanged {
+            peer_id: None,
+            status: ConnectionStatus::Connected,
+            transport_path: Some(TransportPath::Local),
+        });
+        let req3 = issue_inbox_list(&mut model);
+        let mut catchup_items = post_items;
+        catchup_items.push(make_inbox_item(
+            "card-missed-offline",
+            "Missed While Disconnected",
+            Some("dk:offline:1"),
+        ));
+        let upd_catchup = model.apply_wire(make_inbox_response(req3, catchup_items.clone(), 3));
+        assert!(
+            !upd_catchup
+                .effects
+                .iter()
+                .any(|e| matches!(e, UiEffect::NotifyUser { .. })),
+            "reconnect inbox.list catchup must seed quietly with zero NotifyUser burst"
+        );
+
+        // After reconnect catchup, another normal inbox.list with a new item resumes notifying.
+        let req4 = issue_inbox_list(&mut model);
+        let mut after_reconnect_items = catchup_items;
+        after_reconnect_items.push(make_inbox_item(
+            "card-after-reconnect",
+            "Fresh After Reconnect",
+            None,
+        ));
+        let upd_after = model.apply_wire(make_inbox_response(req4, after_reconnect_items, 4));
+        assert!(upd_after.effects.iter().any(|e| matches!(
+            e,
+            UiEffect::NotifyUser { id, .. } if id == "card-after-reconnect"
+        )));
+
+        // --- Part B: Fresh UiModel receiving a live CardUpserted BEFORE any inbox.list ---
+        // 4. First live CardUpserted on a fresh UiModel MUST STILL emit NotifyUser immediately!
+        let mut fresh_model = UiModel::new(SurfaceCapabilities::web(), 2_000);
+        fresh_model.state_mut().projects = vec![make_standard_atlas_project()];
+        let first_live = Card {
+            card_id: "card-first-live".to_owned(),
+            swarm_id: SwarmId::from(""),
+            scope_id: Some(ScopeId::from("project:atlas")),
+            seq: 1,
+            from: "maker-1".to_owned(),
+            delegated_by: None,
+            to: vec!["@user".to_owned()],
+            parent_card_id: None,
+            thread_id: None,
+            title: Some("Immediate Live Question".to_owned()),
+            kind: CardKind::Question {
+                prompt: "Need answer now".to_owned(),
+                choices: vec![],
+                multi_select: false,
+                allow_freeform: true,
+            },
+            state: CardLifecycleState::Open,
+            created_at_ms: 2_010,
+            expires_at_ms: None,
+            dedup_key: None,
+            reply_to_member: None,
+            responses: vec![],
+        };
+        let upd_fresh_live =
+            fresh_model.apply_wire(make_card_event(1, "project:atlas", first_live));
+        assert!(
+            upd_fresh_live.effects.iter().any(|e| matches!(
+                e,
+                UiEffect::NotifyUser { id, title, body, urgent }
+                if id == "card-first-live"
+                    && title == "Immediate Live Question"
+                    && body == "Need answer now"
+                    && *urgent
+            )),
+            "live CardUpserted before any inbox.list must still emit NotifyUser immediately"
+        );
     }
 }

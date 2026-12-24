@@ -2652,6 +2652,113 @@
     }, 2500);
   }
 
+  const MAX_SEEN_NOTIFICATIONS = 512;
+  const seenNotificationIds = new Set();
+  const seenNotificationOrder = [];
+
+  function rememberNotificationId(id) {
+    if (!id || seenNotificationIds.has(id)) return false;
+    if (seenNotificationIds.size >= MAX_SEEN_NOTIFICATIONS) {
+      const evictCount = Math.floor(MAX_SEEN_NOTIFICATIONS / 2);
+      const removed = seenNotificationOrder.splice(0, evictCount);
+      for (const oldId of removed) {
+        seenNotificationIds.delete(oldId);
+      }
+    }
+    seenNotificationIds.add(id);
+    seenNotificationOrder.push(id);
+    return true;
+  }
+
+  function ensureNotificationToastStack() {
+    let stack = document.getElementById("eps-notify-toast-stack");
+    if (!stack) {
+      stack = document.createElement("div");
+      stack.id = "eps-notify-toast-stack";
+      stack.className = "eps-notify-toast-stack";
+      stack.setAttribute("aria-live", "polite");
+      document.body.appendChild(stack);
+    }
+    return stack;
+  }
+
+  function showInAppNotificationToast(id, title, body, urgent) {
+    if (typeof document === "undefined" || !document.body) return;
+    const stack = ensureNotificationToastStack();
+    const toast = document.createElement("div");
+    toast.className = urgent
+      ? "eps-notify-toast is-urgent"
+      : "eps-notify-toast";
+    toast.setAttribute("role", urgent ? "alert" : "status");
+    toast.dataset.notifyId = id;
+
+    const content = document.createElement("div");
+    content.className = "eps-notify-toast-content";
+
+    const titleEl = document.createElement("div");
+    titleEl.className = "eps-notify-toast-title";
+    titleEl.textContent = title;
+    content.appendChild(titleEl);
+
+    if (body) {
+      const bodyEl = document.createElement("div");
+      bodyEl.className = "eps-notify-toast-body";
+      bodyEl.textContent = body;
+      content.appendChild(bodyEl);
+    }
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "eps-notify-toast-close";
+    closeBtn.setAttribute("aria-label", "Dismiss notification");
+    closeBtn.textContent = "×";
+
+    let timerId = null;
+    const dismiss = () => {
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        timerId = null;
+      }
+      if (toast.parentNode) {
+        toast.parentNode.removeChild(toast);
+      }
+    };
+    closeBtn.addEventListener("click", dismiss);
+
+    toast.appendChild(content);
+    toast.appendChild(closeBtn);
+    stack.appendChild(toast);
+
+    while (stack.children.length > 4) {
+      stack.removeChild(stack.firstChild);
+    }
+    timerId = window.setTimeout(dismiss, urgent ? 9000 : 6000);
+  }
+
+  function handleNotifyUserEffect(eff) {
+    const id = typeof eff.id === "string" ? eff.id.trim() : "";
+    const title = typeof eff.title === "string" ? eff.title.trim() : "";
+    const body = typeof eff.body === "string" ? eff.body.trim() : "";
+    const urgent = Boolean(eff.urgent);
+    if (!id || !title) return;
+    if (!rememberNotificationId(id)) return;
+
+    showInAppNotificationToast(id, title, body, urgent);
+
+    // Local browser notification ONLY when already granted (zero Web Push, zero external services).
+    if (
+      typeof Notification !== "undefined" &&
+      Notification.permission === "granted"
+    ) {
+      try {
+        new Notification(title, {
+          body: body,
+          tag: id,
+        });
+      } catch (_) {}
+    }
+  }
+
   function flushHostEffects() {
     if (!wasm || typeof wasm.take_host_effects_json !== "function") return;
     const len = wasm.take_host_effects_json();
@@ -2664,8 +2771,11 @@
       return;
     }
     for (const eff of effects) {
-      if (eff && eff.effect === "copy_to_clipboard" && typeof eff.text === "string") {
+      if (!eff || typeof eff.effect !== "string") continue;
+      if (eff.effect === "copy_to_clipboard" && typeof eff.text === "string") {
         writeClipboardText(eff.text).catch(() => {});
+      } else if (eff.effect === "notify_user") {
+        handleNotifyUserEffect(eff);
       }
     }
   }
@@ -2975,6 +3085,7 @@
       console.error("epsilon WASM handle_server_frame failed", rc);
     }
     flushOutgoing();
+    flushHostEffects();
     scheduleRender();
   }
 
@@ -5541,6 +5652,7 @@
         );
       }
       flushOutgoing();
+      flushHostEffects();
       scheduleRender();
     }
 

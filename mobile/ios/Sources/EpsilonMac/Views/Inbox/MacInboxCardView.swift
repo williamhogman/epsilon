@@ -134,6 +134,31 @@ struct MacInboxCardView: View {
                 if !item.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     summaryView
                 }
+
+                if item.isQuietHandoff {
+                    Label("Quiet handoff", systemImage: "checkmark.circle")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(Theme.textMuted)
+                        .padding(.horizontal, Theme.Spacing.sm)
+                        .padding(.vertical, 3)
+                        .epsilonSurface(
+                            fill: Theme.bgSubtle,
+                            cornerRadius: Theme.Radius.badge,
+                            borderColor: Theme.borderSubtle
+                        )
+                }
+
+                if let advisoryBy = item.cosTriageBy,
+                   let advisoryRec = item.cosTriageRecommendation {
+                    advisoryTriageStrip(by: advisoryBy, recommendation: advisoryRec)
+                }
+
+                if let deliveryText = item.answerDeliveryDisplayText {
+                    answerDeliveryBadge(
+                        text: deliveryText,
+                        isRecorded: item.answerDeliveryStatus == "recorded"
+                    )
+                }
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -589,6 +614,55 @@ struct MacInboxCardView: View {
         Task {
             await store.respondCard(item: item, choice: chosen, text: trimmed)
         }
+    }
+
+    private func advisoryTriageStrip(by actor: String, recommendation: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: Theme.Spacing.xs) {
+                Text("Advisory · \(actor)")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(Theme.textPrimary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .epsilonSurface(
+                        fill: Theme.bgSubtle,
+                        cornerRadius: Theme.Radius.badge,
+                        borderColor: Theme.borderDefault
+                    )
+            }
+            Text(recommendation)
+                .font(.caption)
+                .foregroundStyle(Theme.textSecondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, Theme.Spacing.sm)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .epsilonSurface(
+            fill: Theme.bgSubtle.opacity(0.65),
+            cornerRadius: Theme.Radius.row,
+            borderColor: Theme.borderSubtle
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Advisory from \(actor): \(recommendation)")
+    }
+
+    private func answerDeliveryBadge(text: String, isRecorded: Bool) -> some View {
+        let fg = isRecorded ? Theme.statusWarn : Theme.statusOnline
+        let bg = isRecorded ? Theme.statusWarnSoft : Theme.statusOnlineSoft
+        let icon = isRecorded ? "clock.arrow.circlepath" : "checkmark.circle.fill"
+        return Label(text, systemImage: icon)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(fg)
+            .padding(.horizontal, Theme.Spacing.sm)
+            .padding(.vertical, 4)
+            .epsilonSurface(
+                fill: bg,
+                cornerRadius: Theme.Radius.badge,
+                borderColor: fg.opacity(0.28)
+            )
+            .accessibilityLabel(text)
     }
 
     private func syncFocusState() {

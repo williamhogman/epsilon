@@ -562,6 +562,7 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
                 .env_remove("EPSILON_SWARM")
                 .env_remove("EPSILON_SOCK")
                 .env_remove("EPSILON_SESSION")
+                .env_remove("EPSILON_CALLER_TOKEN")
                 .arg("--sock")
                 .arg(&sock)
                 .args(&args)

@@ -2138,6 +2138,8 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
         state: CardLifecycleState::Open,
         created_at_ms: 100,
         expires_at_ms: None,
+        dedup_key: None,
+        reply_to_member: None,
         responses: vec![],
     };
     let list_out = format_card_list_with_node(std::slice::from_ref(&card), Some("dev-box"));
