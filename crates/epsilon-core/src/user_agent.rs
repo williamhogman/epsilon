@@ -39,6 +39,89 @@ pub const MAX_SERVER_ID_LEN: usize = 128;
 /// (`PR-08`).
 pub const MAX_BACKUP_MEMORY_MD_BYTES: usize = 256 * 1024;
 
+/// Maximum UTF-8 byte size for a single project's `memory_summary` in `cos.digest` (`PR-01`).
+pub const MAX_COS_DIGEST_SUMMARY_BYTES: usize = 512;
+
+/// Maximum cumulative UTF-8 byte budget across all `memory_summary` entries in one `cos.digest`
+/// snapshot (`PR-01`).
+pub const MAX_COS_DIGEST_TOTAL_MEMORY_BYTES: usize = 8192;
+
+fn truncate_utf8_at_char_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn parse_h2_heading_name(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("## ")?;
+    let trimmed = rest.trim().trim_end_matches('#').trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+fn extract_h2_section(raw: &str, target_heading_lc: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut collected: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        if let Some(heading) = parse_h2_heading_name(line) {
+            if in_section {
+                break;
+            }
+            if heading.eq_ignore_ascii_case(target_heading_lc) {
+                in_section = true;
+            }
+            continue;
+        }
+        if in_section && (line.starts_with("# ") || line.starts_with("## ")) {
+            break;
+        }
+        if in_section {
+            collected.push(line);
+        }
+    }
+    let joined = collected.join("\n");
+    let trimmed = joined.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Pure deterministic memory summary extractor for `cos.digest` (`PR-01`):
+/// 1. Prefer top-level `## Status` or `## Summary` markdown section (case-insensitive heading match,
+///    with `## Status` preferred over `## Summary`).
+/// 2. Fallback to first non-empty body lines (skipping leading `# ` title lines).
+/// 3. Truncate cleanly at a UTF-8 char boundary (`<= max_bytes`), trimming trailing whitespace.
+///    Returns `None` if empty after trim or `max_bytes == 0`.
+pub fn extract_cos_memory_digest(raw: &str, max_bytes: usize) -> Option<String> {
+    if max_bytes == 0 {
+        return None;
+    }
+    let candidate = extract_h2_section(raw, "status")
+        .or_else(|| extract_h2_section(raw, "summary"))
+        .or_else(|| {
+            let mut body: Vec<&str> = Vec::new();
+            let mut seen_body = false;
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if !seen_body {
+                    if trimmed.is_empty() || line.starts_with("# ") {
+                        continue;
+                    }
+                    seen_body = true;
+                }
+                body.push(line);
+            }
+            let joined = body.join("\n");
+            let trimmed = joined.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        })?;
+
+    let truncated = truncate_utf8_at_char_boundary(&candidate, max_bytes).trim_end();
+    (!truncated.is_empty()).then(|| truncated.to_owned())
+}
+
 /// Validate a home server identifier for `UserAgentPlacement::Pinned`.
 pub fn validate_server_id(server_id: &str) -> CoreResult<()> {
     let bytes = server_id.as_bytes();
@@ -1218,6 +1301,40 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         Ok(current)
     }
 
+    /// Update mutable CoS configuration fields (`boundary`, `replication_scope`, optional `model`,
+    /// optional `enabled`) in `meta.json` and mirror into `ScopeStore` without bumping `epoch`.
+    pub async fn update_config(
+        &self,
+        boundary: CosBoundaryPolicy,
+        replication_scope: ReplicationScope,
+        model: Option<ModelConfig>,
+        enabled: Option<bool>,
+    ) -> CoreResult<CosRecord> {
+        validate_sealed_replication_invariant(boundary, replication_scope)?;
+        let mut current = self.require_record().await?;
+        current.boundary = boundary;
+        current.replication_scope = replication_scope;
+        if let Some(m) = model {
+            current.model = m;
+        }
+        if let Some(flag) = enabled {
+            current.enabled = flag;
+        }
+        current.updated_at_ms = self.clock.now_ms();
+        self.write_meta(&current).await?;
+        Ok(current)
+    }
+
+    /// Remove `meta.json` and `fence-pending.json` for a deleted project so no zombie CoS remains.
+    pub async fn remove_meta_for_deleted_project(&self) -> CoreResult<()> {
+        for path in [self.meta_path(), self.pending_fence_path()] {
+            if self.fs.exists(&path).await? {
+                self.fs.remove_file(&path).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Persist an updated active [`ModelConfig`] into `meta.json` and mirror it into `ScopeStore`
     /// without bumping `epoch` (epoch fences home-server placement, not model switches).
     /// Preserves all other [`CosRecord`] fields (`enabled`, `label`, `boundary`, `replication_scope`).
@@ -1363,6 +1480,25 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         }
         let raw = String::from_utf8(bytes).map_err(|err| {
             CoreError::InvalidEntry(format!("memory file '{path}' invalid UTF-8: {err}"))
+        })?;
+        validate_backup_memory_markdown(&raw)?;
+        Ok(Some(raw))
+    }
+
+    /// Read raw `<cos_home>/backup-memory.md` (replicated standby backup memory) if present.
+    pub async fn read_backup_memory_markdown(&self) -> CoreResult<Option<String>> {
+        let path = self.backup_memory_path();
+        if !self.fs.exists(&path).await? {
+            return Ok(None);
+        }
+        let bytes = self.fs.read_bytes(&path).await?;
+        if bytes.contains(&0) {
+            return Err(CoreError::InvalidEntry(format!(
+                "backup memory file '{path}' must not contain NUL bytes"
+            )));
+        }
+        let raw = String::from_utf8(bytes).map_err(|err| {
+            CoreError::InvalidEntry(format!("backup memory file '{path}' invalid UTF-8: {err}"))
         })?;
         validate_backup_memory_markdown(&raw)?;
         Ok(Some(raw))
@@ -1856,13 +1992,34 @@ impl<F: WorkspaceFs + ?Sized> CosRegistryStore<F> {
         self.project_cos(&slug)
     }
 
+    fn project_file_path(&self, slug: &ProjectSlug) -> String {
+        join_posix_path(
+            &join_posix_path(&join_posix_path(&self.home_dir, "projects"), slug.as_str()),
+            "project.json",
+        )
+    }
+
     /// Look up one CoS record by `cos_id`.
+    ///
+    /// Ignores orphaned `<home>/projects/<slug>/cos/meta.json` whose owning
+    /// `<home>/projects/<slug>/project.json` does not exist (prevents zombie CoS resurrection
+    /// after `project.delete`).
     pub async fn get(&self, cos_id: &ScopeId) -> CoreResult<Option<CosRecord>> {
-        self.instance(cos_id)?.status().await
+        let store = self.instance(cos_id)?;
+        if let Some(slug) = store.project()
+            && !self.fs.exists(&self.project_file_path(slug)).await?
+        {
+            return Ok(None);
+        }
+        store.status().await
     }
 
     /// List all persisted CoS instances in deterministic order: Mesh CoS (`"user-agent"`) first if
     /// initialized, followed by Project/Area CoS records sorted by `ProjectSlug` (`PR-01`).
+    ///
+    /// Ignores orphaned `<home>/projects/<slug>/cos/meta.json` directories whose
+    /// `<home>/projects/<slug>/project.json` does not exist (prevents zombie CoS resurrection
+    /// after `project.delete`).
     pub async fn list(&self) -> CoreResult<Vec<CosRecord>> {
         let mut out = Vec::new();
         if let Some(mesh) = self.mesh_cos().status().await? {
@@ -1882,6 +2039,9 @@ impl<F: WorkspaceFs + ?Sized> CosRegistryStore<F> {
                     continue;
                 }
                 let slug = ProjectSlug(entry);
+                if !self.fs.exists(&self.project_file_path(&slug)).await? {
+                    continue;
+                }
                 let store = self.project_cos(&slug)?;
                 if !self.fs.exists(&store.meta_path()).await?
                     && !self.fs.exists(&store.pending_fence_path()).await?
@@ -2910,6 +3070,18 @@ mod tests {
         };
 
         futures::executor::block_on(async {
+            // Persist owning project.json records so CosRegistryStore::list() sees live projects.
+            for proj in [&proj_alpha, &proj_beta] {
+                let pdir = format!("/home/a/.epsilon/projects/{}", proj.slug);
+                fs_a.create_dir_all(&pdir).await.unwrap();
+                fs_a.write_bytes(
+                    &format!("{pdir}/project.json"),
+                    serde_json::to_string(proj).unwrap().as_bytes(),
+                )
+                .await
+                .unwrap();
+            }
+
             // Enable Mesh CoS + beta + alpha on A; verify deterministic list order (Mesh first, then sorted slug).
             reg_a
                 .mesh_cos()
@@ -3526,6 +3698,176 @@ mod tests {
                 rollback,
                 "warm standby must reflect latest ModelChange in snapshot"
             );
+        });
+    }
+
+    #[test]
+    fn extract_cos_memory_digest_prefers_status_then_summary_then_body_with_utf8_bounds() {
+        // 1. Prefers `## Status` over `## Summary` (case-insensitive).
+        let md_both = "\
+# Project Alpha Memory
+
+## Summary
+Older summary line.
+
+## sTaTuS
+- Slice A1 in progress
+- All gates green
+
+## Next
+- Something else
+";
+        assert_eq!(
+            extract_cos_memory_digest(md_both, MAX_COS_DIGEST_SUMMARY_BYTES).as_deref(),
+            Some("- Slice A1 in progress\n- All gates green")
+        );
+
+        // 2. Falls back to `## Summary` when `## Status` is absent or empty.
+        let md_summary = "\
+# Alpha
+## Status
+
+## SUMMARY ###
+Key milestone complete.
+";
+        assert_eq!(
+            extract_cos_memory_digest(md_summary, MAX_COS_DIGEST_SUMMARY_BYTES).as_deref(),
+            Some("Key milestone complete.")
+        );
+
+        // 3. Fallback skips leading `# ` titles and blank lines.
+        let md_fallback = "\
+# Title One
+# Subtitle
+
+First body line.
+Second body line.
+";
+        assert_eq!(
+            extract_cos_memory_digest(md_fallback, MAX_COS_DIGEST_SUMMARY_BYTES).as_deref(),
+            Some("First body line.\nSecond body line.")
+        );
+
+        // 4. Clean UTF-8 char-boundary truncation & trailing whitespace trim.
+        let md_utf8 = "## Status\nabc🦀def";
+        // "abc" (3 bytes) + "🦀" (4 bytes) = 7 bytes; cap 5 must truncate before 🦀.
+        assert_eq!(
+            extract_cos_memory_digest(md_utf8, 5).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            extract_cos_memory_digest(md_utf8, 7).as_deref(),
+            Some("abc🦀")
+        );
+
+        // 5. Empty / title-only / zero cap -> None.
+        assert_eq!(extract_cos_memory_digest("", 512), None);
+        assert_eq!(
+            extract_cos_memory_digest("   \n# Just Title\n  ", 512),
+            None
+        );
+        assert_eq!(extract_cos_memory_digest(md_both, 0), None);
+    }
+
+    #[test]
+    fn cos_registry_ignores_orphaned_project_cos_without_project_json_and_delete_cleans_meta() {
+        use crate::project::{CreateProjectRequest, ProjectStore};
+
+        let fs = Arc::new(FaultInjectingFs::default());
+        let clock: Arc<dyn Clock> = Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000)));
+        let rng: Arc<dyn RngSource> = Arc::new(TestRng(std::sync::atomic::AtomicU64::new(1)));
+        let projects = ProjectStore::new("/home/sim/.epsilon", fs.clone(), Arc::clone(&clock));
+        let registry = CosRegistryStore::new("/home/sim/.epsilon", fs.clone(), clock, rng);
+
+        futures::executor::block_on(async {
+            let proj = projects
+                .create(CreateProjectRequest {
+                    slug: ProjectSlug::parse("zombie-test").unwrap(),
+                    title: "Zombie Test".to_owned(),
+                    repo_path: "/srv/zombie".to_owned(),
+                    kind: ProjectKind::Repo,
+                    area_uuid: None,
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    inherit_global_mcp: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: None,
+                    direnv_mode: None,
+                    cos: None,
+                })
+                .await
+                .unwrap();
+
+            let cos = registry
+                .enable_project_cos(
+                    &proj,
+                    "local",
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+            assert_eq!(registry.list().await.unwrap().len(), 1);
+            assert!(registry.get(&cos.cos_id).await.unwrap().is_some());
+
+            // Simulate orphaned cos/meta.json (e.g. crash where project.json is removed directly).
+            fs.remove_file(&projects.project_file("zombie-test").unwrap())
+                .await
+                .unwrap();
+            assert!(
+                registry.list().await.unwrap().is_empty(),
+                "list() must ignore orphaned cos/meta.json without project.json"
+            );
+            assert!(
+                registry.list_summaries().await.unwrap().is_empty(),
+                "list_summaries() must ignore orphaned cos/meta.json"
+            );
+            assert!(
+                registry.get(&cos.cos_id).await.unwrap().is_none(),
+                "get() must return None when owning project.json is absent"
+            );
+
+            // Re-create project and delete through ProjectStore::delete — cos/meta.json is removed.
+            let proj2 = projects
+                .create(CreateProjectRequest {
+                    slug: ProjectSlug::parse("clean-delete").unwrap(),
+                    title: "Clean Delete".to_owned(),
+                    repo_path: "/srv/clean".to_owned(),
+                    kind: ProjectKind::Repo,
+                    area_uuid: None,
+                    canonical_git_remote: None,
+                    default_model: None,
+                    token_budget: None,
+                    mcp_config_path: None,
+                    inherit_global_mcp: None,
+                    skills_paths: Vec::new(),
+                    reflection_policy: None,
+                    direnv_mode: None,
+                    cos: None,
+                })
+                .await
+                .unwrap();
+            registry
+                .enable_project_cos(
+                    &proj2,
+                    "local",
+                    ModelConfig::new("gpt-5"),
+                    CosBoundaryPolicy::Standard,
+                    ReplicationScope::MeshWide,
+                )
+                .await
+                .unwrap();
+            let meta_path = registry.project_cos(&proj2.slug).unwrap().meta_path();
+            assert!(fs.exists(&meta_path).await.unwrap());
+            projects.delete("clean-delete").await.unwrap();
+            assert!(
+                !fs.exists(&meta_path).await.unwrap(),
+                "ProjectStore::delete must clean up cos/meta.json"
+            );
+            assert!(registry.list().await.unwrap().is_empty());
         });
     }
 }

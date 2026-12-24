@@ -3,10 +3,11 @@
 use epsilon_core::CoreError;
 use epsilon_gemini::{WireContent, WirePart, WireTool};
 use epsilon_proto::{
-    CausalProvenance, DirenvMode, DrainPolicy, EntryId, EpochFenceNotice, FileTransferChunk,
-    FileTransferHeader, MeshErrorKind, ModelConfig, PeerId, ProjectSlug, PromptMode,
-    ReflectionPolicy, RemoteProjectSummary, RpcError, ScheduleId, ScopeId, SessionId, SwarmId,
-    TaskId, ThinkingLevel, TokenBudget, UserAgentBackupSnapshot, WorkspaceMode,
+    CausalProvenance, CosBoundaryPolicy, DirenvMode, DrainPolicy, EntryId, EpochFenceNotice,
+    FileTransferChunk, FileTransferHeader, MeshErrorKind, ModelConfig, PeerId, ProjectCosConfig,
+    ProjectKind, ProjectSlug, PromptMode, ReflectionPolicy, RemoteProjectSummary, ReplicationScope,
+    RpcError, ScheduleId, ScopeId, SessionId, SwarmId, TaskId, ThinkingLevel, TokenBudget,
+    UserAgentBackupSnapshot, WorkspaceMode,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -437,7 +438,12 @@ pub(super) struct ProjectCreateParams {
     pub(super) slug: ProjectSlug,
     #[serde(default)]
     pub(super) title: Option<String>,
+    #[serde(default)]
     pub(super) repo_path: String,
+    #[serde(default)]
+    pub(super) kind: ProjectKind,
+    #[serde(default)]
+    pub(super) area_uuid: Option<String>,
     #[serde(default)]
     pub(super) canonical_git_remote: Option<String>,
     #[serde(default)]
@@ -453,11 +459,15 @@ pub(super) struct ProjectCreateParams {
     #[serde(default)]
     pub(super) mcp_config_path: Option<String>,
     #[serde(default)]
+    pub(super) inherit_global_mcp: Option<bool>,
+    #[serde(default)]
     pub(super) skills_paths: Option<Vec<String>>,
     #[serde(default)]
     pub(super) reflection_policy: Option<ReflectionPolicy>,
     #[serde(default)]
     pub(super) direnv_mode: Option<DirenvMode>,
+    #[serde(default)]
+    pub(super) cos: Option<ProjectCosConfig>,
     /// Explicitly trust repository-local `workspace.setup` hooks and `skills.paths` in `epsilon.toml`.
     #[serde(default)]
     pub(super) trust_repo_config: Option<bool>,
@@ -498,12 +508,79 @@ pub(super) struct ProjectUpdateParams {
     pub(super) clear_budget: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) mcp_config_path: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(super) inherit_global_mcp: Option<Option<bool>>,
     #[serde(default)]
     pub(super) skills_paths: Option<Vec<String>>,
     #[serde(default)]
     pub(super) reflection_policy: Option<ReflectionPolicy>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub(super) direnv_mode: Option<Option<DirenvMode>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    pub(super) cos: Option<Option<ProjectCosConfig>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosListParams {
+    #[serde(default)]
+    pub(super) include_disabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosEnableParams {
+    pub(super) project: ProjectSlug,
+    #[serde(default)]
+    pub(super) server: Option<String>,
+    #[serde(default)]
+    pub(super) pinned_node: Option<String>,
+    #[serde(default)]
+    pub(super) model: Option<ModelInput>,
+    #[serde(default)]
+    pub(super) boundary: Option<CosBoundaryPolicy>,
+    #[serde(default)]
+    pub(super) replication_scope: Option<ReplicationScope>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosDisableParams {
+    pub(super) project: ProjectSlug,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosStatusParams {
+    #[serde(default)]
+    pub(super) cos_id: Option<ScopeId>,
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosDigestParams {
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+    #[serde(default)]
+    pub(super) include_memory: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CosPromptParams {
+    #[serde(default)]
+    pub(super) cos_id: Option<ScopeId>,
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+    pub(super) prompt: String,
+    #[serde(default)]
+    pub(super) expected_epoch: Option<u64>,
+    #[serde(default)]
+    pub(super) mode: Option<PromptMode>,
+    #[serde(default)]
+    pub(super) wait: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

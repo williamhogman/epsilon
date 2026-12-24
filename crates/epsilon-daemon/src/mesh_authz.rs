@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
-use epsilon_core::{AuthorizedNode, CoreError, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID};
+use epsilon_core::{
+    AuthorizedNode, CoreError, USER_AGENT_SCOPE_ID, is_cos_agent_id, is_cos_scope_id,
+};
 use epsilon_proto::{
     CardKind, DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope, FileRootRef,
     InboundPolicyMode, InboxProjectionSnapshot, InboxTier, InboxTierCounts, MeshErrorKind,
@@ -745,6 +747,8 @@ impl DaemonState {
                         };
 
                         if tier != NodeTrustTier::OwnerDevice {
+                            self.enforce_non_user_agent_scoped_read_result(parsed, &value)
+                                .await?;
                             self.redact_user_agent_from_scoped_read(parsed, &mut value)
                                 .await;
                         }
@@ -890,7 +894,7 @@ impl DaemonState {
             return true;
         }
         if let DaemonEvent::BoardPosted { message } = &env.event
-            && (message.from == USER_AGENT_AGENT_ID
+            && (is_cos_agent_id(&message.from)
                 || message.body.contains("\"approval_id\"")
                 || message.body.contains("approval_request"))
         {
@@ -903,38 +907,43 @@ impl DaemonState {
         }
         if let DaemonEvent::CardUpserted { scope_id, card, .. } = &env.event
             && (self.is_user_agent_scope(scope_id).await
-                || card.from == USER_AGENT_AGENT_ID
+                || is_cos_agent_id(&card.from)
                 || matches!(card.kind, CardKind::Approval { .. }))
         {
             return false;
         }
-        let Some(ua_sid) = self.user_agent_session_id().await else {
-            return true;
-        };
+        let cos_sids = self.all_cos_session_ids().await;
         if let EventScope::Session(ref sid) = env.scope
-            && sid == &ua_sid
+            && cos_sids.contains(sid)
         {
             return false;
         }
-        if event_session_id(&env.event).is_some_and(|sid| sid == &ua_sid) {
+        if event_session_id(&env.event).is_some_and(|sid| cos_sids.contains(sid)) {
             return false;
         }
         true
     }
 
-    /// Redact UserAgent session/task/schedule entries from a `SnapshotCatchUp` payload for
-    /// non-`OwnerDevice` subscribers (`SEC-11`).
+    /// Redact ALL Chief of Staff (`user-agent` + `cos.<slug>`) session/task/schedule entries from
+    /// a `SnapshotCatchUp` payload for non-`OwnerDevice` subscribers (`SEC-11`).
     pub async fn filter_catch_up_snapshot(&self, policy: &EventFilterPolicy, snapshot: &mut Value) {
         if !policy.redact_user_agent_and_approvals {
             return;
         }
-        let Some(ua_sid) = self.user_agent_session_id().await else {
-            return;
-        };
-        let ua_str = ua_sid.as_str();
+        let cos_sids = self.all_cos_session_ids().await;
         for key in ["sessions", "tasks", "schedules"] {
             if let Some(arr) = snapshot.get_mut(key).and_then(Value::as_array_mut) {
-                arr.retain(|item| item.get("session_id").and_then(Value::as_str) != Some(ua_str));
+                arr.retain(|item| {
+                    let is_cos_sid = item
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| cos_sids.contains(&SessionId::from(s)));
+                    let is_cos_agent = item
+                        .get("agent_name")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_cos_agent_id);
+                    !is_cos_sid && !is_cos_agent
+                });
             }
         }
     }
@@ -959,10 +968,12 @@ impl DaemonState {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn user_agent_session_id(&self) -> Option<SessionId> {
-        self.user_agent_store()
+        self.cos_registry()
             .lock()
             .await
+            .mesh_cos()
             .status()
             .await
             .ok()
@@ -970,10 +981,10 @@ impl DaemonState {
             .map(|ua| ua.session_id)
     }
 
+    /// Return `true` iff `session_id` belongs to ANY Chief of Staff instance (`user-agent` or
+    /// `cos.<slug>`, `SEC-11`).
     pub(crate) async fn is_user_agent_session(&self, session_id: &SessionId) -> bool {
-        self.user_agent_session_id()
-            .await
-            .is_some_and(|ua_sid| &ua_sid == session_id)
+        self.all_cos_session_ids().await.contains(session_id)
     }
 
     async fn enforce_owner_swarm_add_anti_loop(
@@ -2353,40 +2364,53 @@ impl DaemonState {
         method: DaemonRpcMethod,
         params: &Value,
     ) -> Result<(), RpcError> {
-        let Some(ua_sid) = self.user_agent_session_id().await else {
-            return Ok(());
+        let cos_sids = self.all_cos_session_ids().await;
+        let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
+        let is_cos_scope_str = |s: &str| {
+            s == USER_AGENT_SCOPE_ID
+                || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
+                || is_cos_sid(s)
         };
         match method {
             DaemonRpcMethod::SessionOpen
             | DaemonRpcMethod::SessionTree
             | DaemonRpcMethod::AgentHealth
             | DaemonRpcMethod::AgentForensics => {
-                if params.get("session_id").and_then(Value::as_str) == Some(ua_sid.as_str()) {
+                if params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_cos_sid)
+                {
                     return Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
-                        "non-owner peers are forbidden from reading pinned UserAgent session",
+                        "non-owner peers are forbidden from reading pinned Chief of Staff session (SEC-11)",
                     ));
                 }
             }
             DaemonRpcMethod::TaskStatus => {
                 if let Some(task_id_str) = params.get("task_id").and_then(Value::as_str)
                     && let Ok(sid) = self.task_session_id(&TaskId::from(task_id_str)).await
-                    && sid == ua_sid
+                    && cos_sids.contains(&sid)
                 {
                     return Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
-                        "non-owner peers are forbidden from reading pinned UserAgent tasks",
+                        "non-owner peers are forbidden from reading pinned Chief of Staff tasks (SEC-11)",
                     ));
                 }
             }
             DaemonRpcMethod::AgentGet
-                if params.get("agent_id").and_then(Value::as_str) == Some(USER_AGENT_AGENT_ID)
-                    || params.get("session_id").and_then(Value::as_str)
-                        == Some(ua_sid.as_str()) =>
+                if params
+                    .get("agent_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_cos_agent_id)
+                    || params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_cos_sid) =>
             {
                 return Err(mesh_rpc_error(
                     MeshErrorKind::AuthDenied,
-                    "non-owner peers are forbidden from reading pinned UserAgent agent",
+                    "non-owner peers are forbidden from reading pinned Chief of Staff agent (SEC-11)",
                 ));
             }
             DaemonRpcMethod::CardShow
@@ -2396,19 +2420,86 @@ impl DaemonState {
             | DaemonRpcMethod::ArtifactGet
             | DaemonRpcMethod::ArtifactRead
             | DaemonRpcMethod::ArtifactList => {
-                if let Some(sc) = params.get("scope_id").and_then(Value::as_str)
-                    && (sc == USER_AGENT_SCOPE_ID || sc == ua_sid.as_str())
-                {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        "non-owner peers are forbidden from reading UserAgent scope (SEC-11)",
-                    ));
+                if let Some(sc) = params.get("scope_id").and_then(Value::as_str) {
+                    if is_cos_scope_str(sc) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Chief of Staff scope (SEC-11)",
+                        ));
+                    }
+                    if let Ok(parsed_sc) = ScopeId::new(sc)
+                        && self.is_scope_in_sealed_project(&parsed_sc).await
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Sealed project scope (SEC-11)",
+                        ));
+                    }
                 }
-                if params.get("session_id").and_then(Value::as_str) == Some(ua_sid.as_str()) {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        "non-owner peers are forbidden from reading UserAgent artifacts (SEC-11)",
-                    ));
+                if let Some(sw) = params.get("swarm_id").and_then(Value::as_str) {
+                    if is_cos_scope_str(sw) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Chief of Staff scope (SEC-11)",
+                        ));
+                    }
+                    if let Ok(parsed_sw) = ScopeId::new(sw)
+                        && self.is_scope_in_sealed_project(&parsed_sw).await
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Sealed project scope (SEC-11)",
+                        ));
+                    }
+                }
+                if matches!(method, DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet)
+                    && let Some(raw_cid) = params.get("card_id").and_then(Value::as_str)
+                {
+                    // Reject BOTH canonical `card:<scope>:<id>` AND colon-prefixed `<scope>:<id>`
+                    // targeting any CoS scope (`user-agent`, `cos.<slug>`) or `Sealed` project.
+                    let (_, inferred) = crate::card_rpc::parse_qualified_card_id(raw_cid);
+                    let mut candidate_scopes: Vec<String> = Vec::new();
+                    if let Some(sc) = inferred {
+                        candidate_scopes.push(sc.as_str().to_owned());
+                    }
+                    if let Some((prefix, _)) = raw_cid.trim().split_once(':')
+                        && !prefix.is_empty()
+                        && prefix != "card"
+                    {
+                        candidate_scopes.push(prefix.trim().to_owned());
+                    }
+                    for cand in candidate_scopes {
+                        if is_cos_scope_str(&cand) {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
+                            ));
+                        }
+                        if let Ok(parsed_sc) = ScopeId::new(&cand)
+                            && self.is_scope_in_sealed_project(&parsed_sc).await
+                        {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                "non-owner peers are forbidden from reading Sealed project cards (SEC-11)",
+                            ));
+                        }
+                    }
+                }
+                if let Some(sid_str) = params.get("session_id").and_then(Value::as_str) {
+                    if is_cos_sid(sid_str) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Chief of Staff artifacts (SEC-11)",
+                        ));
+                    }
+                    if let Some(proj) = self.session_project_for(&SessionId::from(sid_str)).await
+                        && self.is_project_sealed(&proj).await
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "non-owner peers are forbidden from reading Sealed project artifacts (SEC-11)",
+                        ));
+                    }
                 }
             }
             DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff => {
@@ -2417,11 +2508,11 @@ impl DaemonState {
                     .and_then(|f| f.get("root"))
                     .and_then(|r| r.get("session_id"))
                     .and_then(Value::as_str)
-                    && root_sid == ua_sid.as_str()
+                    && is_cos_sid(root_sid)
                 {
                     return Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
-                        "non-owner peers are forbidden from reading UserAgent workspace files (SEC-11)",
+                        "non-owner peers are forbidden from reading Chief of Staff workspace files (SEC-11)",
                     ));
                 }
             }
@@ -2430,51 +2521,290 @@ impl DaemonState {
         Ok(())
     }
 
+    async fn sealed_swarms_and_sessions(
+        &self,
+        sealed: &BTreeSet<ProjectSlug>,
+    ) -> (BTreeSet<SwarmId>, BTreeSet<SessionId>) {
+        let mut sealed_swarms = BTreeSet::new();
+        let mut sealed_sessions = BTreeSet::new();
+        if sealed.is_empty() {
+            return (sealed_swarms, sealed_sessions);
+        }
+        let swarm_arcs: Vec<_> = self.swarms_map().lock().await.values().cloned().collect();
+        for swarm_arc in swarm_arcs {
+            let swarm = swarm_arc.lock().await;
+            let roster = swarm.roster();
+            if roster
+                .project
+                .as_ref()
+                .is_some_and(|slug| sealed.contains(slug))
+            {
+                sealed_swarms.insert(roster.swarm_id.clone());
+                for member in roster.members.values() {
+                    sealed_sessions.insert(member.session_id.clone());
+                }
+            }
+        }
+        (sealed_swarms, sealed_sessions)
+    }
+
+    async fn is_sealed_session_value(
+        &self,
+        item: &Value,
+        sealed: &BTreeSet<ProjectSlug>,
+        sealed_swarms: &BTreeSet<SwarmId>,
+        sealed_sessions: &BTreeSet<SessionId>,
+    ) -> bool {
+        if sealed.is_empty() {
+            return false;
+        }
+        if item
+            .get("project")
+            .and_then(Value::as_str)
+            .and_then(|s| ProjectSlug::parse(s).ok())
+            .is_some_and(|slug| sealed.contains(&slug))
+        {
+            return true;
+        }
+        if item
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .is_some_and(|sw| sealed_swarms.contains(&SwarmId::from(sw)))
+        {
+            return true;
+        }
+        if let Some(sid_str) = item.get("session_id").and_then(Value::as_str) {
+            let sid = SessionId::from(sid_str);
+            if sealed_sessions.contains(&sid) {
+                return true;
+            }
+            if let Some(slug) = self.session_project_for(&sid).await
+                && sealed.contains(&slug)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     async fn redact_user_agent_from_node_read(&self, method: DaemonRpcMethod, value: &mut Value) {
-        let Some(ua_sid) = self.user_agent_session_id().await else {
-            return;
+        let cos_sids = self.all_cos_session_ids().await;
+        let is_cos_sid = |item: &Value| {
+            item.get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| cos_sids.contains(&SessionId::from(s)))
+                || item
+                    .get("agent_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_cos_agent_id)
         };
-        let ua_str = ua_sid.as_str();
+        let sealed = self.sealed_project_slugs().await;
+        let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
         match method {
-            DaemonRpcMethod::SessionList
-            | DaemonRpcMethod::MeshNodeSummary
-            | DaemonRpcMethod::AgentHealth => {
+            DaemonRpcMethod::SessionList | DaemonRpcMethod::AgentHealth => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("session_id").and_then(Value::as_str) != Some(ua_str)
-                    });
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !is_cos_sid(&item)
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
+                }
+            }
+            DaemonRpcMethod::MeshNodeSummary => {
+                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !is_cos_sid(&item)
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
+                }
+                // SEC-11: Redact ALL `cos_agents`, `Sealed` projects, `Sealed` swarms, and
+                // `Sealed` worker sessions from `MeshNodeSummary` for non-`OwnerDevice` peers.
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("cos_agents".to_owned(), json!([]));
+                }
+                if !sealed.is_empty() {
+                    if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
+                        arr.retain(|item| {
+                            item.get("slug")
+                                .and_then(Value::as_str)
+                                .and_then(|s| ProjectSlug::parse(s).ok())
+                                .is_none_or(|slug| !sealed.contains(&slug))
+                        });
+                    }
+                    if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
+                        arr.retain(|item| {
+                            let proj_sealed = item
+                                .get("project")
+                                .and_then(Value::as_str)
+                                .and_then(|s| ProjectSlug::parse(s).ok())
+                                .is_some_and(|slug| sealed.contains(&slug));
+                            let sw_sealed = item
+                                .get("swarm_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|sw| sealed_swarms.contains(&SwarmId::from(sw)));
+                            !proj_sealed && !sw_sealed
+                        });
+                    }
                 }
             }
             DaemonRpcMethod::TaskList => {
                 if let Some(arr) = value.get_mut("tasks").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("session_id").and_then(Value::as_str) != Some(ua_str)
-                    });
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !is_cos_sid(&item)
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                 }
             }
             DaemonRpcMethod::ScheduleList => {
                 if let Some(arr) = value.get_mut("schedules").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("session_id").and_then(Value::as_str) != Some(ua_str)
-                    });
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        if !is_cos_sid(&item)
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                 }
             }
             _ => {}
         }
     }
 
-    async fn redact_user_agent_from_scoped_read(&self, method: DaemonRpcMethod, value: &mut Value) {
-        let Some(ua_sid) = self.user_agent_session_id().await else {
-            return;
+    async fn enforce_non_user_agent_scoped_read_result(
+        &self,
+        method: DaemonRpcMethod,
+        value: &Value,
+    ) -> Result<(), RpcError> {
+        if !matches!(method, DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet) {
+            return Ok(());
+        }
+        let cos_sids = self.all_cos_session_ids().await;
+        let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
+        let is_cos_scope_str = |s: &str| {
+            s == USER_AGENT_SCOPE_ID
+                || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
+                || is_cos_sid(s)
         };
-        let ua_str = ua_sid.as_str();
+        let Some(card) = value.get("card") else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                "non-owner card response missing 'card' metadata (fail closed, SEC-11)",
+            ));
+        };
+        let Some(scope_str) = card.get("scope_id").and_then(Value::as_str) else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                "non-owner card response missing 'scope_id' (fail closed, SEC-11)",
+            ));
+        };
+        if is_cos_scope_str(scope_str) {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
+            ));
+        }
+        if card
+            .get("from")
+            .and_then(Value::as_str)
+            .is_some_and(is_cos_agent_id)
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                "non-owner peers are forbidden from reading Chief of Staff cards (SEC-11)",
+            ));
+        }
+        if let Ok(sc) = ScopeId::new(scope_str)
+            && self.is_scope_in_sealed_project(&sc).await
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                "non-owner peers are forbidden from reading Sealed project cards (SEC-11)",
+            ));
+        }
+        Ok(())
+    }
+
+    async fn redact_user_agent_from_scoped_read(&self, method: DaemonRpcMethod, value: &mut Value) {
+        let cos_sids = self.all_cos_session_ids().await;
+        let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
+        let is_cos_scope_str = |s: &str| {
+            s == USER_AGENT_SCOPE_ID
+                || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
+                || is_cos_sid(s)
+        };
+        let sealed = self.sealed_project_slugs().await;
+        let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
         match method {
             DaemonRpcMethod::AgentList => {
                 if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("agent_id").and_then(Value::as_str) != Some(USER_AGENT_AGENT_ID)
-                            && item.get("session_id").and_then(Value::as_str) != Some(ua_str)
-                    });
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        let is_cos = item
+                            .get("agent_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_cos_agent_id)
+                            || item
+                                .get("session_id")
+                                .and_then(Value::as_str)
+                                .is_some_and(is_cos_sid);
+                        if !is_cos
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                     let count = arr.len();
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("count".to_owned(), json!(count));
@@ -2483,7 +2813,7 @@ impl DaemonState {
             }
             DaemonRpcMethod::AgentTree => {
                 if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
-                    let total = redact_user_agent_tree_nodes(roots, ua_str);
+                    let total = redact_user_agent_tree_nodes(roots, &cos_sids);
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("total".to_owned(), json!(total));
                     }
@@ -2491,20 +2821,52 @@ impl DaemonState {
             }
             DaemonRpcMethod::AgentHealth => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("session_id").and_then(Value::as_str) != Some(ua_str)
-                    });
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
+                        let is_cos = item
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .is_some_and(is_cos_sid);
+                        if !is_cos
+                            && !self
+                                .is_sealed_session_value(
+                                    &item,
+                                    &sealed,
+                                    &sealed_swarms,
+                                    &sealed_sessions,
+                                )
+                                .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                 }
             }
             DaemonRpcMethod::CardList => {
                 if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
+                    let mut kept = Vec::with_capacity(arr.len());
+                    for item in arr.drain(..) {
                         let sc = item.get("scope_id").and_then(Value::as_str);
                         let from = item.get("from").and_then(Value::as_str);
-                        sc != Some(USER_AGENT_SCOPE_ID)
-                            && sc != Some(ua_str)
-                            && from != Some(USER_AGENT_AGENT_ID)
-                    });
+                        let is_cos =
+                            sc.is_some_and(is_cos_scope_str) || from.is_some_and(is_cos_agent_id);
+                        let is_sealed = if !sealed.is_empty() {
+                            if let Some(sc_str) = sc
+                                && let Ok(parsed_sc) = ScopeId::new(sc_str)
+                            {
+                                self.is_scope_in_sealed_project(&parsed_sc).await
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !is_cos && !is_sealed {
+                            kept.push(item);
+                        }
+                    }
+                    *arr = kept;
                     let count = arr.len();
                     let open_count = arr
                         .iter()
@@ -3378,19 +3740,23 @@ fn filter_scoped_tree_nodes(nodes: &mut Vec<Value>, allowed: &BTreeSet<ProjectSl
     total
 }
 
-fn redact_user_agent_tree_nodes(nodes: &mut Vec<Value>, ua_session_id: &str) -> usize {
+fn redact_user_agent_tree_nodes(nodes: &mut Vec<Value>, cos_sids: &BTreeSet<SessionId>) -> usize {
     let mut kept = Vec::with_capacity(nodes.len());
     let mut total = 0usize;
     for mut node in std::mem::take(nodes) {
         let mut child_total = 0usize;
         if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            child_total = redact_user_agent_tree_nodes(children, ua_session_id);
+            child_total = redact_user_agent_tree_nodes(children, cos_sids);
         }
-        let is_ua = node.get("agent").is_some_and(|a| {
-            a.get("agent_id").and_then(Value::as_str) == Some(USER_AGENT_AGENT_ID)
-                || a.get("session_id").and_then(Value::as_str) == Some(ua_session_id)
+        let is_cos = node.get("agent").is_some_and(|a| {
+            a.get("agent_id")
+                .and_then(Value::as_str)
+                .is_some_and(is_cos_agent_id)
+                || a.get("session_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| cos_sids.contains(&SessionId::from(s)))
         });
-        if !is_ua {
+        if !is_cos {
             total += 1 + child_total;
             kept.push(node);
         } else if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {

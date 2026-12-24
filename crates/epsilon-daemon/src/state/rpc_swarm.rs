@@ -261,17 +261,32 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_swarm_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(super) async fn rpc_swarm_list(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmListParams = parse_optional_params(params)?;
         if let Some(ref slug) = params.project {
             validate_project_slug(slug.as_str()).map_err(map_core_err)?;
         }
+        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
+        let sealed_slugs = if caller_is_global_cos {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
         let arcs: Vec<Arc<AsyncMutex<SwarmManager>>> =
             self.swarms.lock().await.values().cloned().collect();
         let mut rosters = Vec::with_capacity(arcs.len());
         for swarm_arc in arcs {
             let roster = swarm_arc.lock().await.roster().clone();
             if !params.include_archived && roster.archived {
+                continue;
+            }
+            if caller_is_global_cos
+                && roster
+                    .project
+                    .as_ref()
+                    .is_some_and(|slug| sealed_slugs.contains(slug))
+            {
                 continue;
             }
             if params
@@ -2710,7 +2725,7 @@ impl DaemonState {
 
             // Lock `source_swarm_arc` in a narrow lexical scope and drop it before returning so two
             // swarm locks are NEVER held simultaneously.
-            {
+            let source_project = {
                 let source_swarm = source_swarm_arc.lock().await;
                 if source_swarm.roster().archived {
                     return Err(RpcError::new(
@@ -2733,6 +2748,30 @@ impl DaemonState {
                         error_codes::INVALID_STATE,
                         format!(
                             "killed member '{trimmed_from}' in source swarm '{source_swarm_id}' cannot post cross-swarm to '{target_swarm_id}'"
+                        ),
+                    ));
+                }
+                source_swarm.roster().project.clone()
+            };
+
+            // Enforce `Sealed` project boundary containment (`PR-08`): reject cross-swarm
+            // `board.post` whenever source and target do not belong to the same project and either
+            // side belongs to a `Sealed` project.
+            let target_project = self.swarm_project_for(target_swarm_id).await;
+            if source_project != target_project {
+                let source_sealed = match source_project.as_ref() {
+                    Some(slug) => self.is_project_sealed(slug).await,
+                    None => false,
+                };
+                let target_sealed = match target_project.as_ref() {
+                    Some(slug) => self.is_project_sealed(slug).await,
+                    None => false,
+                };
+                if source_sealed || target_sealed {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_STATE,
+                        format!(
+                            "cross-swarm board.post from '{source_swarm_id}' to '{target_swarm_id}' rejected: cannot cross a Sealed project boundary"
                         ),
                     ));
                 }

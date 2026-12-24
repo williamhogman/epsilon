@@ -196,9 +196,9 @@ pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, PROJECT_COS_AGENT_PREFIX,
     PROJECT_COS_SCOPE_PREFIX, ScopeCapability, ScopeStore, authorize_skill_ref,
-    build_agent_tree_from_records, is_cos_scope_id, is_repo_skill_allowlisted,
-    parse_project_cos_scope_id, project_cos_agent_id, project_cos_scope_id, sort_agent_records,
-    validate_spawn_provenance,
+    build_agent_tree_from_records, is_cos_agent_id, is_cos_scope_id, is_repo_skill_allowlisted,
+    parse_project_cos_agent_id, parse_project_cos_scope_id, project_cos_agent_id,
+    project_cos_scope_id, sort_agent_records, validate_spawn_provenance,
 };
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
@@ -235,15 +235,15 @@ pub use swarm::{
 };
 pub use tools::ToolRegistry;
 pub use user_agent::{
-    CosInstanceStore, CosRegistryStore, MAX_BACKUP_MEMORY_MD_BYTES, MAX_SERVER_ID_LEN,
-    USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, UserAgentManager, UserAgentStore,
-    build_cos_system_prompt, build_user_agent_system_prompt,
+    CosInstanceStore, CosRegistryStore, MAX_BACKUP_MEMORY_MD_BYTES, MAX_COS_DIGEST_SUMMARY_BYTES,
+    MAX_COS_DIGEST_TOTAL_MEMORY_BYTES, MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
+    UserAgentManager, UserAgentStore, build_cos_system_prompt, build_user_agent_system_prompt,
     build_user_agent_system_prompt_with_projects, chief_of_staff_boot_snapshot,
-    cos_to_agent_record, cos_to_scope_node, cos_to_summary, format_user_agent_workspace_context,
-    is_ed25519_peer_id_hex, project_cos_boot_snapshot, sign_backup_snapshot,
-    sign_cos_backup_snapshot, sign_cos_epoch_fence, sign_epoch_fence, user_agent_from_agent_record,
-    user_agent_to_agent_record, user_agent_to_scope_node, validate_server_id,
-    verify_backup_snapshot, verify_epoch_fence,
+    cos_to_agent_record, cos_to_scope_node, cos_to_summary, extract_cos_memory_digest,
+    format_user_agent_workspace_context, is_ed25519_peer_id_hex, project_cos_boot_snapshot,
+    sign_backup_snapshot, sign_cos_backup_snapshot, sign_cos_epoch_fence, sign_epoch_fence,
+    user_agent_from_agent_record, user_agent_to_agent_record, user_agent_to_scope_node,
+    validate_server_id, verify_backup_snapshot, verify_epoch_fence,
 };
 pub use wfg::{
     CardId, DeadlockAnalysis, DeadlockBreakDecision, DiagnosticEdge, JoinCondition, LeaseAuthority,

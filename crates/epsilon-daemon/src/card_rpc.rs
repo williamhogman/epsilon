@@ -2025,7 +2025,9 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_card_list(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_card_list(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
         let params: CardListParams = parse_optional_params(params)?;
         let state_filter = match params.state.as_deref() {
             Some(s) => Some(
@@ -2069,38 +2071,66 @@ impl DaemonState {
         let mut cards: Vec<Card> = Vec::new();
         let mut triage_map: BTreeMap<String, CardTriageState> = BTreeMap::new();
 
+        let sealed_slugs = if caller_is_global_cos {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
+
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
-            let existing_swarm = self
-                .swarms_map()
-                .lock()
-                .await
-                .get(&candidate_swarm_id)
-                .cloned();
-            if let Some(swarm_arc) = existing_swarm {
-                let swarm = swarm_arc.lock().await;
-                cards.extend(swarm.project_cards(now_ms));
-                triage_map.extend(swarm.project_card_triage_map(now_ms));
-            } else if explicit_swarm_id.is_some() {
-                return Err(RpcError::new(
-                    error_codes::NOT_FOUND,
-                    format!("swarm '{}' not found", candidate_swarm_id),
-                ));
+            if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
+                if explicit_swarm_id.is_some() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("swarm '{}' not found", candidate_swarm_id),
+                    ));
+                }
+                // Return empty card list identically to an unknown/empty scope (zero oracle).
             } else {
-                let entries = self.load_scope_board_entries(scope_id).await?;
-                let (sc_cards, sc_triage) = project_scope_cards(scope_id, &entries, now_ms);
-                cards.extend(sc_cards);
-                triage_map.extend(sc_triage);
+                let existing_swarm = self
+                    .swarms_map()
+                    .lock()
+                    .await
+                    .get(&candidate_swarm_id)
+                    .cloned();
+                if let Some(swarm_arc) = existing_swarm {
+                    let swarm = swarm_arc.lock().await;
+                    cards.extend(swarm.project_cards(now_ms));
+                    triage_map.extend(swarm.project_card_triage_map(now_ms));
+                } else if explicit_swarm_id.is_some() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("swarm '{}' not found", candidate_swarm_id),
+                    ));
+                } else {
+                    let entries = self.load_scope_board_entries(scope_id).await?;
+                    let (sc_cards, sc_triage) = project_scope_cards(scope_id, &entries, now_ms);
+                    cards.extend(sc_cards);
+                    triage_map.extend(sc_triage);
+                }
             }
         } else {
             let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
                 self.swarms_map().lock().await.values().cloned().collect();
             for swarm_arc in swarm_arcs {
                 let swarm = swarm_arc.lock().await;
+                if caller_is_global_cos
+                    && swarm
+                        .roster()
+                        .project
+                        .as_ref()
+                        .is_some_and(|slug| sealed_slugs.contains(slug))
+                {
+                    continue;
+                }
                 cards.extend(swarm.project_cards(now_ms));
                 triage_map.extend(swarm.project_card_triage_map(now_ms));
             }
             for sc in self.list_all_non_swarm_scope_ids().await? {
+                if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
+                    continue;
+                }
                 if let Ok(entries) = self.load_scope_board_entries(&sc).await {
                     let (sc_cards, sc_triage) = project_scope_cards(&sc, &entries, now_ms);
                     cards.extend(sc_cards);
@@ -2183,7 +2213,9 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_card_show(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_card_show(&self, mut params: Value) -> Result<Value, RpcError> {
+        let caller = self.extract_caller_kind_from_params(&mut params)?;
+        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
         let mut params: CardShowParams = parse_params(params)?;
         let (bare_card_id, inferred_scope) = parse_qualified_card_id(&params.card_id);
         if bare_card_id.is_empty() {
@@ -2200,6 +2232,18 @@ impl DaemonState {
 
         if let Some((ref scope_id, ref explicit_swarm_id)) = resolved_scope {
             let candidate_swarm_id = SwarmId::from(scope_id.as_str());
+            if caller_is_global_cos && self.is_scope_in_sealed_project(scope_id).await {
+                if explicit_swarm_id.is_some() {
+                    return Err(RpcError::new(
+                        error_codes::NOT_FOUND,
+                        format!("swarm '{}' not found", candidate_swarm_id),
+                    ));
+                }
+                return Err(RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!("card '{}' not found", params.card_id),
+                ));
+            }
             let existing_swarm = self
                 .swarms_map()
                 .lock()
@@ -2244,10 +2288,25 @@ impl DaemonState {
             ));
         }
 
+        let sealed_slugs = if caller_is_global_cos {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
+
         let swarm_arcs: Vec<Arc<AsyncMutex<epsilon_core::SwarmManager>>> =
             self.swarms_map().lock().await.values().cloned().collect();
         for swarm_arc in swarm_arcs {
             let swarm = swarm_arc.lock().await;
+            if caller_is_global_cos
+                && swarm
+                    .roster()
+                    .project
+                    .as_ref()
+                    .is_some_and(|slug| sealed_slugs.contains(slug))
+            {
+                continue;
+            }
             if let Some(card) = swarm.project_card(&params.card_id, now_ms) {
                 let children = swarm.child_cards(&card.card_id, now_ms);
                 let triage = swarm.project_card_triage(&card.card_id, now_ms);
@@ -2260,6 +2319,9 @@ impl DaemonState {
         }
 
         for sc in self.list_all_non_swarm_scope_ids().await? {
+            if caller_is_global_cos && self.is_scope_in_sealed_project(&sc).await {
+                continue;
+            }
             if let Ok(entries) = self.load_scope_board_entries(&sc).await {
                 let (cards, triage_map) = project_scope_cards(&sc, &entries, now_ms);
                 if let Some(card) = cards.iter().find(|c| c.card_id == params.card_id).cloned() {
@@ -2309,6 +2371,28 @@ impl DaemonState {
             ));
         }
 
+        // Enforce `Sealed` boundary containment BEFORE finding or snapshotting `FilePresentationRef::Live`
+        // into CAS (`PR-08`): forbid promoting cards out of a `Sealed` scope into `user-agent` or
+        // any other/Standard scope.
+        let source_project = self
+            .scope_owning_project_including_cos(&params.source_scope_id)
+            .await;
+        let target_project = self
+            .scope_owning_project_including_cos(&params.target_scope_id)
+            .await;
+        if let Some(ref src_slug) = source_project
+            && self.is_project_sealed(src_slug).await
+            && target_project.as_ref() != Some(src_slug)
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "cannot promote card '{}' out of Sealed project '{}' scope '{}' into '{}'",
+                    params.card_id, src_slug, params.source_scope_id, params.target_scope_id
+                ),
+            ));
+        }
+
         let source_card = self
             .find_card_in_scopes(&params.card_id, Some(&params.source_scope_id))
             .await?
@@ -2321,6 +2405,21 @@ impl DaemonState {
                     ),
                 )
             })?;
+
+        // Defense-in-depth: also check the card's own `effective_scope_id` before any CAS snapshot.
+        if let Ok(card_scope) = ScopeId::new(source_card.effective_scope_id())
+            && let Some(ref card_slug) = self.scope_owning_project_including_cos(&card_scope).await
+            && self.is_project_sealed(card_slug).await
+            && target_project.as_ref() != Some(card_slug)
+        {
+            return Err(RpcError::new(
+                error_codes::INVALID_STATE,
+                format!(
+                    "cannot promote card '{}' out of Sealed project '{}' scope '{}' into '{}'",
+                    params.card_id, card_slug, card_scope, params.target_scope_id
+                ),
+            ));
+        }
 
         let should_pin = params.pin.unwrap_or(false);
         let retention = if should_pin {

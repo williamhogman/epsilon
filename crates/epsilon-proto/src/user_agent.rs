@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::bus::PeerId;
 use crate::model::ModelConfig;
-use crate::project::{CosBoundaryPolicy, ProjectSlug, ReplicationScope};
+use crate::project::{CosBoundaryPolicy, ProjectKind, ProjectSlug, ReplicationScope};
 use crate::scope::ScopeId;
 use crate::session::{SessionEntry, SessionId};
 
@@ -189,6 +189,60 @@ pub struct UserAgentBackupSnapshot {
 
 /// Multi-CoS alias for [`UserAgentBackupSnapshot`] (`PR-02`).
 pub type CosBackupSnapshot = UserAgentBackupSnapshot;
+
+/// Deterministic zero-LLM cross-project status digest returned by `cos.digest` (`PR-01`, `PR-02`).
+///
+/// Entries in `projects` are strictly sorted by `slug` ASC. When invoked by the Global CoS
+/// (`"user-agent"`), `Sealed` projects are omitted with zero existence oracle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CosDigestSnapshot {
+    #[serde(default)]
+    pub generated_at_ms: u64,
+    #[serde(default)]
+    pub projects: Vec<ProjectCosDigest>,
+}
+
+/// Live deterministic status & bounded memory summary for one project in [`CosDigestSnapshot`]
+/// (`PR-01`, `PR-02`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectCosDigest {
+    pub slug: ProjectSlug,
+    pub title: String,
+    #[serde(default)]
+    pub kind: ProjectKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cos_id: Option<ScopeId>,
+    #[serde(default)]
+    pub cos_enabled: bool,
+    #[serde(default)]
+    pub boundary: CosBoundaryPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_node: Option<PeerId>,
+    #[serde(default)]
+    pub pinned_node_online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    #[serde(default)]
+    pub active_swarms: usize,
+    #[serde(default)]
+    pub working_members: usize,
+    #[serde(default)]
+    pub blocked_or_stalled_members: usize,
+    #[serde(default)]
+    pub open_approvals: usize,
+    #[serde(default)]
+    pub open_questions: usize,
+    #[serde(default)]
+    pub open_alerts: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_activity_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_summary: Option<String>,
+    #[serde(default)]
+    pub memory_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_updated_at_ms: Option<u64>,
+}
 
 impl UserAgentBackupSnapshot {
     /// Target CoS `ScopeId` string (`"user-agent"` when `cos_id` is `None`).
@@ -443,5 +497,72 @@ mod tests {
         assert_eq!(parsed_snap.cos_id, None);
         assert_eq!(parsed_snap.memory_markdown, None);
         assert_eq!(parsed_snap.memory_sha256_hex, None);
+    }
+
+    #[test]
+    fn cos_digest_snapshot_roundtrips_and_handles_minimal_pr02_json() {
+        let digest = CosDigestSnapshot {
+            generated_at_ms: 42_000,
+            projects: vec![
+                ProjectCosDigest {
+                    slug: ProjectSlug::from("alpha"),
+                    title: "Alpha".to_owned(),
+                    kind: ProjectKind::Repo,
+                    cos_id: Some(ScopeId::from("cos.alpha")),
+                    cos_enabled: true,
+                    boundary: CosBoundaryPolicy::Standard,
+                    pinned_node: Some(PeerId::from("local")),
+                    pinned_node_online: true,
+                    epoch: Some(1),
+                    active_swarms: 2,
+                    working_members: 3,
+                    blocked_or_stalled_members: 1,
+                    open_approvals: 1,
+                    open_questions: 2,
+                    open_alerts: 0,
+                    latest_activity_ms: Some(41_500),
+                    memory_summary: Some("Shipping Slice A1".to_owned()),
+                    memory_stale: false,
+                    memory_updated_at_ms: Some(41_000),
+                },
+                ProjectCosDigest {
+                    slug: ProjectSlug::from("finances"),
+                    title: "Finances".to_owned(),
+                    kind: ProjectKind::Area,
+                    cos_id: None,
+                    cos_enabled: false,
+                    boundary: CosBoundaryPolicy::Sealed,
+                    pinned_node: None,
+                    pinned_node_online: false,
+                    epoch: None,
+                    active_swarms: 0,
+                    working_members: 0,
+                    blocked_or_stalled_members: 0,
+                    open_approvals: 0,
+                    open_questions: 0,
+                    open_alerts: 0,
+                    latest_activity_ms: None,
+                    memory_summary: None,
+                    memory_stale: false,
+                    memory_updated_at_ms: None,
+                },
+            ],
+        };
+        let wire = serde_json::to_string(&digest).expect("serialize CosDigestSnapshot");
+        assert!(!wire.contains("\"memory_summary\":null"));
+        let back: CosDigestSnapshot =
+            serde_json::from_str(&wire).expect("deserialize CosDigestSnapshot");
+        assert_eq!(back, digest);
+
+        // Minimal PR-02 forward-compatible payload with defaults.
+        let minimal = r#"{"projects":[{"slug":"beta","title":"Beta"}]}"#;
+        let parsed: CosDigestSnapshot =
+            serde_json::from_str(minimal).expect("deserialize minimal CosDigestSnapshot");
+        assert_eq!(parsed.generated_at_ms, 0);
+        assert_eq!(parsed.projects.len(), 1);
+        assert_eq!(parsed.projects[0].kind, ProjectKind::Repo);
+        assert_eq!(parsed.projects[0].boundary, CosBoundaryPolicy::Standard);
+        assert!(!parsed.projects[0].cos_enabled);
+        assert!(!parsed.projects[0].memory_stale);
     }
 }

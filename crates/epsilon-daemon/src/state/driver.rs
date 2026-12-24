@@ -8,7 +8,7 @@ use std::time::Duration;
 use epsilon_core::{
     AgentLoop, CoreError, CoreResult, DirectChildSnapshot, QueuedSystemNotice, SessionTree,
     SwarmManager, TurnExitContext, TurnExitDecision, TurnRunSummary, WorkspaceHandle,
-    classify_turn_exit,
+    classify_turn_exit, is_cos_agent_id,
 };
 use epsilon_proto::{
     AgentDisposition, AssistantPart, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent,
@@ -703,21 +703,38 @@ impl DaemonState {
             let was_run_existing_head =
                 matches!(next_work, PendingSessionWork::RunExistingHead { .. });
             let was_consume_cancel = matches!(next_work, PendingSessionWork::ConsumeCancel);
-            // Refresh Chief of Staff deterministic workspace ground truth before each turn so
-            // newly registered/removed projects are reflected immediately (while remaining
-            // byte-identical when projects are unchanged to keep implicit prompt caching warm).
-            let mut refreshed_user_agent = false;
-            if !was_consume_cancel
-                && record.agent_name.as_deref() == Some("user-agent")
+            // Refresh Chief of Staff deterministic workspace ground truth before each turn for
+            // BOTH Global CoS (`user-agent`) and every Project CoS (`cos.<slug>`) so newly
+            // registered/removed projects and updated `MEMORY.md` / `owner-context.md` are
+            // reflected immediately (while remaining byte-identical when unchanged to keep
+            // implicit prompt caching warm).
+            let mut refreshed_cos = false;
+            let resolved_cos_for_turn = if !was_consume_cancel
                 && record.swarm_id.is_none()
-                && let Ok(Some(ua_record)) = self.user_agent_store.lock().await.status().await
-                && ua_record.session_id == record.session_id
+                && (record.cos_id.is_some()
+                    || record.agent_name.as_deref().is_some_and(is_cos_agent_id))
             {
-                let prompt = self.build_live_user_agent_system_prompt(&ua_record).await;
+                if let Some(ref cid) = record.cos_id {
+                    self.cos_registry
+                        .lock()
+                        .await
+                        .get(cid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .filter(|r| r.session_id == record.session_id)
+                } else {
+                    self.find_cos_by_session_id(&record.session_id).await
+                }
+            } else {
+                None
+            };
+            if let Some(ref cos_record) = resolved_cos_for_turn {
+                let prompt = self.build_live_cos_system_prompt(cos_record).await;
                 agent.set_system_instruction(Some(prompt));
-                refreshed_user_agent = true;
+                refreshed_cos = true;
             }
-            if !refreshed_user_agent && !was_consume_cancel && !agent.has_system_instruction() {
+            if !refreshed_cos && !was_consume_cancel && !agent.has_system_instruction() {
                 // Lazily build workspace/MCP system prompt right before running a turn if deferred at cold open (`BE-4`).
                 let summary = record.summary();
                 let agent_name = summary.agent_name.as_deref().unwrap_or("solo");
@@ -741,23 +758,58 @@ impl DaemonState {
             let preflight = if was_consume_cancel {
                 Ok(())
             } else {
-                // Re-verify monotonic User Agent epoch fence AFTER acquiring `record.agent` and
-                // BEFORE executing the prompt so a concurrent `user_agent.migrate` fails closed
-                // without mutating `session.jsonl`.
-                let epoch_res = match &next_work {
-                    PendingSessionWork::Prompt {
-                        expected_epoch: Some(expected),
-                        ..
-                    } => self
-                        .user_agent_store
-                        .lock()
-                        .await
-                        .assert_epoch(*expected)
-                        .await
-                        .map(|_| ()),
-                    _ => Ok(()),
+                // Re-verify monotonic CoS epoch fence against THIS session's OWN `CosInstanceStore`
+                // AFTER acquiring `record.agent` and BEFORE executing the prompt so a concurrent
+                // migration or disable fails closed without mutating `session.jsonl`.
+                let cos_preflight = if let Some(ref cos_id) = record.cos_id {
+                    let store = self.cos_registry.lock().await.instance(cos_id);
+                    match store {
+                        Ok(instance) => match &next_work {
+                            PendingSessionWork::Prompt {
+                                expected_epoch: Some(expected),
+                                ..
+                            } => match instance.assert_epoch(*expected).await {
+                                Ok(rec) if !rec.enabled => Err(CoreError::InvalidState(format!(
+                                    "CoS '{cos_id}' is disabled"
+                                ))),
+                                Ok(_) => Ok(()),
+                                Err(err) => Err(err),
+                            },
+                            _ => match instance.require_record().await {
+                                Ok(rec) if !rec.enabled => Err(CoreError::InvalidState(format!(
+                                    "CoS '{cos_id}' is disabled"
+                                ))),
+                                Ok(_) => Ok(()),
+                                Err(err) => Err(err),
+                            },
+                        },
+                        Err(err) => Err(err),
+                    }
+                } else {
+                    match &next_work {
+                        PendingSessionWork::Prompt {
+                            expected_epoch: Some(expected),
+                            ..
+                        } => match self.find_cos_by_session_id(&record.session_id).await {
+                            Some(cos_rec) => {
+                                let store =
+                                    self.cos_registry.lock().await.instance(&cos_rec.cos_id);
+                                match store {
+                                    Ok(instance) => {
+                                        instance.assert_epoch(*expected).await.map(|_| ())
+                                    }
+                                    Err(err) => Err(err),
+                                }
+                            }
+                            None => Err(CoreError::InvalidState(format!(
+                                "expected_epoch {expected} supplied for non-CoS session '{}'",
+                                record.session_id
+                            ))),
+                        },
+                        _ => Ok(()),
+                    }
                 };
-                match epoch_res {
+                match cos_preflight {
                     Ok(()) => self.check_session_project_budget(&record).await.map(|_| ()),
                     Err(err) => Err(err),
                 }

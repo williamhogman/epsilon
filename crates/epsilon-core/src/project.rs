@@ -1017,11 +1017,20 @@ impl<F: WorkspaceFs + ?Sized> ProjectStore<F> {
         Ok(record)
     }
 
-    /// Delete a project's `project.json` record and return the deleted snapshot.
+    /// Delete a project's `project.json` record (and any orphaned `cos/meta.json` /
+    /// `cos/fence-pending.json` metadata so no zombie CoS can resurrect) and return the deleted
+    /// snapshot.
     pub async fn delete(&self, slug: &str) -> CoreResult<ProjectRecord> {
         let record = self.get(slug).await?;
         let path = self.project_file(slug)?;
         self.fs.remove_file(&path).await?;
+        let cos_dir = join_posix_path(&self.project_dir(slug)?, "cos");
+        for file in ["meta.json", "fence-pending.json"] {
+            let meta_path = join_posix_path(&cos_dir, file);
+            if self.fs.exists(&meta_path).await.unwrap_or(false) {
+                let _ = self.fs.remove_file(&meta_path).await;
+            }
+        }
         self.pending_unpersisted
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
