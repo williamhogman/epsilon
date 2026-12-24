@@ -1154,6 +1154,7 @@ impl DaemonState {
             last_seen_ms: None,
             bound_origin,
             tunnel_x25519_pubkey_hex,
+            webauthn_credential: None,
         };
         peer_store
             .upsert_peer(peer_record.clone())
@@ -1244,6 +1245,7 @@ impl DaemonState {
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         };
 
         let issued_cert = bundle.issued_cert.clone();

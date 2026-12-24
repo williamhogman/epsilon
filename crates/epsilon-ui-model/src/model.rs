@@ -48,10 +48,11 @@ use crate::state::{
     DIRTY_PALETTE_LIST, DIRTY_SHELL, DIRTY_SIDEBAR, DIRTY_SLASH_MENU, DIRTY_STREAM_TAIL,
     DIRTY_TOASTS, DIRTY_TRANSCRIPT, DIRTY_VOICE_BAR, DIRTY_WORKSPACE, DaemonInfoSnapshot,
     DaemonProvidersSnapshot, DiagnosticErrorEntry, DivergentBranchNotice, InboundPolicySnapshot,
-    InboxFilterCounts, MeshStatusSnapshot, ProviderReadinessSnapshot, QueuedPromptChip,
-    RemoteInboxNodeStatus, SwarmKey, SwarmTreeRow, TreeNodeRow, UiTrustMode, WebCardKind,
-    WebCardView, WebSessionSummary, WebTranscriptItem, WebUiState, finalize_visible_tree_topology,
-    is_session_active, match_session_to_project,
+    InboxFilterCounts, MeshStatusSnapshot, ProviderReadinessSnapshot, PwaPendingUpdate,
+    PwaReleaseVerification, QueuedPromptChip, RelayFailoverState, RemoteInboxNodeStatus, SwarmKey,
+    SwarmTreeRow, TreeNodeRow, UiTrustMode, WebCardKind, WebCardView, WebSessionSummary,
+    WebTranscriptItem, WebUiState, finalize_visible_tree_topology, is_session_active,
+    match_session_to_project,
 };
 use crate::transport::{
     ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec, QueueTransport,
@@ -278,6 +279,14 @@ pub enum UiIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         direct_multi_peer_mode: Option<bool>,
     },
+    /// Update TOFU-pinned PWA release manifest verification state and optional staged update banner.
+    SetPwaReleaseStatus {
+        release: PwaReleaseVerification,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_update: Option<PwaPendingUpdate>,
+    },
+    /// Update ordered `[coordA, coordB]` blind relay failover telemetry and active relay label.
+    SetRelayFailoverStatus { relay_failover: RelayFailoverState },
     /// Submit an Ed25519-signed approval decision (`inbox.approve_signed`) directly to `target_peer`
     /// with zero forwarding parameters (`[D68]`/`[D70]`/`SEC-10`).
     SubmitSignedApproval {
@@ -1566,6 +1575,42 @@ impl UiModel {
                     DirtySections::SHELL_CHROME
                         .union(DirtySections::CONVERSATION_HEADER)
                         .union(DirtySections::DIAGNOSTICS)
+                        .union(DirtySections::ONBOARDING)
+                        .union(DirtySections::MODAL),
+                    Vec::new(),
+                )
+            }
+            UiIntent::SetPwaReleaseStatus {
+                release,
+                pending_update,
+            } => {
+                self.state.pwa_release = release;
+                if pending_update.is_some() {
+                    self.state.pending_pwa_update = pending_update;
+                }
+                self.finish_update(
+                    DirtySections::SHELL_CHROME
+                        .union(DirtySections::CONVERSATION_HEADER)
+                        .union(DirtySections::DIAGNOSTICS)
+                        .union(DirtySections::MODAL),
+                    Vec::new(),
+                )
+            }
+            UiIntent::SetRelayFailoverStatus { relay_failover } => {
+                if let Some(UiTrustMode::BlindRelayOnly {
+                    ref mut relay_label,
+                }) = self.state.trust_mode
+                    && let Some(ref active) = relay_failover.active_relay
+                    && !active.trim().is_empty()
+                {
+                    *relay_label = active.trim().to_owned();
+                }
+                self.state.relay_failover = relay_failover;
+                self.finish_update(
+                    DirtySections::SHELL_CHROME
+                        .union(DirtySections::CONVERSATION_HEADER)
+                        .union(DirtySections::DIAGNOSTICS)
+                        .union(DirtySections::ONBOARDING)
                         .union(DirtySections::MODAL),
                     Vec::new(),
                 )
@@ -4160,6 +4205,7 @@ mod tests {
             last_seen_ms: Some(5_000),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         }];
 
         assert_eq!(

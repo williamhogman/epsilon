@@ -309,7 +309,7 @@ pub(crate) fn render_onboarding_panel(
     out.push_str(r#"<div class="eps-ob-stage-body">"#);
     match onboarding.stage {
         OnboardingStage::Stage0ConnectionHealth => {
-            render_stage0_card(onboarding, out);
+            render_stage0_card(state, onboarding, out);
         }
         OnboardingStage::Stage1ProviderSetup => {
             render_stage1_provider_card(state, onboarding, in_modal, out);
@@ -335,7 +335,7 @@ pub(crate) fn render_onboarding_panel(
     out.push_str("</section>");
 }
 
-fn render_stage0_card(onboarding: &OnboardingView, out: &mut String) {
+fn render_stage0_card(state: &WebUiState, onboarding: &OnboardingView, out: &mut String) {
     out.push_str(r#"<div class="eps-ob-card eps-ob-stage0">"#);
     let _ = write!(
         out,
@@ -379,6 +379,83 @@ fn render_stage0_card(onboarding: &OnboardingView, out: &mut String) {
         r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="open-diagnostics">Inspect Diagnostics</button>"#,
     );
     out.push_str("</div></div>");
+
+    render_blind_relay_onboarding_section(state, out);
+}
+
+/// First-class Blind-Relay-Only & `[coordA, coordB]` failover onboarding card
+/// (`style-src 'self'` clean: strictly zero inline `style=`).
+pub(crate) fn render_blind_relay_onboarding_section(state: &WebUiState, out: &mut String) {
+    let primary_val = state
+        .relay_failover
+        .relays
+        .first()
+        .map(String::as_str)
+        .unwrap_or("");
+    let failover_val = state
+        .relay_failover
+        .relays
+        .get(1)
+        .map(String::as_str)
+        .unwrap_or("");
+
+    out.push_str(r#"<section class="eps-ob-card eps-blind-relay-card" data-section="blind-relay-onboarding">"#);
+    out.push_str(r#"<div class="eps-blind-relay-head">"#);
+    out.push_str(r#"<h3>Blind-Relay-Only &amp; Failover Setup</h3>"#);
+    crate::html::render_trust_mode_badge(state, out);
+    out.push_str("</div>");
+    out.push_str(
+        r#"<p class="eps-ob-card-desc">Load the UI from your own trusted origin (local <code>epsilon web</code> or self-hosted VPS) and connect end-to-end encrypted (<code>Noise_IK</code>) through primary and optional failover blind relays. Relays observe only opaque ciphertext.</p>"#,
+    );
+
+    if !state.relay_failover.relays.is_empty() {
+        out.push_str(r#"<ul class="eps-relay-list">"#);
+        for (idx, relay) in state.relay_failover.relays.iter().enumerate() {
+            let role = if idx == 0 {
+                "coordA · Primary"
+            } else {
+                "coordB · Failover"
+            };
+            let is_active = state.relay_failover.active_relay_index == Some(idx)
+                || state.relay_failover.active_relay.as_deref() == Some(relay.as_str());
+            let active_cls = if is_active { " is-active" } else { "" };
+            let _ = write!(
+                out,
+                r#"<li class="eps-relay-row{active_cls}"><span class="eps-relay-role">{role}</span><code class="eps-inline-code">{}</code>"#,
+                escape_html(relay)
+            );
+            if is_active {
+                out.push_str(r#"<span class="eps-relay-active">Active</span>"#);
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+    }
+
+    out.push_str(r#"<form class="eps-blind-relay-form" data-form="blind-relay-config" data-action="blind-relay-config">"#);
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-relay-primary"><span>Primary Blind Relay (coordA)</span><input id="eps-relay-primary" type="url" name="primary_relay_url" class="eps-input" placeholder="https://coord-a.example.com" value="{}" required autocomplete="off" /></label>"#,
+        escape_html_attr(primary_val)
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-relay-failover"><span>Failover Blind Relay (coordB, optional)</span><input id="eps-relay-failover" type="url" name="failover_relay_url" class="eps-input" placeholder="https://coord-b.example.com" value="{}" autocomplete="off" /></label>"#,
+        escape_html_attr(failover_val)
+    );
+    out.push_str(
+        r#"<label class="eps-field" for="eps-relay-invite"><span>Pairing Invite URI or PIN (optional)</span><input id="eps-relay-invite" type="text" name="pairing_invite" class="eps-input" placeholder="epsilon://pair/v3/... or 6-digit PIN" autocomplete="off" /></label>"#,
+    );
+    out.push_str(r#"<div class="eps-ob-actions">"#);
+    out.push_str(
+        r#"<button type="submit" class="eps-btn eps-btn-primary">Connect Blind Relay</button>"#,
+    );
+    if !state.relay_failover.relays.is_empty() {
+        out.push_str(
+            r#"<button type="button" class="eps-btn eps-btn-ghost" data-action="clear-blind-relay-config">Clear Relay Config</button>"#,
+        );
+    }
+    out.push_str("</div></form></section>");
 }
 
 fn render_stage1_provider_card(
@@ -960,6 +1037,7 @@ pub(crate) fn render_pair_mobile_v3_modal(
     }
 
     render_pairing_v3_section(&onboarding.pairing, onboarding.device_paired, out);
+    render_blind_relay_onboarding_section(state, out);
 
     if let Some(pair) = &state.rendezvous_pairing {
         let short_hash = &pair.swarm_id_hash[..pair.swarm_id_hash.len().min(16)];

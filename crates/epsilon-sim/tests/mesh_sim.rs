@@ -545,6 +545,7 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         })
         .expect("upsert dev");
     store
@@ -563,6 +564,7 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         })
         .expect("upsert vm_known");
 
@@ -629,6 +631,7 @@ fn cascading_revocation_invalidates_all_delegated_ephemeral_vms() {
                 last_seen_ms: None,
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             })
             .is_err()
     );

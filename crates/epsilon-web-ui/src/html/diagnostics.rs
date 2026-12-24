@@ -100,6 +100,88 @@ fn render_trust_mode_card(state: &WebUiState, out: &mut String) {
     crate::html::render_trust_mode_badge(state, out);
     out.push_str("</div>");
     crate::html::render_trust_mode_disclosure(state, out);
+
+    // Signed PWA release manifest & TOFU pin diagnostics.
+    out.push_str(r#"<dl class="eps-diag-kv eps-diag-release-kv">"#);
+    out.push_str(
+        r#"<div class="eps-diag-kv-row"><dt>Release verification</dt><dd class="eps-diag-mono">"#,
+    );
+    push_escaped(out, &state.pwa_release.diagnostic_label());
+    out.push_str("</dd></div>");
+    if let epsilon_ui_model::PwaReleaseVerification::Verified {
+        release_pubkey_hex, ..
+    } = &state.pwa_release
+    {
+        let short_pk: String = release_pubkey_hex.chars().take(16).collect();
+        out.push_str(
+            r#"<div class="eps-diag-kv-row"><dt>TOFU pinned key</dt><dd class="eps-diag-mono">"#,
+        );
+        push_escaped(out, &short_pk);
+        out.push_str("…</dd></div>");
+    }
+    if let Some(ref pending) = state.pending_pwa_update {
+        out.push_str(r#"<div class="eps-diag-kv-row"><dt>Staged update</dt><dd>"#);
+        push_escaped(out, &pending.banner_text());
+        out.push_str(r#" <button type="button" class="eps-diag-btn" data-action="activate-pwa-update">Reload to activate</button></dd></div>"#);
+    }
+    out.push_str("</dl>");
+
+    // Ordered [coordA, coordB] blind relay failover telemetry.
+    if !state.relay_failover.relays.is_empty() {
+        out.push_str(r#"<div class="eps-diag-relay-section">"#);
+        out.push_str(r#"<div class="eps-diag-subhead">Blind Relay Failover</div>"#);
+        out.push_str(r#"<ul class="eps-relay-list">"#);
+        for (idx, relay) in state.relay_failover.relays.iter().enumerate() {
+            let role = if idx == 0 {
+                "Primary (coordA)"
+            } else {
+                "Failover (coordB)"
+            };
+            let is_active = state.relay_failover.active_relay_index == Some(idx)
+                || state.relay_failover.active_relay.as_deref() == Some(relay.as_str());
+            let active_cls = if is_active { " is-active" } else { "" };
+            let _ = write!(out, r#"<li class="eps-relay-row{active_cls}">"#);
+            let _ = write!(out, r#"<span class="eps-relay-role">{role}</span>"#);
+            out.push_str(r#"<code class="eps-diag-mono eps-relay-url">"#);
+            push_escaped(out, relay);
+            out.push_str("</code>");
+            if is_active {
+                out.push_str(r#"<span class="eps-relay-active">Active</span>"#);
+            }
+            out.push_str("</li>");
+        }
+        out.push_str("</ul>");
+        if state.relay_failover.failover_count > 0 || !state.relay_failover.status.is_empty() {
+            out.push_str(r#"<div class="eps-diag-relay-meta eps-diag-mono">"#);
+            if !state.relay_failover.status.is_empty() {
+                out.push_str("Status: ");
+                push_escaped(out, &state.relay_failover.status);
+                out.push_str(" · ");
+            }
+            let _ = write!(out, "Failovers: {}", state.relay_failover.failover_count);
+            if let Some(ref reason) = state.relay_failover.last_failover_reason
+                && !reason.trim().is_empty()
+            {
+                out.push_str(" · Last: ");
+                push_escaped(out, reason);
+            }
+            out.push_str("</div>");
+        }
+        out.push_str("</div>");
+    }
+
+    // Hardware passkey (WebAuthn UV=1) enrollment action for remote/browser trust modes.
+    if !matches!(
+        state.effective_trust_mode(),
+        epsilon_ui_model::UiTrustMode::LocalDirectLoopback
+    ) {
+        out.push_str(r#"<div class="eps-diag-passkey-row">"#);
+        out.push_str(
+            r#"<button type="button" class="eps-diag-btn" data-action="enroll-webauthn-passkey" title="Enroll a hardware/biometric UV=1 Passkey for browser approvals">Enroll Hardware Passkey (UV=1)</button>"#,
+        );
+        out.push_str("</div>");
+    }
+
     out.push_str("</section>");
 }
 
@@ -939,6 +1021,7 @@ mod tests {
                 last_seen_ms: Some(42_000),
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             },
             PeerRecord {
                 peer_id: revoked_pid.clone(),
@@ -959,6 +1042,7 @@ mod tests {
                 last_seen_ms: None,
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
             },
         ];
 
@@ -1149,6 +1233,7 @@ mod tests {
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         }];
         state.daemon_info = Some(DaemonInfoSnapshot {
             pid: 1,

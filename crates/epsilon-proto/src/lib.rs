@@ -100,7 +100,7 @@ pub use mesh::{
     NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
     ProjectSpendReport, ReadOnlyProxyMethod, RpcAccessClass, RpcProxyRequest, RpcProxyResponse,
     RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath,
-    TunnelOpenResponse,
+    TunnelOpenResponse, WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
 };
 pub use model::{
     ModelConfig, ModelProvider, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel,

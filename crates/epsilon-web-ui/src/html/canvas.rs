@@ -926,6 +926,9 @@ fn render_header(state: &WebUiState, out: &mut String) {
     // Persistent honest Trust-Mode Badge (strictly CSS classes only, zero inline style=).
     crate::html::render_trust_mode_badge(state, out);
 
+    // Explicit user-confirmed TOFU-verified PWA update banner (never silent skipWaiting).
+    crate::html::render_pwa_update_banner(state, out);
+
     if is_transcript_view && state.show_trace {
         let _ = write!(
             out,

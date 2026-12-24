@@ -8,6 +8,7 @@ pub mod coord;
 mod daemon;
 mod gemini;
 pub mod pair;
+mod release;
 pub mod service;
 mod session;
 mod setup;
@@ -46,6 +47,7 @@ use self::coord::run_coord_command;
 use self::daemon::run_daemon_command;
 use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
 use self::pair::run_pair_command;
+use self::release::run_release_command;
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
 use self::setup::{run_doctor_command, run_init_command, run_setup_command};
 use self::show::{run_artifact_command, run_show_command};
@@ -355,6 +357,10 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 .await
             }
         },
+        Some(Commands::Release(args)) => {
+            transport.require_local("release")?;
+            run_release_command(args)
+        }
     }
 }
 

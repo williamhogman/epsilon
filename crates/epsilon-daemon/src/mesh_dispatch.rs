@@ -2093,7 +2093,9 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         let params: InboxApproveSignedParams = parse_params(params)?;
-        let (decided, ack) = self.apply_signed_mobile_approval(&params.decision).await?;
+        let (decided, ack) = self
+            .apply_signed_mobile_approval(&params.decision, None)
+            .await?;
         Ok(json!({
             "approval": decided,
             "ack": ack,
@@ -2143,7 +2145,7 @@ impl DaemonState {
             drop(plaintext);
             match parsed {
                 Ok(MobileRendezvousMessage::ApprovalDecision(decision)) => {
-                    match self.apply_signed_mobile_approval(&decision).await {
+                    match self.apply_signed_mobile_approval(&decision, None).await {
                         Ok((approval, ack)) => {
                             applied.push(json!({
                                 "seq": seq,
@@ -2218,8 +2220,10 @@ impl DaemonState {
     /// Compute the fail-closed set of authorized owner Ed25519 public keys (`PR-08`):
     /// `{ Mesh Root CA pubkey } ∪ { active non-revoked enrolled OwnerDevice peers authorized for
     /// target_project }`.
-    /// Strictly excludes `DevServer` and `EphemeralVm` peers, and enforces `allowed_projects`
-    /// fail-closed for project-scoped `OwnerDevice` certificates (both peer certs and local cert).
+    /// Strictly excludes `DevServer` and `EphemeralVm` peers, enforces `allowed_projects`
+    /// fail-closed for project-scoped `OwnerDevice` certificates (both peer certs and local cert),
+    /// and excludes browser peers (`bound_origin.is_some()`) unless explicitly authorized via
+    /// `allow_browser_peer == Some(&rec.peer_id)` after WebAuthn `UV=1` verification.
     async fn compute_authorized_owner_pubkeys(
         &self,
         peer_store: &PeerStore,
@@ -2227,6 +2231,7 @@ impl DaemonState {
         local_peer_id: &PeerId,
         target_project: Option<&str>,
         now_ms: u64,
+        allow_browser_peer: Option<&PeerId>,
     ) -> Result<BTreeSet<String>, RpcError> {
         if !is_strict_64_lower_hex(ca_hex) {
             return Err(RpcError::new(
@@ -2243,6 +2248,9 @@ impl DaemonState {
 
         for rec in peer_store.peers().values() {
             if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                continue;
+            }
+            if rec.bound_origin.is_some() && allow_browser_peer != Some(&rec.peer_id) {
                 continue;
             }
             if let Ok(authorized) =
@@ -2278,6 +2286,7 @@ impl DaemonState {
     pub(crate) async fn apply_signed_mobile_approval(
         self: &Arc<Self>,
         decision: &SignedMobileApprovalDecision,
+        allow_browser_peer: Option<&PeerId>,
     ) -> Result<(ApprovalRecord, DispatchAck), RpcError> {
         let (decided, ack) = {
             let _guard = self.dispatch_lock().lock().await;
@@ -2340,6 +2349,7 @@ impl DaemonState {
                     &local_peer_id,
                     target_project,
                     now_ms,
+                    allow_browser_peer,
                 )
                 .await?;
 
@@ -6141,6 +6151,7 @@ mod tests {
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         };
 
         assert_eq!(
@@ -6448,6 +6459,7 @@ mod tests {
                 &local_peer_id,
                 Some("proj-x"),
                 now_ms,
+                None,
             )
             .await
             .expect("pubkeys for proj-x");
@@ -6467,6 +6479,7 @@ mod tests {
                 &local_peer_id,
                 Some("proj-y"),
                 now_ms,
+                None,
             )
             .await
             .expect("pubkeys for proj-y");
@@ -6480,7 +6493,14 @@ mod tests {
         // For target project `None`: BOTH scoped peer OwnerDevice AND scoped local OwnerDevice
         // MUST be rejected fail-closed; CA and unrestricted OwnerDevice remain authorized.
         let for_none = state
-            .compute_authorized_owner_pubkeys(&peer_store, &ca_hex, &local_peer_id, None, now_ms)
+            .compute_authorized_owner_pubkeys(
+                &peer_store,
+                &ca_hex,
+                &local_peer_id,
+                None,
+                now_ms,
+                None,
+            )
             .await
             .expect("pubkeys for None");
         assert!(for_none.contains(&ca_hex));
@@ -6651,7 +6671,7 @@ mod tests {
         ] {
             let forged = sign_decision(&appr_y_1, kind, &scoped_owner_kp);
             let err = state
-                .apply_signed_mobile_approval(&forged)
+                .apply_signed_mobile_approval(&forged, None)
                 .await
                 .expect_err("proj-x scoped OwnerDevice must be rejected for proj-y");
             assert!(
@@ -6678,7 +6698,7 @@ mod tests {
             &scoped_owner_kp,
         );
         let (decided_x, _ack_x) = state
-            .apply_signed_mobile_approval(&valid_x)
+            .apply_signed_mobile_approval(&valid_x, None)
             .await
             .expect("proj-x scoped OwnerDevice must succeed for proj-x");
         assert_eq!(decided_x.status, ApprovalStatus::ApprovedOnce);
@@ -6690,7 +6710,7 @@ mod tests {
             &unrestricted_owner_kp,
         );
         let (decided_y_1, _ack_y_1) = state
-            .apply_signed_mobile_approval(&valid_y_unrestricted)
+            .apply_signed_mobile_approval(&valid_y_unrestricted, None)
             .await
             .expect("unrestricted OwnerDevice must succeed for proj-y");
         assert_eq!(decided_y_1.status, ApprovalStatus::ApprovedOnce);
@@ -6699,7 +6719,7 @@ mod tests {
         let appr_y_2 = enqueue_pending("appr-y-2", "disp-y-2", "proj-y").await;
         let valid_y_ca = sign_decision(&appr_y_2, ApprovalDecisionKind::ApproveOnce, &ca_key);
         let (decided_y_2, _ack_y_2) = state
-            .apply_signed_mobile_approval(&valid_y_ca)
+            .apply_signed_mobile_approval(&valid_y_ca, None)
             .await
             .expect("Mesh Root CA must succeed for proj-y");
         assert_eq!(decided_y_2.status, ApprovalStatus::ApprovedOnce);
@@ -6732,7 +6752,7 @@ mod tests {
         let local_for_y = sign_decision(&appr_y_3, ApprovalDecisionKind::Deny, &local_key);
         assert!(
             state
-                .apply_signed_mobile_approval(&local_for_y)
+                .apply_signed_mobile_approval(&local_for_y, None)
                 .await
                 .is_err(),
             "scoped local OwnerDevice cert must be rejected for proj-y"
@@ -6741,7 +6761,7 @@ mod tests {
         let appr_x_2 = enqueue_pending("appr-x-2", "disp-x-2", "proj-x").await;
         let local_for_x = sign_decision(&appr_x_2, ApprovalDecisionKind::Deny, &local_key);
         let (decided_x_2, _) = state
-            .apply_signed_mobile_approval(&local_for_x)
+            .apply_signed_mobile_approval(&local_for_x, None)
             .await
             .expect("scoped local OwnerDevice cert must succeed for proj-x");
         assert_eq!(decided_x_2.status, ApprovalStatus::Denied);
@@ -6779,11 +6799,10 @@ mod tests {
         fs::write(&approvals_path, raw).expect("write corrupt entries");
 
         let mismatch_err = state
-            .apply_signed_mobile_approval(&sign_decision(
-                &mismatch_rec,
-                ApprovalDecisionKind::Deny,
-                &scoped_owner_kp,
-            ))
+            .apply_signed_mobile_approval(
+                &sign_decision(&mismatch_rec, ApprovalDecisionKind::Deny, &scoped_owner_kp),
+                None,
+            )
             .await
             .expect_err("inconsistent approval project must fail closed");
         assert!(
@@ -6793,11 +6812,10 @@ mod tests {
         );
 
         let unscoped_scoped_err = state
-            .apply_signed_mobile_approval(&sign_decision(
-                &unscoped_rec,
-                ApprovalDecisionKind::Deny,
-                &scoped_owner_kp,
-            ))
+            .apply_signed_mobile_approval(
+                &sign_decision(&unscoped_rec, ApprovalDecisionKind::Deny, &scoped_owner_kp),
+                None,
+            )
             .await
             .expect_err(
                 "scoped OwnerDevice must fail closed when target project is absent/invalid",
@@ -6810,14 +6828,104 @@ mod tests {
 
         // Root CA remains authorized to deny the unscoped record.
         let (denied_unscoped, _) = state
-            .apply_signed_mobile_approval(&sign_decision(
-                &unscoped_rec,
-                ApprovalDecisionKind::Deny,
-                &ca_key,
-            ))
+            .apply_signed_mobile_approval(
+                &sign_decision(&unscoped_rec, ApprovalDecisionKind::Deny, &ca_key),
+                None,
+            )
             .await
             .expect("Root CA must remain authorized even when target project is absent");
         assert_eq!(denied_unscoped.status, ApprovalStatus::Denied);
+
+        // 7. MUST-1: Browser-bound OwnerDevice peer (`bound_origin.is_some()`) MUST be excluded
+        //    from `compute_authorized_owner_pubkeys(..., None)` and rejected by
+        //    `apply_signed_mobile_approval(..., None)` (rendezvous / offline-note path), while
+        //    explicitly allowed ONLY when `allow_browser_peer == Some(&browser_peer_id)`.
+        let ca_hex = ca_key.public_key_hex();
+        let mut peer_store = state
+            .load_persisted_peer_store()
+            .await
+            .expect("load peer store")
+            .expect("peer store present");
+        let browser_kp = Ed25519KeyPair::from_secret_bytes(&[0xB7; 32]);
+        let browser_cert = epsilon_core::issue_root_node_cert(
+            epsilon_proto::NodeCertClaims {
+                cert_id: "cert-browser-must1".to_owned(),
+                peer_id: browser_kp.peer_id(),
+                label: "browser-origin".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                allowed_projects: Vec::new(),
+                issued_at_ms: now_ms - 1_000,
+                expires_at_ms: now_ms + 3_600_000,
+                can_enroll_ephemeral: false,
+                issuer_cert_id: None,
+                delegation_depth: 0,
+            },
+            &ca_key,
+        )
+        .expect("browser cert");
+        peer_store
+            .upsert_peer(PeerRecord {
+                peer_id: browser_kp.peer_id(),
+                label: "browser-origin".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                cert: browser_cert,
+                direct_addrs: Vec::new(),
+                relay_url: None,
+                capabilities: epsilon_proto::NodeCapabilities::default(),
+                revoked: false,
+                enrolled_by_cert_id: None,
+                paired_at_ms: now_ms,
+                last_seen_ms: Some(now_ms),
+                bound_origin: Some("https://app.epsilon.example".to_owned()),
+                tunnel_x25519_pubkey_hex: None,
+                webauthn_credential: None,
+            })
+            .expect("upsert browser peer");
+        fs::write(
+            home_dir.join("mesh").join("peers.json"),
+            serde_json::to_vec_pretty(&peer_store).expect("ser peer store"),
+        )
+        .expect("write peers.json");
+
+        let without_browser = state
+            .compute_authorized_owner_pubkeys(
+                &peer_store,
+                &ca_hex,
+                &local_peer_id,
+                Some("proj-x"),
+                now_ms,
+                None,
+            )
+            .await
+            .expect("pubkeys without browser");
+        assert!(
+            !without_browser.contains(&browser_kp.public_key_hex()),
+            "browser peer MUST be excluded when allow_browser_peer is None"
+        );
+        let with_browser = state
+            .compute_authorized_owner_pubkeys(
+                &peer_store,
+                &ca_hex,
+                &local_peer_id,
+                Some("proj-x"),
+                now_ms,
+                Some(&browser_kp.peer_id()),
+            )
+            .await
+            .expect("pubkeys with explicit browser peer");
+        assert!(
+            with_browser.contains(&browser_kp.public_key_hex()),
+            "browser peer MUST be included when explicitly authorized after WebAuthn UV=1"
+        );
+
+        let appr_browser = enqueue_pending("appr-browser-rv", "disp-browser-rv", "proj-x").await;
+        let browser_dec = sign_decision(&appr_browser, ApprovalDecisionKind::Deny, &browser_kp);
+        let err_rv = state
+            .apply_signed_mobile_approval(&browser_dec, None)
+            .await
+            .expect_err("apply_signed_mobile_approval(..., None) MUST reject browser peer key");
+        assert!(err_rv.message.contains("not an authorized"));
     }
 
     #[tokio::test]

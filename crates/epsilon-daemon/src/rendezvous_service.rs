@@ -1143,7 +1143,7 @@ impl DaemonState {
                         .await
                         .map_err(|e| e.to_string())?;
                     // Strictly NEVER post an RPC response or inbox dump back to Rendezvous.
-                    match self.apply_signed_mobile_approval(&decision).await {
+                    match self.apply_signed_mobile_approval(&decision, None).await {
                         Ok(_) => {
                             report.applied += 1;
                             metrics.notes_applied.fetch_add(1, Ordering::SeqCst);

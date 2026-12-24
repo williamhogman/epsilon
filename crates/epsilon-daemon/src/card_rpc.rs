@@ -21,7 +21,7 @@ use epsilon_proto::{
     CardKind, CardLifecycleState, CardPayload, CardRefRole, CardResponse, CardResponsePayload,
     CardTransitionParams, CardTriageOp, DaemonEvent, EventScope, FilePresentationRef,
     MeshErrorKind, NodeTrustTier, PeerId, ProjectSlug, RpcError, ScopeId, SessionId,
-    SignedMobileApprovalDecision, SwarmId,
+    SignedMobileApprovalDecision, SwarmId, WebAuthnApprovalAssertion,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -134,6 +134,9 @@ struct CardRespondParams {
     /// Optional Ed25519 owner public key (64-char lowercase hex) paired with `owner_signature_hex`.
     #[serde(default)]
     owner_pubkey_hex: Option<String>,
+    /// Mandatory WebAuthn `ES256` `UV=1` hardware assertion for browser peers (`bound_origin.is_some()`).
+    #[serde(default)]
+    webauthn_assertion: Option<WebAuthnApprovalAssertion>,
     /// Optional git commit SHA/ref that fixed a self-reflection finding (`[D82]`).
     #[serde(default)]
     commit_sha: Option<String>,
@@ -511,6 +514,7 @@ impl DaemonState {
         local_peer_id: &PeerId,
         target_project: Option<&str>,
         now_ms: u64,
+        allow_browser_peer: Option<&PeerId>,
     ) -> Result<BTreeSet<String>, RpcError> {
         let ca_hex = self
             .load_mesh_ca_public_key_hex()
@@ -543,6 +547,9 @@ impl DaemonState {
 
             for rec in peer_store.peers().values() {
                 if rec.revoked || peer_store.is_peer_revoked(&rec.peer_id) {
+                    continue;
+                }
+                if rec.bound_origin.is_some() && allow_browser_peer != Some(&rec.peer_id) {
                     continue;
                 }
                 if let Ok(authorized) =
@@ -1257,7 +1264,7 @@ impl DaemonState {
                 // Strictly verify against authoritative Layer-4 ApprovalStore fail-closed:
                 // unbacked, already-decided, expired, mismatched, or TTL-extended Approval cards
                 // MUST NEVER succeed ([D68], [D70], PR-08).
-                let target_project = {
+                let (expected_approval, target_project) = {
                     let _guard = self.dispatch_lock().lock().await;
                     let store = self.load_approval_store().await.map_err(map_core_err)?;
                     let existing = store.get(approval_id).ok_or_else(|| {
@@ -1319,8 +1326,9 @@ impl DaemonState {
                             ),
                         ));
                     }
-                    ProjectSlug::is_valid(existing.project.as_str())
-                        .then_some(existing.project.as_str().to_owned())
+                    let proj = ProjectSlug::is_valid(existing.project.as_str())
+                        .then_some(existing.project.as_str().to_owned());
+                    (existing.clone(), proj)
                 };
 
                 if let RpcCallerContext::MeshPeer(peer) = caller
@@ -1338,13 +1346,76 @@ impl DaemonState {
                     ));
                 }
 
+                // Mandatory WebAuthn ES256 UV=1 hardware gate for browser peers
+                // (`bound_origin.is_some()`, Phase 3, ADR 0027):
+                // Runs read-only preflight BEFORE any ApprovalStore or sign_count mutation.
+                let requires_webauthn_commit = self
+                    .preflight_browser_webauthn_approval(
+                        caller,
+                        &candidate_swarm_id,
+                        &target_card.card_id,
+                        approval_id,
+                        dispatch_id,
+                        payload_sha256,
+                        &action_str,
+                        target_peer_id.as_ref(),
+                        params.webauthn_assertion.as_ref(),
+                    )
+                    .await?;
+
                 // Route through Ed25519 owner-signature verification (`OPP-04`, `[D68]`, `[D70]`):
                 // - Mandatory for all `RpcCallerContext::MeshPeer` callers (enforced above and below).
                 // - Optional for `RpcCallerContext::LocalUnix` (preserves backwards-compatible
                 //   unsigned local `daemon.sock` responses, while still verifying any signature
                 //   when supplied).
+                let allow_browser_peer = if requires_webauthn_commit {
+                    caller.mesh_peer().map(|p| &p.auth_node.peer_id)
+                } else {
+                    None
+                };
+
                 if let Some(ref signed) = params.signed_decision {
-                    self.rpc_inbox_approve_signed(json!({ "decision": signed }))
+                    if requires_webauthn_commit {
+                        let authorized_pubkeys = self
+                            .load_trusted_owner_ed25519_pubkeys(
+                                &local_peer,
+                                target_project.as_deref(),
+                                now_ms,
+                                allow_browser_peer,
+                            )
+                            .await?;
+                        epsilon_crypto::verify_mobile_approval_decision(
+                            signed,
+                            &expected_approval,
+                            &local_peer,
+                            &authorized_pubkeys,
+                            now_ms,
+                            &Ed25519Verifier,
+                        )
+                        .map_err(|err| {
+                            mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!("signed approval decision verification failed: {err}"),
+                            )
+                        })?;
+                        if let (RpcCallerContext::MeshPeer(peer), Some(assertion)) =
+                            (caller, params.webauthn_assertion.as_ref())
+                        {
+                            self.commit_browser_webauthn_approval_sign_count(
+                                &peer.auth_node.peer_id,
+                                &candidate_swarm_id,
+                                &target_card.card_id,
+                                approval_id,
+                                dispatch_id,
+                                payload_sha256,
+                                &action_str,
+                                target_peer_id.as_ref(),
+                                assertion,
+                            )
+                            .await?;
+                        }
+                    }
+                    self.apply_signed_mobile_approval(signed, allow_browser_peer)
                         .await?;
                 } else {
                     let require_signature = matches!(caller, RpcCallerContext::MeshPeer(_))
@@ -1368,6 +1439,7 @@ impl DaemonState {
                                 &local_peer,
                                 target_project.as_deref(),
                                 now_ms,
+                                allow_browser_peer,
                             )
                             .await?;
                         verify_approval_card_response_signature(
@@ -1386,9 +1458,27 @@ impl DaemonState {
                         .map_err(map_core_err)?;
                     }
 
-                    // Ed25519 owner-signature verification above has already passed for remote
-                    // `MeshPeer(OwnerDevice)` callers (or caller is trusted `LocalUnix`), so
-                    // apply the verified local approval transition.
+                    if requires_webauthn_commit
+                        && let (RpcCallerContext::MeshPeer(peer), Some(assertion)) =
+                            (caller, params.webauthn_assertion.as_ref())
+                    {
+                        self.commit_browser_webauthn_approval_sign_count(
+                            &peer.auth_node.peer_id,
+                            &candidate_swarm_id,
+                            &target_card.card_id,
+                            approval_id,
+                            dispatch_id,
+                            payload_sha256,
+                            &action_str,
+                            target_peer_id.as_ref(),
+                            assertion,
+                        )
+                        .await?;
+                    }
+
+                    // Ed25519 owner-signature (and browser WebAuthn UV=1) verification above has
+                    // already passed for remote `MeshPeer(OwnerDevice)` callers (or caller is
+                    // trusted `LocalUnix`), so apply the verified local approval transition.
                     match action_str.as_str() {
                         "approve_once" => {
                             self.rpc_inbox_approve(

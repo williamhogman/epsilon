@@ -135,6 +135,7 @@ async fn end_to_end_private_blind_relay_noise_ik_tunnel_executes_real_rpcs_and_r
             last_seen_ms: None,
             bound_origin: None,
             tunnel_x25519_pubkey_hex: Some(client_x.public_key_hex()),
+            webauthn_credential: None,
         })
         .unwrap();
     fs::write(
@@ -373,6 +374,7 @@ async fn stalled_relay_client_withholding_credit_still_terminates_immediately_on
                 last_seen_ms: None,
                 bound_origin: None,
                 tunnel_x25519_pubkey_hex: Some(x.public_key_hex()),
+                webauthn_credential: None,
             })
             .unwrap();
     }

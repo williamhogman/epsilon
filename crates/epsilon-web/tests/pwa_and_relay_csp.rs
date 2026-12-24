@@ -86,7 +86,7 @@ async fn pwa_assets_and_allow_relay_csp_are_served_cleanly_without_upgrade_insec
         Some("/")
     );
     let sw_text = String::from_utf8(sw_body).expect("utf8 sw.js");
-    assert!(sw_text.contains("epsilon-shell-v2"));
+    assert!(sw_text.contains("epsilon-shell-v3"));
     assert!(
         sw_text.contains("url.search"),
         "sw.js MUST bypass requests with query parameters (such as /?token=...)"
@@ -94,6 +94,31 @@ async fn pwa_assets_and_allow_relay_csp_are_served_cleanly_without_upgrade_insec
     assert!(
         sw_text.contains("no-store"),
         "sw.js MUST refuse to cache any response carrying Cache-Control: no-store"
+    );
+    assert!(
+        sw_text.contains("release-manifest.json"),
+        "sw.js MUST verify /release-manifest.json + .sig against TOFU pin"
+    );
+    assert!(
+        sw_text.contains("EPS_PWA_UPDATE_AVAILABLE") && sw_text.contains("EPS_PWA_SKIP_WAITING"),
+        "sw.js MUST notify clients for explicit user-confirmed upgrade instead of silent skipWaiting()"
+    );
+    assert!(
+        sw_text.contains("pin_missing_manifest"),
+        "sw.js MUST fail closed when a pinned origin's manifest disappears (MUST-2)"
+    );
+    assert!(
+        sw_text.contains("ensureLoadedTofuState")
+            && sw_text.contains("Object.prototype.hasOwnProperty.call(manifest.files")
+            && sw_text.contains("PWA integrity verification failed")
+            && sw_text.contains("status: 502"),
+        "sw.js MUST reload persisted manifest across restarts and never serve tampered responses (MUST-3)"
+    );
+    assert!(
+        sw_text.contains("-epoch-${verifiedManifest.epoch}")
+            && sw_text.contains("throw new Error(`PWA release manifest verification failed:")
+            && sw_text.contains("throw new Error(`PWA asset SHA-256 verification failed:"),
+        "sw.js MUST stage verified assets atomically into versioned epoch cache and reject install on failure (MUST-4)"
     );
 
     // 3. /icons/*.png all carry valid PNG magic header.

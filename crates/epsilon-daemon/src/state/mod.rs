@@ -3494,6 +3494,9 @@ impl DaemonState {
                 | DaemonRpcMethod::MeshNodeSummary => {
                     Box::pin(self.dispatch_transport_rpc(name, params)).await
                 }
+                DaemonRpcMethod::MeshWebauthnEnroll => {
+                    Box::pin(self.rpc_mesh_webauthn_enroll(caller, params)).await
+                }
 
                 DaemonRpcMethod::PolicyGet
                 | DaemonRpcMethod::PolicySet
@@ -3787,7 +3790,20 @@ impl DaemonState {
             "inbox.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
             "inbox.respond" => Box::pin(self.rpc_inbox_respond(caller, params)).await,
             "inbox.approve" => Box::pin(self.rpc_inbox_approve(caller, params)).await,
-            "inbox.approve_signed" => Box::pin(self.rpc_inbox_approve_signed(params)).await,
+            "inbox.approve_signed" => {
+                if let RpcCallerContext::MeshPeer(peer) = caller
+                    && self.is_browser_bound_peer(&peer.auth_node.peer_id).await?
+                {
+                    return Err(mesh_rpc_error(
+                        epsilon_proto::MeshErrorKind::AuthDenied,
+                        format!(
+                            "browser peer '{}' must decide approvals via 'card.respond' with a mandatory WebAuthn UV=1 hardware assertion",
+                            peer.auth_node.peer_id
+                        ),
+                    ));
+                }
+                Box::pin(self.rpc_inbox_approve_signed(params)).await
+            }
             "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
             "inbox.deny" => Box::pin(self.rpc_inbox_deny(caller, params)).await,
             other => Err(RpcError::new(

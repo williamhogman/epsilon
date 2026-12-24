@@ -145,6 +145,7 @@ fn setup_mesh_peers(
             last_seen_ms: Some(now_ms),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         })
         .expect("upsert owner phone");
 
@@ -180,6 +181,7 @@ fn setup_mesh_peers(
             last_seen_ms: Some(now_ms),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         })
         .expect("upsert dev server");
 
@@ -219,6 +221,7 @@ fn setup_mesh_peers(
             last_seen_ms: Some(now_ms),
             bound_origin: None,
             tunnel_x25519_pubkey_hex: None,
+            webauthn_credential: None,
         })
         .expect("upsert ephemeral vm");
 
