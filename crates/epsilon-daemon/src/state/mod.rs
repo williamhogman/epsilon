@@ -64,7 +64,9 @@ use crate::provider::{
 use crate::transfer::ActiveTransfer;
 use crate::workspace_file::OsSafeFileReader;
 
-pub use config::DaemonConfig;
+pub use config::{
+    DEFAULT_LOOPBACK_WS_HANDSHAKE_TIMEOUT_MS, DEFAULT_LOOPBACK_WS_PORTS, DaemonConfig,
+};
 pub use drain::{
     DEFAULT_SHUTDOWN_DRAIN_BUDGET_MS, DrainController, DrainEvictionSummary, DrainReviveEntry,
     DrainReviveManifest, DrainReviveWork, ScopeSyncReviveOutcome,
@@ -445,7 +447,12 @@ pub struct DaemonState {
     active_transfers: AsyncMutex<BTreeMap<String, ActiveTransfer>>,
     transfer_temp_seq: AtomicU64,
     bus_key_lock: AsyncMutex<()>,
+    tunnel_key_lock: AsyncMutex<()>,
     mesh_lock: AsyncMutex<()>,
+    /// Daemon-wide shared Noise_IK Flight 1 initiator ephemeral (`e_c`) replay cache (240s window).
+    flight1_replay_cache: StdMutex<epsilon_crypto::Flight1ReplayCache>,
+    /// Actual bound loopback WebSocket listener port (if enabled and successfully bound).
+    loopback_ws_port: StdRwLock<Option<u16>>,
     dispatch_lock: AsyncMutex<()>,
     telemetry_lock: AsyncMutex<()>,
     reflection_tracker: StdMutex<crate::reflection::ReflectionSessionTracker>,
@@ -809,7 +816,12 @@ impl DaemonState {
             active_transfers: AsyncMutex::new(BTreeMap::new()),
             transfer_temp_seq: AtomicU64::new(0),
             bus_key_lock: AsyncMutex::new(()),
+            tunnel_key_lock: AsyncMutex::new(()),
             mesh_lock: AsyncMutex::new(()),
+            flight1_replay_cache: StdMutex::new(
+                epsilon_crypto::Flight1ReplayCache::with_default_window(4096),
+            ),
+            loopback_ws_port: StdRwLock::new(None),
             dispatch_lock: AsyncMutex::new(()),
             telemetry_lock: AsyncMutex::new(()),
             reflection_tracker: StdMutex::new(
@@ -1116,6 +1128,39 @@ impl DaemonState {
 
     pub(crate) fn bus_key_lock(&self) -> &AsyncMutex<()> {
         &self.bus_key_lock
+    }
+
+    pub(crate) fn tunnel_key_lock(&self) -> &AsyncMutex<()> {
+        &self.tunnel_key_lock
+    }
+
+    /// Atomically reject or record a Noise_IK Flight 1 initiator ephemeral key (`e_c`) against
+    /// the daemon-wide bounded 240s replay protection window.
+    pub fn check_and_insert_flight1_replay(
+        &self,
+        ephemeral_pub: [u8; epsilon_crypto::X25519_KEY_LEN],
+        now_ms: u64,
+    ) -> Result<(), epsilon_crypto::CryptoError> {
+        let mut cache = self
+            .flight1_replay_cache
+            .lock()
+            .expect("flight1_replay_cache lock poisoned");
+        cache.check_and_insert(ephemeral_pub, now_ms)
+    }
+
+    /// Return the actual bound loopback WebSocket port if the listener is active.
+    pub fn loopback_ws_port(&self) -> Option<u16> {
+        *self
+            .loopback_ws_port
+            .read()
+            .expect("loopback_ws_port lock poisoned")
+    }
+
+    pub(crate) fn set_loopback_ws_port(&self, port: Option<u16>) {
+        *self
+            .loopback_ws_port
+            .write()
+            .expect("loopback_ws_port lock poisoned") = port;
     }
 
     pub(crate) fn mesh_lock(&self) -> &AsyncMutex<()> {

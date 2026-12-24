@@ -194,6 +194,10 @@ pub struct PeerRecord {
     pub paired_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_x25519_pubkey_hex: Option<String>,
 }
 
 /// Out-of-band onboarding token bootstrapping a new peer into a Personal Mesh (`[D66]`, `[D67]`).
@@ -2506,5 +2510,46 @@ mod tests {
         assert_eq!(MeshErrorKind::ProxyHopLimit.rpc_error_code(), -32048);
         assert_eq!(NodeHealthState::default(), NodeHealthState::Offline);
         assert_eq!(TransportPath::default(), TransportPath::Unknown);
+    }
+
+    #[test]
+    fn peer_record_bound_origin_and_tunnel_key_backward_compatible() {
+        let legacy_json = serde_json::json!({
+            "peer_id": "peer-legacy-1",
+            "label": "legacy-node",
+            "trust_tier": "owner_device",
+            "can_enroll_ephemeral": false,
+            "cert": {
+                "claims": {
+                    "cert_id": "nc-legacy",
+                    "peer_id": "peer-legacy-1",
+                    "label": "legacy-node",
+                    "trust_tier": "owner_device",
+                    "can_enroll_ephemeral": false,
+                    "allowed_projects": [],
+                    "delegation_depth": 0,
+                    "issued_at_ms": 1000,
+                    "expires_at_ms": 2000
+                },
+                "issuer_public_key_hex": "aa",
+                "signature_hex": "bb"
+            },
+            "paired_at_ms": 1000
+        });
+        let legacy: PeerRecord =
+            serde_json::from_value(legacy_json).expect("deserialize legacy PeerRecord");
+        assert_eq!(legacy.bound_origin, None);
+        assert_eq!(legacy.tunnel_x25519_pubkey_hex, None);
+        let serialized = serde_json::to_value(&legacy).expect("serialize legacy PeerRecord");
+        assert!(serialized.get("bound_origin").is_none());
+        assert!(serialized.get("tunnel_x25519_pubkey_hex").is_none());
+
+        let mut web_peer = legacy;
+        web_peer.bound_origin = Some("https://app.epsilon.example".to_owned());
+        web_peer.tunnel_x25519_pubkey_hex = Some("ab".repeat(32));
+        let wire = serde_json::to_string(&web_peer).expect("serialize web PeerRecord");
+        let round_trip: PeerRecord =
+            serde_json::from_str(&wire).expect("deserialize web PeerRecord");
+        assert_eq!(round_trip, web_peer);
     }
 }

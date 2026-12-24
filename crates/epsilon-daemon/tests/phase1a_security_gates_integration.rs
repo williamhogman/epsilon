@@ -232,6 +232,8 @@ impl MeshFixture {
                     enrolled_by_cert_id: None,
                     paired_at_ms: now_ms,
                     last_seen_ms: Some(now_ms),
+                    bound_origin: None,
+                    tunnel_x25519_pubkey_hex: None,
                 })
                 .expect("upsert_peer");
         }

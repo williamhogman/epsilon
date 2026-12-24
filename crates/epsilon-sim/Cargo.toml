@@ -15,6 +15,9 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 epsilon-compute = { workspace = true }
+epsilon-coord = { workspace = true }
+epsilon-crypto = { workspace = true }
+epsilon-daemon = { workspace = true }
 epsilon-iui = { workspace = true }
 epsilon-ui-model = { workspace = true }
 epsilon-web-ui = { workspace = true }

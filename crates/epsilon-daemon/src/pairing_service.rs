@@ -74,6 +74,7 @@ const JOINER_COMPLETION_GRACE_MS: u64 = 5_000;
 pub(crate) struct PairingServiceController {
     manager: AsyncMutex<PairV3SessionManager>,
     waiters: AsyncMutex<BTreeMap<String, oneshot::Sender<PairV3Completion>>>,
+    pub(crate) web_sessions: std::sync::Mutex<crate::web_pairing::WebPairingManager>,
 }
 
 impl PairingServiceController {
@@ -175,6 +176,8 @@ fn random_secret_32() -> Result<Zeroizing<[u8; PAIR_V3_SECRET_BYTES]>, String> {
 #[derive(Debug, Deserialize)]
 struct MeshPairStartParams {
     #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
     ttl_ms: Option<u64>,
     #[serde(default)]
     trust_tier: Option<NodeTrustTier>,
@@ -206,6 +209,8 @@ struct MeshPairConfirmParams {
     confirm: bool,
     #[serde(default)]
     sas_code: Option<String>,
+    #[serde(default)]
+    expected_origin: Option<String>,
     #[serde(default)]
     label: Option<String>,
 }
@@ -481,6 +486,82 @@ impl DaemonState {
             }
         }
 
+        let tunnel_key = self.load_or_generate_tunnel_x25519_key().await?;
+        let tunnel_x25519_pubkey_hex = tunnel_key.public_key_hex();
+        let relay_slot_id =
+            crate::mesh_rpc::derive_daemon_relay_slot_id(&tunnel_key.public_key_bytes());
+        drop(tunnel_key);
+        let loopback_ws_port = self.loopback_ws_port();
+
+        if let Some(ref mode_str) = params.mode {
+            match mode_str.as_str() {
+                "web" => {
+                    let slot_id = crate::web_pairing::generate_web_slot_id(self);
+                    let pin = crate::web_pairing::generate_web_pin(self);
+                    let pin_display = crate::web_pairing::format_pin_display(pin.as_str());
+                    let scalar_entropy = crate::web_pairing::fill_rng_64(self);
+                    let now_ms = self.clock().now_ms();
+                    let status = {
+                        let mut web_mgr = self
+                            .pairing_controller()
+                            .web_sessions
+                            .lock()
+                            .expect("web_sessions lock poisoned");
+                        web_mgr
+                            .create_session(
+                                crate::web_pairing::WebPairSessionConfig {
+                                    slot_id: slot_id.clone(),
+                                    pin: pin.clone(),
+                                    scalar_entropy,
+                                    host_peer_id: host_peer_id.clone(),
+                                    trust_tier,
+                                    can_enroll_ephemeral: params.can_enroll_ephemeral,
+                                    allowed_projects: params.allowed_projects,
+                                    cert_ttl_ms,
+                                    label_override: params.label,
+                                    ttl_ms,
+                                },
+                                now_ms,
+                            )
+                            .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?
+                    };
+                    let invite_uri = crate::web_pairing::format_web_pairing_uri(
+                        &slot_id,
+                        pin.as_str(),
+                        &tunnel_x25519_pubkey_hex,
+                        &relay_slot_id,
+                        loopback_ws_port,
+                        params.relay_url.as_deref(),
+                    );
+                    return Ok(json!({
+                        "session_id": slot_id,
+                        "slot_id": slot_id,
+                        "mode": "web",
+                        "pin": pin.as_str(),
+                        "pin_display": pin_display,
+                        "invite_uri": invite_uri,
+                        "pairing_uri": invite_uri,
+                        "tunnel_x25519_pubkey_hex": tunnel_x25519_pubkey_hex,
+                        "relay_slot_id": relay_slot_id,
+                        "loopback_ws_port": loopback_ws_port,
+                        "expires_at_ms": status.expires_at_ms,
+                        "ttl_ms": ttl_ms,
+                        "host_peer_id": host_peer_id,
+                        "trust_tier": trust_tier,
+                        "relay_url": params.relay_url,
+                        "state": status.state,
+                    }));
+                }
+                "iroh" => {}
+                other => {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("unsupported pairing mode '{other}' (expected 'iroh' or 'web')"),
+                    ));
+                }
+            }
+        }
+
         let mesh_ca_pub = local_cert
             .root_ca_public_key_hex()
             .ok_or_else(|| {
@@ -559,6 +640,9 @@ impl DaemonState {
         let mut resp = json!({
             "session_id": session_id,
             "pairing_uri": uri.expose_uri(),
+            "tunnel_x25519_pubkey_hex": tunnel_x25519_pubkey_hex,
+            "relay_slot_id": relay_slot_id,
+            "loopback_ws_port": loopback_ws_port,
             "expires_at_ms": status.expires_at_ms,
             "ttl_ms": ttl_ms,
             "host_peer_id": host_peer_id,
@@ -597,18 +681,42 @@ impl DaemonState {
         }
 
         if let Some(ref sid) = params.session_id {
-            let status = mgr.status(sid, now_ms).ok_or_else(|| {
-                RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    format!("unknown pairing session_id '{sid}'"),
-                )
-            })?;
-            return serde_json::to_value(status).map_err(|e| {
-                RpcError::new(RpcError::INTERNAL_ERROR, format!("serialize status: {e}"))
-            });
+            if let Some(status) = mgr.status(sid, now_ms) {
+                return serde_json::to_value(status).map_err(|e| {
+                    RpcError::new(RpcError::INTERNAL_ERROR, format!("serialize status: {e}"))
+                });
+            }
+            drop(mgr);
+            let mut web_mgr = controller
+                .web_sessions
+                .lock()
+                .expect("web_sessions lock poisoned");
+            if let Some(web_status) = web_mgr.status(sid, now_ms) {
+                return serde_json::to_value(web_status).map_err(|e| {
+                    RpcError::new(RpcError::INTERNAL_ERROR, format!("serialize status: {e}"))
+                });
+            }
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("unknown pairing session_id '{sid}'"),
+            ));
         }
 
-        let sessions = mgr.list_statuses(now_ms);
+        let mut sessions: Vec<Value> = mgr
+            .list_statuses(now_ms)
+            .into_iter()
+            .filter_map(|s| serde_json::to_value(s).ok())
+            .collect();
+        drop(mgr);
+        let mut web_mgr = controller
+            .web_sessions
+            .lock()
+            .expect("web_sessions lock poisoned");
+        for ws in web_mgr.list_statuses(now_ms) {
+            if let Ok(v) = serde_json::to_value(ws) {
+                sessions.push(v);
+            }
+        }
         Ok(json!({ "sessions": sessions }))
     }
 
@@ -623,6 +731,52 @@ impl DaemonState {
         }
         let now_ms = self.clock().now_ms();
         let controller = self.pairing_controller();
+
+        // Check whether this session belongs to the SPAKE2 web pairing manager first.
+        let is_web_session = {
+            let web_mgr = controller
+                .web_sessions
+                .lock()
+                .expect("web_sessions lock poisoned");
+            web_mgr.contains_session(&params.session_id)
+        };
+        if is_web_session {
+            let outcome = {
+                let mut web_mgr = controller
+                    .web_sessions
+                    .lock()
+                    .expect("web_sessions lock poisoned");
+                web_mgr
+                    .confirm_session(
+                        &params.session_id,
+                        params.confirm,
+                        params.sas_code.as_deref(),
+                        params.expected_origin.as_deref(),
+                        params.label.as_deref(),
+                        now_ms,
+                    )
+                    .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?
+            };
+            return match outcome {
+                crate::web_pairing::WebPairConfirmOutcome::Rejected {
+                    status,
+                    completion_tx,
+                    reason,
+                } => {
+                    if let Some(tx) = completion_tx {
+                        let _ = tx.send(crate::web_pairing::WebPairCompletion::Rejected { reason });
+                    }
+                    Ok(json!({
+                        "confirmed": false,
+                        "mode": "web",
+                        "status": status,
+                    }))
+                }
+                crate::web_pairing::WebPairConfirmOutcome::Approved(approved) => {
+                    crate::web_pairing::finalize_approved_web_pairing(self, *approved).await
+                }
+            };
+        }
 
         // Atomically transition the session state and take ownership of the waiting stream
         // ONLY when `confirm_sas` actually leaves `AwaitingSasConfirm` or burns the session.
@@ -737,6 +891,30 @@ impl DaemonState {
         let now_ms = self.clock().now_ms();
         let controller = self.pairing_controller();
 
+        let is_web_session = {
+            let web_mgr = controller
+                .web_sessions
+                .lock()
+                .expect("web_sessions lock poisoned");
+            web_mgr.contains_session(&params.session_id)
+        };
+        if is_web_session {
+            let (status, tx) = controller
+                .web_sessions
+                .lock()
+                .expect("web_sessions lock poisoned")
+                .cancel_session(&params.session_id, now_ms)
+                .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e))?;
+            if let Some(tx) = tx {
+                let _ = tx.send(crate::web_pairing::WebPairCompletion::Rejected {
+                    reason: "cancelled by host".to_owned(),
+                });
+            }
+            return serde_json::to_value(status).map_err(|e| {
+                RpcError::new(RpcError::INTERNAL_ERROR, format!("serialize status: {e}"))
+            });
+        }
+
         let status = controller
             .manager
             .lock()
@@ -799,6 +977,17 @@ impl DaemonState {
         }))
     }
 
+    /// Returns `true` if any owner-initiated web SPAKE2 pairing session is currently active.
+    pub async fn has_active_web_pairing(&self) -> bool {
+        let now_ms = self.clock().now_ms();
+        let mut web_mgr = self
+            .pairing_controller()
+            .web_sessions
+            .lock()
+            .expect("web_sessions lock poisoned");
+        web_mgr.has_active_session(now_ms)
+    }
+
     async fn mint_and_enroll_pair_v3_peer(
         self: &Arc<Self>,
         joiner_peer_id: &PeerId,
@@ -807,6 +996,31 @@ impl DaemonState {
         can_enroll_ephemeral: bool,
         allowed_projects: Vec<ProjectSlug>,
         cert_ttl_ms: u64,
+    ) -> Result<(PairV3IssuedBundle, PeerRecord), RpcError> {
+        self.mint_and_enroll_pair_peer_with_metadata(
+            joiner_peer_id,
+            label,
+            trust_tier,
+            can_enroll_ephemeral,
+            allowed_projects,
+            cert_ttl_ms,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn mint_and_enroll_pair_peer_with_metadata(
+        self: &Arc<Self>,
+        joiner_peer_id: &PeerId,
+        label: &str,
+        trust_tier: NodeTrustTier,
+        can_enroll_ephemeral: bool,
+        allowed_projects: Vec<ProjectSlug>,
+        cert_ttl_ms: u64,
+        bound_origin: Option<String>,
+        tunnel_x25519_pubkey_hex: Option<String>,
     ) -> Result<(PairV3IssuedBundle, PeerRecord), RpcError> {
         let _mesh_guard = self.mesh_lock().lock().await;
         let bus_key = self.load_or_generate_bus_identity_key().await?;
@@ -938,6 +1152,8 @@ impl DaemonState {
             enrolled_by_cert_id: issued_cert.claims.issuer_cert_id.clone(),
             paired_at_ms: now_ms,
             last_seen_ms: None,
+            bound_origin,
+            tunnel_x25519_pubkey_hex,
         };
         peer_store
             .upsert_peer(peer_record.clone())
@@ -1026,6 +1242,8 @@ impl DaemonState {
             enrolled_by_cert_id: bundle.host_cert.claims.issuer_cert_id.clone(),
             paired_at_ms: now_ms,
             last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         };
 
         let issued_cert = bundle.issued_cert.clone();

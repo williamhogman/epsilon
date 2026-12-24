@@ -65,7 +65,7 @@ pub struct Cli {
 Command Groups:
   Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
   Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
-  Mesh & Pairing:     mesh, bus, coord, policy, cp, git-sync
+  Mesh & Pairing:     pair, mesh, bus, coord, policy, cp, git-sync
   Daemon & Models:    daemon, models, cache, file, mcp
   Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
@@ -670,8 +670,10 @@ pub enum Commands {
     Schedule(ScheduleArgs),
 
     // --- Mesh & Pairing ---
-    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
+    /// Pair browser and device clients into your Personal Mesh (`epsilon pair web`).
     #[command(next_help_heading = "Mesh & Pairing")]
+    Pair(super::pair::PairArgs),
+    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
     Mesh(crate::mesh::MeshArgs),
     /// Manage zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous.
     Bus(crate::bus::BusArgs),
@@ -860,6 +862,10 @@ pub struct DaemonArgs {
     /// Explicit strict local UDP bind port (`1..=65535`) for the `iroh` QUIC endpoint (overrides `$EPSILON_IROH_PORT`).
     #[arg(long = "iroh-port", value_name = "PORT", value_parser = parse_nonzero_port_arg)]
     pub iroh_port: Option<u16>,
+
+    /// Loopback WebSocket (`Noise_IK` / SPAKE2) bind port on `127.0.0.1` (`0` disables the loopback WS listener; default tries `29471, 29472, 29473` non-fatally).
+    #[arg(long = "loopback-ws-port", value_name = "PORT")]
+    pub loopback_ws_port: Option<u16>,
 
     /// Daemon-wide automatic `direnv` mode (`auto`, `on`, or `off`; overrides `$EPSILON_DIRENV`, default: `auto`).
     #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]

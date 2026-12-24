@@ -926,6 +926,8 @@ mod tests {
                 enrolled_by_cert_id: None,
                 paired_at_ms: 1_000,
                 last_seen_ms: Some(42_000),
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             },
             PeerRecord {
                 peer_id: revoked_pid.clone(),
@@ -944,6 +946,8 @@ mod tests {
                 enrolled_by_cert_id: Some("cert-1".to_owned()),
                 paired_at_ms: 2_000,
                 last_seen_ms: None,
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             },
         ];
 
@@ -1132,6 +1136,8 @@ mod tests {
             enrolled_by_cert_id: None,
             paired_at_ms: 1,
             last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         }];
         state.daemon_info = Some(DaemonInfoSnapshot {
             pid: 1,

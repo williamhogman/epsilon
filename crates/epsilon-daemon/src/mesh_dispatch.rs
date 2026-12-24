@@ -5896,6 +5896,8 @@ mod tests {
             enrolled_by_cert_id: None,
             paired_at_ms: 100,
             last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         };
 
         assert_eq!(

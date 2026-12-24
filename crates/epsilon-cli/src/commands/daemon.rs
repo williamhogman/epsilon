@@ -225,6 +225,19 @@ pub(super) async fn run_daemon_command(
         .with_direnv_mode(direnv_mode)
         .with_enable_iroh_listener(enable_listener)
         .with_enable_auto_reflection(auto_reflect);
+    match args.loopback_ws_port {
+        Some(0) => {
+            cfg = cfg.with_enable_loopback_ws(false);
+        }
+        Some(port) => {
+            cfg = cfg
+                .with_enable_loopback_ws(true)
+                .with_loopback_ws_port(Some(port), false);
+        }
+        None => {
+            cfg = cfg.with_enable_loopback_ws(true);
+        }
+    }
     if let Some(port) = iroh_bind_port {
         cfg = cfg.with_iroh_bind_port(Some(port), true);
     }

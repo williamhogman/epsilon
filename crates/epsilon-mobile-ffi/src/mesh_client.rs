@@ -1742,6 +1742,8 @@ async fn pair_v3_join_inner(
                     enrolled_by_cert_id: bundle.host_cert.claims.issuer_cert_id.clone(),
                     paired_at_ms: completion_now_ms,
                     last_seen_ms: Some(completion_now_ms),
+                    bound_origin: None,
+                    tunnel_x25519_pubkey_hex: None,
                 };
                 Ok(MeshPairingV3JoinResult {
                     host_peer_id: bundle.host_peer_id.clone(),

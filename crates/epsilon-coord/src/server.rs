@@ -36,6 +36,10 @@ use crate::mailbox::{MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope}
 use crate::pairing::{
     CreatePairSlotRequest, PairingBroker, SubmitPairAttemptRequest, SubmitPairConfirmRequest,
 };
+use crate::relay::{
+    RelayHub, check_relay_upgrade_headers, parse_claim_token_header, serve_relay_client_ws,
+    serve_relay_daemon_ws,
+};
 
 const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
 
@@ -46,12 +50,14 @@ struct SharedState {
     directory: Mutex<DirectoryStore>,
     pairing: Mutex<PairingBroker>,
     mailbox: Mutex<MailboxStore>,
+    relay_hub: Arc<RelayHub>,
     shutdown_tx: broadcast::Sender<()>,
 }
 
 /// Running handle for an `epsilon-coord` server instance.
 pub struct CoordServerHandle {
     addr: SocketAddr,
+    relay_hub: Arc<RelayHub>,
     shutdown_tx: broadcast::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -72,10 +78,12 @@ impl CoordServerHandle {
         let max_connections = config.max_connections;
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
+        let relay_hub = Arc::new(RelayHub::new(config.relay_limits.clone()));
         let state = Arc::new(SharedState {
             directory: Mutex::new(DirectoryStore::new(config.directory_limits.clone())),
             pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
             mailbox: Mutex::new(mailbox_store),
+            relay_hub: Arc::clone(&relay_hub),
             rate_limiter: Mutex::new(RateLimiter::default()),
             config,
             clock,
@@ -145,6 +153,7 @@ impl CoordServerHandle {
 
         Ok(Self {
             addr,
+            relay_hub,
             shutdown_tx,
             task,
         })
@@ -155,9 +164,19 @@ impl CoordServerHandle {
         self.addr
     }
 
+    /// Return the number of currently active blind-relay streams in the hub.
+    pub fn active_relay_streams(&self) -> usize {
+        self.relay_hub.active_stream_count()
+    }
+
     /// Return the `http://...` base URL of this server.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
+    }
+
+    /// Return the `ws://...` URL for a given path (e.g. `/v1/relay/client/ws`).
+    pub fn ws_url(&self, path: &str) -> String {
+        format!("ws://{}{path}", self.addr)
     }
 
     /// Gracefully shut down the server and await its accept loop.
@@ -339,6 +358,34 @@ async fn handle_request(
             req,
             mailbox_id.to_owned(),
             query.as_deref(),
+            now_ms,
+            conn_permit,
+        ));
+    }
+
+    // Blind E2EE WSS Stream Relay routes:
+    //   GET /v1/relay/daemon/{slot}/ws
+    //   GET /v1/relay/client/ws
+    if method == Method::GET
+        && let Some(rest) = path.strip_prefix("/v1/relay/daemon/")
+        && let Some(slot_id) = rest.strip_suffix("/ws")
+    {
+        return Ok(handle_relay_daemon_ws_upgrade(
+            state,
+            peer_addr,
+            req,
+            slot_id.to_owned(),
+            path,
+            now_ms,
+            conn_permit,
+        ));
+    }
+    if method == Method::GET && path == "/v1/relay/client/ws" {
+        return Ok(handle_relay_client_ws_upgrade(
+            state,
+            peer_addr,
+            req,
+            path,
             now_ms,
             conn_permit,
         ));
@@ -577,6 +624,169 @@ fn handle_mailbox_ws_upgrade(
             }
             Err(err) => {
                 warn!(error = %err, "mailbox WebSocket upgrade failed");
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept_key)
+        .body(Full::new(Bytes::new()))
+        .expect("valid 101 Switching Protocols response")
+}
+
+fn check_relay_rate_limit(
+    state: &SharedState,
+    peer_addr: SocketAddr,
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> CoordResult<()> {
+    if let HostingMode::Open(ref open_cfg) = state.config.hosting_mode {
+        let client_key =
+            extract_client_ip(peer_addr, headers, state.config.trust_forwarded_for).to_string();
+        let mut limiter = state
+            .rate_limiter
+            .lock()
+            .map_err(|_| CoordError::Transport("rate limiter lock poisoned".to_owned()))?;
+        limiter.check(
+            &client_key,
+            open_cfg.rate_limit_capacity,
+            open_cfg.rate_limit_refill_per_sec,
+            now_ms,
+        )?;
+    }
+    Ok(())
+}
+
+fn handle_relay_daemon_ws_upgrade(
+    state: Arc<SharedState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+    slot_id: String,
+    path: String,
+    now_ms: u64,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Resp {
+    if let Err(err) = epsilon_crypto::validate_slot_id(&slot_id) {
+        return error_response(&CoordError::InvalidInput(err.to_string()));
+    }
+    if let Err(err) = check_relay_rate_limit(&state, peer_addr, req.headers(), now_ms) {
+        return error_response(&err);
+    }
+    let already_authenticated =
+        match check_relay_upgrade_headers(&state.config.hosting_mode, req.headers(), &path, now_ms)
+        {
+            Ok(flag) => flag,
+            Err(err) => return error_response(&err),
+        };
+    let header_claim_hash = match parse_claim_token_header(req.headers()) {
+        Ok(hash) => hash,
+        Err(err) => return error_response(&err),
+    };
+    let Some(ws_key) = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return error_response(&CoordError::InvalidInput(
+            "missing Sec-WebSocket-Key header".to_owned(),
+        ));
+    };
+
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+    let on_upgrade = hyper::upgrade::on(req);
+    let hub = Arc::clone(&state.relay_hub);
+    let hosting_mode = state.config.hosting_mode.clone();
+    let clock = Arc::clone(&state.clock);
+    let shutdown_rx = state.shutdown_tx.subscribe();
+
+    tokio::spawn(async move {
+        let _permit = conn_permit;
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                serve_relay_daemon_ws(
+                    upgraded,
+                    hub,
+                    hosting_mode,
+                    clock,
+                    slot_id,
+                    path,
+                    already_authenticated,
+                    header_claim_hash,
+                    shutdown_rx,
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!(error = %err, "relay daemon WebSocket upgrade failed");
+            }
+        }
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::SEC_WEBSOCKET_ACCEPT, accept_key)
+        .body(Full::new(Bytes::new()))
+        .expect("valid 101 Switching Protocols response")
+}
+
+fn handle_relay_client_ws_upgrade(
+    state: Arc<SharedState>,
+    peer_addr: SocketAddr,
+    req: Request<Incoming>,
+    path: String,
+    now_ms: u64,
+    conn_permit: Arc<OwnedSemaphorePermit>,
+) -> Resp {
+    if let Err(err) = check_relay_rate_limit(&state, peer_addr, req.headers(), now_ms) {
+        return error_response(&err);
+    }
+    let already_authenticated =
+        match check_relay_upgrade_headers(&state.config.hosting_mode, req.headers(), &path, now_ms)
+        {
+            Ok(flag) => flag,
+            Err(err) => return error_response(&err),
+        };
+    let Some(ws_key) = req
+        .headers()
+        .get(header::SEC_WEBSOCKET_KEY)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+    else {
+        return error_response(&CoordError::InvalidInput(
+            "missing Sec-WebSocket-Key header".to_owned(),
+        ));
+    };
+
+    let accept_key = derive_accept_key(ws_key.as_bytes());
+    let on_upgrade = hyper::upgrade::on(req);
+    let hub = Arc::clone(&state.relay_hub);
+    let hosting_mode = state.config.hosting_mode.clone();
+    let clock = Arc::clone(&state.clock);
+    let shutdown_rx = state.shutdown_tx.subscribe();
+
+    tokio::spawn(async move {
+        let _permit = conn_permit;
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                serve_relay_client_ws(
+                    upgraded,
+                    hub,
+                    hosting_mode,
+                    clock,
+                    path,
+                    already_authenticated,
+                    shutdown_rx,
+                )
+                .await;
+            }
+            Err(err) => {
+                warn!(error = %err, "relay client WebSocket upgrade failed");
             }
         }
     });

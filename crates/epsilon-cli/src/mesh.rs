@@ -3649,6 +3649,8 @@ mod tests {
             revoked,
             paired_at_ms: now_ms - 1_000,
             last_seen_ms: Some(now_ms),
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: None,
         };
 
         let list_json = json!({
@@ -4063,6 +4065,8 @@ mod tests {
                 revoked: false,
                 paired_at_ms: now_ms - 1_000,
                 last_seen_ms: Some(now_ms),
+                bound_origin: None,
+                tunnel_x25519_pubkey_hex: None,
             });
         }
 
