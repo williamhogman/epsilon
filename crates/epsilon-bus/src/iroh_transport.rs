@@ -1368,7 +1368,7 @@ impl Drop for ActiveConnGuard {
 /// Shared state across [`IrohBusTransport`], [`BusProtocolHandler`], and [`RpcProtocolHandler`].
 struct TransportShared {
     local_peer_id: PeerId,
-    endpoint: Endpoint,
+    endpoint: StdRwLock<Option<Endpoint>>,
     relay_disabled_local_only: bool,
     configured_custom_relay: Option<String>,
     authorizer: Arc<StdRwLock<MultiScopeAuthorizer>>,
@@ -1388,14 +1388,22 @@ struct TransportShared {
 }
 
 impl TransportShared {
+    fn endpoint(&self) -> Option<Endpoint> {
+        self.endpoint.read().ok().and_then(|guard| guard.clone())
+    }
+
     fn local_advertised_endpoint(&self) -> (Vec<String>, Option<String>, u64) {
+        let Some(endpoint) = self.endpoint() else {
+            let now_ms = current_time_ms(self.clock.as_deref());
+            return (Vec::new(), None, now_ms);
+        };
         let mut unique_addrs = BTreeSet::new();
-        for sock in self.endpoint.bound_sockets() {
+        for sock in endpoint.bound_sockets() {
             if !sock.ip().is_unspecified() && sock.port() != 0 {
                 unique_addrs.insert(sock.to_string());
             }
         }
-        let ep_addr = self.endpoint.addr();
+        let ep_addr = endpoint.addr();
         for sock in ep_addr.ip_addrs() {
             if !sock.ip().is_unspecified() && sock.port() != 0 {
                 unique_addrs.insert(sock.to_string());
@@ -2923,8 +2931,9 @@ impl ProtocolHandler for PairProtocolHandler {
 type DialLockMap = BTreeMap<(PeerId, ActiveAlpnKind), Arc<AsyncMutex<()>>>;
 
 pub struct IrohBusTransport {
+    local_endpoint_id: EndpointId,
     shared: Arc<TransportShared>,
-    router: Router,
+    router: StdMutex<Option<Router>>,
     dial_locks: StdMutex<DialLockMap>,
     inbox_tx: Arc<StdMutex<Option<mpsc::Sender<AuthenticatedInboundFrame>>>>,
     inbox_rx: AsyncMutex<mpsc::Receiver<AuthenticatedInboundFrame>>,
@@ -2934,6 +2943,8 @@ pub struct IrohBusTransport {
     pair_stream_rx: AsyncMutex<Option<mpsc::Receiver<InboundPairStream>>>,
     endpoint_obs_rx: AsyncMutex<Option<mpsc::Receiver<PeerEndpointObserved>>>,
     local_addr_tx: watch::Sender<LocalEndpointSnapshot>,
+    local_addr_watcher: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    shutdown_lock: AsyncMutex<()>,
     is_shutdown: Arc<AtomicBool>,
     handshake_timeout: Duration,
     frame_timeout: Duration,
@@ -3086,9 +3097,10 @@ impl IrohBusTransport {
         let (revocation_tx, _revocation_rx) = watch::channel(0u64);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
 
+        let local_endpoint_id = endpoint.id();
         let shared = Arc::new(TransportShared {
             local_peer_id,
-            endpoint: endpoint.clone(),
+            endpoint: StdRwLock::new(Some(endpoint.clone())),
             relay_disabled_local_only,
             configured_custom_relay,
             authorizer,
@@ -3112,13 +3124,20 @@ impl IrohBusTransport {
 
         // Spawn shutdown-aware watcher forwarding `endpoint.watch_addr()` updates to
         // `local_addr_tx` so the daemon can proactively gossip signed `EndpointAnnounce` (Layer C).
-        {
+        let local_addr_watcher = {
             let watch_shared = Arc::clone(&shared);
             let tx = local_addr_tx.clone();
             let mut shutdown_rx = shared.shutdown_tx.subscribe();
             tokio::spawn(async move {
-                let mut watcher = watch_shared.endpoint.watch_addr();
+                let Some(watch_endpoint) = watch_shared.endpoint() else {
+                    return;
+                };
+                let mut watcher = watch_endpoint.watch_addr();
+                drop(watch_endpoint);
                 loop {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
                     tokio::select! {
                         biased;
                         _ = shutdown_rx.changed() => break,
@@ -3134,8 +3153,8 @@ impl IrohBusTransport {
                         }
                     }
                 }
-            });
-        }
+            })
+        };
 
         let bus_handler = BusProtocolHandler {
             shared: Arc::clone(&shared),
@@ -3168,8 +3187,9 @@ impl IrohBusTransport {
             .spawn();
 
         Ok(Self {
+            local_endpoint_id,
             shared,
-            router,
+            router: StdMutex::new(Some(router)),
             dial_locks: StdMutex::new(BTreeMap::new()),
             inbox_tx,
             inbox_rx: AsyncMutex::new(inbox_rx_raw),
@@ -3179,6 +3199,8 @@ impl IrohBusTransport {
             pair_stream_rx: AsyncMutex::new(Some(pair_rx_raw)),
             endpoint_obs_rx: AsyncMutex::new(Some(obs_rx_raw)),
             local_addr_tx,
+            local_addr_watcher: StdMutex::new(Some(local_addr_watcher)),
+            shutdown_lock: AsyncMutex::new(()),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             handshake_timeout: config.handshake_timeout,
             frame_timeout: config.frame_timeout,
@@ -3186,15 +3208,25 @@ impl IrohBusTransport {
         })
     }
 
+    fn live_endpoint(&self) -> Option<Endpoint> {
+        if self.is_shutdown.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.shared.endpoint()
+    }
+
     /// Return the local `iroh` [`EndpointId`].
     pub fn local_endpoint_id(&self) -> EndpointId {
-        self.router.endpoint().id()
+        self.local_endpoint_id
     }
 
     /// Return the local [`EndpointAddr`], always including immediately bound non-unspecified sockets.
     pub fn local_endpoint_addr(&self) -> EndpointAddr {
-        let mut addr = self.router.endpoint().addr();
-        for sock in self.router.endpoint().bound_sockets() {
+        let Some(endpoint) = self.live_endpoint() else {
+            return EndpointAddr::new(self.local_endpoint_id);
+        };
+        let mut addr = endpoint.addr();
+        for sock in endpoint.bound_sockets() {
             if !sock.ip().is_unspecified() {
                 addr = addr.with_ip_addr(sock);
             }
@@ -3204,7 +3236,9 @@ impl IrohBusTransport {
 
     /// Return the locally bound UDP socket addresses of the underlying `iroh` endpoint.
     pub fn bound_sockets(&self) -> Vec<SocketAddr> {
-        self.router.endpoint().bound_sockets()
+        self.live_endpoint()
+            .map(|endpoint| endpoint.bound_sockets())
+            .unwrap_or_default()
     }
 
     /// Return the active home relay URL advertised by this endpoint, if relays are enabled.
@@ -3303,10 +3337,11 @@ impl IrohBusTransport {
         direct_addrs: &[SocketAddr],
         relay_url: Option<&str>,
     ) -> BusResult<(SendStream, RecvStream, Connection)> {
+        let endpoint = self
+            .live_endpoint()
+            .ok_or_else(|| BusError::InvalidState("iroh bus transport is shut down".to_owned()))?;
         let addr = build_pair_endpoint_addr(target_peer_id, direct_addrs, relay_url)?;
-        let conn = self
-            .router
-            .endpoint()
+        let conn = endpoint
             .connect(addr, EPSILON_PAIR_ALPN)
             .await
             .map_err(|err| BusError::Transport(format!("failed dialing /epsilon/pair/1: {err}")))?;
@@ -3403,7 +3438,10 @@ impl IrohBusTransport {
         if self.shared.relay_disabled_local_only {
             return true;
         }
-        tokio::time::timeout(timeout, self.router.endpoint().online())
+        let Some(endpoint) = self.live_endpoint() else {
+            return false;
+        };
+        tokio::time::timeout(timeout, endpoint.online())
             .await
             .is_ok()
     }
@@ -4052,6 +4090,7 @@ impl IrohBusTransport {
     pub async fn shutdown(&self) -> BusResult<()> {
         self.is_shutdown.store(true, Ordering::SeqCst);
         let _ = self.shared.shutdown_tx.send(true);
+        let _shutdown_guard = self.shutdown_lock.lock().await;
         if let Ok(mut guard) = self.inbox_tx.lock() {
             guard.take();
         }
@@ -4065,10 +4104,49 @@ impl IrohBusTransport {
             guard.take();
         }
         self.shared.close_all_conns(ERR_SHUTDOWN, b"shutdown");
-        self.router
-            .shutdown()
-            .await
-            .map_err(|err| BusError::Io(format!("iroh router shutdown failed: {err}")))
+        let watcher_handle = self
+            .local_addr_watcher
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(handle) = watcher_handle {
+            let _ = handle.await;
+        }
+        let router = self.router.lock().ok().and_then(|mut guard| guard.take());
+        let shutdown_res = match router.as_ref() {
+            Some(router) => router
+                .shutdown()
+                .await
+                .map_err(|err| BusError::Io(format!("iroh router shutdown failed: {err}"))),
+            None => Ok(()),
+        };
+        let shared_endpoint = self
+            .shared
+            .endpoint
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        // `iroh` closes kernel UDP sockets only when the last `Endpoint` clone drops, and
+        // `netwatch::UdpSocket::drop` defers `libc::close` to an unjoined `spawn_blocking`
+        // task whenever `tokio::runtime::Handle::try_current()` succeeds. Dropping the final
+        // `Endpoint` clones on a plain OS thread (outside any Tokio runtime context) runs
+        // `libc::close` synchronously before `shutdown()` returns, making immediate strict UDP
+        // port reclaim deterministic with zero sleeps or retries.
+        if router.is_some() || shared_endpoint.is_some() {
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            if std::thread::Builder::new()
+                .name("iroh-udp-close".to_owned())
+                .spawn(move || {
+                    drop(router);
+                    drop(shared_endpoint);
+                    let _ = done_tx.send(());
+                })
+                .is_ok()
+            {
+                let _ = done_rx.await;
+            }
+        }
+        shutdown_res
     }
 
     async fn send_frame_inner(
@@ -4712,13 +4790,13 @@ impl IrohBusTransport {
         target_addr: EndpointAddr,
         alpn: &'static [u8],
     ) -> BusResult<Connection> {
-        tokio::time::timeout(
-            self.handshake_timeout,
-            self.router.endpoint().connect(target_addr, alpn),
-        )
-        .await
-        .map_err(|_| BusError::Io(format!("timed out connecting to iroh peer '{peer}'")))?
-        .map_err(|err| BusError::Io(format!("failed to connect to iroh peer '{peer}': {err}")))
+        let endpoint = self
+            .live_endpoint()
+            .ok_or_else(|| BusError::InvalidState("iroh bus transport is shut down".to_owned()))?;
+        tokio::time::timeout(self.handshake_timeout, endpoint.connect(target_addr, alpn))
+            .await
+            .map_err(|_| BusError::Io(format!("timed out connecting to iroh peer '{peer}'")))?
+            .map_err(|err| BusError::Io(format!("failed to connect to iroh peer '{peer}': {err}")))
     }
 
     fn relay_fallback_addr(&self, expected_id: EndpointId) -> Option<EndpointAddr> {
@@ -4904,6 +4982,14 @@ impl Drop for IrohBusTransport {
         }
         self.shared
             .close_all_conns(ERR_SHUTDOWN, b"transport dropped");
+        if let Some(handle) = self
+            .local_addr_watcher
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+        {
+            handle.abort();
+        }
     }
 }
 
@@ -5722,5 +5808,40 @@ mod tests {
             "expected EVERY bound socket (IPv4 + IPv6) on Custom relay to use requested port {custom_port}, got {custom_addrs:?}"
         );
         let _ = custom_transport.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_deterministically_drops_watcher_and_reclaims_strict_udp_port() {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("probe free port");
+        let port = probe.local_addr().expect("probe local addr").port();
+        drop(probe);
+
+        for cycle in 0..25 {
+            let transport = IrohBusTransport::bind(
+                IrohBusConfig::local_only(KeySource::Ephemeral).with_bind_port(Some(port), true),
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("cycle {cycle}: strict bind on port {port} failed: {err}")
+            });
+            let bound = transport.bound_sockets();
+            assert!(
+                !bound.is_empty() && bound.iter().all(|addr| addr.port() == port),
+                "cycle {cycle}: expected all bound sockets on port {port}, got {bound:?}"
+            );
+
+            transport
+                .shutdown()
+                .await
+                .unwrap_or_else(|err| panic!("cycle {cycle}: shutdown failed: {err}"));
+
+            assert_eq!(
+                Arc::strong_count(&transport.shared),
+                1,
+                "cycle {cycle}: shutdown() must join all background tasks holding TransportShared/Endpoint"
+            );
+
+            drop(transport);
+        }
     }
 }
