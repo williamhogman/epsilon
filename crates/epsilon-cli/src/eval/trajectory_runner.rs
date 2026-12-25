@@ -2423,20 +2423,46 @@ fn run_swarm_members(
     Ok(())
 }
 
-fn compute_diff_hygiene(workspace: &Path) -> Option<DiffHygiene> {
-    let status = Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(workspace)
+fn diff_hygiene_status(git: &mut Command) -> Option<Vec<u8>> {
+    // Reserve this child's stderr for diagnostics. Trace2 targets can also come from Git config.
+    for target in [
+        "GIT_TRACE",
+        "GIT_TRACE_BARE",
+        "GIT_TRACE_CURL",
+        "GIT_TRACE_FSMONITOR",
+        "GIT_TRACE_PACKET",
+        "GIT_TRACE_PACKFILE",
+        "GIT_TRACE_PACK_ACCESS",
+        "GIT_TRACE_PERFORMANCE",
+        "GIT_TRACE_REFS",
+        "GIT_TRACE_SETUP",
+        "GIT_TRACE_SHALLOW",
+        "GIT_TRACE_UNTRACKED_STATS",
+        "GIT_TRACE_WORKING_TREE_ENCODING",
+        "GIT_TRACE2",
+        "GIT_TRACE2_EVENT",
+        "GIT_TRACE2_PERF",
+    ] {
+        git.env(target, "0");
+    }
+    let status = git
+        .args(["status", "--porcelain", "--untracked-files=all"])
         .stdin(Stdio::null())
         .output()
         .ok()?;
-    if !status.status.success() {
+    // Git can skip unreadable directories and warn on stderr while exiting successfully.
+    if !status.status.success() || !status.stderr.is_empty() {
         return None;
     }
+    Some(status.stdout)
+}
+
+fn compute_diff_hygiene(workspace: &Path) -> Option<DiffHygiene> {
+    let status = diff_hygiene_status(Command::new("git").current_dir(workspace))?;
     let mut untracked = 0u64;
     let mut staged = 0u64;
     let mut modified = 0u64;
-    for line in String::from_utf8_lossy(&status.stdout).lines() {
+    for line in String::from_utf8_lossy(&status).lines() {
         let bytes = line.as_bytes();
         if bytes.len() < 2 {
             continue;
@@ -3348,6 +3374,80 @@ mod budget_probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_hygiene_counts_untracked_files_even_when_hidden_or_grouped() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        fs::write(dir.join(".gitignore"), "!*\n*.ignored\n").unwrap();
+        EvalSandbox::init_git_repo(dir).unwrap();
+        fs::create_dir(dir.join("notes")).unwrap();
+        for path in ["notes.txt", "notes/a", "notes/b", "notes/c.ignored"] {
+            fs::write(dir.join(path), "").unwrap();
+        }
+
+        for mode in ["no", "normal"] {
+            let status = Command::new("git")
+                .args(["config", "status.showUntrackedFiles", mode])
+                .current_dir(dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            let hygiene = compute_diff_hygiene(dir).unwrap();
+            assert!(!hygiene.clean_working_tree, "mode={mode}");
+            assert_eq!(hygiene.untracked_files, 3, "mode={mode}");
+            assert_eq!(hygiene.modified_files, 0);
+            assert_eq!(hygiene.staged_files, 0);
+        }
+    }
+
+    #[test]
+    fn diff_hygiene_is_unavailable_when_git_status_warns() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        EvalSandbox::init_git_repo(dir).unwrap();
+        assert!(compute_diff_hygiene(dir).unwrap().clean_working_tree);
+
+        // An overlong exclude path triggers a read warning even for privileged test users.
+        let config = Command::new("git")
+            .args(["config", "core.excludesFile"])
+            .arg("x".repeat(libc::PATH_MAX as usize))
+            .current_dir(dir)
+            .status()
+            .unwrap();
+        assert!(config.success());
+        let status = Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=all"])
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty());
+        assert!(!status.stderr.is_empty());
+        assert!(compute_diff_hygiene(dir).is_none());
+    }
+
+    #[test]
+    fn diff_hygiene_status_ignores_environment_and_config_tracing() {
+        let repo = tempfile::tempdir().unwrap();
+        let dir = repo.path();
+        EvalSandbox::init_git_repo(dir).unwrap();
+        let config = dir.join(".git/trace-config");
+        fs::write(
+            &config,
+            "[trace2]\nnormalTarget = 2\neventTarget = 2\nperfTarget = 2\n",
+        )
+        .unwrap();
+        let mut git = Command::new("git");
+        git.current_dir(dir)
+            .env("GIT_TRACE", "1")
+            .env("GIT_TRACE_SETUP", "1")
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env_remove("GIT_TRACE2")
+            .env_remove("GIT_TRACE2_EVENT")
+            .env_remove("GIT_TRACE2_PERF");
+        assert!(diff_hygiene_status(&mut git).unwrap().is_empty());
+    }
 
     #[test]
     fn telemetry_preserves_unknown_on_missing_usage_per_role_and_aggregate() {
