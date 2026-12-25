@@ -208,6 +208,34 @@ before download and require `accepted is True` on normal exit while preserving
 unknown usage as `None`, gated by a fresh ADR 0015 review. Should `26f12f6b`
 stay held, or should the owner authorize this separate recovery slice?
 
+### [Q-BOARD-PEER-HYGIENE-UTF8-PANIC] Board peer hygiene UTF-8 slice panic on target ref parsing
+
+**Open** (ADR 0015). Held Slice 3 (`(c)+(d)`, branch `epsilon/agensh-board-peer`,
+commit `9685a6a26fc9b878fabb97abf22b346b4c7fd840`, tree
+`825ea76b97175548f5b5abac8d36ee80b9f3eb8d`, base `aefada90`) from
+`eps-agensh-build` (`#86`, `#127`) remains **HELD** and strictly frozen pending
+explicit owner decision after exhausting its single allowed ADR 0015 refutation
+fix round (`#27` `REFUTE` -> Fix Round 1 `9685a6a2` resolved all 3 original
+findings -> `#84` `reviewer-board-peer-r2` `REFUTE`).
+
+Verified root-cause evidence:
+
+- `crates/epsilon-core/src/board_events.rs:1317` (`parse_board_target_ref`):
+  unguarded UTF-8 byte-slice indexing `trimmed[..4]` panics when byte index `4`
+  lands inside a multi-byte UTF-8 character.
+- Mechanical repro: `epsilon --no-autostart board show "abcé"` and
+  `board post --reply-to "abcé"` panic with exit `101`
+  (`end byte index 4 is not a char boundary; it is inside 'é'`).
+- Independent confirmation (`#93`): Codex independently reproduced 5 UTF-8
+  panics on exact commit `9685a6a2`.
+
+Proposed separate bounded recovery path (proposed): authorize a fresh
+single-line UTF-8 boundary fix
+(`trimmed.as_bytes().get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"seq:"))`)
+plus multi-byte UTF-8 regression tests and a fresh ADR 0015 review, or keep
+`9685a6a2` parked or dropped. This entry is an escalation record only; candidate
+`9685a6a2` remains strictly frozen pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
