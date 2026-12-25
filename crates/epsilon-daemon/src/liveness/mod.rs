@@ -9,6 +9,8 @@
 
 pub mod cgroup_v2;
 pub mod forensics;
+#[cfg(test)]
+mod health_tests;
 #[cfg(target_os = "linux")]
 pub mod linux_proc;
 #[cfg(target_os = "macos")]
@@ -296,7 +298,7 @@ impl ForensicReply {
 }
 
 enum SamplerCommand {
-    RegisterTask(Box<SupervisedTaskRegistration>),
+    RegisterTask(Box<SupervisedTaskRegistration>, Arc<str>),
     UnregisterTask {
         task_key: String,
         cgroup_path: Option<PathBuf>,
@@ -338,6 +340,7 @@ enum SamplerCommand {
 
 struct TrackedSamplerTask {
     reg: SupervisedTaskRegistration,
+    registration: Arc<str>,
     fsm: SubprocessWatchdogFsm,
     raw_output_bytes: u64,
     meaningful_output_bytes: u64,
@@ -346,20 +349,70 @@ struct TrackedSamplerTask {
     last_escaped: Vec<ProcessIdentity>,
 }
 
+#[derive(Debug)]
+struct CachedHealth {
+    registration: Arc<str>,
+    snapshot: Box<AgentHealthSnapshot>,
+}
+
 /// Shared lock-free / fast-mutex snapshot state written by `DedicatedSamplerThread` and read
 /// by Tokio RPC handlers & `DrainController` without ever blocking Tokio (`F1-C5`).
 #[derive(Debug, Default)]
 struct WatchdogSharedState {
-    health_by_session: BTreeMap<SessionId, AgentHealthSnapshot>,
+    // One sample per live registration in publication order. The last sample represents
+    // the session, even when several tasks were sampled on the same tick.
+    health_by_session: BTreeMap<SessionId, Vec<CachedHealth>>,
     forensics_by_session: BTreeMap<SessionId, Vec<ForensicBundle>>,
     explicit_hints: BTreeMap<SessionId, ExplicitWaitHint>,
     grace_snoozes: BTreeMap<SessionId, GraceSnooze>,
     snooze_extensions: BTreeMap<SessionId, u32>,
     /// Keyed by `task_key` so multiple concurrent tasks per session (e.g. background task +
     /// foreground command) are all tracked independently for shutdown, drain, and teardown (`MF-4`).
-    active_by_task: BTreeMap<String, SupervisedTaskRegistration>,
+    active_by_task: BTreeMap<Arc<str>, SupervisedTaskRegistration>,
     escaped_by_task: BTreeMap<String, Vec<ProcessIdentity>>,
     incident_epoch: u64,
+}
+
+impl WatchdogSharedState {
+    fn register(&mut self, reg: SupervisedTaskRegistration) -> Arc<str> {
+        // A fresh allocation distinguishes registrations even if a key is reused.
+        // BTreeMap::insert alone would keep the previous key allocation.
+        self.unregister(&reg.task_key);
+        let registration: Arc<str> = Arc::from(reg.task_key.as_str());
+        self.active_by_task.insert(Arc::clone(&registration), reg);
+        registration
+    }
+
+    fn unregister(&mut self, task_key: &str) {
+        if let Some(reg) = self.active_by_task.remove(task_key)
+            && let Some(samples) = self.health_by_session.get_mut(&reg.session_id)
+        {
+            samples.retain(|sample| sample.registration.as_ref() != task_key);
+            if samples.is_empty() {
+                self.health_by_session.remove(&reg.session_id);
+            }
+        }
+    }
+
+    fn publish_health(&mut self, registration: &Arc<str>, snapshot: Box<AgentHealthSnapshot>) {
+        // Sampling happens outside the lock. A reap can win even if the sampler's
+        // unregister command is still queued or the queue was full.
+        let Some((current, reg)) = self.active_by_task.get_key_value(registration) else {
+            return;
+        };
+        if !Arc::ptr_eq(current, registration) {
+            return;
+        }
+        let samples = self
+            .health_by_session
+            .entry(reg.session_id.clone())
+            .or_default();
+        samples.retain(|sample| !Arc::ptr_eq(&sample.registration, registration));
+        samples.push(CachedHealth {
+            registration: Arc::clone(registration),
+            snapshot,
+        });
+    }
 }
 
 /// Dedicated OS sampling thread (1 thread outside Tokio's runtime & blocking pool, `F1-C5`).
@@ -597,9 +650,7 @@ fn run_sampler_loop(
                     WatchdogAction::EmitHealth(mut health) => {
                         health.containment = Some(cgroup_mgr.mode().as_str().to_owned());
                         let mut guard = shared.lock().unwrap_or_else(|p| p.into_inner());
-                        guard
-                            .health_by_session
-                            .insert(tracked.reg.session_id.clone(), *health);
+                        guard.publish_health(&tracked.registration, health);
                     }
                     WatchdogAction::CaptureForensics {
                         cause,
@@ -686,7 +737,7 @@ fn handle_sampler_cmd(
 ) -> bool {
     match cmd {
         SamplerCommand::Shutdown => return true,
-        SamplerCommand::RegisterTask(reg) => {
+        SamplerCommand::RegisterTask(reg, registration) => {
             let record = ActiveTaskRecord {
                 task_key: reg.task_key.clone(),
                 session_id: reg.session_id.clone(),
@@ -716,6 +767,7 @@ fn handle_sampler_cmd(
                 key,
                 TrackedSamplerTask {
                     reg: *reg,
+                    registration,
                     fsm,
                     raw_output_bytes: 0,
                     meaningful_output_bytes: 0,
@@ -1007,16 +1059,15 @@ impl ProcessWatchdogRegistry {
     /// Register a newly spawned `bash` child for containment, sampling, and `active_tasks.json`.
     /// Persists `active_tasks.json` off Tokio worker threads (`DedicatedSamplerThread`, `MF-5`).
     pub fn register_task(&self, reg: SupervisedTaskRegistration) {
-        {
-            let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .active_by_task
-                .insert(reg.task_key.clone(), reg.clone());
-        }
-        if let Err(mpsc::TrySendError::Full(SamplerCommand::RegisterTask(reg))) = self
+        let registration = self
+            .shared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .register(reg.clone());
+        if let Err(mpsc::TrySendError::Full(SamplerCommand::RegisterTask(reg, _))) = self
             .sampler
             .cmd_tx
-            .try_send(SamplerCommand::RegisterTask(Box::new(reg)))
+            .try_send(SamplerCommand::RegisterTask(Box::new(reg), registration))
         {
             let active_tasks = Arc::clone(&self.active_tasks);
             let record = ActiveTaskRecord {
@@ -1111,7 +1162,7 @@ impl ProcessWatchdogRegistry {
     ) {
         let cleared_until_exit = {
             let mut guard = self.shared.lock().unwrap_or_else(|p| p.into_inner());
-            guard.active_by_task.remove(task_key);
+            guard.unregister(task_key);
             guard.escaped_by_task.remove(task_key);
             guard.snooze_extensions.remove(session_id);
             let had_until_exit = guard
@@ -1164,7 +1215,8 @@ impl ProcessWatchdogRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .health_by_session
             .get(session_id)
-            .cloned()
+            .and_then(|samples| samples.last())
+            .map(|sample| (*sample.snapshot).clone())
     }
 
     /// Return all tracked session health snapshots.
@@ -1174,7 +1226,8 @@ impl ProcessWatchdogRegistry {
             .unwrap_or_else(|p| p.into_inner())
             .health_by_session
             .values()
-            .cloned()
+            .filter_map(|samples| samples.last())
+            .map(|sample| (*sample.snapshot).clone())
             .collect()
     }
 
