@@ -113,6 +113,11 @@ fn resolve_agent_spawn_kind(args: &AgentSpawnArgs) -> CliResult<AgentKind> {
     }
 }
 
+/// Both `agent.spawn` and `session.create` take canonical namespaced strings (ADR 0021).
+pub(crate) fn parse_boot_skill(raw: &str) -> Result<String, String> {
+    SkillRef::from_str(raw.trim()).map(|skill| skill.to_string())
+}
+
 /// Validate and build the canonical `agent.spawn` RPC payload deterministically (`PR-01`, `PR-08`).
 pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
     let kind = resolve_agent_spawn_kind(args)?;
@@ -133,8 +138,7 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
 
     let mut canonical_skills = Vec::with_capacity(args.skills.len());
     for raw_skill in &args.skills {
-        let parsed = SkillRef::from_str(raw_skill.trim()).map_err(CliError::Usage)?;
-        canonical_skills.push(parsed.to_string());
+        canonical_skills.push(parse_boot_skill(raw_skill).map_err(CliError::Usage)?);
     }
 
     let brief_text = read_optional_text_or_file(args.brief.clone(), args.brief_file.as_deref())?;
