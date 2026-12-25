@@ -41,13 +41,37 @@ DEEPSWE_4_OVERLAP_TASKS: tuple[str, ...] = (
     "datacurve/happy-dom-deterministic-intersectionobserver",
 )
 
+# Guide order from docs/research/2026-12-25-agensh-evaluation.md.
+_DEEPSWE_PAPER_TASKS: tuple[str, ...] = (
+    "datacurve/vulture-persistent-analysis-cache",
+    "datacurve/koota-query-predicates",
+    "datacurve/happy-dom-deterministic-intersectionobserver",
+    "datacurve/awilix-async-container-initialization",
+    "datacurve/ink-grid-box-layout",
+    "datacurve/obsidian-linter-link-format-conversion",
+    "datacurve/oxvg-structural-selector-preservation",
+    "datacurve/koota-pair-relation-tracking",
+    "datacurve/testem-bail-on-test-failure",
+    "datacurve/prometheus-transactional-reload-status",
+    "datacurve/meriyah-explicit-resource-declarations",
+    "datacurve/pest-character-class-coalescing",
+    "datacurve/helm-array-merge-strategies",
+    "datacurve/sqlfmt-create-table-ddl-formatting",
+    "datacurve/effect-sse-httpapi-streaming",
+    "datacurve/updo-policy-alerting",
+    "datacurve/termenv-preserve-ansi-resets",
+    "datacurve/bandit-structured-nosec-directives",
+    "datacurve/gql-incremental-graphql-delivery",
+    "datacurve/obsidian-linter-auto-table-of-contents",
+)
+
 # Verified Harbor v0.24.0 tag commit SHA (eps-agensh-build #15).
 DEEPSWE_HARBOR_TAG_V0240_SHA = "b53b8134e1241686dca7759af188f987ecc48e8b"
 
 # ProgramBench pins (#4, #11, #13): BOTH declare version = "1.2.5" in pyproject.toml
 # yet 895f6591 adds EvaluationResult.only_expected(...) filtering model-written tests.
 PROGRAMBENCH_REPLICATION_SHA = "27f02157c785f8da3647aa6dbbe6b9137f99f10e"
-PROGRAMBENCH_PROSPECTIVE_SHA = "895f65916bc5ba34a915d36da21fde0301125ad"
+PROGRAMBENCH_PROSPECTIVE_SHA = "895f65916bc5ba34a915d36da321fde0301125ad"
 PROGRAMBENCH_HF_TESTS_REV = "5954a1957b5e0d770ec2c5523506abd212806315"
 
 # Small epsilon for IEEE-754 floating-point budget comparisons only.
@@ -322,16 +346,8 @@ class BenchmarkProvenance:
             dataset_subset=str(data.get("dataset_subset", "")),
             task_ids=_task_ids(data.get("task_ids")),
             comparison_target=str(data.get("comparison_target", "internal_paired_control")),
-            evaluator_commit_sha=(
-                str(data["evaluator_commit_sha"])
-                if data.get("evaluator_commit_sha") is not None
-                else None
-            ),
-            hf_dataset_rev=(
-                str(data["hf_dataset_rev"])
-                if data.get("hf_dataset_rev") is not None
-                else None
-            ),
+            evaluator_commit_sha=data.get("evaluator_commit_sha"),
+            hf_dataset_rev=data.get("hf_dataset_rev"),
             scoring_method=(
                 str(data["scoring_method"])
                 if data.get("scoring_method") is not None
@@ -744,6 +760,51 @@ class ArmReport:
 # ---------------------------------------------------------------------------
 
 
+def _is_paper_target(provenance: BenchmarkProvenance) -> bool:
+    target = str(provenance.comparison_target).lower()
+    return any(marker in target for marker in _PAPER_FIG4_COMPARISON_MARKERS)
+
+
+def _requires_deepswe_paper(sources: Sequence[BenchmarkProvenance]) -> bool:
+    # The manifest and the arms can supply the benchmark and target separately.
+    return any("deepswe" in str(source.benchmark).lower() for source in sources) and any(
+        _is_paper_target(source) for source in sources
+    )
+
+
+def _check_programbench(provenance: BenchmarkProvenance) -> list[str]:
+    errors: list[str] = []
+    evaluator = provenance.evaluator_commit_sha
+    if not isinstance(evaluator, str) or evaluator not in (
+        PROGRAMBENCH_REPLICATION_SHA, PROGRAMBENCH_PROSPECTIVE_SHA
+    ):
+        errors.append(
+            "ProgramBench requires a full pinned evaluator_commit_sha "
+            f"(replication={PROGRAMBENCH_REPLICATION_SHA}, prospective={PROGRAMBENCH_PROSPECTIVE_SHA})"
+        )
+    elif _is_paper_target(provenance) and evaluator != PROGRAMBENCH_REPLICATION_SHA:
+        errors.append(
+            "ProgramBench pin mismatch: paper replication requires evaluator SHA "
+            f"{PROGRAMBENCH_REPLICATION_SHA}, got {evaluator}"
+        )
+    revision = provenance.hf_dataset_rev
+    if not isinstance(revision, str) or revision != PROGRAMBENCH_HF_TESTS_REV:
+        errors.append(f"ProgramBench requires pinned hf_dataset_rev {PROGRAMBENCH_HF_TESTS_REV}")
+    if provenance.scoring_method != "CANONICAL-KEPT":
+        if not provenance.is_synthetic_fixture:
+            errors.append(
+                "ProgramBench real evaluations must score via 'CANONICAL-KEPT' "
+                "(programbench.submission.score_instance), not "
+                f"'{provenance.scoring_method}' (erratum #13)"
+            )
+    elif provenance.is_synthetic_fixture:
+        errors.append(
+            "ProgramBench anti-bias violation: synthetic fixtures must NEVER "
+            "claim 'CANONICAL-KEPT' (real pinned programbench.submission.score_instance required)"
+        )
+    return errors
+
+
 def check_benchmark_anti_bias(
     provenance: BenchmarkProvenance,
     other_provenances: Sequence[BenchmarkProvenance] = (),
@@ -756,17 +817,30 @@ def check_benchmark_anti_bias(
     1. Comparing `deepswe-hard.yaml` (10 tasks; only 4/20 paper IDs) against
        `REPRODUCE.md §4.6` / paper Fig. 4 (20 tasks).
     2. Invalid or repeated task IDs, a different selection for the DeepSWE
-       overlap, or mismatched `task_ids` across paired arms.
-    3. ProgramBench evaluator SHA drift (`27f02157` paper replication vs
-       `895f6591` prospective) or missing HF dataset revision pin.
+       overlap or paper comparison, or mismatched `task_ids` across paired arms.
+    3. Unregistered ProgramBench evaluator or test revisions, or changes
+       to the benchmark, evaluator or synthetic status across arms.
     4. ProgramBench reporting raw CLI summary instead of `CANONICAL-KEPT` via
        `programbench.submission.score_instance`, or claiming `CANONICAL-KEPT`
        on a synthetic fixture.
     """
+    sources = (provenance, *other_provenances)
+    return _check_benchmark_sources(
+        sources,
+        require_deepswe_overlap=require_deepswe_overlap,
+        require_deepswe_paper=_requires_deepswe_paper(sources),
+    )
+
+
+def _check_benchmark_sources(
+    sources: Sequence[BenchmarkProvenance],
+    *,
+    require_deepswe_overlap: bool,
+    require_deepswe_paper: bool,
+) -> list[str]:
     errors: list[str] = []
+    provenance = sources[0]
     subset_lower = str(provenance.dataset_subset).lower()
-    target_lower = str(provenance.comparison_target).lower()
-    bench_lower = str(provenance.benchmark).lower()
 
     if not is_strict_bool(provenance.is_synthetic_fixture):
         errors.append(
@@ -783,7 +857,7 @@ def check_benchmark_anti_bias(
     if require_deepswe_overlap or subset_lower == "deepswe-4-overlap":
         if base_tasks != sorted(DEEPSWE_4_OVERLAP_TASKS):
             errors.append("deepswe-4-overlap requires the exact DeepSWE 1.1 overlap task_ids")
-        for source in (provenance, *other_provenances):
+        for source in sources:
             if str(source.benchmark).lower() != "deepswe-1.1":
                 errors.append("deepswe-4-overlap requires benchmark 'deepswe-1.1'")
             if (
@@ -794,72 +868,42 @@ def check_benchmark_anti_bias(
 
     # Trap 1: DeepSWE deepswe-hard.yaml vs REPRODUCE.md §4.6 (20-task paper numbers)
     is_deepswe_hard = any(m in subset_lower for m in _DEEPSWE_HARD_SUBSET_MARKERS)
-    is_paper_fig4_target = any(m in target_lower for m in _PAPER_FIG4_COMPARISON_MARKERS)
-    if is_deepswe_hard and is_paper_fig4_target:
+    if is_deepswe_hard and _is_paper_target(provenance):
         errors.append(
             "subset-selection anti-bias violation: cannot compare 'deepswe-hard.yaml' "
             "(10-task subset with only 4/20 paper IDs + 6 non-paper IDs) against "
             "REPRODUCE.md §4.6 / arXiv:2612.26966v1 20-task paper numbers"
         )
-    if (
-        "deepswe" in bench_lower
-        and is_paper_fig4_target
-        and len(base_tasks) != 20
-    ):
-        errors.append(
-            f"subset-selection anti-bias violation: comparison target "
-            f"'{provenance.comparison_target}' requires all 20 REPRODUCE.md §4.6 "
-            f"paper task IDs (got {len(base_tasks)})"
-        )
+    if require_deepswe_paper:
+        if any(source.benchmark != provenance.benchmark for source in sources[1:]):
+            errors.append("DeepSWE paper comparison requires matching benchmark labels")
+        if base_tasks != sorted(_DEEPSWE_PAPER_TASKS):
+            errors.append(
+                "subset-selection anti-bias violation: DeepSWE paper comparison "
+                "requires the exact 20 REPRODUCE.md §4.6 paper task IDs"
+            )
 
     # Trap 2: ProgramBench pin separation & CANONICAL-KEPT rules (#4, #11, #13, #15)
-    if "programbench" in bench_lower:
-        if not provenance.evaluator_commit_sha:
-            errors.append(
-                "ProgramBench requires explicit pinned evaluator_commit_sha "
-                f"(replication={PROGRAMBENCH_REPLICATION_SHA[:8]} vs "
-                f"prospective={PROGRAMBENCH_PROSPECTIVE_SHA[:8]})"
-            )
-        if not provenance.hf_dataset_rev:
-            errors.append(
-                "ProgramBench requires explicit pinned hf_dataset_rev "
-                f"(expected {PROGRAMBENCH_HF_TESTS_REV[:8]})"
-            )
-        if provenance.scoring_method != "CANONICAL-KEPT":
-            if not provenance.is_synthetic_fixture:
-                errors.append(
-                    "ProgramBench real evaluations must score via 'CANONICAL-KEPT' "
-                    "(programbench.submission.score_instance), not "
-                    f"'{provenance.scoring_method}' (erratum #13)"
-                )
-        elif provenance.is_synthetic_fixture:
-            errors.append(
-                "ProgramBench anti-bias violation: synthetic fixtures must NEVER "
-                "claim 'CANONICAL-KEPT' (real pinned programbench.submission.score_instance required)"
-            )
-        if (
-            is_paper_fig4_target
-            and provenance.evaluator_commit_sha
-            and not provenance.evaluator_commit_sha.startswith(PROGRAMBENCH_REPLICATION_SHA[:8])
-        ):
-            errors.append(
-                "ProgramBench pin mismatch: paper replication requires evaluator SHA "
-                f"{PROGRAMBENCH_REPLICATION_SHA[:8]}, got {provenance.evaluator_commit_sha}"
-            )
+    is_programbench = "programbench" in str(provenance.benchmark).lower()
+    if is_programbench:
+        errors.extend(_check_programbench(provenance))
 
-    # Cross-arm task_id and ProgramBench SHA parity
-    for other in other_provenances:
+    # Either the arm or the manifest can be the first argument.
+    for other in sources[1:]:
         other_tasks = sorted(_task_ids(other.task_ids))
         if other_tasks != base_tasks:
             errors.append(
                 f"paired arm task_ids mismatch: expected {base_tasks}, got {other_tasks}"
             )
-        if (
-            "programbench" in bench_lower
-            and provenance.evaluator_commit_sha
-            and other.evaluator_commit_sha
-            and provenance.evaluator_commit_sha != other.evaluator_commit_sha
-        ):
+        if not is_programbench and "programbench" not in str(other.benchmark).lower():
+            continue
+        if other.benchmark != provenance.benchmark:
+            errors.append("ProgramBench cross-arm benchmark mismatch")
+            continue
+        errors.extend(_check_programbench(other))
+        if other.is_synthetic_fixture is not provenance.is_synthetic_fixture:
+            errors.append("ProgramBench cross-arm is_synthetic_fixture mismatch")
+        if provenance.evaluator_commit_sha != other.evaluator_commit_sha:
             errors.append(
                 "ProgramBench cross-arm evaluator SHA drift: cannot compare "
                 f"{provenance.evaluator_commit_sha} against {other.evaluator_commit_sha} "
@@ -874,6 +918,9 @@ def check_locked_controls(
 ) -> list[str]:
     """Verify every arm matches the locked controls and minimum trial count K >= 3."""
     errors: list[str] = []
+    arms = tuple(arms)
+    supplied = tuple(arm.provenance for arm in arms if arm.provenance is not None)
+    require_deepswe_paper = _requires_deepswe_paper((spec.provenance, *supplied))
     for arm in arms:
         if (
             is_known_positive_int(spec.budget.min_trials_k)
@@ -906,10 +953,10 @@ def check_locked_controls(
         if arm.provenance is not None:
             errors.extend(
                 f"arm '{arm.arm_id}': {error}"
-                for error in check_benchmark_anti_bias(
-                    arm.provenance,
-                    (spec.provenance,),
+                for error in _check_benchmark_sources(
+                    (arm.provenance, spec.provenance),
                     require_deepswe_overlap=spec.requires_deepswe_overlap,
+                    require_deepswe_paper=require_deepswe_paper,
                 )
             )
         if (
