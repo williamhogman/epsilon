@@ -2084,6 +2084,11 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
             {
                 obj.insert("since_seq".to_owned(), json!(seq));
             }
+            if let Some(n) = limit
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("limit".to_owned(), json!(n));
+            }
             let mut val = client.call("board.tail", params).await?;
             if let Some(n) = limit
                 && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)

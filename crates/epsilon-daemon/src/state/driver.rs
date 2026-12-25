@@ -1,7 +1,7 @@
 //! Per-session deterministic work queue, turn driver loop, work coalescing, fault alerting,
 //! and post-turn swarm state transitions.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -393,7 +393,7 @@ impl DaemonState {
         }
 
         let draining = self.is_draining();
-        let should_spawn = {
+        let should_spawn = 'dispatch_lock: {
             let mut dispatch = record
                 .dispatch
                 .lock()
@@ -410,6 +410,51 @@ impl DaemonState {
                 );
                 return false;
             }
+            let filtered_work = match work {
+                PendingSessionWork::SwarmMention {
+                    swarm_id,
+                    from,
+                    board_seq,
+                    unread_messages,
+                    idempotency_key,
+                } => match dispatch.tailed_board_reads.get(&swarm_id) {
+                    Some(tracker) => prune_swarm_mention_work(
+                        swarm_id,
+                        from,
+                        board_seq,
+                        unread_messages,
+                        idempotency_key,
+                        |seq| tracker.contains(seq),
+                    ),
+                    None => Some(PendingSessionWork::SwarmMention {
+                        swarm_id,
+                        from,
+                        board_seq,
+                        unread_messages,
+                        idempotency_key,
+                    }),
+                },
+                other => Some(other),
+            };
+            let Some(work) = filtered_work else {
+                // Every message in this SwarmMention was already returned to this session via
+                // `board.tail`.
+                //
+                // If no driver is currently running and we hold a `wakeup_guard`, `SwarmManager`
+                // transitioned this member to `Working` and/or a departing driver skipped
+                // `Working -> Waiting` while `is_session_waking` was true. Spawn a zero-turn
+                // driver on the empty inbox so it cleanly settles `Working -> Waiting` without
+                // running an LLM turn or stranding `MemberState::Working` (`PR-06`).
+                if !dispatch.running && !dispatch.terminating && !draining && wakeup_guard.is_some()
+                {
+                    dispatch.begin_driver();
+                    drop(wakeup_guard);
+                    break 'dispatch_lock true;
+                }
+                let was_running = dispatch.running;
+                drop(wakeup_guard);
+                return was_running;
+            };
             if dispatch.running {
                 match work {
                     PendingSessionWork::Prompt {
@@ -678,6 +723,59 @@ impl DaemonState {
         urgent: bool,
     ) -> bool {
         self.enqueue_session_work(record, work, urgent)
+    }
+
+    /// Record exact board messages returned to `session_id` by `rpc_board_tail` and prune any
+    /// already-read `PendingSessionWork::SwarmMention` entries for `swarm_id` from
+    /// `dispatch.inbox` so they are not re-delivered after turn end (`PR-06`).
+    pub(super) async fn record_board_tail_read(
+        &self,
+        session_id: &SessionId,
+        swarm_id: &SwarmId,
+        contiguous_read_since: Option<u64>,
+        last_seq: u64,
+        returned_seqs: &BTreeSet<u64>,
+    ) {
+        let Some(record) = self.sessions.lock().await.get(session_id).cloned() else {
+            return;
+        };
+        let mut dispatch = record
+            .dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        dispatch
+            .tailed_board_reads
+            .entry(swarm_id.clone())
+            .or_default()
+            .record_read(contiguous_read_since, last_seq, returned_seqs);
+        if returned_seqs.is_empty() || dispatch.inbox.is_empty() {
+            return;
+        }
+        let mut new_inbox = VecDeque::with_capacity(dispatch.inbox.len());
+        while let Some(work) = dispatch.inbox.pop_front() {
+            match work {
+                PendingSessionWork::SwarmMention {
+                    swarm_id: work_swarm,
+                    from,
+                    board_seq,
+                    unread_messages,
+                    idempotency_key,
+                } if work_swarm == *swarm_id => {
+                    if let Some(remaining) = prune_swarm_mention_work(
+                        work_swarm,
+                        from,
+                        board_seq,
+                        unread_messages,
+                        idempotency_key,
+                        |seq| returned_seqs.contains(&seq),
+                    ) {
+                        new_inbox.push_back(remaining);
+                    }
+                }
+                other => new_inbox.push_back(other),
+            }
+        }
+        dispatch.inbox = new_inbox;
     }
 
     /// Spawn `run_session_driver` paired with a panic-safe `SessionDriverGuard`.
@@ -3145,6 +3243,58 @@ fn worker_addressed_parent_since(
             return true;
         }
         false
+    })
+}
+
+/// Prune already-read board messages (where `is_read(msg.seq)` is true) from a queued
+/// `PendingSessionWork::SwarmMention`. Returns `None` when every message in the item has been
+/// read, or an updated `SwarmMention` preserving all remaining unread messages verbatim (`PR-06`).
+pub(super) fn prune_swarm_mention_work(
+    swarm_id: SwarmId,
+    from: String,
+    board_seq: u64,
+    unread_messages: Vec<BoardMessage>,
+    idempotency_key: Option<String>,
+    mut is_read: impl FnMut(u64) -> bool,
+) -> Option<PendingSessionWork> {
+    if unread_messages.is_empty() {
+        return if is_read(board_seq) {
+            None
+        } else {
+            Some(PendingSessionWork::SwarmMention {
+                swarm_id,
+                from,
+                board_seq,
+                unread_messages,
+                idempotency_key,
+            })
+        };
+    }
+    let remaining: Vec<BoardMessage> = unread_messages
+        .into_iter()
+        .filter(|msg| !is_read(msg.seq))
+        .collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    let next_board_seq = remaining.iter().map(|m| m.seq).max().unwrap_or(board_seq);
+    let mut senders: Vec<String> = Vec::new();
+    for msg in &remaining {
+        if !senders.contains(&msg.from) {
+            senders.push(msg.from.clone());
+        }
+    }
+    let next_from = if senders.is_empty() {
+        from
+    } else {
+        senders.join(",")
+    };
+    Some(PendingSessionWork::SwarmMention {
+        swarm_id,
+        from: next_from,
+        board_seq: next_board_seq,
+        unread_messages: remaining,
+        idempotency_key,
     })
 }
 
