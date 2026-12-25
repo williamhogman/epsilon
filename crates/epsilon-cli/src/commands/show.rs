@@ -1,7 +1,7 @@
 //! Canonical `epsilon show` agent deliverable verb and `epsilon artifact` L1 CAS plumbing
 //! (`[D10]`, ADR 0003, ADR 0021, Spec §4.1–4.2).
 
-use std::io::{self, Read as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use base64::Engine as _;
@@ -12,11 +12,12 @@ use epsilon_core::{
 };
 use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
-    ArtifactProvenance, ArtifactPublishResponse, ArtifactPutBeginResponse,
-    ArtifactPutChunkResponse, ArtifactRetention, CardKind, FileAnchor, FilePresentationRef,
-    FileRef, FileRootRef, MAX_PRESENTED_FILES_PER_CARD, PresentationDisposition, PresentedFile,
-    ProjectSlug, RpcError, ScopeId, SessionId, Sha256Digest, SwarmId, validate_artifact_filename,
-    validate_presentation_rel_path,
+    ArtifactBlobMeta, ArtifactGetParams, ArtifactProvenance, ArtifactPublishResponse,
+    ArtifactPutBeginResponse, ArtifactPutChunkResponse, ArtifactReadResponse, ArtifactReadSlice,
+    ArtifactRetention, CardKind, DEFAULT_MAX_ARTIFACT_BYTES, FileAnchor, FilePresentationRef,
+    FileRef, FileRootRef, MAX_PRESENTATION_CHUNK_BYTES, MAX_PRESENTED_FILES_PER_CARD,
+    PresentationDisposition, PresentedFile, ProjectSlug, RpcError, ScopeId, SessionId,
+    Sha256Digest, SwarmId, validate_artifact_filename, validate_presentation_rel_path,
 };
 use serde_json::{Value, json};
 
@@ -162,10 +163,10 @@ pub enum ArtifactCommands {
         /// Optional byte offset (default `0`).
         #[arg(long, default_value_t = 0)]
         offset: u64,
-        /// Optional maximum bytes to read (default `524288`).
-        #[arg(long, default_value_t = SHOW_STREAM_CHUNK_BYTES)]
-        max_bytes: usize,
-        /// Optional output file path (writes raw bytes instead of stdout).
+        /// Read at most this many bytes from the offset (default: through EOF).
+        #[arg(long)]
+        max_bytes: Option<usize>,
+        /// Save raw bytes to this file. With `--json`, print a receipt on stdout.
         #[arg(short, long, value_name = "PATH")]
         output: Option<PathBuf>,
     },
@@ -979,6 +980,204 @@ pub async fn run_show_command(client: &RpcClient, args: ShowArgs) -> CliResult<(
     Ok(())
 }
 
+struct ArtifactDownload {
+    meta: ArtifactBlobMeta,
+    offset: u64,
+    bytes: Vec<u8>,
+    total_lines: Option<u32>,
+}
+
+impl ArtifactDownload {
+    fn next_offset(&self) -> Option<u64> {
+        let end = self.offset + self.bytes.len() as u64;
+        (end < self.meta.size_bytes).then_some(end)
+    }
+
+    fn json(&self, output: Option<&Path>) -> Value {
+        let next = self.next_offset();
+        let mut report = json!({
+            "sha256": self.meta.sha256,
+            "meta": self.meta,
+            "offset": self.offset,
+            "total_bytes": self.meta.size_bytes,
+            "eof": next.is_none(),
+            "partial": self.bytes.len() as u64 != self.meta.size_bytes,
+            "next_offset": next,
+        });
+        if let Some(lines) = self.total_lines {
+            report["total_lines"] = json!(lines);
+        }
+        if let Some(path) = output {
+            report["output_path"] = json!(path.display().to_string());
+            report["bytes_written"] = json!(self.bytes.len());
+        } else {
+            report["data_b64"] = Value::String(BASE64_STANDARD.encode(&self.bytes));
+        }
+        report
+    }
+}
+
+/// Keep the original selectors on every read so Card lookup and scope checks still apply.
+async fn fetch_artifact(
+    client: &RpcClient,
+    mut request: ArtifactGetParams,
+    offset: u64,
+    max_bytes: Option<usize>,
+) -> CliResult<ArtifactDownload> {
+    if max_bytes == Some(0) {
+        return Err(show_exit_2("`--max-bytes` must be positive"));
+    }
+    let chunk_size = max_bytes
+        .unwrap_or(SHOW_STREAM_CHUNK_BYTES)
+        .min(MAX_PRESENTATION_CHUNK_BYTES);
+    let mut remaining = max_bytes.unwrap_or(usize::MAX);
+    let mut cursor = offset;
+    let mut identity = None;
+    let mut bytes = Vec::new();
+    loop {
+        let cap = remaining.min(chunk_size);
+        request.slice = Some(ArtifactReadSlice::Bytes {
+            offset: cursor,
+            max_bytes: cap,
+        });
+        let value = client
+            .call("artifact.get", serde_json::to_value(&request)?)
+            .await
+            .map_err(classify_show_rpc_error)?;
+        if !value["meta"].is_object() {
+            return Err(show_exit_4("malformed artifact.get response or metadata"));
+        }
+        let reply: ArtifactReadResponse = serde_json::from_value(value)
+            .map_err(|e| show_exit_4(format!("malformed artifact.get response: {e}")))?;
+        reply
+            .meta
+            .validate()
+            .map_err(|e| show_exit_4(format!("invalid artifact.get metadata: {e}")))?;
+        if reply.sha256 != reply.meta.sha256
+            || reply.total_bytes != reply.meta.size_bytes
+            || request
+                .sha256
+                .as_ref()
+                .is_some_and(|sha| sha != &reply.sha256)
+            || identity
+                .as_ref()
+                .is_some_and(|(sha, size)| sha != &reply.sha256 || *size != reply.total_bytes)
+        {
+            return Err(show_exit_4("artifact.get digest or size mismatch"));
+        }
+        if reply.total_bytes > DEFAULT_MAX_ARTIFACT_BYTES {
+            return Err(show_exit_4(
+                "artifact.get exceeds the maximum artifact size",
+            ));
+        }
+        if reply.offset != cursor || reply.data_b64.len() > cap.div_ceil(3) * 4 {
+            return Err(show_exit_4(
+                "artifact.get returned an unexpected offset or oversized chunk",
+            ));
+        }
+        let chunk = BASE64_STANDARD
+            .decode(reply.data_b64)
+            .map_err(|e| show_exit_4(format!("invalid artifact.get base64: {e}")))?;
+        // An explicit offset at or past EOF is a valid empty slice. In all other
+        // cases a chunk must advance within both the requested range and the blob.
+        let available = reply.total_bytes.saturating_sub(cursor);
+        if chunk.len() > cap
+            || chunk.len() as u64 > available
+            || reply.eof != (chunk.len() as u64 == available)
+            || (chunk.is_empty() && !reply.eof)
+        {
+            return Err(show_exit_4(
+                "artifact.get returned inconsistent chunk length or EOF",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+        remaining -= chunk.len();
+        if reply.eof || remaining == 0 {
+            // The wire digest covers the entire CAS object, never an arbitrary byte slice.
+            if bytes.len() as u64 == reply.total_bytes
+                && epsilon_core::sha256_hex(&bytes) != reply.sha256.as_str()
+            {
+                return Err(show_exit_4("artifact.get failed SHA-256 verification"));
+            }
+            return Ok(ArtifactDownload {
+                meta: reply.meta,
+                offset,
+                bytes,
+                total_lines: reply.total_lines,
+            });
+        }
+        identity = Some((reply.sha256, reply.total_bytes));
+        cursor += chunk.len() as u64;
+    }
+}
+
+/// A rename needs directory access and can replace a file the caller cannot write.
+/// Check the actual write permission without creating, following or truncating it.
+fn open_artifact_destination(
+    path: &Path,
+    expected: &std::fs::Metadata,
+) -> CliResult<std::fs::File> {
+    if !expected.is_file() {
+        return Err(CliError::Usage(format!(
+            "expected a regular file at '{}'",
+            path.display()
+        )));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.permissions().readonly() {
+        return Err(CliError::Usage(format!(
+            "refusing to replace '{}': expected a writable regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
+            return Err(CliError::Usage(format!(
+                "artifact destination '{}' changed during download",
+                path.display()
+            )));
+        }
+    }
+    Ok(file)
+}
+
+/// The destination stays untouched until the private sibling file is fully synced.
+fn save_artifact(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> io::Result<()>,
+) -> CliResult<()> {
+    let existing = match std::fs::symlink_metadata(path) {
+        Ok(meta) => Some(open_artifact_destination(path, &meta)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    if let Some(original) = existing {
+        // Keep the original inode pinned and recheck access after the staged write.
+        let _current = open_artifact_destination(path, &original.metadata()?)?;
+        staged.persist(path).map_err(|e| e.error)?;
+    } else {
+        staged.persist_noclobber(path).map_err(|e| e.error)?;
+    }
+    Ok(())
+}
+
 /// Execute `epsilon artifact {publish,stat,get,list,pin,unpin,gc}`.
 pub async fn run_artifact_command(client: &RpcClient, args: ArtifactArgs) -> CliResult<()> {
     let json_out = args.json;
@@ -1093,50 +1292,44 @@ pub async fn run_artifact_command(client: &RpcClient, args: ArtifactArgs) -> Cli
             max_bytes,
             output,
         } => {
-            if sha256.is_none() && card.is_none() {
+            if sha256.is_some() == card.is_some()
+                || card.as_ref().is_some_and(|s| s.trim().is_empty())
+            {
                 return Err(show_exit_2(
-                    "`epsilon artifact get` requires `--sha256 <DIGEST>` or `--card <CARD_ID>`",
+                    "`epsilon artifact get` requires exactly one of `--sha256 <DIGEST>` or `--card <CARD_ID>`",
                 ));
             }
-            let mut params = json!({
-                "slice": {
-                    "slice_kind": "bytes",
-                    "offset": offset,
-                    "max_bytes": max_bytes,
-                }
-            });
-            if let Some(obj) = params.as_object_mut() {
-                if let Some(s) = sha256 {
-                    Sha256Digest::parse(&s).map_err(show_exit_2)?;
-                    obj.insert("sha256".to_owned(), json!(s));
-                }
-                if let Some(c) = card {
-                    obj.insert("card_id".to_owned(), json!(c));
-                }
-                if let Some(i) = item {
-                    obj.insert("item_idx".to_owned(), json!(i));
-                }
-                if let Some(sc) = scope {
-                    obj.insert("scope_id".to_owned(), json!(sc));
-                }
+            if item.is_some() && (card.is_none() || item == Some(0)) {
+                return Err(show_exit_2(
+                    "`--item` requires `--card` and a 1-based index",
+                ));
             }
-            let val = client
-                .call("artifact.get", params)
-                .await
-                .map_err(classify_show_rpc_error)?;
+            let request = ArtifactGetParams {
+                sha256: sha256
+                    .map(Sha256Digest::parse)
+                    .transpose()
+                    .map_err(show_exit_2)?,
+                card_id: card,
+                item_idx: item,
+                scope_id: scope.map(ScopeId::new).transpose().map_err(show_exit_2)?,
+                project: None,
+                origin_peer: None,
+                slice: None,
+            };
+            let download = fetch_artifact(client, request, offset, max_bytes).await?;
+            if let Some(path) = &output {
+                save_artifact(path, |file| file.write_all(&download.bytes))?;
+            }
             if json_out {
-                print_json(&val)?;
+                print_json(&download.json(output.as_deref()))?;
             } else {
-                let b64 = val.get("data_b64").and_then(Value::as_str).unwrap_or("");
-                let bytes = BASE64_STANDARD
-                    .decode(b64)
-                    .map_err(|e| CliError::Usage(format!("invalid base64 from daemon: {e}")))?;
-                if let Some(out_path) = output {
-                    std::fs::write(&out_path, &bytes)?;
-                    println!("wrote {} bytes to {}", bytes.len(), out_path.display());
+                if let Some(path) = output {
+                    println!("wrote {} bytes to {}", download.bytes.len(), path.display());
                 } else {
-                    use std::io::Write as _;
-                    io::stdout().write_all(&bytes)?;
+                    io::stdout().write_all(&download.bytes)?;
+                }
+                if let Some(next) = download.next_offset() {
+                    eprintln!("partial artifact download, continue with --offset {next}");
                 }
             }
         }
@@ -1452,5 +1645,344 @@ mod tests {
             })),
         });
         assert_eq!(err.exit_code(), 3);
+    }
+
+    fn artifact_reply(bytes: &[u8], range: std::ops::Range<usize>) -> Value {
+        let sha = epsilon_core::sha256_hex(bytes);
+        json!({
+            "sha256": sha,
+            "meta": {
+                "sha256": sha,
+                "size_bytes": bytes.len(),
+                "filename": "result.bin",
+                "declared_media_type": "application/octet-stream",
+                "detected_media_type": "application/octet-stream",
+                "created_at_ms": 0,
+            },
+            "offset": range.start,
+            "total_bytes": bytes.len(),
+            "eof": range.end == bytes.len(),
+            "data_b64": BASE64_STANDARD.encode(&bytes[range]),
+        })
+    }
+
+    /// Drive the real CLI and RPC client over a finite in-memory script. Closing
+    /// the stream after the last reply also tests missing continuations.
+    async fn artifact_get(
+        path: &Path,
+        flags: &[&str],
+        replies: Vec<Value>,
+    ) -> (CliResult<()>, Vec<Value>) {
+        use epsilon_proto::{RpcRequest, RpcResponse, ServerFrame};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let args = ["epsilon", "artifact", "get", "-o", path.to_str().unwrap()];
+        let cli = parse_cli_from(args.into_iter().chain(flags.iter().copied())).unwrap();
+        let Some(Commands::Artifact(args)) = cli.command else {
+            panic!("expected artifact command");
+        };
+        let (client_io, server_io) = tokio::io::duplex(SHOW_STREAM_CHUNK_BYTES);
+        let (reader, writer) = tokio::io::split(client_io);
+        let client = RpcClient::connect_io(reader, writer);
+        let serve = async move {
+            let (reader, mut writer) = tokio::io::split(server_io);
+            let mut lines = BufReader::new(reader).lines();
+            let mut requests = Vec::new();
+            for reply in replies {
+                let Some(line) = lines.next_line().await.unwrap() else {
+                    break;
+                };
+                let req: RpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(req.method, "artifact.get");
+                requests.push(req.params);
+                let frame = ServerFrame::Response(RpcResponse::ok(req.id, reply));
+                let mut out = serde_json::to_vec(&frame).unwrap();
+                out.push(b'\n');
+                writer.write_all(&out).await.unwrap();
+            }
+            requests
+        };
+        tokio::join!(
+            async move { run_artifact_command(&client, args).await },
+            serve
+        )
+    }
+
+    #[test]
+    fn artifact_get_failed_write_keeps_previous_file_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("prior.bin");
+        std::fs::write(&dest, b"prior").unwrap();
+        let result = save_artifact(&dest, |file| {
+            file.write_all(b"partial")?;
+            assert_eq!(std::fs::read(&dest)?, b"prior");
+            Err(io::Error::other("injected write failure"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected write failure")
+        );
+        assert_eq!(std::fs::read(&dest).unwrap(), b"prior");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_get_checks_effective_write_access_before_replacing_a_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        for mode in [0o460, 0o400, 0o600] {
+            let dest = dir.path().join(format!("result-{mode:o}"));
+            std::fs::write(&dest, b"prior").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode)).unwrap();
+            // In 0460, the group can write but the owner cannot. Privileged
+            // runners can bypass that denial, so use the OS access check as oracle.
+            let can_open = std::fs::OpenOptions::new().write(true).open(&dest).is_ok();
+            let allowed = mode != 0o400 && can_open;
+            let result = save_artifact(&dest, |file| file.write_all(b"new"));
+            assert_eq!(result.is_ok(), allowed, "mode {mode:o}");
+            let expected: &[u8] = if allowed { b"new" } else { b"prior" };
+            assert_eq!(std::fs::read(dest).unwrap(), expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_get_preserves_paths_created_or_replaced_while_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.bin");
+        let previous = dir.path().join("previous.bin");
+        let result = save_artifact(&dest, |file| {
+            std::fs::write(&dest, b"concurrent")?;
+            file.write_all(b"new")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent");
+        let result = save_artifact(&dest, |file| {
+            std::fs::rename(&dest, &previous)?;
+            std::fs::write(&dest, b"replacement")?;
+            file.write_all(b"new")
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"replacement");
+        let result = save_artifact(&dest, |file| {
+            std::fs::remove_file(&dest)?;
+            std::os::unix::fs::symlink(&previous, &dest)?;
+            file.write_all(b"new")
+        });
+        assert!(result.is_err());
+        assert!(dest.is_symlink());
+        assert_eq!(std::fs::read(previous).unwrap(), b"concurrent");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn artifact_get_refuses_symlinks_and_publishes_private_bytes() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.bin");
+        let alias = dir.path().join("alias");
+        std::fs::write(&dest, b"prior").unwrap();
+        symlink(&dest, &alias).unwrap();
+        assert!(save_artifact(&alias, |file| file.write_all(b"new")).is_err());
+        assert!(alias.is_symlink());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"prior");
+        let old = dir.path().join("old");
+        std::fs::hard_link(&dest, &old).unwrap();
+        save_artifact(&dest, |file| file.write_all(b"new")).unwrap();
+        assert_eq!(std::fs::read(old).unwrap(), b"prior");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"new");
+        assert_eq!(
+            std::fs::metadata(dest).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn artifact_get_malformed_or_wrong_response_never_replaces_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("prior.bin");
+        std::fs::write(&dest, b"prior").unwrap();
+        let sha = epsilon_core::sha256_hex(b"abc");
+        let good = artifact_reply(b"abc", 0..3);
+        let mut missing = good.clone();
+        missing.as_object_mut().unwrap().remove("data_b64");
+        let mut wrong_meta = good.clone();
+        wrong_meta["meta"]["sha256"] = json!(epsilon_core::sha256_hex(b"xyz"));
+        let mut oversized = good.clone();
+        oversized["eof"] = json!(false);
+        oversized["meta"]["size_bytes"] = json!(DEFAULT_MAX_ARTIFACT_BYTES + 1);
+        oversized["total_bytes"] = json!(DEFAULT_MAX_ARTIFACT_BYTES + 1);
+        let corrupt = |field: &str, value: Value| {
+            let mut reply = good.clone();
+            reply[field] = value;
+            reply
+        };
+        for reply in [
+            missing,
+            wrong_meta,
+            oversized,
+            artifact_reply(b"xyz", 0..3),
+            corrupt("data_b64", json!("AA=A")),
+            corrupt("data_b64", json!("YWJk")),
+            corrupt("data_b64", json!("YQ==")),
+            corrupt("offset", json!(1)),
+            corrupt("total_bytes", json!(4)),
+            corrupt("eof", json!(false)),
+            artifact_reply(b"abc", 0..0),
+        ] {
+            let (result, _) =
+                artifact_get(&dest, &["--sha256", &sha, "--max-bytes", "3"], vec![reply]).await;
+            assert_eq!(result.unwrap_err().exit_code(), 4);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"prior");
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_get_accepts_verified_empty_blob_and_explicit_empty_eof_slice() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.bin");
+        for bytes in [b"".as_slice(), b"abc"] {
+            let end = bytes.len();
+            let sha = epsilon_core::sha256_hex(bytes);
+            let (result, _) = artifact_get(
+                &dest,
+                &["--sha256", &sha, "--offset", &end.to_string()],
+                vec![artifact_reply(bytes, end..end)],
+            )
+            .await;
+            result.unwrap();
+            assert!(std::fs::read(&dest).unwrap().is_empty());
+            std::fs::remove_file(&dest).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_get_lost_or_changed_continuation_keeps_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("prior.bin");
+        std::fs::write(&dest, b"prior").unwrap();
+        let first = artifact_reply(b"abc", 0..1);
+        let mut changed_size = artifact_reply(b"abc", 1..3);
+        changed_size["meta"]["size_bytes"] = json!(4);
+        changed_size["total_bytes"] = json!(4);
+        changed_size["eof"] = json!(false);
+        for replies in [
+            vec![first.clone()],
+            // The new object shares the first byte and would pass a final hash
+            // check against its own digest if the selection were allowed to change.
+            vec![first.clone(), artifact_reply(b"axy", 1..3)],
+            vec![first.clone(), changed_size],
+            vec![first.clone(), first],
+        ] {
+            let (result, _) = artifact_get(
+                &dest,
+                &["--card", "card-id", "--max-bytes", "3", "--json"],
+                replies,
+            )
+            .await;
+            assert_eq!(result.unwrap_err().exit_code(), 4);
+            assert_eq!(std::fs::read(&dest).unwrap(), b"prior");
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_get_json_output_downloads_to_eof_and_preserves_card_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.bin");
+        let cap = SHOW_STREAM_CHUNK_BYTES;
+        let mut bytes = vec![0; cap];
+        bytes.push(0xff);
+        let first = artifact_reply(&bytes, 0..cap);
+        let (result, requests) = artifact_get(
+            &dest,
+            &[
+                "--card", "card-id", "--item", "2", "--scope", "project", "--json",
+            ],
+            vec![first.clone(), artifact_reply(&bytes, cap..bytes.len())],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+        assert_eq!(requests.len(), 2);
+        for (request, offset) in requests.iter().zip([0, cap]) {
+            assert_eq!(request["card_id"], "card-id");
+            assert_eq!(request["item_idx"], 2);
+            assert_eq!(request["scope_id"], "project");
+            assert!(request.get("sha256").is_none());
+            assert_eq!(request["slice"]["offset"], offset);
+            assert_eq!(request["slice"]["max_bytes"], cap);
+        }
+
+        // An explicit limit equal to the old default is a real slice.
+        let (result, _) = artifact_get(
+            &dest,
+            &[
+                "--sha256",
+                &epsilon_core::sha256_hex(&bytes),
+                "--max-bytes",
+                &cap.to_string(),
+            ],
+            vec![first],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), &bytes[..cap]);
+    }
+
+    #[tokio::test]
+    async fn artifact_get_explicit_slice_bounds_and_receipts_are_exact() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("result.bin");
+        let sha = epsilon_core::sha256_hex(b"abcd");
+        let flags = [
+            "--sha256",
+            &sha,
+            "--offset",
+            "1",
+            "--max-bytes",
+            "2",
+            "--json",
+        ];
+        for reply in [artifact_reply(b"abcd", 1..4), artifact_reply(b"abcd", 1..2)] {
+            let (result, _) = artifact_get(&dest, &flags, vec![reply]).await;
+            assert!(result.is_err());
+            assert!(!dest.exists());
+        }
+        let reply = artifact_reply(b"abcd", 1..3);
+        let (result, requests) = artifact_get(&dest, &flags, vec![reply.clone()]).await;
+        result.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"bc");
+        assert_eq!(
+            requests[0]["slice"],
+            json!({"slice_kind": "bytes", "offset": 1, "max_bytes": 2})
+        );
+        let mut download = ArtifactDownload {
+            meta: serde_json::from_value(reply["meta"].clone()).unwrap(),
+            bytes: b"bc".to_vec(),
+            offset: 1,
+            total_lines: None,
+        };
+        let receipt = download.json(Some(&dest));
+        assert_eq!(receipt["bytes_written"], 2);
+        assert_eq!(receipt["output_path"], dest.to_str().unwrap());
+        assert_eq!(receipt["partial"], true);
+        assert_eq!(receipt["eof"], false);
+        assert_eq!(receipt["next_offset"], 3);
+        assert!(receipt.get("data_b64").is_none());
+        assert_eq!(
+            download.json(None)["data_b64"],
+            BASE64_STANDARD.encode(b"bc")
+        );
+        download.bytes.push(b'd');
+        let suffix = download.json(None);
+        assert_eq!(suffix["eof"], true);
+        assert_eq!(suffix["partial"], true);
+        assert!(suffix["next_offset"].is_null());
     }
 }
