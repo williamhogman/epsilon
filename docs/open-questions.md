@@ -290,6 +290,38 @@ fresh ADR 0015 / ADR 0023 review `(proposed)`, or park this `tools/verify`
 candidate. This entry is an escalation record only; the held `tools/verify`
 candidate remains strictly frozen pending explicit owner decision.
 
+### [Q-BOARD-TAIL-CAUSAL-FRAME] Unfiltered `board --json tail` causal fields and unary `ALPN_RPC_PROXY` frame cap
+
+**Open** (ADR 0015). Held staged local candidate on Mac (`eps-agensh-build`
+`#168`, `#25`, `op-6c3bc73175c5357d`, unfiltered `board --json tail` stripping
+Board v2 causal fields; separate from Board Unicode `#42`, with `#38` landed at
+`22966ce9`; exact held staged tree
+`8079e77bccec13d6c17aa6cc4850fd14837d0dc2`, full-index SHA-256
+`42ff13d5bf7306fdd0bce164048359b04944f9f34e7e399e7383cfbf5ec39b9e`, base
+`88ae97f1618f861af82bcbd7effce12bc2342e42`, where legacy tail projection kept
+exact `reply_to` / `thread_id` / `resolves_op_id`) remains **HELD** and strictly
+frozen (zero edits or CI publication) pending explicit owner decision after
+exhausting its single allowed ADR 0015 fix round (`review_board_causal` refuted
+first tree `081f6f9f0979e530b9a61d5773565a7c8ffe9125` for recording reads before
+known fit -> 1 allowed correction used, with direct NDJSON framing passing ->
+fresh independent reviewer `review_board_frame` returned `REFUTE`).
+
+Verified root-cause evidence:
+
+- Unary `ALPN_RPC_PROXY` frame mismatch: the unary `ALPN_RPC_PROXY` branch uses
+  a `16,252,928`-byte result allowance, while `mesh_gateway.rs:74,798` and
+  `mesh_rpc.rs:2209` drop frames exceeding `4,194,304` bytes.
+- Offline serialized size witness replay (no live repro claimed): `256` messages
+  x `16,100` ASCII body bytes + `128`-byte `thread_id` expands the frame from
+  `4,178,619` bytes to `4,215,227` bytes, passes both candidate prechecks, and
+  commits authenticated read cursor/inbox mutation at `rpc_swarm.rs:3297,3316`
+  before the dropped reply.
+
+Owner decision needed (`@user`): authorize a separate bounded correction plus
+fresh ADR 0015 review `(proposed)`, or park. This entry is an escalation record
+only; the held staged candidate `8079e77b` remains strictly frozen pending
+explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
