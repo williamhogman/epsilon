@@ -1779,6 +1779,340 @@ async fn run_steer_workflow(
     Ok(())
 }
 
+struct SwarmWaitTarget {
+    name: String,
+    session_id: String,
+    turn_seq: u64,
+    end_entry_id: Option<epsilon_proto::EntryId>,
+}
+
+fn record_swarm_target(
+    telemetry: &mut ExtractedTelemetry,
+    name: &str,
+    added: &Value,
+) -> Result<SwarmWaitTarget, String> {
+    let [member] = added["members"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    else {
+        return Err(format!("swarm add '{name}' did not return one member"));
+    };
+    let sid = member["session_id"]
+        .as_str()
+        .filter(|_| member["name"] == name)
+        .filter(|sid| !sid.trim().is_empty() && !telemetry.session_ids.iter().any(|id| id == *sid))
+        .ok_or_else(|| format!("swarm add '{name}' did not identify a unique session"))?;
+    telemetry.record_session(sid.to_owned(), classify_swarm_member_role(name));
+    Ok(SwarmWaitTarget {
+        name: name.to_owned(),
+        session_id: sid.to_owned(),
+        turn_seq: 0,
+        end_entry_id: None,
+    })
+}
+
+// A zero exit means the wait settled, including when a turn faulted or was cancelled.
+fn validate_swarm_wait(
+    stdout: &str,
+    swarm_id: &str,
+    targets: &mut [SwarmWaitTarget],
+) -> Result<(), String> {
+    use epsilon_proto::MemberState;
+
+    let result: crate::commands::SwarmWaitResult =
+        serde_json::from_str(stdout).map_err(|e| format!("invalid wait result: {e}"))?;
+    if result.swarm_id.as_str() != swarm_id || !result.settled || result.timed_out {
+        return Err("wrong Swarm or unsettled wait".to_owned());
+    }
+    if targets.is_empty() || result.members.len() != targets.len() {
+        return Err("unexpected member count".to_owned());
+    }
+    for target in targets {
+        let name = target.name.as_str();
+        let member = result
+            .members
+            .iter()
+            .find(|m| m.name == name)
+            .ok_or_else(|| format!("missing member '{name}'"))?;
+        // These trajectories never spawn ephemeral members.
+        if member.session_id.as_str() != target.session_id
+            || member.ephemeral
+            || !matches!(member.state, MemberState::Waiting | MemberState::Stopped)
+        {
+            return Err(format!("unexpected session or state for '{name}'"));
+        }
+        let turn = member
+            .last_settled
+            .as_ref()
+            .ok_or_else(|| format!("missing settled turn for '{name}'"))?;
+        if member.faulted
+            || member.error.is_some()
+            || turn.faulted
+            || turn.error.is_some()
+            || json!(turn.outcome) != "completed"
+        {
+            return Err(format!("member '{name}' faulted or did not complete"));
+        }
+        // A fix must advance beyond the original worker turn. A prior fault can
+        // legitimately survive a later, successfully completed turn.
+        if turn.session_id != member.session_id
+            || turn.turn_seq <= target.turn_seq
+            || turn.turn_id != format!("{}:turn-{}", turn.session_id, turn.turn_seq)
+            || turn.last_fault.as_ref().is_some_and(|fault| {
+                fault.session_id != member.session_id
+                    || fault.turn_seq == 0
+                    || fault.turn_seq >= turn.turn_seq
+                    || fault.turn_id != format!("{}:turn-{}", fault.session_id, fault.turn_seq)
+            })
+        {
+            return Err(format!("stale or inconsistent settled turn for '{name}'"));
+        }
+        target.turn_seq = turn.turn_seq;
+        target.end_entry_id = turn.end_entry_id.clone();
+    }
+    if result.any_faulted {
+        return Err("wait reported a fault".to_owned());
+    }
+    Ok(())
+}
+
+fn wait_for_swarm_turns(
+    sb: &EvalSandbox,
+    swarm_id: &str,
+    phase: &str,
+    targets: &mut [SwarmWaitTarget],
+    telemetry: &mut ExtractedTelemetry,
+) -> Result<(), String> {
+    let names = targets
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    sb.run_cli(&[
+        "swarm",
+        "--json",
+        "wait",
+        "--swarm",
+        swarm_id,
+        "--members",
+        &names,
+        "--timeout-ms",
+        "60000",
+    ])
+    .and_then(|wait| {
+        if !wait.success() {
+            return Err(format!("exit {}", wait.exit_code));
+        }
+        validate_swarm_wait(&wait.stdout, swarm_id, targets)
+    })
+    .inspect_err(|_| {
+        // A failed attempt can lack an assistant entry even when earlier turns
+        // have complete usage. Mark the affected roles incomplete.
+        for role in targets
+            .iter()
+            .map(|t| classify_swarm_member_role(&t.name))
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            telemetry.mark_missing_usage(role);
+        }
+    })
+    .map_err(|e| format!("swarm wait {phase} ({names}) failed: {e}"))
+}
+
+fn collect_swarm_session(
+    sb: &EvalSandbox,
+    telemetry: &mut ExtractedTelemetry,
+    sid: &str,
+    role: &str,
+) {
+    if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+        && open.success()
+        && let Ok(val) = open.parse_json()
+    {
+        telemetry.absorb_session_open_json(&val, role);
+    } else {
+        telemetry.mark_missing_usage(role);
+    }
+}
+
+fn fix_post_args<'a>(swarm_id: &'a str, recipient: &'a str, prompt: &'a str) -> [&'a str; 11] {
+    [
+        "board",
+        "--json",
+        "post",
+        "--swarm",
+        swarm_id,
+        "--from",
+        "coordinator",
+        "--to",
+        recipient,
+        "--",
+        prompt,
+    ]
+}
+
+fn validate_fix_post(
+    stdout: &str,
+    swarm_id: &str,
+    target: &SwarmWaitTarget,
+    prompt: &str,
+) -> Result<epsilon_proto::BoardMessage, String> {
+    use epsilon_core::{WakeUpDelivery, WakeUpMode};
+    use epsilon_proto::{BoardEntry, BoardMessage, MemberState};
+
+    #[derive(serde::Deserialize)]
+    struct Post {
+        entry: BoardEntry,
+        message: BoardMessage,
+        wake_ups: Vec<WakeUpDelivery>,
+    }
+    let post: Post =
+        serde_json::from_str(stdout).map_err(|_| "invalid Board fix response".to_owned())?;
+    let msg = post.message;
+    if msg.swarm_id.as_str() != swarm_id
+        || msg.seq == 0
+        || msg.op_id.as_deref().is_none_or(|id| id.trim().is_empty())
+        || msg.from != "coordinator"
+        || msg.delegated_by.is_some()
+        || prompt.trim().is_empty()
+        || msg.body != prompt
+        || msg.mentions != epsilon_core::parse_mentions(prompt, std::slice::from_ref(&target.name))
+        || post.entry != BoardEntry::from_message(msg.clone())
+    {
+        return Err("Board fix response did not match the requested message".to_owned());
+    }
+    // Other mentions can also wake members. Exactly one delivery must bind
+    // this worker and its original Session to the message just posted.
+    let mut deliveries = post
+        .wake_ups
+        .iter()
+        .filter(|wake| wake.member == target.name || wake.session_id.as_str() == target.session_id);
+    let Some(wake) = deliveries.next() else {
+        return Err(format!("missing Board fix wake for '{}'", target.name));
+    };
+    if deliveries.next().is_some()
+        || wake.member != target.name
+        || wake.session_id.as_str() != target.session_id
+        || wake.new_state != MemberState::Working
+        || !matches!(
+            (wake.previous_state, wake.delivery_mode),
+            (
+                MemberState::Waiting | MemberState::Stopped,
+                WakeUpMode::WakeFromSleep
+            ) | (MemberState::Working, WakeUpMode::QueueFollowUp)
+        )
+        || !wake
+            .unread_messages
+            .iter()
+            .filter(|m| m.seq == msg.seq || m.op_id == msg.op_id)
+            .eq(std::iter::once(&msg))
+    {
+        return Err(format!("inconsistent Board fix wake for '{}'", target.name));
+    }
+    Ok(msg)
+}
+
+fn confirm_fix_append(
+    mut file: impl std::io::Read + std::io::Seek,
+    offset: u64,
+    msg: &epsilon_proto::BoardMessage,
+) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, SeekFrom};
+
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek Board after fix: {e}"))?;
+    let expected = epsilon_proto::BoardEntry::from_message(msg.clone());
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| format!("read Board after fix: {e}"))?;
+        if serde_json::from_str::<epsilon_proto::BoardEntry>(&line)
+            .is_ok_and(|entry| entry == expected)
+        {
+            return Ok(());
+        }
+    }
+    Err("Board fix response lacks a matching new journal entry".to_owned())
+}
+
+fn post_swarm_fix(
+    sb: &EvalSandbox,
+    swarm_id: &str,
+    target: &SwarmWaitTarget,
+    prompt: &str,
+) -> Result<epsilon_proto::BoardMessage, String> {
+    // Bound the receipt to a new append, even if a previous post used identical text.
+    let board = sb
+        .home_dir
+        .join("swarms")
+        .join(swarm_id)
+        .join("board.jsonl");
+    let offset = match fs::metadata(&board) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("read Board before fix: {e}")),
+    };
+    let post = sb.run_cli(&fix_post_args(
+        swarm_id,
+        &format!("@{}", target.name),
+        prompt,
+    ))?;
+    if !post.success() {
+        return Err(format!("board post fix prompt failed: {}", post.stderr));
+    }
+    let msg = validate_fix_post(&post.stdout, swarm_id, target, prompt)?;
+    let file = fs::File::open(board).map_err(|e| format!("open Board after fix: {e}"))?;
+    confirm_fix_append(file, offset, &msg)?;
+    Ok(msg)
+}
+
+// A worker can finish a separate turn during review. Require the exact Board
+// wake on the active branch leading to the assistant entry named by this wait.
+fn completed_fix_turn(
+    open: &Value,
+    target: &SwarmWaitTarget,
+    msg: &epsilon_proto::BoardMessage,
+) -> bool {
+    let (Some(branch), Some(end_id)) = (open["active_branch"].as_array(), &target.end_entry_id)
+    else {
+        return false;
+    };
+    for info in [&open["session"], &open["meta"]] {
+        if info["session_id"] != target.session_id
+            || info["agent_name"] != target.name
+            || info["swarm_id"] != msg.swarm_id.as_str()
+        {
+            return false;
+        }
+    }
+    let Some(end) = branch.iter().position(|e| e["id"] == end_id.as_str()) else {
+        return false;
+    };
+    if end_id.as_str().trim().is_empty() || branch[end]["kind"]["type"] != "assistant_turn" {
+        return false;
+    }
+    let seq = msg.seq.to_string();
+    let Some(wake) = branch[..end].iter().rposition(|entry| {
+        let kind = &entry["kind"];
+        let metadata = &kind["metadata"];
+        kind["type"] == "system_notice"
+            && kind["kind"] == "swarm_mention"
+            && kind["body"].as_str().is_some_and(|body| !body.is_empty())
+            && metadata["swarm_id"] == msg.swarm_id.as_str()
+            && metadata["board_seq"] == seq
+            && metadata["from"].as_str().is_some_and(|from| {
+                from.split(',').any(|sender| sender == msg.from)
+                    && kind["source"] == format!("swarm:{}/{from}", msg.swarm_id)
+            })
+    }) else {
+        return false;
+    };
+    branch[wake..=end].windows(2).all(|pair| {
+        pair[0]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty() && pair[1]["parent_id"] == id)
+    })
+}
+
 async fn run_swarm_workflow(
     sb: &EvalSandbox,
     traj: &TrajectorySpec,
@@ -1825,170 +2159,19 @@ async fn run_swarm_workflow(
     if let Some(ref csid) = coord_sid {
         telemetry.record_session(csid.clone(), "coordinator");
     }
-
-    // Spawn each worker in its configured workspace mode (`worktree` or `inherit`) and await completion.
-    let mut worker_names = Vec::new();
-    let mut worker_paths: Vec<(String, String)> = Vec::new();
-    for worker in &traj.swarm_workers {
-        let ws_mode = worker.workspace.as_deref().unwrap_or("worktree");
-        let add = sb.run_cli(&[
-            "swarm",
-            "--json",
-            "add",
-            &worker.name,
-            "--swarm",
-            swarm_id,
-            "--workspace",
-            ws_mode,
-            "--model",
-            model_name,
-            "--brief",
-            &worker.brief,
-        ])?;
-        if !add.success() {
-            return Err(format!(
-                "swarm add '{}' failed: stdout={} stderr={}",
-                worker.name, add.stdout, add.stderr
-            ));
+    let mut worker_paths = Vec::new();
+    if let Err(err) =
+        run_swarm_members(sb, traj, model_name, swarm_id, telemetry, &mut worker_paths)
+    {
+        // Even a failed turn can follow committed tool use and Coordinator wakes.
+        // Capture every known session once, before teardown.
+        for (sid, role) in &telemetry.session_roles.clone() {
+            collect_swarm_session(sb, telemetry, sid, role);
         }
-        let add_json = add.parse_json()?;
-        let member_role = classify_swarm_member_role(&worker.name);
-        let first_member = add_json
-            .get("members")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .or_else(|| add_json.get("member"));
-        if let Some(sid) = first_member
-            .and_then(|m| m.get("session_id"))
-            .or_else(|| add_json.get("session_id"))
-            .and_then(Value::as_str)
-        {
-            telemetry.record_session(sid.to_owned(), member_role);
-        } else {
-            // Never silently zero-fill a spawned member whose session_id could not be resolved.
-            telemetry.role_mut(member_role).missing_usage_count = telemetry
-                .role_mut(member_role)
-                .missing_usage_count
-                .saturating_add(1);
+        if telemetry.is_usage_complete() {
+            telemetry.mark_missing_usage("unknown");
         }
-        if let Some(wpath) = first_member
-            .and_then(|m| m.get("workspace_path"))
-            .or_else(|| add_json.get("workspace_path"))
-            .and_then(Value::as_str)
-        {
-            worker_paths.push((worker.name.clone(), wpath.to_owned()));
-        }
-        worker_names.push(worker.name.clone());
-    }
-
-    if !worker_names.is_empty() {
-        let members_csv = worker_names.join(",");
-        let wait = sb.run_cli(&[
-            "swarm",
-            "--json",
-            "wait",
-            "--swarm",
-            swarm_id,
-            "--members",
-            &members_csv,
-            "--timeout-ms",
-            "60000",
-        ])?;
-        if !wait.success() {
-            return Err(format!(
-                "swarm wait workers failed: stdout={} stderr={}",
-                wait.stdout, wait.stderr
-            ));
-        }
-    }
-
-    // Optional fresh-context Reviewer worker (`--no-cached-content`, read-only review).
-    if let Some(ref rev_brief) = traj.swarm_reviewer_brief {
-        let add_rev = sb.run_cli(&[
-            "swarm",
-            "--json",
-            "add",
-            "reviewer",
-            "--swarm",
-            swarm_id,
-            "--workspace",
-            "inherit",
-            "--no-cached-content",
-            "--model",
-            model_name,
-            "--brief",
-            rev_brief,
-        ])?;
-        if !add_rev.success() {
-            return Err(format!("spawn reviewer failed: {}", add_rev.stderr));
-        }
-        let rev_json = add_rev.parse_json()?;
-        if let Some(sid) = rev_json
-            .get("members")
-            .and_then(Value::as_array)
-            .and_then(|arr| arr.first())
-            .and_then(|m| m.get("session_id"))
-            .or_else(|| rev_json.get("member").and_then(|m| m.get("session_id")))
-            .or_else(|| rev_json.get("session_id"))
-            .and_then(Value::as_str)
-        {
-            telemetry.record_session(sid.to_owned(), "reviewer");
-        } else {
-            telemetry.role_mut("reviewer").missing_usage_count = telemetry
-                .role_mut("reviewer")
-                .missing_usage_count
-                .saturating_add(1);
-        }
-        let wait_rev = sb.run_cli(&[
-            "swarm",
-            "--json",
-            "wait",
-            "--swarm",
-            swarm_id,
-            "--members",
-            "reviewer",
-            "--timeout-ms",
-            "60000",
-        ])?;
-        if !wait_rev.success() {
-            return Err(format!("swarm wait reviewer failed: {}", wait_rev.stderr));
-        }
-    }
-
-    // Optional targeted fix prompt after review finding.
-    if let (Some(fix_worker), Some(fix_prompt)) = (
-        traj.swarm_fix_worker.as_deref(),
-        traj.swarm_fix_prompt.as_deref(),
-    ) {
-        let post = sb.run_cli(&[
-            "board",
-            "--json",
-            "post",
-            "--swarm",
-            swarm_id,
-            "--from",
-            "coordinator",
-            "--to",
-            &format!("@{fix_worker}"),
-            fix_prompt,
-        ])?;
-        if !post.success() {
-            return Err(format!("board post fix prompt failed: {}", post.stderr));
-        }
-        let wait_fix = sb.run_cli(&[
-            "swarm",
-            "--json",
-            "wait",
-            "--swarm",
-            swarm_id,
-            "--members",
-            fix_worker,
-            "--timeout-ms",
-            "60000",
-        ])?;
-        if !wait_fix.success() {
-            return Err(format!("swarm wait after fix failed: {}", wait_fix.stderr));
-        }
+        return Err(err);
     }
 
     // Run final coordinator integration prompt if configured in `traj.prompts`.
@@ -2036,27 +2219,9 @@ async fn run_swarm_workflow(
 
     // Cleanly collect worker + reviewer session telemetry from `session open` (preserving exact role)!
     // Never zero-fill missing or unreadable sessions: flag `missing_usage_count` if `session open` fails.
-    let sroles = telemetry.session_roles.clone();
-    for (sid, role) in &sroles {
-        if coord_sid.as_deref() == Some(sid.as_str()) {
-            continue;
-        }
-        match sb.run_cli(&["session", "--json", "open", sid]) {
-            Ok(open) if open.success() => match open.parse_json() {
-                Ok(val) => telemetry.absorb_session_open_json(&val, role),
-                Err(_) => {
-                    telemetry.role_mut(role).missing_usage_count = telemetry
-                        .role_mut(role)
-                        .missing_usage_count
-                        .saturating_add(1);
-                }
-            },
-            _ => {
-                telemetry.role_mut(role).missing_usage_count = telemetry
-                    .role_mut(role)
-                    .missing_usage_count
-                    .saturating_add(1);
-            }
+    for (sid, role) in &telemetry.session_roles.clone() {
+        if coord_sid.as_deref() != Some(sid.as_str()) {
+            collect_swarm_session(sb, telemetry, sid, role);
         }
     }
 
@@ -2162,6 +2327,100 @@ fn collect_board_telemetry(sb: &EvalSandbox, swarm_id: &str, telemetry: &mut Ext
 
     telemetry.board_entries = entries;
     telemetry.board_causal_replies = causal_replies;
+}
+
+fn run_swarm_members(
+    sb: &EvalSandbox,
+    traj: &TrajectorySpec,
+    model_name: &str,
+    swarm_id: &str,
+    telemetry: &mut ExtractedTelemetry,
+    worker_paths: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    // Spawn each worker in its configured workspace mode (`worktree` or `inherit`) and await completion.
+    let mut workers = Vec::new();
+    for worker in &traj.swarm_workers {
+        let ws_mode = worker.workspace.as_deref().unwrap_or("worktree");
+        let add = sb.run_cli(&[
+            "swarm",
+            "--json",
+            "add",
+            &worker.name,
+            "--swarm",
+            swarm_id,
+            "--workspace",
+            ws_mode,
+            "--model",
+            model_name,
+            "--brief",
+            &worker.brief,
+        ])?;
+        if !add.success() {
+            return Err(format!(
+                "swarm add '{}' failed: stdout={} stderr={}",
+                worker.name, add.stdout, add.stderr
+            ));
+        }
+        let add_json = add.parse_json()?;
+        workers.push(record_swarm_target(telemetry, &worker.name, &add_json)?);
+        if let Some(wpath) = add_json["members"][0]["workspace_path"].as_str() {
+            worker_paths.push((worker.name.clone(), wpath.to_owned()));
+        }
+    }
+
+    if !workers.is_empty() {
+        wait_for_swarm_turns(sb, swarm_id, "workers", &mut workers, telemetry)?;
+    }
+
+    // Optional fresh-context Reviewer worker (`--no-cached-content`, read-only review).
+    if let Some(ref rev_brief) = traj.swarm_reviewer_brief {
+        let add_rev = sb.run_cli(&[
+            "swarm",
+            "--json",
+            "add",
+            "reviewer",
+            "--swarm",
+            swarm_id,
+            "--workspace",
+            "inherit",
+            "--no-cached-content",
+            "--model",
+            model_name,
+            "--brief",
+            rev_brief,
+        ])?;
+        if !add_rev.success() {
+            return Err(format!("spawn reviewer failed: {}", add_rev.stderr));
+        }
+        let reviewer = record_swarm_target(telemetry, "reviewer", &add_rev.parse_json()?)?;
+        wait_for_swarm_turns(sb, swarm_id, "reviewer", &mut [reviewer], telemetry)?;
+    }
+
+    // Optional targeted fix prompt after review finding.
+    if let (Some(fix_worker), Some(fix_prompt)) = (
+        traj.swarm_fix_worker.as_deref(),
+        traj.swarm_fix_prompt.as_deref(),
+    ) {
+        let target = workers
+            .iter_mut()
+            .find(|w| w.name == fix_worker)
+            .ok_or_else(|| format!("unknown fix worker '{fix_worker}'"))?;
+        let message = post_swarm_fix(sb, swarm_id, target, fix_prompt)?;
+        wait_for_swarm_turns(
+            sb,
+            swarm_id,
+            "after fix",
+            std::slice::from_mut(target),
+            telemetry,
+        )?;
+        let open = sb.run_cli(&["session", "--json", "open", &target.session_id])?;
+        if !open.success() || !completed_fix_turn(&open.parse_json()?, target, &message) {
+            return Err(format!(
+                "no completed turn for the Board fix wake of '{fix_worker}'"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn compute_diff_hygiene(workspace: &Path) -> Option<DiffHygiene> {
@@ -3895,5 +4154,298 @@ mod tests {
         assert_eq!(a_modern.usd_cap_status, Some(UsdCapStatus::WithinCap));
         assert!(!a_modern.cap_exceeded);
         assert!(a_modern.role_accounting["worker"].usage_complete);
+    }
+
+    fn wait_target(name: &str) -> SwarmWaitTarget {
+        SwarmWaitTarget {
+            name: name.to_owned(),
+            session_id: format!("sess-{name}"),
+            turn_seq: 0,
+            end_entry_id: None,
+        }
+    }
+
+    fn completed_wait(name: &str, seq: u64) -> Value {
+        let sid = format!("sess-{name}");
+        json!({
+            "swarm_id": "test", "settled": true, "timed_out": false, "any_faulted": false,
+            "members": [{
+                "name": name, "session_id": sid, "state": "waiting", "ephemeral": false,
+                "faulted": false, "error": null, "branch": null,
+                "last_settled": {
+                    "session_id": sid, "turn_seq": seq, "turn_id": format!("{sid}:turn-{seq}"),
+                    "outcome": "completed", "faulted": false, "settled_at_ms": seq,
+                    "end_entry_id": format!("entry-{seq}"),
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn swarm_wait_requires_exact_spawned_members_and_sessions() {
+        let mut telemetry = ExtractedTelemetry::default();
+        let mut result = completed_wait("worker-b", 1);
+        let other = completed_wait("worker-a", 1);
+        let b = record_swarm_target(&mut telemetry, "worker-b", &result).unwrap();
+        assert!(record_swarm_target(&mut telemetry, "worker-a", &result).is_err());
+        assert!(record_swarm_target(&mut telemetry, "worker-b", &result).is_err());
+        let a = record_swarm_target(&mut telemetry, "worker-a", &other).unwrap();
+        result["members"][0]["state"] = json!("stopped");
+        result["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["members"][0].clone());
+        validate_swarm_wait(&result.to_string(), "test", &mut [a, b]).unwrap();
+
+        let rejects = |value: &Value| {
+            assert!(
+                validate_swarm_wait(
+                    &value.to_string(),
+                    "test",
+                    &mut [wait_target("worker-a"), wait_target("worker-b")]
+                )
+                .is_err()
+            );
+        };
+        rejects(&other);
+        let mut extra = result.clone();
+        extra["members"]
+            .as_array_mut()
+            .unwrap()
+            .push(other["members"][0].clone());
+        rejects(&extra);
+        let mut duplicate = result.clone();
+        duplicate["members"][0] = other["members"][0].clone();
+        rejects(&duplicate);
+        result["members"][0]["session_id"] = json!("other");
+        result["members"][0]["last_settled"]["session_id"] = json!("other");
+        result["members"][0]["last_settled"]["turn_id"] = json!("other:turn-1");
+        rejects(&result);
+    }
+
+    #[test]
+    fn swarm_wait_rejects_malformed_or_contradictory_completion() {
+        let check = |raw: &str| validate_swarm_wait(raw, "test", &mut [wait_target("reviewer")]);
+        assert!(check("{").is_err());
+        let valid = completed_wait("reviewer", 1);
+        for (path, value) in [
+            ("/swarm_id", json!("other")),
+            ("/settled", json!(false)),
+            ("/timed_out", json!(true)),
+            ("/any_faulted", json!(true)),
+            ("/any_faulted", json!("false")),
+            ("/members/0/state", json!("working")),
+            ("/members/0/state", json!("killed")),
+            ("/members/0/state", json!("unknown")),
+            ("/members/0/ephemeral", json!(true)),
+            ("/members/0/faulted", json!(true)),
+            ("/members/0/error", json!("error")),
+            ("/members/0/last_settled", Value::Null),
+            ("/members/0/last_settled/session_id", json!("other")),
+            ("/members/0/last_settled/turn_id", json!("other:turn-1")),
+            ("/members/0/last_settled/faulted", json!(true)),
+            ("/members/0/last_settled/outcome", json!("cancelled")),
+            ("/members/0/last_settled/outcome", json!("faulted")),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(check(&bad.to_string()).is_err(), "{bad}");
+        }
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("any_faulted");
+        assert!(check(&missing.to_string()).is_err());
+        let mut bad = valid;
+        bad["members"][0]["last_settled"]["error"] = json!("error");
+        assert!(check(&bad.to_string()).is_err());
+        bad["any_faulted"] = json!(true);
+        bad["members"][0]["faulted"] = json!(true);
+        bad["members"][0]["error"] = json!("error");
+        bad["members"][0]["last_settled"]["outcome"] = json!("faulted");
+        bad["members"][0]["last_settled"]["faulted"] = json!(true);
+        assert!(check(&bad.to_string()).unwrap_err().contains("reviewer"));
+    }
+
+    #[test]
+    fn swarm_wait_requires_a_new_turn_after_the_fix_prompt() {
+        let mut worker = [wait_target("worker")];
+        let first = completed_wait("worker", 1).to_string();
+        validate_swarm_wait(&first, "test", &mut worker).unwrap();
+        assert!(validate_swarm_wait(&first, "test", &mut worker).is_err());
+        let next = completed_wait("worker", 2).to_string();
+        validate_swarm_wait(&next, "test", &mut worker).unwrap();
+    }
+
+    #[test]
+    fn swarm_wait_accepts_recovery_without_requiring_usage() {
+        let mut result = completed_wait("reviewer", 2);
+        let check =
+            |v: &Value| validate_swarm_wait(&v.to_string(), "test", &mut [wait_target("reviewer")]);
+        check(&result).unwrap();
+        result["members"][0]["last_settled"]["last_fault"] = json!({
+            "session_id": "sess-reviewer", "turn_seq": 1, "turn_id": "sess-reviewer:turn-1",
+            "error": "previous error", "settled_at_ms": 1,
+        });
+        check(&result).unwrap();
+        let fault = &mut result["members"][0]["last_settled"]["last_fault"];
+        fault["turn_seq"] = json!(2);
+        fault["turn_id"] = json!("sess-reviewer:turn-2");
+        assert!(check(&result).is_err());
+    }
+
+    #[test]
+    fn swarm_fix_prompt_is_one_literal_board_argument() {
+        use crate::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
+
+        for prompt in ["--help", "--urgent", "--", "-h", "", "  ", "fix\n@peer"] {
+            let args = ["epsilon", "--local", "--no-autostart"]
+                .into_iter()
+                .chain(fix_post_args("test", "@worker", prompt));
+            let cli = parse_cli_from(args).unwrap();
+            let Some(Commands::Board(BoardArgs {
+                json: true,
+                command:
+                    BoardCommands::Post {
+                        message,
+                        to,
+                        urgent: false,
+                        ..
+                    },
+            })) = cli.command
+            else {
+                panic!("unexpected command for {prompt:?}");
+            };
+            assert_eq!(message, [prompt]);
+            assert_eq!(to, ["@worker"]);
+        }
+    }
+
+    fn fix_receipt(prompt: &str) -> Value {
+        let msg = json!({
+            "swarm_id": "test", "seq": 3, "op_id": "op-fix", "ts_ms": 3,
+            "from": "coordinator", "body": prompt,
+            "mentions": epsilon_core::parse_mentions(prompt, &["worker".to_owned()]),
+        });
+        json!({
+            "entry": msg, "message": msg,
+            "wake_ups": [{
+                "member": "worker", "session_id": "sess-worker", "new_state": "working",
+                "previous_state": "waiting", "delivery_mode": "wake_from_sleep",
+                "unread_messages": [msg],
+            }]
+        })
+    }
+
+    #[test]
+    fn swarm_fix_requires_the_posted_message_in_the_target_session_wake() {
+        let target = wait_target("worker");
+        let check = |v: &Value| validate_fix_post(&v.to_string(), "test", &target, "--help");
+        let valid = fix_receipt("--help");
+        check(&valid).unwrap();
+        assert!(validate_fix_post("usage", "test", &target, "--help").is_err());
+        for prompt in ["", "  "] {
+            assert!(
+                validate_fix_post(&fix_receipt(prompt).to_string(), "test", &target, prompt)
+                    .is_err()
+            );
+        }
+        for (path, value) in [
+            ("/message/from", json!("reviewer")),
+            ("/message/swarm_id", json!("other")),
+            ("/message/body", json!("different")),
+            ("/message/mentions", json!([])),
+            ("/entry/op_id", json!("other")),
+            ("/wake_ups", json!([])),
+            ("/wake_ups/0/member", json!("other")),
+            ("/wake_ups/0/session_id", json!("other")),
+            ("/wake_ups/0/new_state", json!("waiting")),
+            ("/wake_ups/0/previous_state", json!("working")),
+            ("/wake_ups/0/delivery_mode", json!("queue_steer")),
+            ("/wake_ups/0/unread_messages", json!([])),
+            ("/wake_ups/0/unread_messages/0/seq", json!(1)),
+            ("/wake_ups/0/unread_messages/0/op_id", json!("other")),
+        ] {
+            let mut bad = valid.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(check(&bad).is_err(), "{bad}");
+        }
+        let mut duplicate = valid.clone();
+        duplicate["wake_ups"]
+            .as_array_mut()
+            .unwrap()
+            .push(valid["wake_ups"][0].clone());
+        assert!(check(&duplicate).is_err());
+    }
+
+    #[test]
+    fn swarm_fix_rejects_a_replayed_board_receipt() {
+        use std::io::Cursor;
+
+        let receipt = fix_receipt("fix");
+        let msg =
+            validate_fix_post(&receipt.to_string(), "test", &wait_target("worker"), "fix").unwrap();
+        let line = format!("{}\n", receipt["entry"]);
+        let previous_end = line.len() as u64;
+        confirm_fix_append(Cursor::new(line.as_bytes()), 0, &msg).unwrap();
+        assert!(confirm_fix_append(Cursor::new(line.as_bytes()), previous_end, &msg).is_err());
+    }
+
+    #[test]
+    fn swarm_fix_accepts_a_queued_wake_with_other_recipients() {
+        let prompt = "fix for @peer";
+        let mut receipt = fix_receipt(prompt);
+        let mut peer = receipt["wake_ups"][0].clone();
+        peer["member"] = json!("peer");
+        peer["session_id"] = json!("sess-peer");
+        receipt["wake_ups"][0]["previous_state"] = json!("working");
+        receipt["wake_ups"][0]["delivery_mode"] = json!("queue_follow_up");
+        receipt["wake_ups"].as_array_mut().unwrap().insert(0, peer);
+        validate_fix_post(&receipt.to_string(), "test", &wait_target("worker"), prompt).unwrap();
+    }
+
+    #[test]
+    fn swarm_fix_requires_the_matching_notice_before_the_settled_reply() {
+        let mut worker = [wait_target("worker")];
+        let msg =
+            validate_fix_post(&fix_receipt("fix").to_string(), "test", &worker[0], "fix").unwrap();
+        let info = json!({"swarm_id":"test", "agent_name":"worker", "session_id":"sess-worker"});
+        let open = json!({
+            "session":info, "meta":info, "active_branch":[
+                {"id":"earlier", "kind":{"type":"system_notice","kind":"swarm_mention",
+                    "source":"swarm:test/reviewer", "body":"[#2 from @reviewer] fix",
+                    "metadata":{"swarm_id":"test","from":"reviewer","board_seq":"2"}}},
+                {"id":"entry-2","parent_id":"earlier", "kind":{"type":"assistant_turn"}},
+                {"id":"wake","parent_id":"entry-2", "kind":{"type":"system_notice","kind":"swarm_mention",
+                    "source":"swarm:test/coordinator","body":"[#3 from @coordinator] fix",
+                    "metadata":{"swarm_id":"test","from":"coordinator","board_seq":"3"}}},
+                {"id":"entry-3","parent_id":"wake", "kind":{"type":"assistant_turn"}}
+            ]
+        });
+        validate_swarm_wait(
+            &completed_wait("worker", 2).to_string(),
+            "test",
+            &mut worker,
+        )
+        .unwrap();
+        assert!(!completed_fix_turn(&open, &worker[0], &msg));
+        validate_swarm_wait(
+            &completed_wait("worker", 3).to_string(),
+            "test",
+            &mut worker,
+        )
+        .unwrap();
+        assert!(completed_fix_turn(&open, &worker[0], &msg));
+        for (path, value) in [
+            ("/session/session_id", json!("other")),
+            ("/meta/agent_name", json!("peer")),
+            ("/meta/swarm_id", json!("other")),
+            ("/active_branch/2/kind/metadata/board_seq", json!("2")),
+            ("/active_branch/2/kind/metadata/from", json!("reviewer")),
+            ("/active_branch/3/parent_id", json!("earlier")),
+            ("/active_branch/3/kind/type", json!("tool_result")),
+        ] {
+            let mut bad = open.clone();
+            *bad.pointer_mut(path).unwrap() = value;
+            assert!(!completed_fix_turn(&bad, &worker[0], &msg), "{bad}");
+        }
     }
 }
