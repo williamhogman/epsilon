@@ -22,6 +22,7 @@ from fractions import Fraction
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import tempfile
 from typing import Any
@@ -171,102 +172,248 @@ def _run_git(
     repo_path: str,
     args: list[str],
     *,
-    env: Mapping[str, str] | None = None,
-) -> subprocess.CompletedProcess[str] | None:
-    if not os.path.isdir(repo_path):
-        return None
+    extra_env: Mapping[str, str] | None = None,
+    data: bytes | None = None,
+) -> bytes:
+    """Run Git only for this checkout, without inherited selectors or traces."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_ATTR_NOSYSTEM="1",
+        GIT_OPTIONAL_LOCKS="0",  # status must not refresh the worker's index on disk
+        GIT_NO_REPLACE_OBJECTS="1",
+        GIT_NO_LAZY_FETCH="1",
+        GIT_ALLOW_PROTOCOL="",
+    )
+    if extra_env:
+        env.update(extra_env)
     try:
-        return subprocess.run(
-            ["git", "-C", repo_path, *args],
+        proc = subprocess.run(
+            [
+                "git", "-C", repo_path,
+                "-c", "core.fsmonitor=false",
+                "-c", "core.untrackedCache=false",
+                "-c", "core.splitIndex=false",
+                "-c", "core.autocrlf=false",
+                "-c", "core.fileMode=true",
+                "-c", "core.symlinks=true",
+                "-c", "core.ignoreCase=false",
+                "-c", "core.precomposeUnicode=false",
+                "-c", f"core.attributesFile={os.devnull}",
+                "-c", f"core.hooksPath={os.devnull}",
+                "-c", f"core.excludesFile={os.devnull}",
+                *args,
+            ],
+            input=data,
             capture_output=True,
-            text=True,
-            check=False,
-            env=dict(env) if env is not None else None,
+            env=env,
             timeout=GIT_TIMEOUT_SECS,
         )
-    except (OSError, subprocess.SubprocessError):
-        return None
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(f"could not run git {args[0]}") from exc
+    # Git can exit successfully with partial output, e.g. an unreadable directory.
+    if proc.returncode or proc.stderr:
+        raise ValueError(f"git {args[0]} failed or reported diagnostics")
+    if "-z" in args and proc.stdout and not proc.stdout.endswith(b"\0"):
+        raise ValueError(f"incomplete git {args[0]} output")
+    return proc.stdout
 
 
-def _inspect_real_git_status(repo_path: str) -> tuple[bool, bool, bool]:
-    """Return (repo_ok, has_uncommitted_changes, has_untracked_files)."""
-    inside = _run_git(repo_path, ["rev-parse", "--is-inside-work-tree"])
-    if inside is None or inside.returncode != 0 or inside.stdout.strip() != "true":
-        return False, False, False
+# Raw Git path -> (mode, blob object ID).
+_TreeEntries = dict[bytes, tuple[bytes, bytes]]
 
-    status = _run_git(repo_path, ["status", "--porcelain", "--untracked-files=all"])
-    if status is None or status.returncode != 0:
-        return False, False, False
 
-    has_uncommitted = False
-    has_untracked = False
-    for line in status.stdout.splitlines():
-        if not line:
+def _disk_entries(repo_path: str, paths: list[bytes]) -> _TreeEntries | None:
+    """Read actual names, types and bytes independently of Git's cached stat data."""
+    root = Path(repo_path)
+    names: dict[Path, set[str]] = {}
+    disk: _TreeEntries = {}
+    for path in paths:
+        relative = Path(os.fsdecode(path))
+        parent = root
+        for part in relative.parts:
+            child = parent / part
+            try:
+                mode = child.lstat().st_mode
+            except FileNotFoundError:
+                break  # A genuinely deleted tracked path contributes no entry.
+            if parent not in names:
+                names[parent] = set(os.listdir(parent))
+            if part not in names[parent]:
+                # Lookup resolved an alias, e.g. a different spelling on a
+                # case-insensitive volume. Do not certify that spelling.
+                return None
+            if stat.S_ISDIR(mode):
+                parent = child
+                continue
+            if child != root / relative:
+                break  # A file or link replaced a directory. Never follow it.
+            if stat.S_ISLNK(mode):
+                target = os.fsencode(os.readlink(child))
+                oid = _run_git(repo_path, ["hash-object", "--no-filters", "--stdin"], data=target)
+                git_mode = b"120000"
+            elif stat.S_ISREG(mode):
+                oid = _run_git(repo_path, ["hash-object", "--no-filters", "--", str(relative)])
+                git_mode = b"100755" if mode & stat.S_IXUSR else b"100644"
+            else:
+                raise ValueError("unsupported worktree file type")
+            disk[path] = (git_mode, oid.strip())
+    return disk
+
+
+@dataclass(frozen=True)
+class _GitInventory:
+    head: str
+    index_info: bytes
+    disk: _TreeEntries | None
+    uncommitted: bool
+    untracked: bool
+
+
+def _inspect_real_git_status(repo_path: str) -> _GitInventory:
+    """Inventory a worktree root with a real, fully visible index."""
+    location = _run_git(
+        repo_path, ["rev-parse", "--is-inside-work-tree", "--show-prefix", "--verify", "HEAD"]
+    )
+    inside, prefix, head = location.splitlines()
+    if inside != b"true" or prefix or not head:
+        raise ValueError("expected a Git worktree root")
+    index_path = _run_git(repo_path, ["rev-parse", "--git-path", "index"]).removesuffix(b"\n")
+    index = Path(repo_path) / os.fsdecode(index_path)
+    if not index.is_file() or index.is_symlink() or index.with_name("index.lock").exists():
+        raise ValueError("missing or unavailable worker index")
+
+    # Lowercase and S tags can conceal edits (assume-unchanged or skip-worktree).
+    # Unmerged entries and gitlinks cannot be preserved by a single file tree.
+    entries = _run_git(
+        repo_path, ["ls-files", "-v", "--stage", "--others", "--exclude-standard", "-z"]
+    )
+    index_info = bytearray()
+    paths = []
+    indexed: _TreeEntries = {}
+    untracked = set()
+    for entry in entries.split(b"\0"):
+        if not entry:
             continue
-        if line.startswith("?? "):
-            has_untracked = True
+        if entry.startswith(b"? ") and not entry.endswith(b"/"):
+            path = entry[2:]
+            untracked.add(path)
+        elif entry.startswith((b"H 100644 ", b"H 100755 ", b"H 120000 ")):
+            metadata, path = entry.split(b"\t", 1)
+            if not metadata.endswith(b" 0"):
+                raise ValueError("unmerged worker index")
+            _, mode, oid, _ = metadata.split()
+            indexed[path] = (mode, oid)
+            index_info.extend(entry[2:] + b"\0")
         else:
-            has_uncommitted = True
-    return True, has_uncommitted, has_untracked
+            raise ValueError("unsupported worker index or nested repository")
+        paths.append(path)
+
+    # A Git clean filter or text conversion can make different bytes produce
+    # the same blob. This offline fixture supports byte-preserving paths only.
+    attrs = _run_git(
+        repo_path, ["check-attr", "--all", "--stdin", "-z"],
+        data=b"".join(path + b"\0" for path in paths),
+    )
+    conversions = {b"filter", b"text", b"eol", b"crlf", b"ident", b"working-tree-encoding"}
+    if conversions.intersection(attrs.split(b"\0")[1::3]):
+        raise ValueError("cannot prove byte preservation with Git conversion attributes")
+
+    status = _run_git(
+        repo_path,
+        [
+            "status", "--porcelain=v1", "-z", "--no-renames",
+            "--untracked-files=all", "--ignore-submodules=none",
+        ],
+    )
+    records = status.split(b"\0")
+    if untracked != {record[3:] for record in records if record.startswith(b"?? ")}:
+        raise ValueError("inconsistent Git inventory")
+    disk = _disk_entries(repo_path, paths)
+    changed = disk is None or any(disk.get(path) != entry for path, entry in indexed.items())
+    return _GitInventory(
+        head=head.decode("ascii"),
+        index_info=bytes(index_info),
+        disk=disk,
+        uncommitted=changed or any(record and not record.startswith(b"?? ") for record in records),
+        untracked=bool(untracked),
+    )
 
 
-def _compute_worktree_snapshot_tree(repo_path: str) -> str | None:
-    """Compute the exact git tree hash of repo_path using a temporary index."""
-    try:
-        with tempfile.TemporaryDirectory(prefix="epsilon-safe-renewal-idx-") as tmpdir:
-            tmp_index = str(Path(tmpdir) / "index")
-            env = {**os.environ, "GIT_INDEX_FILE": tmp_index}
-            add_proc = _run_git(repo_path, ["add", "-A"], env=env)
-            if add_proc is None or add_proc.returncode != 0:
-                return None
-            tree_proc = _run_git(repo_path, ["write-tree"], env=env)
-            if tree_proc is None or tree_proc.returncode != 0:
-                return None
-            tree_sha = tree_proc.stdout.strip()
-            return tree_sha if tree_sha else None
-    except OSError:
-        return None
+def _compute_worktree_snapshot_tree(repo_path: str, inventory: _GitInventory) -> str:
+    """Capture tracked files and non-ignored untracked files without staging for the worker."""
+    if inventory.disk is None:
+        raise ValueError("ambiguous worktree path spelling")
+    with tempfile.TemporaryDirectory(prefix="epsilon-safe-renewal-idx-") as tmpdir:
+        env = {"GIT_INDEX_FILE": str(Path(tmpdir) / "index")}
+        # Start with HEAD so tracked paths remain tracked even under new ignore
+        # rules. Overlay the real index to include force-added ignored files too.
+        _run_git(repo_path, ["read-tree", inventory.head], extra_env=env)
+        _run_git(
+            repo_path,
+            ["update-index", "--add", "--replace", "-z", "--index-info"],
+            extra_env=env,
+            data=inventory.index_info,
+        )
+        _run_git(repo_path, ["add", "-A"], extra_env=env)
+        tree = _run_git(repo_path, ["write-tree"], extra_env=env).strip().decode("ascii")
+
+    # Git can retain a tracked path's old spelling or mode in a seeded index.
+    # Require the tree itself to reproduce every observed path, mode and blob.
+    saved: _TreeEntries = {}
+    for entry in _run_git(repo_path, ["ls-tree", "-r", "-z", tree]).split(b"\0"):
+        if entry:
+            metadata, path = entry.split(b"\t", 1)
+            mode, _, oid = metadata.split()
+            saved[path] = (mode, oid)
+    if saved != inventory.disk:
+        raise ValueError("snapshot does not match worktree files")
+
+    # A single snapshot cannot retain two different edits to the same path.
+    # Compare against the untouched worker index, including staged deletions.
+    def changed_in_index(base: str) -> set[bytes]:
+        paths = _run_git(
+            repo_path, ["diff", "--cached", "--no-renames", "--name-only", "-z", base, "--"]
+        )
+        return set(paths.split(b"\0")) - {b""}
+
+    if changed_in_index(inventory.head) & changed_in_index(tree):
+        raise ValueError("snapshot would omit staged changes")
+    return tree
 
 
 def _verify_git_preservation_proof(
     *,
     repo_path: str | None,
+    inventory: _GitInventory | None,
     proof: Mapping[str, Any],
     dirty_files_present: bool,
     unmerged_commits: bool,
 ) -> bool:
-    """Mechanically verify a preservation proof against real git repo state.
-
-    Never trusts a self-declared dict or missing ref string.
-    """
+    """Mechanically verify a preservation proof against real git repo state."""
     kind = proof["kind"]
     ref = proof["ref"]
-    verified = proof["verified"]
-
-    if not verified or repo_path is None or not _is_safe_git_ref(ref):
+    if not proof["verified"] or repo_path is None or inventory is None or not _is_safe_git_ref(ref):
         return False
 
     if dirty_files_present and kind not in DIRTY_PRESERVATION_KINDS:
         return False
 
-    commit_proc = _run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
-    if commit_proc is None or commit_proc.returncode != 0 or not commit_proc.stdout.strip():
+    try:
+        commit = _run_git(repo_path, ["rev-parse", "--verify", f"{ref}^{{commit}}"]).strip()
+        if not commit:
+            return False
+        commit_sha = commit.decode("ascii")
+        if kind in DIRTY_PRESERVATION_KINDS:
+            saved = _run_git(repo_path, ["rev-parse", "--verify", f"{commit_sha}^{{tree}}"])
+            live = _compute_worktree_snapshot_tree(repo_path, inventory)
+            if not live or saved.strip().decode("ascii") != live:
+                return False
+        if unmerged_commits:
+            _run_git(repo_path, ["merge-base", "--is-ancestor", inventory.head, commit_sha])
+    except (OSError, ValueError):
         return False
-
-    if dirty_files_present:
-        ref_tree_proc = _run_git(repo_path, ["rev-parse", "--verify", "--quiet", f"{ref}^{{tree}}"])
-        if ref_tree_proc is None or ref_tree_proc.returncode != 0:
-            return False
-        ref_tree_sha = ref_tree_proc.stdout.strip()
-        live_tree_sha = _compute_worktree_snapshot_tree(repo_path)
-        if not ref_tree_sha or live_tree_sha is None or live_tree_sha != ref_tree_sha:
-            return False
-
-    if unmerged_commits:
-        anc_proc = _run_git(repo_path, ["merge-base", "--is-ancestor", "HEAD", ref])
-        if anc_proc is None or anc_proc.returncode != 0:
-            return False
-
     return True
 
 
@@ -392,19 +539,22 @@ def _check_workspace(workspace: Any, reasons: list[ReasonCode]) -> None:
 
     effective_uncommitted = uncommitted
     effective_untracked = untracked
+    inventory = None
     if repo_path is not None:
-        repo_ok, real_uncommitted, real_untracked = _inspect_real_git_status(repo_path)
-        if not repo_ok:
+        try:
+            inventory = _inspect_real_git_status(repo_path)
+        except (OSError, ValueError):
             _add_reason(reasons, ReasonCode.MALFORMED_STATE)
             return
-        effective_uncommitted = effective_uncommitted or real_uncommitted
-        effective_untracked = effective_untracked or real_untracked
+        effective_uncommitted = effective_uncommitted or inventory.uncommitted
+        effective_untracked = effective_untracked or inventory.untracked
 
     dirty_files_present = effective_uncommitted or effective_untracked or is_dirty
 
     if proof is not None:
         proof_ok = _verify_git_preservation_proof(
             repo_path=repo_path,
+            inventory=inventory,
             proof=proof,
             dirty_files_present=dirty_files_present,
             unmerged_commits=unmerged_commits,
