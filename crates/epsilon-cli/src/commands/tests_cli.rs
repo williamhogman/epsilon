@@ -746,6 +746,57 @@ fn task_list_preview_truncation_and_cli_flags() {
         other => panic!("expected Task command, got {other:?}"),
     }
 }
+
+#[test]
+fn task_cancel_and_kill_preserve_task_id_and_json() {
+    for verb in ["kill", "cancel"] {
+        let cli = parse_cli_from(["epsilon", "task", verb, "task-0193c210", "--json"])
+            .unwrap_or_else(|err| panic!("task {verb} failed: {err}"));
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Task(TaskArgs {
+                command: TaskCommands::Kill { id },
+                json: true,
+            })) if id == "task-0193c210"
+        ));
+    }
+}
+
+#[test]
+fn task_cancel_requires_an_id_and_rejects_unknown_subcommands() {
+    for verb in ["kill", "cancel"] {
+        let err = parse_cli_from(["epsilon", "task", verb]).expect_err("missing task ID");
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+    assert!(parse_cli_from(["epsilon", "task", "stop", "task-0193c210"]).is_err());
+}
+
+#[test]
+fn task_help_shows_cancel_as_a_termination_alias() {
+    let err = parse_cli_from(["epsilon", "task", "--help"]).expect_err("task help");
+    assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+    let help = err.to_string();
+    assert!(help.contains("kill"), "{help}");
+    assert!(
+        help.contains("Terminate a running background bash task"),
+        "{help}"
+    );
+    assert!(help.contains("cancel"), "{help}");
+}
+
+#[test]
+fn schedule_cancel_remains_distinct_from_task_kill() {
+    let cli = parse_cli_from(["epsilon", "schedule", "cancel", "sched-0193d001"])
+        .expect("schedule cancel");
+    assert!(matches!(
+        cli.command,
+        Some(Commands::Schedule(ScheduleArgs {
+            command: ScheduleCommands::Cancel { id },
+            ..
+        })) if id == "sched-0193d001"
+    ));
+}
+
 #[test]
 fn persistent_flag_parses_across_all_session_and_swarm_commands() {
     let run = Cli::try_parse_from(["epsilon", "run", "--persistent", "hello"])
