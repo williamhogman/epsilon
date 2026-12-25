@@ -4,7 +4,7 @@
 use std::str::FromStr;
 
 use clap::{Args, Subcommand};
-use epsilon_daemon::{RpcClient, RpcClientError, error_codes};
+use epsilon_daemon::{RpcClient, RpcClientError, error_codes, state::ENV_EPSILON_CALLER_TOKEN};
 use epsilon_proto::{
     AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, ProjectSlug, SkillRef,
     WorkspaceMode,
@@ -12,8 +12,8 @@ use epsilon_proto::{
 use serde_json::{Map, Value, json};
 
 use crate::commands::{
-    CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT, non_empty_env_string, print_json,
-    read_optional_text_or_file,
+    CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT, ENV_EPSILON_SESSION,
+    non_empty_env_string, print_json, read_optional_text_or_file,
 };
 
 /// Arguments for `epsilon agent`.
@@ -59,43 +59,46 @@ pub enum AgentCommands {
 /// Arguments for `epsilon agent spawn`.
 #[derive(Debug, Args, Clone)]
 pub struct AgentSpawnArgs {
-    /// Agent name slug (e.g. `chief-of-staff`, `maker-1`).
+    /// Name slug for a Solo agent or Swarm member.
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
-    /// Optional explicit agent kind (`solo`, `swarm_member`, or `user_agent`; inferred from `--swarm` if omitted).
+    /// Kind (`solo`, `swarm_member`, or `user_agent`). Defaults to `swarm_member` with `--swarm`,
+    /// otherwise `solo`. Only a local operator can initialize a User Agent.
     #[arg(long, value_name = "KIND")]
     pub kind: Option<String>,
-    /// Optional parent scope or agent identifier.
+    /// Explicit parent selection is unsupported for `agent spawn`.
     #[arg(long, value_name = "ID")]
     pub parent: Option<String>,
     /// Optional target swarm ID (implies `swarm_member` unless `--kind` is set).
     #[arg(long, value_name = "ID")]
     pub swarm: Option<String>,
-    /// Optional owning project slug.
+    /// Owning Project slug for a Solo agent. A Swarm determines its members' Project.
     #[arg(long, value_name = "SLUG")]
     pub project: Option<String>,
-    /// Boot skill reference (`builtin:<name>`, `global:<name>`, or `repo:<name>`); repeatable.
+    /// Boot Skill (`builtin:<name>`, `global:<name>`, or `repo:<name>`). Repeatable for Solo and
+    /// Swarm members. For a User Agent, omit this or specify `builtin:chief-of-staff` once.
     #[arg(long = "skill", value_name = "NS:NAME")]
     pub skills: Vec<String>,
-    /// Workspace isolation mode (`none`, `isolated`, `inherit`, `worktree`, or `fork`).
+    /// Workspace isolation mode. A User Agent uses its own home even with `inherit`.
     #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
     pub workspace: CliWorkspaceMode,
-    /// Placement affinity node label or `PeerId`.
+    /// Placement affinity node label or `PeerId`. Required for `--kind user_agent`.
+    /// This does not select a remote daemon.
     #[arg(long, value_name = "NODE")]
     pub pin: Option<String>,
     /// Override model identifier for the spawned agent.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// Inline assignment brief text.
+    /// Inline assignment brief for a Swarm member.
     #[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
     pub brief: Option<String>,
-    /// Read assignment brief from a file path, or `-` for stdin.
+    /// Read a Swarm member's assignment brief from a file path, or `-` for stdin.
     #[arg(long, value_name = "PATH|-")]
     pub brief_file: Option<String>,
-    /// Enable persistent mode on the spawned agent.
+    /// Enable persistent mode for a Solo agent or Swarm member.
     #[arg(long)]
     pub persistent: bool,
-    /// Do not immediately start the agent turn even if a brief was provided.
+    /// Skip the first turn for a Swarm member. Solo and User Agent spawns already start idle.
     #[arg(long)]
     pub no_start: bool,
 }
@@ -118,9 +121,55 @@ pub(crate) fn parse_boot_skill(raw: &str) -> Result<String, String> {
     SkillRef::from_str(raw.trim()).map(|skill| skill.to_string())
 }
 
+fn validate_user_agent_spawn(args: &AgentSpawnArgs) -> CliResult<()> {
+    for (flag, present) in [
+        ("--swarm", args.swarm.is_some()),
+        ("--parent", args.parent.is_some()),
+        ("--name", args.name.is_some()),
+        ("--project", args.project.is_some()),
+        ("--brief", args.brief.is_some()),
+        ("--brief-file", args.brief_file.is_some()),
+        ("--persistent", args.persistent),
+    ] {
+        if present {
+            return Err(CliError::Usage(format!(
+                "`--kind user_agent` cannot be combined with `{flag}`"
+            )));
+        }
+    }
+    if args.workspace != CliWorkspaceMode::Inherit {
+        return Err(CliError::Usage(
+            "a User Agent uses its own home. Omit `--workspace`".to_owned(),
+        ));
+    }
+    if args.pin.is_none() {
+        return Err(CliError::Usage(
+            "`--kind user_agent` requires `--pin <NODE>`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate and build the canonical `agent.spawn` RPC payload deterministically (`PR-01`, `PR-08`).
 pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
     let kind = resolve_agent_spawn_kind(args)?;
+    // Reject unsupported options before reading any assignment from a file or stdin.
+    match kind {
+        AgentKind::Solo => {}
+        AgentKind::UserAgent => validate_user_agent_spawn(args)?,
+        AgentKind::SwarmMember => {
+            if args.parent.is_some() {
+                return Err(CliError::Usage(
+                    "`--parent` is not supported when spawning a Swarm member".to_owned(),
+                ));
+            }
+            if args.project.is_some() {
+                return Err(CliError::Usage(
+                    "omit `--project` because the Swarm determines the Project".to_owned(),
+                ));
+            }
+        }
+    }
 
     if let Some(ref name) = args.name
         && name.trim().is_empty()
@@ -147,7 +196,9 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
     let mut params = Map::new();
     params.insert("kind".to_owned(), json!(kind));
     params.insert("workspace_mode".to_owned(), json!(ws_mode));
-    params.insert("start".to_owned(), json!(!args.no_start));
+    if kind != AgentKind::UserAgent {
+        params.insert("start".to_owned(), json!(!args.no_start));
+    }
 
     if let Some(ref name) = args.name {
         params.insert("name".to_owned(), Value::String(name.trim().to_owned()));
@@ -196,7 +247,8 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
     Ok(Value::Object(params))
 }
 
-/// Prepare the wire-level `agent.spawn` RPC payload for dispatch to the daemon (`PR-01`, `PR-08`).
+/// Prepare the wire-level `agent.spawn` RPC payload (`PR-01`, `PR-08`). The command checks
+/// whether the target and requested Skills are supported immediately before dispatch.
 ///
 /// Preserves [`build_agent_spawn_params`] as the logical builder while enforcing kind-specific
 /// fail-closed compatibility checks at the RPC boundary:
@@ -205,13 +257,12 @@ pub fn build_agent_spawn_params(args: &AgentSpawnArgs) -> CliResult<Value> {
 ///   `--no-start`, since solo spawns create an idle session with zero implicit model work), and
 ///   populates `workspace_path` from the local working directory for local
 ///   `inherit`/`worktree`/`fork` spawns.
-/// - `AgentKind::SwarmMember`: preserves the exact swarm payload (`start`, `requester`,
-///   `swarm_id`, `brief`, etc.).
-/// - `AgentKind::UserAgent`: rejects cross-kind `--swarm` and otherwise preserves existing
-///   `user_agent` behavior unchanged.
+/// - `AgentKind::SwarmMember`: the builder rejects `--parent` and `--project` and preserves
+///   `start`, `requester`, `swarm_id` and `brief`.
+/// - `AgentKind::UserAgent`: the builder requires a pin and omits `start` because initialization
+///   never starts a turn.
 pub fn prepare_agent_spawn_rpc_params(args: &AgentSpawnArgs, is_remote: bool) -> CliResult<Value> {
-    let kind = resolve_agent_spawn_kind(args)?;
-    match kind {
+    match resolve_agent_spawn_kind(args)? {
         AgentKind::Solo => {
             if args.swarm.is_some() {
                 return Err(CliError::Usage(
@@ -229,20 +280,11 @@ pub fn prepare_agent_spawn_rpc_params(args: &AgentSpawnArgs, is_remote: bool) ->
                 ));
             }
         }
-        AgentKind::SwarmMember => {}
-        AgentKind::UserAgent => {
-            if args.swarm.is_some() {
-                return Err(CliError::Usage(
-                    "`--kind user_agent` cannot be combined with `--swarm`".to_owned(),
-                ));
-            }
-        }
+        AgentKind::SwarmMember | AgentKind::UserAgent => return build_agent_spawn_params(args),
     }
 
     let mut params = build_agent_spawn_params(args)?;
-    if kind == AgentKind::Solo
-        && let Some(obj) = params.as_object_mut()
-    {
+    if let Some(obj) = params.as_object_mut() {
         obj.remove("start");
         if !is_remote
             && matches!(
@@ -253,6 +295,46 @@ pub fn prepare_agent_spawn_rpc_params(args: &AgentSpawnArgs, is_remote: bool) ->
         {
             obj.entry("workspace_path".to_owned())
                 .or_insert_with(|| Value::String(cwd.to_string_lossy().into_owned()));
+        }
+    }
+    Ok(params)
+}
+
+fn prepare_agent_spawn_dispatch(
+    args: &AgentSpawnArgs,
+    is_remote: bool,
+    has_env: impl Fn(&str) -> bool,
+) -> CliResult<Value> {
+    let params = prepare_agent_spawn_rpc_params(args, is_remote)?;
+    if params["kind"] == json!(AgentKind::UserAgent) {
+        // SSH can lose caller identity. Keep User Agent initialization local on every transport.
+        if is_remote {
+            return Err(CliError::Usage(
+                "`--kind user_agent` requires a local operator. Run on the target host with `--local`"
+                    .to_owned(),
+            ));
+        }
+        // The live User Agent prompt always uses the built-in Chief of Staff Skill.
+        if let Some(skills) = params.get("skills")
+            && skills != &json!(["builtin:chief-of-staff"])
+        {
+            return Err(CliError::Usage(
+                "a User Agent only supports its default Skill. Omit `--skill` or pass `--skill builtin:chief-of-staff` once"
+                    .to_owned(),
+            ));
+        }
+        // These markers can only reject an invocation. The daemon still authenticates callers.
+        if [
+            ENV_EPSILON_AGENT,
+            ENV_EPSILON_SESSION,
+            ENV_EPSILON_CALLER_TOKEN,
+        ]
+        .into_iter()
+        .any(has_env)
+        {
+            return Err(CliError::Usage(
+                "`--kind user_agent` is operator-only. Run outside an agent session".to_owned(),
+            ));
         }
     }
     Ok(params)
@@ -339,7 +421,9 @@ pub async fn run_agent_command(
             }
         }
         AgentCommands::Spawn(spawn_args) => {
-            let params = prepare_agent_spawn_rpc_params(&spawn_args, is_remote)?;
+            let params = prepare_agent_spawn_dispatch(&spawn_args, is_remote, |name| {
+                std::env::var_os(name).is_some()
+            })?;
             let val = client.call("agent.spawn", params).await?;
             if json_out {
                 print_json(&val)?;
@@ -772,6 +856,305 @@ mod tests {
                 other => panic!("expected Spawn, got {other:?}"),
             },
             other => panic!("expected Agent, got {other:?}"),
+        }
+    }
+
+    fn pinned_user_agent(extra: &[&str]) -> AgentSpawnArgs {
+        let base = [
+            "epsilon",
+            "agent",
+            "spawn",
+            "--kind",
+            "user_agent",
+            "--pin",
+            "home",
+        ];
+        parse_spawn_args(base.into_iter().chain(extra.iter().copied()))
+    }
+
+    async fn assert_no_spawn_rpc(args: AgentArgs, is_remote: bool, reason: &str) {
+        use tokio::io::AsyncReadExt;
+
+        // A single byte would prove a request escaped. Reading it drops the peer so an
+        // unexpected call also fails promptly without a timeout or a real daemon.
+        let (client, mut peer) = tokio::io::duplex(1);
+        let (reader, writer) = tokio::io::split(client);
+        let rpc = RpcClient::connect_io(reader, writer);
+        let (result, bytes) = tokio::join!(
+            async move { run_agent_command(&rpc, is_remote, args).await },
+            async move { peer.read(&mut [0]).await.expect("inspect RPC stream") },
+        );
+        assert_eq!(bytes, 0, "unexpected RPC for {reason}");
+        assert!(
+            matches!(&result, Err(CliError::Usage(msg)) if msg.contains(reason)),
+            "expected usage error mentioning {reason}, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn user_agent_spawn_sends_no_rpc_over_ssh_or_mesh() {
+        use crate::{connect::DaemonEndpoints, transport::DaemonTransport};
+
+        for (flags, env_node) in [
+            (vec!["--ssh", "host"], None),
+            (vec!["--node", "peer"], None),
+            (vec![], Some("peer")),
+        ] {
+            let mut argv = vec!["epsilon"];
+            argv.extend(flags);
+            argv.extend(["agent", "spawn", "--kind", "user_agent", "--pin", "home"]);
+            let cli = parse_cli_from(argv).expect("remote User Agent arguments");
+            let endpoints = DaemonEndpoints {
+                home_dir: "fixture".into(),
+                socket_path: "fixture/daemon.sock".into(),
+                explicit_home: true,
+            };
+            let transport = DaemonTransport::resolve_from(&cli, env_node, endpoints, false)
+                .expect("resolve remote target");
+            assert!(transport.is_remote_target());
+            let Some(Commands::Agent(args)) = cli.command else {
+                panic!("expected agent command");
+            };
+            assert_no_spawn_rpc(args, transport.is_remote_target(), "--local").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn user_agent_spawn_sends_no_rpc_for_unused_or_duplicate_skills() {
+        let default = "builtin:chief-of-staff";
+        for skills in [
+            vec!["builtin:self-reflect"],
+            vec!["global:review"],
+            vec!["repo:review"],
+            vec![default, "global:review"],
+            vec!["builtin:self-reflect", default],
+            vec![default, default],
+        ] {
+            let flags: Vec<_> = skills.into_iter().flat_map(|s| ["--skill", s]).collect();
+            let args = AgentArgs {
+                json: true,
+                command: AgentCommands::Spawn(pinned_user_agent(&flags)),
+            };
+            assert_no_spawn_rpc(args, false, "--skill").await;
+        }
+    }
+
+    #[test]
+    fn user_agent_dispatch_allows_local_default_or_single_chief_of_staff() {
+        let mut expected = json!({
+            "kind": "user_agent",
+            "pinned_node": "home",
+            "workspace_mode": "inherit"
+        });
+        let minimal = pinned_user_agent(&[]);
+        let params = prepare_agent_spawn_dispatch(&minimal, false, |_| false).unwrap();
+        assert_eq!(params, expected);
+
+        let configured = pinned_user_agent(&[
+            "--skill",
+            "builtin:chief-of-staff",
+            "--model",
+            "gpt-5",
+            "--no-start",
+        ]);
+        expected["model"] = json!("gpt-5");
+        expected["skills"] = json!(["builtin:chief-of-staff"]);
+        let params = prepare_agent_spawn_dispatch(&configured, false, |_| false).unwrap();
+        assert_eq!(params, expected);
+    }
+
+    #[test]
+    fn user_agent_dispatch_rejects_agent_context_even_without_a_remote_target() {
+        let args = pinned_user_agent(&[]);
+        for marker in [
+            ENV_EPSILON_AGENT,
+            ENV_EPSILON_SESSION,
+            ENV_EPSILON_CALLER_TOKEN,
+        ] {
+            let result = prepare_agent_spawn_dispatch(&args, false, |key| key == marker);
+            assert!(matches!(result, Err(CliError::Usage(msg)) if msg.contains("operator-only")));
+        }
+    }
+
+    #[test]
+    fn solo_and_swarm_dispatch_keep_remote_and_multiple_skill_support() {
+        for kind in [vec!["--kind", "solo"], vec!["--swarm", "sw-1"]] {
+            let mut argv = vec!["epsilon", "agent", "spawn", "--name", "worker"];
+            argv.extend(kind);
+            argv.extend([
+                "--skill",
+                "builtin:self-reflect",
+                "--skill",
+                "global:review",
+            ]);
+            let args = parse_spawn_args(argv);
+            for remote in [false, true] {
+                let expected = prepare_agent_spawn_rpc_params(&args, remote).unwrap();
+                let params = prepare_agent_spawn_dispatch(&args, remote, |_| true).unwrap();
+                assert_eq!(params, expected);
+                assert_eq!(
+                    params["skills"],
+                    json!(["builtin:self-reflect", "global:review"])
+                );
+            }
+        }
+    }
+
+    fn spawn_payloads(args: &AgentSpawnArgs) -> [CliResult<Value>; 3] {
+        [
+            build_agent_spawn_params(args),
+            prepare_agent_spawn_rpc_params(args, false),
+            prepare_agent_spawn_rpc_params(args, true),
+        ]
+    }
+
+    fn assert_spawn_usage(args: &AgentSpawnArgs, flag: &str) {
+        for result in spawn_payloads(args) {
+            assert!(
+                matches!(&result, Err(CliError::Usage(msg)) if msg.contains(flag)),
+                "expected usage error naming {flag}, got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn user_agent_spawn_omits_start_and_preserves_placement_model_and_skills() {
+        let base = [
+            "epsilon",
+            "agent",
+            "spawn",
+            "--kind",
+            "user_agent",
+            "--pin",
+            "home",
+        ];
+        for no_start in [false, true] {
+            let mut argv = base.to_vec();
+            if no_start {
+                argv.push("--no-start");
+            }
+            let minimal = parse_spawn_args(argv.iter().copied());
+            let mut expected = json!({
+                "kind": "user_agent",
+                "pinned_node": "home",
+                "workspace_mode": "inherit"
+            });
+            for result in spawn_payloads(&minimal) {
+                assert_eq!(result.expect("pinned User Agent"), expected);
+            }
+
+            argv.extend([
+                "--workspace",
+                "inherit",
+                "--skill",
+                "builtin:chief-of-staff",
+                "--skill",
+                "global:review",
+                "--model",
+                "gpt-5",
+            ]);
+            let configured = parse_spawn_args(argv);
+            expected["skills"] = json!(["builtin:chief-of-staff", "global:review"]);
+            expected["model"] = json!("gpt-5");
+            for result in spawn_payloads(&configured) {
+                assert_eq!(result.expect("configured User Agent"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn user_agent_spawn_requires_a_nonempty_pin() {
+        for extra in [vec![], vec!["--pin", "  "]] {
+            let mut argv = vec!["epsilon", "agent", "spawn", "--kind", "user_agent"];
+            argv.extend(extra);
+            assert_spawn_usage(&parse_spawn_args(argv), "--pin");
+        }
+    }
+
+    #[test]
+    fn user_agent_spawn_rejects_unsupported_options_before_reading_briefs() {
+        for extra in [
+            vec!["--name", "worker"],
+            vec!["--parent", "mesh"],
+            vec!["--project", "sample"],
+            vec!["--swarm", "sw-1"],
+            vec!["--brief", "check status"],
+            vec!["--brief-file", "Cargo.toml/brief"],
+            vec!["--persistent"],
+            vec!["--workspace", "none"],
+            vec!["--workspace", "isolated"],
+            vec!["--workspace", "worktree"],
+            vec!["--workspace", "fork"],
+        ] {
+            let mut argv = vec![
+                "epsilon",
+                "agent",
+                "spawn",
+                "--kind",
+                "user_agent",
+                "--pin",
+                "home",
+            ];
+            argv.extend_from_slice(&extra);
+            assert_spawn_usage(&parse_spawn_args(argv), extra[0]);
+        }
+    }
+
+    #[test]
+    fn swarm_member_spawn_rejects_parent_and_project_before_reading_briefs() {
+        for kind in [vec![], vec!["--kind", "swarm_member"]] {
+            for (flag, value) in [("--parent", "coordinator"), ("--project", "sample")] {
+                let mut argv = vec![
+                    "epsilon", "agent", "spawn", "--swarm", "sw-1", "--name", "worker",
+                ];
+                argv.extend_from_slice(&kind);
+                argv.extend([flag, value, "--brief-file", "Cargo.toml/brief"]);
+                assert_spawn_usage(&parse_spawn_args(argv), flag);
+            }
+        }
+    }
+
+    #[test]
+    fn swarm_member_spawn_preserves_supported_fields_and_start() {
+        let args = parse_spawn_args([
+            "epsilon",
+            "agent",
+            "spawn",
+            "--kind",
+            "swarm_member",
+            "--swarm",
+            "sw-1",
+            "--name",
+            "worker",
+            "--workspace",
+            "worktree",
+            "--pin",
+            "dev-box",
+            "--skill",
+            "global:review",
+            "--model",
+            "gpt-5",
+            "--persistent",
+            "--brief",
+            "check status",
+        ]);
+        let requester = non_empty_env_string(ENV_EPSILON_AGENT)
+            .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned());
+        let expected = json!({
+            "kind": "swarm_member",
+            "swarm_id": "sw-1",
+            "requester": requester,
+            "name": "worker",
+            "workspace_mode": "worktree",
+            "pinned_node": "dev-box",
+            "skills": ["global:review"],
+            "model": "gpt-5",
+            "persistent_mode": true,
+            "brief": "check status",
+            "start": true
+        });
+        for result in spawn_payloads(&args) {
+            assert_eq!(result.expect("Swarm member"), expected);
         }
     }
 
