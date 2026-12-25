@@ -2068,6 +2068,7 @@ pub enum TaskCommands {
         text: String,
     },
     /// Terminate a running background bash task.
+    #[command(visible_alias = "cancel")]
     Kill {
         /// Task identifier.
         id: String,
