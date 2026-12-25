@@ -492,6 +492,33 @@ fresh independent ADR 0015 review `(proposed)`, or keep on continued hold. This
 entry is an escalation record only; held revisions remain strictly frozen
 pending explicit owner decision.
 
+### [Q-SCHED-CANCEL-HANDOFF] Scheduler cancel handoff `SCHED-05` candidate
+
+**Open** (ADR 0015). Separate from landed PR `#64` (`b9202fa9`). Unpublished
+`SCHED-05` scheduler cancel candidate on base
+`b9202fa9279de90fa622aaa1207c8bb6def53751`, tree
+`d2ef3b1edd02e0b00adf5c3be8dcc5551ad43193`, diff SHA-256
+`25383555852409828006e31cfaf5bc6818e3685801dab1362017890db182ff02` (`17/17`
+targeted tests passed); remains **HELD** and strictly frozen pending explicit
+owner decision.
+
+Refutation and independent reproduction (isolated simulated orders, zero claim
+of a live incident): a fresh Correctness Reviewer refuted on re-anchor, and the
+Maker confirmed this cannot be solved within the approved per-entry scope.
+Independently reproduced on the Rust state and save/load path with a controlled
+file seam: a suspended old save containing an active schedule can publish after
+a replacement daemon loads an inactive snapshot; retrying `schedule.cancel`
+then succeeds with `already_inactive=true` and zero writes while the next
+reload is active (before-load and no-publication controls both preserve
+cancellation). There is no guarantee that old publications end before lock
+release, especially dropped `spawn_blocking`.
+
+Owner decision requested (`@user`, `[D3]`, proposals only): choose whether to
+(a) drain prior scheduler publications before relinquishing ownership
+`(proposed)`, (b) fence stale publications by generation `(proposed)`, or (c)
+retain the hold. This entry is an escalation record only; the held candidate
+remains strictly frozen pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
