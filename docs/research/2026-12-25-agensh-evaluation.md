@@ -71,11 +71,18 @@ history lacks wake receipts.
 
 The source for both paper selections is `microsoft/Agensh` at
 `b1b4a11e67d5dae759240b56c2babbbbf1344f73`, `REPRODUCE.md`.
-Anonymous metadata checks found Linux/AMD64 manifests and configurations
-for all 20 DeepSWE images, both image tags for all five ProgramBench tasks
-and archive entries for all 27 active branches. No image layers or test
-archives were downloaded and no external task ran. Content integrity and
-execution remain untested.
+
+**Metadata survey on 2026-12-25 UTC.** Anonymous checks found Linux/AMD64
+manifests and configurations for all 20 DeepSWE images, both image tags
+for all five ProgramBench tasks and archive entries for all 27 active
+branches. This stage fetched no image layers or test archives and ran
+no tasks.
+
+**Offline checks on 2026-12-25 UTC.** Later checks used the four shared
+DeepSWE task images, synthetic ProgramBench results and scripted responses
+for a Harbor adapter probe. There were no live model calls or external
+submissions. The ProgramBench and Harbor probes used the adapters from
+Epsilon revision `26f12f6b072f08b6ffd94e7562894f5f62d9b42d`.
 
 ### DeepSWE 1.1
 
@@ -122,23 +129,70 @@ datacurve/termenv-preserve-ansi-resets
 datacurve/happy-dom-deterministic-intersectionobserver
 ```
 
-**Calibration (proposed).** Start with `termenv-preserve-ansi-resets` in
-`datacurve-ai/deep-swe` at `0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea`
-using `datacurve-pier==0.3.1`. Its base is
-`368a3572b8146cc038b3f240da6792003d7e42c5` and the observed image digest is
-`sha256:555ed2efa5299b9e67a3d2ab0e443f6569dde695bffaac8a7f514b7de471e3b2`.
-The 20 GitHub task specifications allow 10,800 s and disable networking.
-Byte equivalence with the Harbor package is unverified. Use the four
-shared tasks (termenv, koota pair tracking, oxvg and happy-dom) only as
-an integration pilot.
+**Observed controls.** The GitHub repository `datacurve-ai/deep-swe`
+at `0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea` specifies
+`datacurve-pier==0.3.1`. The 20 selected task specifications allow
+10,800 s per Agent and disable networking. The pilot ran the upstream
+collector and verifier directly in separate, disposable Linux guests
+with loopback only and AMD64 emulation. Results show existing and new
+test IDs passed, then the binary reward.
 
-**Binary reward (proposed).** Grade the binary Git diff from the pinned
-base to committed HEAD in a fresh, separate verifier. Require valid reports
-and a nonempty set of initially failing tests. On fresh controls expect
-reward 0 for unchanged code and 1 for the reference solution. A solve
-requires all new behavior and regression checks to pass. Record missing
-commits and patches that fail to apply as failures. Uncommitted edits are
-invisible to the verifier.
+| Shared task | Unchanged base | Published solution |
+| --- | --- | --- |
+| Happy DOM | 9/9 and 0/14, reward 0 | 9/9 and 14/14, reward 1 |
+| Koota pair tracking | 172/172 and 0/38, reward 0 | 172/172 and 38/38, reward 1 |
+| Termenv | 87/87 and 0/35, reward 0 | 87/87 and 35/35, reward 1 |
+| Oxvg | 62/62 and 0/6, reward 0 | Unscored, host timeout |
+
+Each task's `tests/config.json` pins the base commit. For Termenv, the
+collected reference patch against `368a3572b8146cc038b3f240da6792003d7e42c5`
+had SHA-256 `514ee3f7a8c6e0ed8049b195f1570537ea07c473f9fa73b3b9a02a0956016575`.
+
+**Observed Linux/AMD64 image digests**
+
+```text
+Happy DOM  sha256:7133a09f0c5b4e9325b433e0fac31edc4946deff425dad755569dc21f41394f0
+Koota      sha256:7a3afca50b7b8a2181ec2706f235ea85eebaa731500e9137c434a4190567ac27
+Termenv    sha256:555ed2efa5299b9e67a3d2ab0e443f6569dde695bffaac8a7f514b7de471e3b2
+Oxvg       sha256:fd0f7e9445802ca530dc3584278203424f7f0956626a653b70a7cb51082e47f9
+```
+
+**Limits of the controls.** Only three pairs completed. The Oxvg
+verifier received the reference patch, then the host reached its 1,800 s
+wall limit including guest startup. The log lacks a final status or reward
+and cannot identify the command active at timeout. Byte equivalence with
+the Harbor package and timing on native AMD64 remain unverified.
+
+- **Setup failures can yield a false zero.** Seven discarded runs,
+  including three reference solutions, exited successfully with reward 0.
+  All had missing results and zero passes on existing tests. Diagnostics
+  included failed localhost resolution, an esbuild fault and a compiler
+  startup fault.
+- **Missing IDs count as failures.** A repeat of the unchanged Termenv
+  control reproduced the score. The native log showed a build failure
+  and `new-ctrf.json` was empty. The grader marked all 35 missing IDs
+  failed. There is no evidence that 35 failing assertions ran.
+
+**Offline acceptance checks (proposed).** Use the overlap only as an
+integration pilot. Repeat both controls through the adapter before trials.
+Admit a task for comparison only after its pair passes.
+
+1. For each pinned task, leave a clean base unchanged in one guest and
+   run `solution/solve.sh` in another. Collect `git diff --binary <base> HEAD`
+   per `task.toml`. Match the collected patch hash at the input to
+   `tests/test.sh` in a fresh verifier. Uncommitted edits are invisible.
+2. Check completion, raw logs, native reports and `reward.json` against
+   `p2p_node_ids` (existing) and `f2p_node_ids` (new) in `tests/config.json`.
+   Require all existing IDs to pass on both controls and a nonempty new
+   set with no passes on the base and all passes on the solution. Expect
+   rewards 0 and 1 respectively. Record missing IDs separately from
+   executed failures and retain diagnostics explaining any omissions.
+3. Alter a valid control in separate copies. Drop the existing test
+   report while retaining reward 0, replace the patch after hashing,
+   or truncate the log before completion. Reject each copy. Leave
+   infrastructure faults, unexplained gaps and incomplete pairs unscored.
+   In a valid trial, count a missing commit or a submission that fails to
+   apply as a failure. A solve requires every existing and new check to pass.
 
 ### ProgramBench
 
@@ -150,24 +204,61 @@ php__php-src.c891263
 universal-ctags__ctags.243595e
 ```
 
-Both revisions of `facebookresearch/ProgramBench` identify as 1.2.5
-despite a scorer change. The Agensh guide pins
-`27f02157c785f8da3647aa6dbbe6b9137f99f10e`. The observed Hugging Face
-`programbench/ProgramBench-Tests` snapshot is
-`5954a1957b5e0d770ec2c5523506abd212806315`. The guide does not establish
-that snapshot as the paper's.
+Both revisions of `facebookresearch/ProgramBench` identify as 1.2.5.
+The Agensh guide pins `27f02157c785f8da3647aa6dbbe6b9137f99f10e`.
+Revision `895f65916bc5ba34a915d36da321fde0301125ad` adds a filter for
+expected tests. The observed Hugging Face `programbench/ProgramBench-Tests`
+snapshot is `5954a1957b5e0d770ec2c5523506abd212806315`. The guide does
+not establish that snapshot as the paper's.
 
-**Long runs (proposed).** Start with ctags. Pin
-`895f65916bc5ba34a915d36da321fde0301125ad` for new comparisons and use
-the guide revision for replication. Give the Agent only the cleanroom
-image (`task_cleanroom_v6`), binary and documentation. The alternative
-`task_v6` contains build artifacts. Grade frozen `submission.tar.gz`
-checkpoints with the same evaluator across arms. Require every active
-branch to complete. Report the per-task fraction passing after collapsing
-repeated test names within each branch per `src/programbench/submission.py`.
+**Observed scorer behavior.** Synthetic files exercised `score_instance`
+in `src/programbench/submission.py` at both commits. A listed test passed
+on the first active branch and another failed on the second. The first
+branch also had an unlisted pass and an ignored failure. The adapter's
+`CANONICAL-KEPT` scores matched direct calls to the scorer. The guide
+revision scored 0.666667 and the later revision scored 0.5.
+
+Each change below independently raised **both scores to 1**. The
+manifest still claimed that both branches completed.
+
+- The evaluation file omitted the second branch and its result.
+- The instance metadata omitted the second branch.
+- The evaluation file declared the second branch but omitted its result.
+- A pass followed the failure under the same branch and test name.
+
+**Offline acceptance checks (proposed).** Replay the control and each
+mutation at both pins. Confirm the direct scores above. Before admitting
+a score, reconcile unique instance IDs, active branches and expected
+test identities across pinned task metadata, the manifest and actual
+results. Reject all four mutations, duplicate instances, nonempty error
+codes, empty results and mismatched evaluator commits. Keep complete
+failed tests eligible. Retain the upstream scoring function unchanged.
+
+**Long runs (proposed).** Start with ctags. Use the later revision for
+new comparisons and the guide revision for replication. Give the Agent
+only the cleanroom image (`task_cleanroom_v6`), binary and documentation.
+The alternative `task_v6` contains build artifacts. Grade frozen
+`submission.tar.gz` checkpoints with the same evaluator across arms.
+Require every active branch to complete. Report the per-task fraction
+passing after collapsing repeated test names within each branch.
 Agensh calls this `CANONICAL-KEPT` in
 `tasks/programbench/scripts/pbench_score_report.py`. The raw CLI summary
 can count duplicate rows.
+
+### Harbor log transfer
+
+**Observed adapter behavior.** A probe with Harbor 0.24.0, the Epsilon
+CLI and a scripted provider produced 1 turn and 147 synthetic tokens.
+After an injected download error, the adapter read an earlier accepted
+log left at the destination and reported 77 turns and 92 synthetic tokens.
+The probe used an instrumented environment. The full Harbor scheduler
+and production container backend remain untested.
+
+**Offline acceptance checks (proposed).** Seed the destination with an
+old accepted log and interrupt the new transfer. Also test a missing log,
+invalid JSON and an absent acceptance marker with a successful process
+exit. Reject each case. Require fresh, explicit completion evidence
+tied to the invocation. A valid completion alone cannot establish usage.
 
 ## Matched-cost comparison (proposed)
 
