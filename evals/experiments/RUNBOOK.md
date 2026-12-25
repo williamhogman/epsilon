@@ -194,17 +194,20 @@ Manifest: [manifests/exp-2-tracked-peer-suggestions.json](manifests/exp-2-tracke
    tasks) contains only 4 of the 20 paper IDs plus 6 non-paper tasks. NEVER
    compare `deepswe-hard.yaml` results against `REPRODUCE.md` Section 4.6 or
    `arXiv:2612.26966v1` Fig. 4 (20 tasks). `controls.check_benchmark_anti_bias`
-   rejects this comparison fail-closed.
-2. **ProgramBench Pin Separation (`27f02157` vs `895f6591`):** Both commits
-   declare `version = "1.2.5"` in `pyproject.toml`, yet `895f6591` newly adds
-   `EvaluationResult.only_expected(...)` filtering model-written tests.
-   - Use `27f02157c785f8da3647aa6dbbe6b9137f99f10e` ONLY for paper replication.
-   - Use `895f65916bc5ba34a915d36da21fde0301125ad` for all prospective Epsilon
-     comparisons.
-   - Always freeze Hugging Face tests revision
-     `5954a1957b5e0d770ec2c5523506abd212806315` and favor container variant
-     `task_cleanroom_v6` (`#13`).
-   - Never compare runs across different evaluator commit SHAs.
+   requires the [exact paper task IDs](../../docs/research/2026-12-25-agensh-evaluation.md)
+   in any order for DeepSWE paper comparisons. If the manifest or any arm
+   identifies DeepSWE and any of them names a paper target, every supplied
+   provenance record must use the same benchmark label (proposed).
+2. **ProgramBench revisions (proposed).** Both evaluators report version
+   `1.2.5`. The [scoring comparison](../../docs/research/2026-12-25-agensh-evaluation.md)
+   shows how filtering unexpected tests changes the result.
+   - Use `27f02157c785f8da3647aa6dbbe6b9137f99f10e` for paper replication.
+   - Use `895f65916bc5ba34a915d36da321fde0301125ad` for new Epsilon comparisons.
+   - Set `hf_dataset_rev` to `5954a1957b5e0d770ec2c5523506abd212806315` and
+     prefer `task_cleanroom_v6`. The paper's original tests revision is unknown.
+   - Enter full revisions. Internal controls accept either evaluator. Keep the
+     benchmark label, evaluator, tests revision and synthetic status identical
+     across arms.
 3. **ProgramBench `CANONICAL-KEPT` Scoring (`#13`, `#15`):** ProgramBench's raw
    CLI summary is NOT the canonical score. Real evaluations must invoke the
    pinned `programbench.submission.score_instance` (`CANONICAL-KEPT`) after
