@@ -810,7 +810,32 @@ public final class EpsilonStore {
             params["title"] = .string(title.trimmingCharacters(in: .whitespacesAndNewlines))
         }
         if let slug, !slug.isEmpty {
-            params["project_key"] = .string(slug)
+            // The sidebar includes remote Projects, but session.create runs on the local daemon.
+            // A matching scope alone can be an Agent. Verify the local registration and path.
+            func matchesLocalProject(_ records: [ProjectRecord]) -> Bool {
+                let matches = records.filter { $0.slug == slug || $0.repoPath.utf8.elementsEqual(repoPath.utf8) }
+                return matches.count == 1 && matches[0].slug == slug
+                    && matches[0].repoPath.utf8.elementsEqual(repoPath.utf8)
+            }
+
+            @MainActor
+            func matchesSelection() -> Bool {
+                guard matchesLocalProject(localProjects) else { return false }
+                let groups = effectiveSidebarTree.projects.filter { $0.slug == slug }
+                return groups.count <= 1 && groups.allSatisfy {
+                    !$0.isRemoteOnly && $0.repoPath.utf8.elementsEqual(repoPath.utf8)
+                }
+            }
+
+            guard !repoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  matchesSelection(),
+                  let current = try? await transport.callDecoded(ProjectListResponse.self, method: "project.list"),
+                  matchesLocalProject(current.projects), matchesSelection(), !Task.isCancelled
+            else {
+                lastError = "Couldn’t match this folder to one local Project. Refresh Projects and try again."
+                return
+            }
+            params["project"] = .string(slug)
         }
         do {
             let raw = try await transport.call(method: "session.create", params: .object(params))
