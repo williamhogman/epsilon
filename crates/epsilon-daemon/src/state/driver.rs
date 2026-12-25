@@ -3419,6 +3419,238 @@ pub(super) fn coalesce_next_work(
     }
 }
 
+/// Maximum UTF-8 byte length for a single formatted entry inside a `SwarmMention` notice
+/// before evidence-preserving truncation applies (proposed default).
+pub(super) const SWARM_MENTION_ENTRY_MAX_BYTES: usize = 2_048;
+
+/// Maximum aggregate UTF-8 byte length for a `SwarmMention` notice body before bounded
+/// truncation and on-demand retrieval pointers apply (proposed default).
+pub(super) const SWARM_MENTION_NOTICE_MAX_BYTES: usize = 8_192;
+
+/// Minimum per-entry byte budget when splitting `SWARM_MENTION_NOTICE_MAX_BYTES` evenly across
+/// all unread messages before rolling earlier messages into an aggregate omission header
+/// (proposed default).
+const SWARM_MENTION_MIN_FAIR_ENTRY_BYTES: usize = 256;
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn joined_byte_len(lines: &[String]) -> usize {
+    if lines.is_empty() {
+        return 0;
+    }
+    let content: usize = lines.iter().map(String::len).sum();
+    content + (lines.len() - 1)
+}
+
+fn format_swarm_mention_entry_marker(
+    swarm_id: &SwarmId,
+    unread: &BoardMessage,
+    omitted_bytes: usize,
+) -> String {
+    let since_seq = unread.seq.saturating_sub(1);
+    let mut provenance = format!("seq=#{}", unread.seq);
+    if let Some(op_id) = unread
+        .op_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        provenance.push_str(&format!(" op_id={op_id}"));
+    }
+    if let Some(delegated_by) = unread
+        .delegated_by
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        provenance.push_str(&format!(" delegated_by={delegated_by}"));
+    }
+    format!(
+        "... [{omitted_bytes} bytes omitted; {provenance}; retrieve: epsilon board tail --swarm {swarm_id} --since {since_seq}]"
+    )
+}
+
+fn format_swarm_mention_aggregate_marker(
+    swarm_id: &SwarmId,
+    omitted_messages: &[&BoardMessage],
+) -> String {
+    debug_assert!(!omitted_messages.is_empty());
+    let first = omitted_messages[0];
+    let last = omitted_messages[omitted_messages.len() - 1];
+    let since_seq = first.seq.saturating_sub(1);
+    let omitted_bytes: usize = omitted_messages.iter().map(|m| m.body.len()).sum();
+    if omitted_messages.len() == 1 {
+        let mut provenance = format!("seq=#{}", first.seq);
+        if let Some(op_id) = first
+            .op_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            provenance.push_str(&format!(" op_id={op_id}"));
+        }
+        format!(
+            "... [1 earlier unread message omitted ({omitted_bytes} bytes omitted; {provenance}); retrieve: epsilon board tail --swarm {swarm_id} --since {since_seq}]"
+        )
+    } else {
+        format!(
+            "... [{} earlier unread messages omitted ({omitted_bytes} bytes omitted; seq=#{}..=#{}); retrieve: epsilon board tail --swarm {swarm_id} --since {since_seq}]",
+            omitted_messages.len(),
+            first.seq,
+            last.seq,
+        )
+    }
+}
+
+fn format_swarm_mention_entry(
+    swarm_id: &SwarmId,
+    unread: &BoardMessage,
+    max_bytes: usize,
+) -> (String, bool) {
+    let header = format!("[#{} from @{}] ", unread.seq, unread.from);
+    let full_len = header.len().saturating_add(unread.body.len());
+    if full_len <= max_bytes {
+        let mut out = String::with_capacity(full_len);
+        out.push_str(&header);
+        out.push_str(&unread.body);
+        return (out, false);
+    }
+
+    // `omitted_bytes <= unread.body.len()`, so formatting `unread.body.len()` yields an exact
+    // upper bound on the marker length.
+    let max_marker_len =
+        format_swarm_mention_entry_marker(swarm_id, unread, unread.body.len()).len();
+    let overhead = header.len().saturating_add(max_marker_len);
+    if overhead <= max_bytes {
+        let remaining = max_bytes - overhead;
+        // Reserve 1 byte for a space between a non-empty excerpt and the marker.
+        let excerpt_end = if remaining > 1 {
+            floor_utf8_boundary(&unread.body, (remaining - 1).min(unread.body.len()))
+        } else {
+            0
+        };
+        let omitted_bytes = unread.body.len() - excerpt_end;
+        let marker = format_swarm_mention_entry_marker(swarm_id, unread, omitted_bytes);
+        let sep = if excerpt_end > 0 { " " } else { "" };
+        let mut out = String::with_capacity(header.len() + excerpt_end + sep.len() + marker.len());
+        out.push_str(&header);
+        out.push_str(&unread.body[..excerpt_end]);
+        out.push_str(sep);
+        out.push_str(&marker);
+        debug_assert!(out.len() <= max_bytes);
+        return (out, true);
+    }
+
+    // Pathological fallback (e.g., adversarial multi-KiB `from`/`op_id`/`swarm_id` or tiny cap):
+    // clamp on a valid UTF-8 char boundary so the hard byte bound never fails or panics.
+    let marker = format_swarm_mention_entry_marker(swarm_id, unread, unread.body.len());
+    let combined = format!("{header}{marker}");
+    let cut = floor_utf8_boundary(&combined, max_bytes);
+    (combined[..cut].to_owned(), true)
+}
+
+fn format_swarm_mention_body(
+    swarm_id: &SwarmId,
+    messages: &[&BoardMessage],
+    entry_max_bytes: usize,
+    total_max_bytes: usize,
+) -> (String, bool) {
+    if messages.is_empty() {
+        return (String::new(), false);
+    }
+
+    // 1. Per-entry bounded pass (preserves normal/short notices 100% byte-for-byte verbatim).
+    let effective_entry_cap = entry_max_bytes.min(total_max_bytes);
+    let mut any_truncated = false;
+    let mut entry_lines = Vec::with_capacity(messages.len());
+    for unread in messages {
+        let (line, truncated) = format_swarm_mention_entry(swarm_id, unread, effective_entry_cap);
+        any_truncated |= truncated;
+        entry_lines.push(line);
+    }
+    if joined_byte_len(&entry_lines) <= total_max_bytes {
+        return (entry_lines.join("\n"), any_truncated);
+    }
+
+    // 2. Fair-share per-entry tightening when all unread messages can still retain meaningful
+    // excerpts and individual retrieval pointers inside `total_max_bytes`.
+    let separators = messages.len().saturating_sub(1);
+    let fair_cap = total_max_bytes.saturating_sub(separators) / messages.len();
+    if messages.len() > 1 && fair_cap >= SWARM_MENTION_MIN_FAIR_ENTRY_BYTES {
+        let fair_lines: Vec<String> = messages
+            .iter()
+            .map(|unread| format_swarm_mention_entry(swarm_id, unread, fair_cap).0)
+            .collect();
+        if joined_byte_len(&fair_lines) <= total_max_bytes {
+            return (fair_lines.join("\n"), true);
+        }
+    }
+
+    // 3. Newest-first tail packing with an explicit earlier-messages omission header so the most
+    // recent mentions remain visible in chronological order and every omitted message is
+    // accounted for with an exact seq range, byte count, and retrieval pointer.
+    let mut kept_rev: Vec<String> = Vec::new();
+    let mut kept_bytes: usize = 0;
+    let mut split_idx = messages.len();
+
+    for idx in (0..messages.len()).rev() {
+        let candidate = &entry_lines[idx];
+        let next_kept_bytes = if kept_rev.is_empty() {
+            candidate.len()
+        } else {
+            kept_bytes + 1 + candidate.len()
+        };
+        let required = if idx == 0 {
+            next_kept_bytes
+        } else {
+            let agg_marker = format_swarm_mention_aggregate_marker(swarm_id, &messages[..idx]);
+            agg_marker.len() + 1 + next_kept_bytes
+        };
+        if required <= total_max_bytes {
+            kept_rev.push(candidate.clone());
+            kept_bytes = next_kept_bytes;
+            split_idx = idx;
+        } else {
+            break;
+        }
+    }
+
+    if kept_rev.is_empty() {
+        let last_idx = messages.len() - 1;
+        if last_idx == 0 {
+            let (only, _) = format_swarm_mention_entry(swarm_id, messages[0], total_max_bytes);
+            return (only, true);
+        }
+        let agg_marker = format_swarm_mention_aggregate_marker(swarm_id, &messages[..last_idx]);
+        if agg_marker.len() + 1 < total_max_bytes {
+            let avail = total_max_bytes - agg_marker.len() - 1;
+            let (newest, _) = format_swarm_mention_entry(swarm_id, messages[last_idx], avail);
+            return (format!("{agg_marker}\n{newest}"), true);
+        }
+        let full_agg = format_swarm_mention_aggregate_marker(swarm_id, messages);
+        let cut = floor_utf8_boundary(&full_agg, total_max_bytes);
+        return (full_agg[..cut].to_owned(), true);
+    }
+
+    kept_rev.reverse();
+    if split_idx == 0 {
+        return (kept_rev.join("\n"), true);
+    }
+    let agg_marker = format_swarm_mention_aggregate_marker(swarm_id, &messages[..split_idx]);
+    let mut lines = Vec::with_capacity(kept_rev.len() + 1);
+    lines.push(agg_marker);
+    lines.extend(kept_rev);
+    let body = lines.join("\n");
+    debug_assert!(body.len() <= total_max_bytes);
+    (body, true)
+}
+
 pub(super) fn build_swarm_mention_notice(
     swarm_id: &SwarmId,
     from: &str,
@@ -3430,13 +3662,13 @@ pub(super) fn build_swarm_mention_notice(
     for unread in unread_messages {
         by_seq.insert(unread.seq, unread);
     }
-    let mut body_lines = Vec::with_capacity(by_seq.len());
-    for unread in by_seq.values() {
-        body_lines.push(format!(
-            "[#{} from @{}] {}",
-            unread.seq, unread.from, unread.body
-        ));
-    }
+    let ordered: Vec<&BoardMessage> = by_seq.values().copied().collect();
+    let (body, truncated) = format_swarm_mention_body(
+        swarm_id,
+        &ordered,
+        SWARM_MENTION_ENTRY_MAX_BYTES,
+        SWARM_MENTION_NOTICE_MAX_BYTES,
+    );
     let mut metadata = BTreeMap::new();
     metadata.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
     metadata.insert("from".to_owned(), from.to_owned());
@@ -3444,10 +3676,13 @@ pub(super) fn build_swarm_mention_notice(
     if coalesced_count > 1 {
         metadata.insert("coalesced_count".to_owned(), coalesced_count.to_string());
     }
+    if truncated {
+        metadata.insert("truncated".to_owned(), "true".to_owned());
+    }
     QueuedSystemNotice {
         kind: SystemNoticeKind::SwarmMention,
         source: format!("swarm:{swarm_id}/{from}"),
-        body: body_lines.join("\n"),
+        body,
         metadata,
     }
 }
