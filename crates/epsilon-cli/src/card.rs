@@ -5,14 +5,14 @@
 //! `events.subscribe` with zero busy-polling and returns structured response JSON or a clean
 //! bounded timeout.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
-    AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, DaemonEvent, EventScope, PeerId,
-    ScopeId, SwarmId,
+    AlertSeverity, Card, CardChoice, CardKind, CardLifecycleState, CardResponsePayload,
+    DaemonEvent, EventScope, PeerId, ScopeId, SwarmId,
 };
 use serde_json::{Value, json};
 use tokio::time::Instant;
@@ -953,11 +953,11 @@ pub fn format_card_show_human(val: &Value, remote_label: Option<&str>) -> CliRes
 /// `recorded (target not resumed)` vs `resumed (@target1, ...)` when present and degrading
 /// gracefully when older daemons omit `delivery_status`.
 pub fn format_card_respond_human(card_id: &str, val: &Value, node_label: Option<&str>) -> String {
+    let val = val.get("remote_result").unwrap_or(val);
     let st = val
         .get("card")
         .and_then(|c| c.get("state"))
-        .and_then(Value::as_str)
-        .unwrap_or("responded");
+        .and_then(Value::as_str);
     let delivery_src = if val.get("delivery_status").is_some() {
         Some(val)
     } else {
@@ -989,16 +989,18 @@ pub fn format_card_respond_human(card_id: &str, val: &Value, node_label: Option<
         }
     });
 
-    if let Some(label) = node_label.filter(|l| !l.trim().is_empty()) {
-        if let Some(delivery) = delivery_part {
-            format!("responded to card {card_id} on node {label} (state={st}, delivery={delivery})")
-        } else {
-            format!("responded to card {card_id} on node {label}")
-        }
-    } else if let Some(delivery) = delivery_part {
-        format!("responded to card {card_id} (state={st}, delivery={delivery})")
+    let mut message = format!("responded to card {card_id}");
+    let state = if let Some(label) = node_label.filter(|l| !l.trim().is_empty()) {
+        message.push_str(&format!(" on node {label}"));
+        st
     } else {
-        format!("responded to card {card_id} (state={st})")
+        st.or(Some("responded"))
+    };
+    match (state, delivery_part) {
+        (Some(state), Some(delivery)) => format!("{message} (state={state}, delivery={delivery})"),
+        (Some(state), None) => format!("{message} (state={state})"),
+        (None, Some(delivery)) => format!("{message} (delivery={delivery})"),
+        (None, None) => message,
     }
 }
 
@@ -1264,54 +1266,6 @@ pub async fn run_card_command(
             text,
         } => {
             let (bare_card_id, inferred_scope) = parse_qualified_card_id(&card_id);
-            let sender = from
-                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
-                .unwrap_or_else(|| "user".to_owned());
-            let joined = text.join(" ");
-
-            // Remote card response via `--node <peer>` routes through `inbox.respond` (ADR 0021).
-            if let Some(ref node_selector) = node {
-                let snapshot = crate::status::fetch_gateway_snapshot(client, false).await?;
-                if let crate::status::ResolvedNodeTarget::Remote { peer_id, label } =
-                    crate::status::resolve_node_target(node_selector, &snapshot)?
-                {
-                    let resolved_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
-                    let mut params = json!({
-                        "card_id": card_id,
-                        "peer_id": peer_id,
-                        "from": sender,
-                    });
-                    if let Some(obj) = params.as_object_mut() {
-                        if let Some(sw) = resolved_swarm {
-                            obj.insert("swarm_id".to_owned(), json!(sw));
-                        }
-                        if let Some(first_choice) = choices.first() {
-                            obj.insert("selected_choice".to_owned(), json!(first_choice));
-                        }
-                        if !joined.trim().is_empty() {
-                            obj.insert("answer".to_owned(), json!(joined));
-                            obj.insert("body".to_owned(), json!(joined));
-                        }
-                        if let Some(act) = action {
-                            obj.insert("action".to_owned(), json!(act));
-                        }
-                        if let Some(d) = delegated_by {
-                            obj.insert("delegated_by".to_owned(), json!(d));
-                        }
-                    }
-                    let val = client.call("inbox.respond", params).await?;
-                    if json_out {
-                        print_json(&val)?;
-                    } else {
-                        println!(
-                            "{}",
-                            format_card_respond_human(&card_id, &val, Some(label.as_str()))
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-
             let explicit_swarm = swarm.or_else(|| non_empty_env_string(ENV_EPSILON_SWARM));
             if let (Some(sw), Some(inferred)) =
                 (explicit_swarm.as_deref(), inferred_scope.as_deref())
@@ -1322,16 +1276,80 @@ pub async fn run_card_command(
                 )));
             }
 
-            let mut params = json!({
-                "card_id": bare_card_id,
-                "from": sender,
-                "selected_choices": choices,
-            });
-            if let Some(obj) = params.as_object_mut() {
-                if let Some(sw) = explicit_swarm {
-                    obj.insert("swarm_id".to_owned(), json!(SwarmId::from(sw)));
-                } else if let Some(sc) = inferred_scope {
-                    obj.insert("scope_id".to_owned(), json!(ScopeId::from(sc)));
+            let sender = from
+                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
+                .unwrap_or_else(|| "user".to_owned());
+            let joined = text.join(" ");
+            let next_state: Option<CardLifecycleState> = state
+                .as_deref()
+                .map(str::parse)
+                .transpose()
+                .map_err(CliError::Usage)?;
+            let data_json = data_json
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|err| CliError::Usage(format!("invalid `--data-json`: {err}")))?;
+            let target = if let Some(selector) = node {
+                let snapshot = crate::status::fetch_gateway_snapshot(client, false).await?;
+                crate::status::resolve_node_target(&selector, &snapshot)?
+            } else {
+                crate::status::ResolvedNodeTarget::Local
+            };
+
+            // Validate before a receiver can apply an approval decision. Mirror the daemon's
+            // first-seen choices and inbox trimming without rewriting valid wire arguments.
+            let remote = matches!(target, crate::status::ResolvedNodeTarget::Remote { .. });
+            let trimmed = |s: &str| {
+                let s = s.trim();
+                (!s.is_empty()).then(|| s.to_owned())
+            };
+            let mut seen = BTreeSet::new();
+            let response = CardResponsePayload {
+                card_id: bare_card_id.clone(),
+                selected_choices: match (remote, choices.as_slice()) {
+                    (true, [choice]) => trimmed(choice).into_iter().collect(),
+                    _ => choices
+                        .iter()
+                        .filter(|&choice| seen.insert(choice))
+                        .cloned()
+                        .collect(),
+                },
+                action: if remote {
+                    action.as_deref().and_then(trimmed)
+                } else {
+                    action.clone()
+                },
+                text: if remote {
+                    trimmed(&joined)
+                } else {
+                    (!joined.trim().is_empty()).then(|| joined.clone())
+                },
+                data_json,
+                next_state,
+                delivery_status: None,
+                resumed_targets: Vec::new(),
+            };
+            response.validate().map_err(CliError::Usage)?;
+
+            let mut params = json!({ "from": sender });
+            if let Some(act) = action {
+                params["action"] = Value::String(act);
+            }
+            if let Some(st) = next_state {
+                params["next_state"] = json!(st);
+            }
+            if let Some(data) = response.data_json {
+                params["data_json"] = data;
+            }
+            if let Some(d) = delegated_by {
+                params["delegated_by"] = Value::String(d);
+            }
+            if let Some(sw) = explicit_swarm {
+                params["swarm_id"] = json!(SwarmId::from(sw));
+            } else if target == crate::status::ResolvedNodeTarget::Local {
+                if let Some(sc) = inferred_scope {
+                    params["scope_id"] = json!(ScopeId::from(sc));
                 } else {
                     let shown = client
                         .call("card.show", json!({ "card_id": bare_card_id }))
@@ -1355,38 +1373,42 @@ pub async fn run_card_command(
                                 "could not determine scope_id or swarm_id for card '{bare_card_id}'; pass --swarm <ID> or set $EPSILON_SWARM"
                             ))
                         })?;
-                    obj.insert(
-                        "scope_id".to_owned(),
-                        json!(ScopeId::from(discovered_scope)),
-                    );
-                }
-            }
-            if let Some(obj) = params.as_object_mut() {
-                if let Some(act) = action {
-                    obj.insert("action".to_owned(), json!(act));
-                }
-                if !joined.trim().is_empty() {
-                    obj.insert("text".to_owned(), json!(joined));
-                }
-                if let Some(st) = state {
-                    let parsed: CardLifecycleState = st.parse().map_err(CliError::Usage)?;
-                    obj.insert("next_state".to_owned(), json!(parsed));
-                }
-                if let Some(raw_json) = data_json {
-                    let parsed: Value = serde_json::from_str(&raw_json)
-                        .map_err(|err| CliError::Usage(format!("invalid `--data-json`: {err}")))?;
-                    obj.insert("data_json".to_owned(), parsed);
-                }
-                if let Some(d) = delegated_by {
-                    obj.insert("delegated_by".to_owned(), json!(d));
+                    params["scope_id"] = json!(ScopeId::from(discovered_scope));
                 }
             }
 
-            let val = client.call("card.respond", params).await?;
+            let (method, label) =
+                if let crate::status::ResolvedNodeTarget::Remote { peer_id, label } = target {
+                    // inbox.respond takes the qualified ID and resolves its scope on the peer.
+                    params["card_id"] = json!(card_id);
+                    params["peer_id"] = json!(peer_id);
+                    match choices.as_slice() {
+                        [] => {}
+                        [choice] => params["selected_choice"] = json!(choice),
+                        _ => params["selected_choices"] = json!(choices),
+                    }
+                    if !joined.trim().is_empty() {
+                        params["answer"] = json!(joined);
+                        params["body"] = Value::String(joined);
+                    }
+                    ("inbox.respond", Some(label))
+                } else {
+                    params["card_id"] = json!(bare_card_id);
+                    params["selected_choices"] = json!(choices);
+                    if !joined.trim().is_empty() {
+                        params["text"] = Value::String(joined);
+                    }
+                    ("card.respond", None)
+                };
+
+            let val = client.call(method, params).await?;
             if json_out {
                 print_json(&val)?;
             } else {
-                println!("{}", format_card_respond_human(&card_id, &val, None));
+                println!(
+                    "{}",
+                    format_card_respond_human(&card_id, &val, label.as_deref())
+                );
             }
         }
         CardCommands::Snooze {
@@ -1927,6 +1949,198 @@ mod tests {
         assert_eq!(
             super::parse_qualified_card_id("card:scope:demo:card-42"),
             ("card-42".to_owned(), Some("scope:demo".to_owned()))
+        );
+    }
+
+    async fn dispatch_respond(args: &[&str]) -> (CliResult<()>, Vec<(String, Value)>) {
+        use epsilon_proto::{RpcRequest, RpcResponse, ServerFrame};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let prefix = ["epsilon", "card", "respond", "--swarm", "sw-1"];
+        let cli = crate::commands::parse_cli_from(prefix.into_iter().chain(args.iter().copied()))
+            .unwrap();
+        assert!(cli.node.is_none());
+        let Some(Commands::Card(cmd)) = cli.command else {
+            panic!("expected card")
+        };
+        let (client, server) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(client);
+        let rpc =
+            RpcClient::connect_io(reader, writer).with_default_caller_token(Some("test".into()));
+        let mut calls = Vec::new();
+        let (result, ()) = tokio::join!(
+            async move { run_card_command(&rpc, None, cmd).await },
+            async {
+                let (reader, mut writer) = tokio::io::split(server);
+                let mut lines = BufReader::new(reader).lines();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    let req: RpcRequest = serde_json::from_str(&line).unwrap();
+                    let result = match req.method.as_str() {
+                        "mesh.gateway.snapshot" => json!({"local_peer_id":"local","nodes":[{
+                            "peer_id":"other","label":"remote","trust_tier":"dev_server",
+                            "is_local":false,"online":true
+                        }]}),
+                        "inbox.respond" => json!({"remote_result":{"card":{"state":"resolved"}}}),
+                        "card.respond" => json!({"card":{"state":"responded"}}),
+                        method => panic!("unexpected RPC {method}"),
+                    };
+                    calls.push((req.method, req.params));
+                    let frame = ServerFrame::response(RpcResponse::ok(req.id, result));
+                    let mut wire = serde_json::to_vec(&frame).unwrap();
+                    wire.push(b'\n');
+                    writer.write_all(&wire).await.unwrap();
+                }
+            }
+        );
+        (result, calls)
+    }
+
+    #[tokio::test]
+    async fn remote_respond_forwards_all_choices_state_data_and_provenance() {
+        let (result, calls) = dispatch_respond(&[
+            "card:sw-1:op-1",
+            "--node=remote",
+            "--from=worker",
+            "--choice=b",
+            "--choice=a",
+            "--state=resolved",
+            r#"--data-json={"notes":[1,2]}"#,
+            "--action=archive",
+            "--delegated-by=user",
+            "all",
+            "done",
+        ])
+        .await;
+        result.unwrap();
+        assert_eq!(
+            calls,
+            [
+                (
+                    "mesh.gateway.snapshot".into(),
+                    json!({"refresh_remote":false})
+                ),
+                (
+                    "inbox.respond".into(),
+                    json!({
+                        "card_id":"card:sw-1:op-1", "swarm_id":"sw-1", "peer_id":"other",
+                        "from":"worker", "delegated_by":"user", "caller_token":"test",
+                        "selected_choices":["b","a"], "next_state":"resolved", "data_json":{"notes":[1,2]},
+                        "action":"archive", "answer":"all done", "body":"all done"
+                    })
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn single_choice_preserves_local_and_remote_routes() {
+        let args = |node| {
+            [
+                "card:sw-1:op-1",
+                "--node",
+                node,
+                "--from=worker",
+                "--choice=a",
+                "done",
+            ]
+        };
+        let (result, remote) = dispatch_respond(&args("remote")).await;
+        result.unwrap();
+        assert_eq!(remote[1].0, "inbox.respond");
+        assert_eq!(remote[1].1["selected_choice"], "a");
+        assert!(remote[1].1.get("selected_choices").is_none());
+
+        let (result, local) = dispatch_respond(&args("local")).await;
+        result.unwrap();
+        assert_eq!(local[1].0, "card.respond");
+        assert_eq!(
+            local[1].1,
+            json!({
+                "card_id":"op-1", "swarm_id":"sw-1", "from":"worker", "caller_token":"test",
+                "selected_choices":["a"], "text":"done"
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn remote_respond_rejects_bad_inputs_before_rpc() {
+        for (id, flag, expected) in [
+            ("op-1", "--state=invalid", "unknown card lifecycle state"),
+            ("op-1", "--data-json={", "invalid `--data-json`"),
+            ("card:sw-2:op-1", "--choice=a", "conflicting `--swarm"),
+        ] {
+            let (result, calls) = dispatch_respond(&[id, "--node", "remote", flag, "done"]).await;
+            assert!(matches!(result, Err(CliError::Usage(msg)) if msg.contains(expected)));
+            assert!(calls.is_empty(), "{calls:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn respond_validates_payload_before_sending_an_approval_action() {
+        use epsilon_proto::{MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES, MAX_CARD_DATA_JSON_BYTES};
+
+        async fn rejected(args: &[&str], field: &str) {
+            let (result, calls) = dispatch_respond(args).await;
+            assert!(matches!(result, Err(CliError::Usage(msg))
+                if msg.contains(field) && !msg.contains("private-content")));
+            assert!(
+                calls
+                    .iter()
+                    .all(|(method, _)| method == "mesh.gateway.snapshot")
+            );
+        }
+
+        let data = json!({"private-content": "x".repeat(MAX_CARD_DATA_JSON_BYTES)});
+        let json_flag = format!("--data-json={data}");
+        let text = format!("private-content{}", "x".repeat(MAX_CARD_BODY_BYTES));
+        for (arg, field) in [
+            ("--state=open", "next_state"),
+            ("--state=expired", "next_state"),
+            (json_flag.as_str(), "data_json"),
+            (text.as_str(), "text"),
+        ] {
+            rejected(
+                &["op-1", "--from=user", "--action=deny", "--node=remote", arg],
+                field,
+            )
+            .await;
+            rejected(&["op-1", "--from=user", "--action=deny", arg], field).await;
+        }
+
+        let choices: Vec<_> = (0..=MAX_CARD_CHOICES)
+            .map(|i| format!("--choice={i}"))
+            .collect();
+        let mut args = vec!["op-1", "--from=user", "--action=deny", "--node=remote"];
+        args.extend(choices.iter().map(String::as_str));
+        rejected(&args, "selected_choices").await;
+
+        // A repeated flag does not exceed the limit and stays intact on the wire.
+        *args.last_mut().unwrap() = "--choice=0";
+        let (result, calls) = dispatch_respond(&args).await;
+        result.unwrap();
+        assert_eq!(calls[1].0, "inbox.respond");
+        assert_eq!(calls[1].1["selected_choices"][MAX_CARD_CHOICES], "0");
+    }
+
+    #[test]
+    fn remote_respond_reports_wrapped_state_and_delivery() {
+        let format = |result| {
+            format_card_respond_human("op-1", &json!({"remote_result":result}), Some("remote"))
+        };
+        let message = "responded to card op-1 on node remote";
+        assert_eq!(
+            format(json!({"card":{"state":"resolved"}, "delivery_status":"recorded"})),
+            format!("{message} (state=resolved, delivery=recorded (target not resumed))")
+        );
+        assert_eq!(
+            format(json!({"card":{"state":"responded"}, "response":{
+                "delivery_status":"resumed","resumed_targets":["worker"]
+            }})),
+            format!("{message} (state=responded, delivery=resumed (@worker))")
+        );
+        assert_eq!(
+            format(json!({"card":{"state":"resolved"}})),
+            format!("{message} (state=resolved)")
         );
     }
 
