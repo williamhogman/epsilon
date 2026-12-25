@@ -323,17 +323,19 @@ When a session is mid-turn, `epsilon run --mode` supports **dual steering**:
 
 - `--mode normal` (default): submit a standard turn when the session is idle.
 - `--mode steer`: deliver a steering prompt immediately after the current tool call finishes so the agent changes course without waiting for the entire turn to wind down.
-- `--mode follow-up`: queue a prompt to start automatically right after the active turn completes.
+- `--mode follow-up` queues a prompt until the active turn finishes cleanly.
 
 ```bash
 # Redirect a running turn at the next tool boundary
 epsilon run "Stop refactoring the parser; focus only on the failing auth test" \
   --session <session-id> --mode steer
 
-# Queue a follow-up step for when the active turn finishes
+# Queue a follow-up using the active session ID from epsilon session list
 epsilon run "Run git diff --stat and summarize the changes" \
-  --session <session-id> --mode follow-up
+  --session sess-a1b2c3d4 --mode follow-up
 ```
+
+`epsilon run` waits for the follow-up result. If you cancel the preceding turn or it ends with an unrecoverable model error, the daemon skips the queued follow-up and the command exits with a nonzero status.
 
 ## Session trees, compaction, background tasks, and atomic patching
 
