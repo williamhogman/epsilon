@@ -1049,6 +1049,8 @@ pub fn session_metrics_delta(latest: &SessionMetrics, baseline: &SessionMetrics)
 /// and subtract each session's latest pre-watermark snapshot (`recorded_at_ms <= since_ms`)
 /// when one exists (`[D82]`, `PR-01`).
 ///
+/// The driver records a terminal outcome for each turn. The latest in-window outcome survives
+/// even when a prompt fails before producing an assistant turn, tool call, or token usage.
 /// Sessions without any pre-watermark snapshot retain their full post-watermark snapshot
 /// unchanged. Returns results in deterministic chronological `(recorded_at_ms, idx)` order.
 pub fn post_watermark_session_deltas(
@@ -1076,7 +1078,10 @@ pub fn post_watermark_session_deltas(
         .into_iter()
         .map(|(sid, (ts, idx, latest))| {
             let metrics = match pre_watermark.get(sid) {
-                Some(&(_, _, baseline)) => session_metrics_delta(latest, baseline),
+                Some(&(_, _, baseline)) => SessionMetrics {
+                    outcome: latest.outcome,
+                    ..session_metrics_delta(latest, baseline)
+                },
                 None => latest.clone(),
             };
             (ts, idx, metrics)
@@ -4781,6 +4786,108 @@ mod tests {
             .unwrap();
         assert_eq!(bash_rec.status, TBD_MEASURE_FIRST);
         assert_eq!(bash_rec.recommended_value, None);
+    }
+
+    #[test]
+    fn post_watermark_keeps_a_second_terminal_error_without_counter_growth() {
+        let meta = sample_meta("sess-retry", false);
+        let prompt = |text: &str| EntryKind::UserMessage {
+            text: text.into(),
+            mode: Default::default(),
+            from: None,
+            delegated_by: None,
+        };
+        let entries = [
+            entry("ent-1", 110, prompt("initial")),
+            entry(
+                "ent-2",
+                120,
+                EntryKind::AssistantTurn {
+                    parts: vec![],
+                    usage: Some(TokenUsage {
+                        prompt_tokens: 100,
+                        output_tokens: 10,
+                        total_tokens: 110,
+                        ..TokenUsage::default()
+                    }),
+                    finish_reason: Some("completed".into()),
+                },
+            ),
+            entry("ent-3", 130, prompt("first failure")),
+            entry("ent-4", 150, prompt("second failure")),
+        ];
+        let failed = |entries: &[SessionEntry], ts| {
+            extract_session_metrics_with_context(
+                &meta,
+                entries,
+                None,
+                Some(SessionOutcome::Error),
+                ts,
+                0,
+            )
+        };
+        let first = failed(&entries[..3], 140);
+        let second = failed(&entries, 160);
+        assert_eq!((first.turns, first.total_tokens), (1, 110));
+        let watermarks = [first.recorded_at_ms, second.recorded_at_ms - 1];
+        let sessions = [second, first];
+        for watermark in watermarks {
+            let deltas = post_watermark_session_deltas(&sessions, watermark);
+            assert_eq!(deltas.len(), 1);
+            let delta = &deltas[0];
+            assert_eq!(
+                (delta.turns, delta.tool_calls, delta.total_tokens),
+                (0, 0, 0)
+            );
+            assert_eq!(delta.outcome, SessionOutcome::Error);
+            let gate = evaluate_synthesis_gate(&sessions, &[], watermark);
+            assert!(gate.should_synthesize);
+            assert_eq!(gate.digest.anomalous_sessions, 1);
+            assert_eq!(gate.reasons, ["anomalous_sessions=1"]);
+        }
+    }
+
+    #[test]
+    fn post_watermark_ignores_duplicate_errors_and_keeps_only_the_latest_outcome() {
+        let first = SessionMetrics {
+            outcome: SessionOutcome::Error,
+            tool_errors: DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD,
+            ..extract_session_metrics(&sample_meta("sess-recovered", false), &[], 100, 0)
+        };
+        assert_eq!(
+            session_metrics_delta(&first, &first).outcome,
+            SessionOutcome::Unknown
+        );
+        let retry = SessionMetrics {
+            recorded_at_ms: 200,
+            ..first.clone()
+        };
+        let duplicates = [retry.clone(), retry.clone()];
+        let empty = evaluate_synthesis_gate(&duplicates, &[], 200);
+        assert_eq!(empty.digest.total_sessions, 0);
+        assert!(!empty.should_synthesize);
+
+        for outcome in [
+            SessionOutcome::Completed,
+            SessionOutcome::Aborted,
+            SessionOutcome::Unknown,
+        ] {
+            let latest = SessionMetrics {
+                recorded_at_ms: 300,
+                outcome,
+                ..retry.clone()
+            };
+            let sessions = [first.clone(), retry.clone(), latest];
+            assert_eq!(
+                post_watermark_session_deltas(&sessions, 100)[0].outcome,
+                outcome
+            );
+            let gate = evaluate_synthesis_gate(&sessions, &[], 100);
+            assert_eq!(gate.digest.total_sessions, 1);
+            assert_eq!(gate.digest.total_tool_errors, 0);
+            assert_eq!(gate.status, ReflectionStatus::NothingNotable);
+            assert!(!gate.should_synthesize);
+        }
     }
 
     #[test]
