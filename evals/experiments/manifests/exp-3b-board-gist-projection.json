@@ -1,0 +1,65 @@
+{
+  "schema_version": "epsilon-paired-experiment-spec/v1",
+  "experiment_id": "EXP-3b",
+  "deliverable": "d",
+  "title": "Inline board.list vs. Opt-In --gist + board show + --query (Strictly Separate from EXP-3a)",
+  "treatment_variables": [
+    "gist_projection"
+  ],
+  "locked_controls": {
+    "model": "TBD_LOCKED_BEFORE_D8_RUN",
+    "tools": "epsilon-two-tool-bash-view-image",
+    "topology": "coordinator+2-workers+reviewer",
+    "evidence_gate_fail_invalidation": false,
+    "harbor_version": "0.24.0",
+    "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+  },
+  "budget": {
+    "aggregate_budget_b": 10.0,
+    "unit": "usd",
+    "worker_count_n": 2,
+    "min_trials_k": 3,
+    "owner_d8_budget_approved": false
+  },
+  "provenance": {
+    "benchmark": "deepswe-1.1",
+    "dataset_subset": "deepswe-4-overlap",
+    "task_ids": [
+      "datacurve/termenv-preserve-ansi-resets",
+      "datacurve/koota-pair-relation-tracking",
+      "datacurve/oxvg-structural-selector-preservation",
+      "datacurve/happy-dom-deterministic-intersectionobserver"
+    ],
+    "comparison_target": "internal_paired_control",
+    "evaluator_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+    "scoring_method": "harbor_reward_json",
+    "is_synthetic_fixture": false
+  },
+  "calibration_disclaimer": "All numeric thresholds imported from eps-research-agensh15#11 are uncalibrated_proposed_default (erratum #13; TBD, measure first). They are NOT decided, empirically calibrated, or accepted.",
+  "thresholds": {
+    "max_pass_rate_drop_pp": {
+      "name": "max_pass_rate_drop_pp",
+      "value": 0.02,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if pass rate drops >= 2.0 pp compared to inline board.list."
+    },
+    "max_extra_unfold_turn_rate": {
+      "name": "max_extra_unfold_turn_rate",
+      "value": 0.15,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if > 15% extra unfold turns are incurred."
+    },
+    "min_board_prompt_token_shrink_ratio": {
+      "name": "min_board_prompt_token_shrink_ratio",
+      "value": 0.15,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if board prompt tokens shrink < 15%."
+    }
+  }
+}

@@ -1,0 +1,410 @@
+{
+  "manifest": "exp-4-fair-team-controls.json",
+  "expected_verdict": "INVALID_UNMATCHED_BUDGET",
+  "synthetic_note": "$0 offline synthetic fixture for operator CLI verification",
+  "arms": {
+    "S1": {
+      "arm_id": "S1",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+        "dataset_pin": "datacurve/deep-swe-1-1@sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5",
+        "pre_cap_wrapup_alert": "identical"
+      },
+      "feature_flags": {
+        "swarm_enabled": false,
+        "board_enabled": false,
+        "publish_nudge": false
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.2,
+          "total_tokens": 120000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 90000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1800.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.92,
+          "role_spends": [
+            {
+              "role": "agent",
+              "member_id": "solo-1",
+              "estimated_usd": 8.4,
+              "total_tokens": 108000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "solo-reviewer",
+              "estimated_usd": 0.8,
+              "total_tokens": 12000,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.2,
+          "total_tokens": 120000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 90000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1800.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.92,
+          "role_spends": [
+            {
+              "role": "agent",
+              "member_id": "solo-1",
+              "estimated_usd": 8.4,
+              "total_tokens": 108000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "solo-reviewer",
+              "estimated_usd": 0.8,
+              "total_tokens": 12000,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.2,
+          "total_tokens": 120000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 90000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1800.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.92,
+          "role_spends": [
+            {
+              "role": "agent",
+              "member_id": "solo-1",
+              "estimated_usd": 8.4,
+              "total_tokens": 108000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "solo-reviewer",
+              "estimated_usd": 0.8,
+              "total_tokens": 12000,
+              "usage_complete": true
+            }
+          ]
+        }
+      ]
+    },
+    "S2": {
+      "arm_id": "S2",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+        "dataset_pin": "datacurve/deep-swe-1-1@sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5",
+        "pre_cap_wrapup_alert": "identical"
+      },
+      "feature_flags": {
+        "swarm_enabled": false,
+        "board_enabled": false,
+        "publish_nudge": false
+      },
+      "llm_judge_used": false,
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.3,
+          "total_tokens": 115000,
+          "prompt_tokens": 25000,
+          "cached_input_tokens": 80000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1100.0,
+          "container_cpu_secs": 1400.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.9,
+          "s2_candidates": [
+            {
+              "candidate_id": "cand-1",
+              "tests_passed": 8,
+              "tests_failed": 2,
+              "task_passed": false,
+              "estimated_usd": 4.6,
+              "total_tokens": 57000,
+              "diff_hygiene": 0.88,
+              "usage_complete": true
+            },
+            {
+              "candidate_id": "cand-2",
+              "tests_passed": 10,
+              "tests_failed": 0,
+              "task_passed": true,
+              "estimated_usd": 4.7,
+              "total_tokens": 58000,
+              "diff_hygiene": 0.92,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.3,
+          "total_tokens": 115000,
+          "prompt_tokens": 25000,
+          "cached_input_tokens": 80000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1100.0,
+          "container_cpu_secs": 1400.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.9,
+          "s2_candidates": [
+            {
+              "candidate_id": "cand-1",
+              "tests_passed": 8,
+              "tests_failed": 2,
+              "task_passed": false,
+              "estimated_usd": 4.6,
+              "total_tokens": 57000,
+              "diff_hygiene": 0.88,
+              "usage_complete": true
+            },
+            {
+              "candidate_id": "cand-2",
+              "tests_passed": 10,
+              "tests_failed": 0,
+              "task_passed": true,
+              "estimated_usd": 4.7,
+              "total_tokens": 58000,
+              "diff_hygiene": 0.92,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 3,
+          "total_tasks": 4,
+          "estimated_usd": 9.3,
+          "total_tokens": 115000,
+          "prompt_tokens": 25000,
+          "cached_input_tokens": 80000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1100.0,
+          "container_cpu_secs": 1400.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "diff_hygiene": 0.9,
+          "s2_candidates": [
+            {
+              "candidate_id": "cand-1",
+              "tests_passed": 8,
+              "tests_failed": 2,
+              "task_passed": false,
+              "estimated_usd": 4.6,
+              "total_tokens": 57000,
+              "diff_hygiene": 0.88,
+              "usage_complete": true
+            },
+            {
+              "candidate_id": "cand-2",
+              "tests_passed": 10,
+              "tests_failed": 0,
+              "task_passed": true,
+              "estimated_usd": 4.7,
+              "total_tokens": 58000,
+              "diff_hygiene": 0.92,
+              "usage_complete": true
+            }
+          ]
+        }
+      ]
+    },
+    "M": {
+      "arm_id": "M",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+        "dataset_pin": "datacurve/deep-swe-1-1@sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5",
+        "pre_cap_wrapup_alert": "identical"
+      },
+      "feature_flags": {
+        "swarm_enabled": true,
+        "board_enabled": true,
+        "publish_nudge": false
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 3,
+          "total_tasks": 4,
+          "estimated_usd": 9.5,
+          "total_tokens": 122000,
+          "prompt_tokens": 26000,
+          "cached_input_tokens": 86000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 780.0,
+          "container_cpu_secs": 1850.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "swarm_overhead": 0.23,
+          "diff_hygiene": 0.95,
+          "role_spends": [
+            {
+              "role": "coordinator",
+              "member_id": "coord",
+              "estimated_usd": 1.2,
+              "total_tokens": 16000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w1",
+              "estimated_usd": 3.6,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w2",
+              "estimated_usd": 3.6,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "rev",
+              "estimated_usd": 1.1,
+              "total_tokens": 16000,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 4,
+          "total_tasks": 4,
+          "estimated_usd": 11.4,
+          "total_tokens": 122000,
+          "prompt_tokens": 26000,
+          "cached_input_tokens": 86000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 780.0,
+          "container_cpu_secs": 1850.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "swarm_overhead": 0.23,
+          "diff_hygiene": 0.95,
+          "role_spends": [
+            {
+              "role": "coordinator",
+              "member_id": "coord",
+              "estimated_usd": 1.8,
+              "total_tokens": 16000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w1",
+              "estimated_usd": 4.2,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w2",
+              "estimated_usd": 4.0,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "rev",
+              "estimated_usd": 1.4,
+              "total_tokens": 16000,
+              "usage_complete": true
+            }
+          ]
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 4,
+          "total_tasks": 4,
+          "estimated_usd": 9.5,
+          "total_tokens": 122000,
+          "prompt_tokens": 26000,
+          "cached_input_tokens": 86000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 780.0,
+          "container_cpu_secs": 1850.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "swarm_overhead": 0.23,
+          "diff_hygiene": 0.95,
+          "role_spends": [
+            {
+              "role": "coordinator",
+              "member_id": "coord",
+              "estimated_usd": 1.2,
+              "total_tokens": 16000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w1",
+              "estimated_usd": 3.6,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "worker",
+              "member_id": "w2",
+              "estimated_usd": 3.6,
+              "total_tokens": 45000,
+              "usage_complete": true
+            },
+            {
+              "role": "reviewer",
+              "member_id": "rev",
+              "estimated_usd": 1.1,
+              "total_tokens": 16000,
+              "usage_complete": true
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

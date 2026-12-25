@@ -1,0 +1,141 @@
+{
+  "manifest": "exp-3a-board-evidence-fail-invalidation.json",
+  "expected_verdict": "INCONCLUSIVE_MISSING_TELEMETRY",
+  "synthetic_note": "$0 offline synthetic fixture proving unknown-stays-unknown fails closed",
+  "arms": {
+    "control": {
+      "arm_id": "control",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "topology": "coordinator+2-workers+reviewer",
+        "gist_projection": false,
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+      },
+      "feature_flags": {
+        "evidence_gate_fail_invalidation": false,
+        "gist_projection": false
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 8.8,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.4
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 8.8,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.35
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 8.8,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.38
+        }
+      ]
+    },
+    "treatment": {
+      "arm_id": "treatment",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "topology": "coordinator+2-workers+reviewer",
+        "gist_projection": false,
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+      },
+      "feature_flags": {
+        "evidence_gate_fail_invalidation": true,
+        "gist_projection": false
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 3,
+          "total_tasks": 4,
+          "estimated_usd": 8.8,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.15
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 3,
+          "total_tasks": 4,
+          "estimated_usd": null,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": false,
+          "missing_usage_count": 1,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.12
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 3,
+          "total_tasks": 4,
+          "estimated_usd": 8.8,
+          "total_tokens": 100000,
+          "prompt_tokens": 20000,
+          "cached_input_tokens": 70000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 900.0,
+          "container_cpu_secs": 1200.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "harness_friction_rate": 0.03,
+          "duplicate_failed_hypothesis_rate": 0.1
+        }
+      ]
+    }
+  }
+}

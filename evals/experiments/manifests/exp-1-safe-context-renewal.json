@@ -1,0 +1,96 @@
+{
+  "schema_version": "epsilon-paired-experiment-spec/v1",
+  "experiment_id": "EXP-1",
+  "deliverable": "e",
+  "title": "Existing Lossless session.compact vs. Opt-In Safe swarm.renew (Hard [D35] Veto)",
+  "treatment_variables": [
+    "safe_swarm_renew"
+  ],
+  "locked_controls": {
+    "model": "TBD_LOCKED_BEFORE_D8_RUN",
+    "tools": "epsilon-two-tool-bash-view-image",
+    "topology": "long-horizon-worker+reviewer",
+    "harbor_version": "0.24.0",
+    "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+  },
+  "budget": {
+    "aggregate_budget_b": 10.0,
+    "unit": "usd",
+    "worker_count_n": 2,
+    "min_trials_k": 3,
+    "owner_d8_budget_approved": false
+  },
+  "provenance": {
+    "benchmark": "deepswe-1.1",
+    "dataset_subset": "deepswe-4-overlap",
+    "task_ids": [
+      "datacurve/termenv-preserve-ansi-resets",
+      "datacurve/koota-pair-relation-tracking",
+      "datacurve/oxvg-structural-selector-preservation",
+      "datacurve/happy-dom-deterministic-intersectionobserver"
+    ],
+    "comparison_target": "internal_paired_control",
+    "evaluator_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+    "scoring_method": "harbor_reward_json",
+    "is_synthetic_fixture": false
+  },
+  "calibration_disclaimer": "All numeric thresholds imported from eps-research-agensh15#11 are uncalibrated_proposed_default (erratum #13; TBD, measure first). Only the [D35] zero-lost-uncommitted-edits veto is Decided.",
+  "thresholds": {
+    "max_uncommitted_edits_lost": {
+      "name": "max_uncommitted_edits_lost",
+      "value": 0.0,
+      "unit": "count",
+      "calibration_status": "decided_d35_invariant",
+      "source": "AGENTS.md / docs/interviews [D35]",
+      "notes": "HARD [D35] VETO: ANY lost uncommitted dirty or untracked edit (> 0) forces automatic REJECT."
+    },
+    "min_pass_rate_gain_pp": {
+      "name": "min_pass_rate_gain_pp",
+      "value": 0.02,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if pass rate <= Control + 2.0 pp at equal USD."
+    },
+    "max_compaction_retention_drop_pp": {
+      "name": "max_compaction_retention_drop_pp",
+      "value": 0.05,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if compaction_retention drops > 5.0 pp."
+    },
+    "max_usd_per_solved_multiplier": {
+      "name": "max_usd_per_solved_multiplier",
+      "value": 1.15,
+      "unit": "multiplier",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if USD per solved task exceeds 1.15x Control."
+    },
+    "max_cache_hit_drop_pp": {
+      "name": "max_cache_hit_drop_pp",
+      "value": 0.15,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if cache_hit_ratio drops > 15 pp without >= 10 pp pass gain."
+    },
+    "cache_drop_offset_min_pass_gain_pp": {
+      "name": "cache_drop_offset_min_pass_gain_pp",
+      "value": 0.10,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Minimum pass-rate gain required to offset > 15 pp cache_hit_ratio drop."
+    },
+    "max_quick_noop_renewal_rate": {
+      "name": "max_quick_noop_renewal_rate",
+      "value": 0.20,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if > 20% of renewals are quick/no-op thrashing renewals."
+    }
+  }
+}

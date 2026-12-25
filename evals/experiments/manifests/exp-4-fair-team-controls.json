@@ -1,0 +1,74 @@
+{
+  "schema_version": "epsilon-paired-experiment-spec/v1",
+  "experiment_id": "EXP-4",
+  "deliverable": "f",
+  "title": "Fair Team (M) vs. Matched Single-Agent Controls (S1, S2) at Equal Aggregate Budget B",
+  "recommendation_mode": "default",
+  "treatment_variables": [
+    "team_topology_s1_s2_vs_m"
+  ],
+  "locked_controls": {
+    "model": "TBD_LOCKED_BEFORE_D8_RUN",
+    "tools": "epsilon-two-tool-bash-view-image",
+    "harbor_version": "0.24.0",
+    "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+    "dataset_pin": "datacurve/deep-swe-1-1@sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5",
+    "pre_cap_wrapup_alert": "identical"
+  },
+  "budget": {
+    "aggregate_budget_b": 10.0,
+    "unit": "usd",
+    "worker_count_n": 2,
+    "min_trials_k": 3,
+    "owner_d8_budget_approved": false
+  },
+  "provenance": {
+    "benchmark": "deepswe-1.1",
+    "dataset_subset": "deepswe-4-overlap",
+    "task_ids": [
+      "datacurve/termenv-preserve-ansi-resets",
+      "datacurve/koota-pair-relation-tracking",
+      "datacurve/oxvg-structural-selector-preservation",
+      "datacurve/happy-dom-deterministic-intersectionobserver"
+    ],
+    "comparison_target": "internal_paired_control",
+    "evaluator_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+    "scoring_method": "harbor_reward_json",
+    "is_synthetic_fixture": false
+  },
+  "calibration_disclaimer": "All numeric thresholds imported from eps-research-agensh15#11 are uncalibrated_proposed_default (erratum #13; TBD, measure first). They are NOT decided, empirically calibrated, or accepted.",
+  "thresholds": {
+    "min_pass_rate_gain_over_best_single_pp": {
+      "name": "min_pass_rate_gain_over_best_single_pp",
+      "value": 0.05,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "+5.0 pp minimum pass-rate gain of M over max(S1, S2) at equal aggregate budget B."
+    },
+    "max_swarm_overhead_share": {
+      "name": "max_swarm_overhead_share",
+      "value": 0.35,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "35% maximum coordinator/board USD overhead share."
+    },
+    "speed_mode_max_usd_multiplier": {
+      "name": "speed_mode_max_usd_multiplier",
+      "value": 1.25,
+      "unit": "multiplier",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Opt-in speed mode only: M USD must stay <= 1.25x S1 USD."
+    },
+    "speed_mode_max_wall_clock_multiplier": {
+      "name": "speed_mode_max_wall_clock_multiplier",
+      "value": 0.50,
+      "unit": "multiplier",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Opt-in speed mode only: M wall-clock elapsed time must be <= 0.50x S1 wall-clock."
+    }
+  }
+}
