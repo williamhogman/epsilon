@@ -60,8 +60,8 @@ Each active session owns a deterministic state machine (`Idle`, `Streaming`,
   if no tool is running), mark any remaining unstarted tool calls in that batch
   as skipped in the session log, append the steering user message, and start
   the next model turn immediately.
-- **`follow-up` queue (`[D14]`)**: messages wait until the current turn reaches
-  `Idle`, then trigger the next turn in FIFO order.
+- **`follow-up` queue (`[D14]`)**: messages wait until the current turn finishes
+  cleanly and the session returns to `Idle`. They start new turns in FIFO order.
 - **Explicit abort**: user Esc/Ctrl-C or RPC `cancel` stops the in-flight
   Gemini stream and sends SIGTERM (then SIGKILL after grace period
   `"TBD, measure first"`) to the foreground `bash` process group, recording a

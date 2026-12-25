@@ -28,7 +28,7 @@ epsilon tui ~/src/api-service --session sess-a1b2c3d4 --model gemini-4-neon --pe
 
 Core interactive TUI workflows:
 
-- **Solo transcript**: Streams assistant output, reasoning blocks, and `bash` / `view_image` tool calls live. While a turn is running, you can queue either an urgent steer message (injected immediately after the active tool finishes) or a follow-up message (run after the turn finishes).
+- **Solo transcript**: Streams assistant output, reasoning blocks, and `bash` / `view_image` tool calls live. While a turn is running, you can queue either an urgent steer message (injected immediately after the active tool finishes) or a follow-up message (run only after the turn finishes cleanly).
 - **Lossless `/tree` branching**: Type `/tree` inside the TUI to navigate the append-only JSONL session tree, jump to any earlier node, and explore an alternative branch without erasing prior history.
 - **Session switching (`/sessions`)**: Type `/sessions` to jump between solo sessions, promoted coordinators, and worker sessions hosted by the daemon.
 - **Live Swarm view**: Inspect worker states, active worktrees, and board messages in real time without leaving the terminal.
