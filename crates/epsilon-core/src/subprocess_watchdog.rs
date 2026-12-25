@@ -18,34 +18,207 @@ use crate::liveness::{
 };
 use crate::seams::{PipeLeakCheckOutcome, SignalDeliveryOutcome, SignalTarget};
 
+const SLOW_PREFIX: &[u8] = b"SLOW [>";
+/// Maximum duration token length accepted inside `SLOW [> <duration>]` (e.g. `36600.000s`).
+const MAX_SLOW_DURATION_BYTES: usize = 64;
+/// Maximum trailing UTF-8 bytes retained per line in `OutputActivityTracker` for forensic tails.
+const MAX_RETAINED_LINE_BYTES: usize = 8_192;
+/// Rolling hysteresis bound for in-progress pending line tails before compacting back to
+/// `MAX_RETAINED_LINE_BYTES` (amortized O(1) per byte).
+const PENDING_TAIL_RETAIN_BYTES: usize = MAX_RETAINED_LINE_BYTES * 2;
+/// Total byte budget across retained ring entries so multi-MiB lines cannot grow RAM unboundedly.
+const MAX_RING_RETAINED_BYTES: usize = 64 * 1024;
+
+fn is_spinner_char(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c, '|' | '/' | '-' | '\\' | '.' | '*' | '·')
+        || ('\u{2800}'..='\u{28FF}').contains(&c)
+}
+
+fn truncate_tail_utf8_str(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut start = text.len() - max_bytes;
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnsiParseState {
+    Normal,
+    SawEsc,
+    InCsi,
+}
+
+/// Streaming O(1)-memory DFA matching `^\s*SLOW \[>\s*[0-9]+(?:\.[0-9]+)?s\s*\]` (including
+/// leading/trailing dot forms accepted by the original parser) over ANSI-stripped characters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SlowHeartbeatDfa {
+    BeforePrefix,
+    MatchingPrefix(usize),
+    AfterOpenBracket,
+    InNumber {
+        seen_dot: bool,
+        seen_digit: bool,
+        buf: String,
+    },
+    AfterS {
+        duration: String,
+    },
+    Matched(String),
+    Impossible,
+}
+
+impl SlowHeartbeatDfa {
+    fn feed(&mut self, c: char) {
+        match self {
+            Self::Matched(_) | Self::Impossible => {}
+            Self::BeforePrefix => {
+                if c.is_whitespace() {
+                    return;
+                }
+                if c == SLOW_PREFIX[0] as char {
+                    *self = Self::MatchingPrefix(1);
+                } else {
+                    *self = Self::Impossible;
+                }
+            }
+            Self::MatchingPrefix(idx) => {
+                if c == SLOW_PREFIX[*idx] as char {
+                    *idx += 1;
+                    if *idx == SLOW_PREFIX.len() {
+                        *self = Self::AfterOpenBracket;
+                    }
+                } else {
+                    *self = Self::Impossible;
+                }
+            }
+            Self::AfterOpenBracket => {
+                if c.is_whitespace() {
+                    return;
+                }
+                if c.is_ascii_digit() {
+                    let mut buf = String::with_capacity(16);
+                    buf.push(c);
+                    *self = Self::InNumber {
+                        seen_dot: false,
+                        seen_digit: true,
+                        buf,
+                    };
+                } else if c == '.' {
+                    let mut buf = String::with_capacity(16);
+                    buf.push('.');
+                    *self = Self::InNumber {
+                        seen_dot: true,
+                        seen_digit: false,
+                        buf,
+                    };
+                } else {
+                    *self = Self::Impossible;
+                }
+            }
+            Self::InNumber {
+                seen_dot,
+                seen_digit,
+                buf,
+            } => {
+                if c.is_ascii_digit() {
+                    if buf.len() < MAX_SLOW_DURATION_BYTES {
+                        buf.push(c);
+                        *seen_digit = true;
+                    } else {
+                        *self = Self::Impossible;
+                    }
+                } else if c == '.' && !*seen_dot {
+                    if buf.len() < MAX_SLOW_DURATION_BYTES {
+                        buf.push('.');
+                        *seen_dot = true;
+                    } else {
+                        *self = Self::Impossible;
+                    }
+                } else if c == 's' && *seen_digit {
+                    let mut duration = std::mem::take(buf);
+                    duration.push('s');
+                    *self = Self::AfterS { duration };
+                } else {
+                    *self = Self::Impossible;
+                }
+            }
+            Self::AfterS { duration } => {
+                if c.is_whitespace() {
+                    return;
+                }
+                if c == ']' {
+                    let matched = std::mem::take(duration);
+                    *self = Self::Matched(matched);
+                } else {
+                    *self = Self::Impossible;
+                }
+            }
+        }
+    }
+
+    fn is_impossible(&self) -> bool {
+        matches!(self, Self::Impossible)
+    }
+
+    fn is_matched(&self) -> bool {
+        matches!(self, Self::Matched(_))
+    }
+
+    fn into_matched(self) -> Option<String> {
+        match self {
+            Self::Matched(dur) => Some(dur),
+            _ => None,
+        }
+    }
+}
+
 /// Parses a `cargo-nextest` `SLOW [> Ns]` wrapper heartbeat
 /// (`^\s*SLOW \[>\s*[0-9]+(?:\.[0-9]+)?s\]`), handling ANSI escapes anywhere inside the line
 /// and returning the extracted duration token (e.g. `"60.000s"`).
 pub fn parse_nextest_slow_heartbeat(line: &str) -> Option<String> {
-    let stripped = strip_ansi_escapes_trimmed(line);
-    let rest = stripped.strip_prefix("SLOW [>")?;
-    let rest = rest.trim_start();
-    let close = rest.find(']')?;
-    let inner = rest[..close].trim();
-    let num = inner.strip_suffix('s')?;
-    if num.is_empty() {
-        return None;
-    }
-    let mut seen_dot = false;
-    let mut seen_digit = false;
-    for b in num.bytes() {
-        if b.is_ascii_digit() {
-            seen_digit = true;
-        } else if b == b'.' && !seen_dot {
-            seen_dot = true;
-        } else {
-            return None;
+    let mut ansi = AnsiParseState::Normal;
+    let mut dfa = SlowHeartbeatDfa::BeforePrefix;
+    for c in line.chars() {
+        match ansi {
+            AnsiParseState::Normal => {
+                if c == '\x1b' {
+                    ansi = AnsiParseState::SawEsc;
+                } else if c != '\r' {
+                    dfa.feed(c);
+                }
+            }
+            AnsiParseState::SawEsc => {
+                if c == '[' {
+                    ansi = AnsiParseState::InCsi;
+                } else {
+                    ansi = AnsiParseState::Normal;
+                    dfa.feed('\x1b');
+                    if c == '\x1b' {
+                        ansi = AnsiParseState::SawEsc;
+                    } else if c != '\r' {
+                        dfa.feed(c);
+                    }
+                }
+            }
+            AnsiParseState::InCsi => {
+                if ('@'..='~').contains(&c) {
+                    ansi = AnsiParseState::Normal;
+                }
+            }
+        }
+        if dfa.is_impossible() || dfa.is_matched() {
+            break;
         }
     }
-    if !seen_digit {
-        return None;
+    if ansi == AnsiParseState::SawEsc && !dfa.is_impossible() && !dfa.is_matched() {
+        dfa.feed('\x1b');
     }
-    Some(inner.to_owned())
+    dfa.into_matched()
 }
 
 /// Returns `true` if `line` is a pure `\r` spinner / progress redraw line carrying no
@@ -54,15 +227,32 @@ pub fn is_pure_cr_spinner_line(line: &str) -> bool {
     if !line.contains('\r') {
         return false;
     }
-    let cleaned = strip_ansi_escapes_trimmed(line);
-    if cleaned.is_empty() {
-        return true;
+    let mut ansi = AnsiParseState::Normal;
+    for c in line.chars() {
+        match ansi {
+            AnsiParseState::Normal => {
+                if c == '\x1b' {
+                    ansi = AnsiParseState::SawEsc;
+                } else if c != '\r' && !is_spinner_char(c) {
+                    return false;
+                }
+            }
+            AnsiParseState::SawEsc => {
+                if c == '[' {
+                    ansi = AnsiParseState::InCsi;
+                } else {
+                    // Dangling `\x1b` becomes a literal non-spinner character.
+                    return false;
+                }
+            }
+            AnsiParseState::InCsi => {
+                if ('@'..='~').contains(&c) {
+                    ansi = AnsiParseState::Normal;
+                }
+            }
+        }
     }
-    cleaned.chars().all(|c| {
-        c.is_whitespace()
-            || matches!(c, '|' | '/' | '-' | '\\' | '.' | '*' | '·')
-            || ('\u{2800}'..='\u{28FF}').contains(&c)
-    })
+    ansi != AnsiParseState::SawEsc
 }
 
 /// Returns `true` if `line` is a non-progress wrapper heartbeat or pure `\r` spinner that
@@ -71,26 +261,251 @@ pub fn is_wrapper_heartbeat_line(line: &str) -> bool {
     parse_nextest_slow_heartbeat(line).is_some() || is_pure_cr_spinner_line(line)
 }
 
-fn strip_ansi_escapes_trimmed(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-        } else if c != '\r' {
-            out.push(c);
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PendingDecision {
+    Undecided,
+    NextestSlow(String),
+    Meaningful,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingLineState {
+    raw_bytes: u64,
+    counted_meaningful_bytes: u64,
+    tail_excerpt: String,
+    ansi_state: AnsiParseState,
+    has_cr: bool,
+    has_non_whitespace: bool,
+    all_spinner_chars: bool,
+    slow_dfa: SlowHeartbeatDfa,
+    decision: PendingDecision,
+}
+
+impl PendingLineState {
+    fn new() -> Self {
+        Self {
+            raw_bytes: 0,
+            counted_meaningful_bytes: 0,
+            tail_excerpt: String::new(),
+            ansi_state: AnsiParseState::Normal,
+            has_cr: false,
+            has_non_whitespace: false,
+            all_spinner_chars: true,
+            slow_dfa: SlowHeartbeatDfa::BeforePrefix,
+            decision: PendingDecision::Undecided,
         }
     }
-    out.trim().to_owned()
+
+    fn reset(&mut self) {
+        self.raw_bytes = 0;
+        self.counted_meaningful_bytes = 0;
+        self.tail_excerpt.clear();
+        self.ansi_state = AnsiParseState::Normal;
+        self.has_cr = false;
+        self.has_non_whitespace = false;
+        self.all_spinner_chars = true;
+        self.slow_dfa = SlowHeartbeatDfa::BeforePrefix;
+        self.decision = PendingDecision::Undecided;
+    }
+
+    fn append_tail_excerpt(&mut self, seg: &str) {
+        if seg.is_empty() {
+            return;
+        }
+        if seg.len() >= MAX_RETAINED_LINE_BYTES {
+            let tail = truncate_tail_utf8_str(seg, MAX_RETAINED_LINE_BYTES);
+            self.tail_excerpt.clear();
+            self.tail_excerpt.push_str(tail);
+            return;
+        }
+        self.tail_excerpt.push_str(seg);
+        if self.tail_excerpt.len() > PENDING_TAIL_RETAIN_BYTES {
+            let mut keep_from = self.tail_excerpt.len() - MAX_RETAINED_LINE_BYTES;
+            while keep_from < self.tail_excerpt.len()
+                && !self.tail_excerpt.is_char_boundary(keep_from)
+            {
+                keep_from += 1;
+            }
+            self.tail_excerpt.drain(..keep_from);
+        }
+    }
+
+    fn feed_stripped_char(&mut self, c: char) {
+        if !is_spinner_char(c) {
+            self.all_spinner_chars = false;
+        }
+        if !c.is_whitespace() {
+            self.has_non_whitespace = true;
+        }
+        self.slow_dfa.feed(c);
+        if self.slow_dfa.is_matched() {
+            let dfa = std::mem::replace(&mut self.slow_dfa, SlowHeartbeatDfa::Impossible);
+            if let Some(dur) = dfa.into_matched() {
+                self.decision = PendingDecision::NextestSlow(dur);
+                self.tail_excerpt.clear();
+            }
+        } else if self.slow_dfa.is_impossible()
+            && !self.all_spinner_chars
+            && self.has_non_whitespace
+        {
+            self.decision = PendingDecision::Meaningful;
+        }
+    }
+
+    fn feed_segment(&mut self, seg: &str) {
+        if seg.is_empty() {
+            return;
+        }
+        self.raw_bytes = self.raw_bytes.saturating_add(seg.len() as u64);
+        if !matches!(self.decision, PendingDecision::NextestSlow(_)) {
+            self.append_tail_excerpt(seg);
+        }
+        if self.decision != PendingDecision::Undecided {
+            return;
+        }
+        for c in seg.chars() {
+            if c == '\r' {
+                self.has_cr = true;
+            }
+            match self.ansi_state {
+                AnsiParseState::Normal => {
+                    if c == '\x1b' {
+                        self.ansi_state = AnsiParseState::SawEsc;
+                    } else if c != '\r' {
+                        self.feed_stripped_char(c);
+                    }
+                }
+                AnsiParseState::SawEsc => {
+                    if c == '[' {
+                        self.ansi_state = AnsiParseState::InCsi;
+                    } else {
+                        self.ansi_state = AnsiParseState::Normal;
+                        self.feed_stripped_char('\x1b');
+                        if c == '\x1b' {
+                            self.ansi_state = AnsiParseState::SawEsc;
+                        } else if c != '\r' {
+                            self.feed_stripped_char(c);
+                        }
+                    }
+                }
+                AnsiParseState::InCsi => {
+                    if ('@'..='~').contains(&c) {
+                        self.ansi_state = AnsiParseState::Normal;
+                    }
+                }
+            }
+            if self.decision != PendingDecision::Undecided {
+                break;
+            }
+        }
+    }
+
+    fn is_potentially_heartbeat(&self) -> bool {
+        match self.decision {
+            PendingDecision::NextestSlow(_) => true,
+            PendingDecision::Meaningful => false,
+            PendingDecision::Undecided => {
+                !self.has_non_whitespace
+                    || (self.has_cr && self.all_spinner_chars)
+                    || !self.slow_dfa.is_impossible()
+            }
+        }
+    }
+
+    fn take_completed(&mut self) -> CompletedLine {
+        if self.ansi_state == AnsiParseState::SawEsc && self.decision == PendingDecision::Undecided
+        {
+            self.ansi_state = AnsiParseState::Normal;
+            self.feed_stripped_char('\x1b');
+        }
+        let raw_bytes = self.raw_bytes;
+        let already_counted = self.counted_meaningful_bytes;
+        let kind = match std::mem::replace(&mut self.decision, PendingDecision::Undecided) {
+            PendingDecision::NextestSlow(dur) => CompletedLineKind::NextestSlow(dur),
+            PendingDecision::Meaningful => {
+                let tail =
+                    truncate_tail_utf8_str(&self.tail_excerpt, MAX_RETAINED_LINE_BYTES).to_owned();
+                CompletedLineKind::Meaningful(tail)
+            }
+            PendingDecision::Undecided => {
+                if self.has_cr && self.all_spinner_chars {
+                    CompletedLineKind::CrSpinner
+                } else if self.has_non_whitespace {
+                    let tail = truncate_tail_utf8_str(&self.tail_excerpt, MAX_RETAINED_LINE_BYTES)
+                        .to_owned();
+                    CompletedLineKind::Meaningful(tail)
+                } else {
+                    let tail = truncate_tail_utf8_str(&self.tail_excerpt, MAX_RETAINED_LINE_BYTES)
+                        .to_owned();
+                    CompletedLineKind::Blank(tail)
+                }
+            }
+        };
+        self.reset();
+        CompletedLine {
+            raw_bytes,
+            already_counted,
+            kind,
+        }
+    }
+}
+
+enum CompletedLineKind {
+    NextestSlow(String),
+    CrSpinner,
+    Meaningful(String),
+    Blank(String),
+}
+
+struct CompletedLine {
+    raw_bytes: u64,
+    already_counted: u64,
+    kind: CompletedLineKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TrackedEntry {
+    Line(String),
+    NextestSlowRun {
+        count: u64,
+        first: String,
+        last: String,
+    },
+    SpinnerRun {
+        count: u64,
+    },
+}
+
+impl TrackedEntry {
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Line(s) => s.len(),
+            Self::NextestSlowRun { first, last, .. } => first.len() + last.len() + 64,
+            Self::SpinnerRun { .. } => 48,
+        }
+    }
+
+    fn render(&self) -> String {
+        match self {
+            Self::Line(line) => line.clone(),
+            Self::NextestSlowRun { count, first, last } => {
+                let range = if first != last {
+                    format!(": {first}..{last}")
+                } else {
+                    format!(": {first}")
+                };
+                format!("[folded {count} identical nextest SLOW warnings{range}]")
+            }
+            Self::SpinnerRun { count } => format!("[folded {count} spinner redraw lines]"),
+        }
+    }
 }
 
 /// Bounded line-level output tracker splitting raw output from meaningful progress output
 /// and folding repetitive wrapper heartbeats for forensic tails (`#17`).
+///
+/// Strictly O(N) time and O(1) memory on arbitrary chunk sizes, multi-MiB single lines, and
+/// high-frequency newline streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputActivityTracker {
     pub raw_bytes_total: u64,
@@ -98,9 +513,9 @@ pub struct OutputActivityTracker {
     pub last_meaningful_output_ms: u64,
     pub wrapper_heartbeat_lines: u64,
     max_lines: usize,
-    pending_fragment: String,
-    pending_counted_meaningful_bytes: u64,
-    lines: VecDeque<String>,
+    pending: PendingLineState,
+    lines: VecDeque<TrackedEntry>,
+    retained_bytes: usize,
 }
 
 impl OutputActivityTracker {
@@ -111,9 +526,9 @@ impl OutputActivityTracker {
             last_meaningful_output_ms: started_at_ms,
             wrapper_heartbeat_lines: 0,
             max_lines: max_lines.max(16),
-            pending_fragment: String::new(),
-            pending_counted_meaningful_bytes: 0,
+            pending: PendingLineState::new(),
             lines: VecDeque::new(),
+            retained_bytes: 0,
         }
     }
 
@@ -128,147 +543,119 @@ impl OutputActivityTracker {
             return;
         }
         self.raw_bytes_total = self.raw_bytes_total.saturating_add(chunk.len() as u64);
-        self.pending_fragment.push_str(chunk);
 
-        while let Some(pos) = self.pending_fragment.find('\n') {
-            let line = self.pending_fragment[..pos].to_owned();
-            self.pending_fragment.drain(..=pos);
-            let already_counted = std::mem::take(&mut self.pending_counted_meaningful_bytes);
-            self.record_complete_line(line, now_ms, already_counted);
+        let mut rest = chunk;
+        while let Some(pos) = rest.find('\n') {
+            let seg = &rest[..pos];
+            rest = &rest[pos + 1..];
+            self.pending.feed_segment(seg);
+            let completed = self.pending.take_completed();
+            self.record_completed(completed, now_ms);
+        }
+
+        if !rest.is_empty() {
+            self.pending.feed_segment(rest);
         }
 
         // For unterminated trailing fragments, hold off advancing meaningful output while the
         // fragment could still be whitespace, a `\r` spinner, or a split `SLOW [>` heartbeat.
-        if !self.pending_fragment.is_empty() {
-            let stripped = strip_ansi_escapes_trimmed(&self.pending_fragment);
-            let potentially_heartbeat = stripped.is_empty()
-                || "SLOW [>".starts_with(&stripped)
-                || stripped.starts_with("SLOW [>")
-                || is_pure_cr_spinner_line(&self.pending_fragment);
-            if !potentially_heartbeat {
-                let total_pending = self.pending_fragment.len() as u64;
-                let delta = total_pending.saturating_sub(self.pending_counted_meaningful_bytes);
-                if delta > 0 {
-                    self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(delta);
-                    self.pending_counted_meaningful_bytes = total_pending;
-                    self.last_meaningful_output_ms = now_ms;
-                }
+        if self.pending.raw_bytes > 0 && !self.pending.is_potentially_heartbeat() {
+            let total_pending = self.pending.raw_bytes;
+            let delta = total_pending.saturating_sub(self.pending.counted_meaningful_bytes);
+            if delta > 0 {
+                self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(delta);
+                self.pending.counted_meaningful_bytes = total_pending;
+                self.last_meaningful_output_ms = now_ms;
             }
         }
     }
 
     /// Flush any trailing unterminated line fragment (e.g., before capturing a forensic tail).
     pub fn flush_pending(&mut self, now_ms: u64) {
-        if !self.pending_fragment.is_empty() {
-            let line = std::mem::take(&mut self.pending_fragment);
-            let already_counted = std::mem::take(&mut self.pending_counted_meaningful_bytes);
-            self.record_complete_line(line, now_ms, already_counted);
+        if self.pending.raw_bytes > 0 {
+            let completed = self.pending.take_completed();
+            self.record_completed(completed, now_ms);
         }
     }
 
-    fn record_complete_line(&mut self, line: String, now_ms: u64, already_counted: u64) {
-        if is_wrapper_heartbeat_line(&line) {
-            self.wrapper_heartbeat_lines = self.wrapper_heartbeat_lines.saturating_add(1);
-        } else if !strip_ansi_escapes_trimmed(&line).is_empty() {
-            let line_total = (line.len() + 1) as u64;
-            let remaining = line_total.saturating_sub(already_counted);
-            self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(remaining);
-            self.last_meaningful_output_ms = now_ms;
+    fn record_completed(&mut self, completed: CompletedLine, now_ms: u64) {
+        match completed.kind {
+            CompletedLineKind::NextestSlow(dur) => {
+                self.wrapper_heartbeat_lines = self.wrapper_heartbeat_lines.saturating_add(1);
+                if let Some(TrackedEntry::NextestSlowRun { count, last, .. }) =
+                    self.lines.back_mut()
+                {
+                    *count = count.saturating_add(1);
+                    self.retained_bytes = self
+                        .retained_bytes
+                        .saturating_sub(last.len())
+                        .saturating_add(dur.len());
+                    *last = dur;
+                    return;
+                }
+                let entry = TrackedEntry::NextestSlowRun {
+                    count: 1,
+                    first: dur.clone(),
+                    last: dur,
+                };
+                self.push_entry(entry);
+            }
+            CompletedLineKind::CrSpinner => {
+                self.wrapper_heartbeat_lines = self.wrapper_heartbeat_lines.saturating_add(1);
+                if let Some(TrackedEntry::SpinnerRun { count }) = self.lines.back_mut() {
+                    *count = count.saturating_add(1);
+                    return;
+                }
+                self.push_entry(TrackedEntry::SpinnerRun { count: 1 });
+            }
+            CompletedLineKind::Meaningful(line) => {
+                let line_total = completed.raw_bytes.saturating_add(1);
+                let remaining = line_total.saturating_sub(completed.already_counted);
+                self.meaningful_bytes_total = self.meaningful_bytes_total.saturating_add(remaining);
+                self.last_meaningful_output_ms = now_ms;
+                self.push_entry(TrackedEntry::Line(line));
+            }
+            CompletedLineKind::Blank(line) => {
+                self.push_entry(TrackedEntry::Line(line));
+            }
         }
-        self.lines.push_back(line);
-        while self.lines.len() > self.max_lines {
-            let _ = self.lines.pop_front();
+    }
+
+    fn push_entry(&mut self, entry: TrackedEntry) {
+        self.retained_bytes = self.retained_bytes.saturating_add(entry.approx_bytes());
+        self.lines.push_back(entry);
+        while self.lines.len() > self.max_lines
+            || (self.retained_bytes > MAX_RING_RETAINED_BYTES && self.lines.len() > 1)
+        {
+            if let Some(evicted) = self.lines.pop_front() {
+                self.retained_bytes = self.retained_bytes.saturating_sub(evicted.approx_bytes());
+            }
         }
     }
 
     /// Build a bounded forensic output tail that folds consecutive wrapper heartbeat runs
     /// so real pre-hang test/compiler output stays visible above the fold!
     pub fn build_deduplicated_tail(&self, max_bytes: usize) -> String {
-        let mut folded: Vec<String> = Vec::new();
-        let mut slow_run_count: u64 = 0;
-        let mut slow_first: Option<String> = None;
-        let mut slow_last: Option<String> = None;
-        let mut spinner_run_count: u64 = 0;
-
-        let flush_runs = |out: &mut Vec<String>,
-                          slow_cnt: &mut u64,
-                          first: &mut Option<String>,
-                          last: &mut Option<String>,
-                          spin_cnt: &mut u64| {
-            if *slow_cnt > 0 {
-                let range = match (first.take(), last.take()) {
-                    (Some(a), Some(b)) if a != b => format!(": {a}..{b}"),
-                    (Some(a), _) => format!(": {a}"),
-                    _ => String::new(),
-                };
-                out.push(format!(
-                    "[folded {} identical nextest SLOW warnings{}]",
-                    *slow_cnt, range
-                ));
-                *slow_cnt = 0;
-            }
-            if *spin_cnt > 0 {
-                out.push(format!("[folded {} spinner redraw lines]", *spin_cnt));
-                *spin_cnt = 0;
-            }
-        };
-
-        for line in &self.lines {
-            if let Some(dur) = parse_nextest_slow_heartbeat(line) {
-                if spinner_run_count > 0 {
-                    flush_runs(
-                        &mut folded,
-                        &mut slow_run_count,
-                        &mut slow_first,
-                        &mut slow_last,
-                        &mut spinner_run_count,
-                    );
-                }
-                if slow_first.is_none() {
-                    slow_first = Some(dur.clone());
-                }
-                slow_last = Some(dur);
-                slow_run_count += 1;
-            } else if is_pure_cr_spinner_line(line) {
-                if slow_run_count > 0 {
-                    flush_runs(
-                        &mut folded,
-                        &mut slow_run_count,
-                        &mut slow_first,
-                        &mut slow_last,
-                        &mut spinner_run_count,
-                    );
-                }
-                spinner_run_count += 1;
-            } else {
-                flush_runs(
-                    &mut folded,
-                    &mut slow_run_count,
-                    &mut slow_first,
-                    &mut slow_last,
-                    &mut spinner_run_count,
-                );
-                folded.push(line.clone());
+        if max_bytes == 0 || self.lines.is_empty() {
+            return String::new();
+        }
+        let mut rev_parts: Vec<String> = Vec::new();
+        let mut acc_bytes: usize = 0;
+        for entry in self.lines.iter().rev() {
+            let rendered = entry.render();
+            let sep = usize::from(!rev_parts.is_empty());
+            acc_bytes = acc_bytes.saturating_add(rendered.len()).saturating_add(sep);
+            rev_parts.push(rendered);
+            if acc_bytes >= max_bytes {
+                break;
             }
         }
-        flush_runs(
-            &mut folded,
-            &mut slow_run_count,
-            &mut slow_first,
-            &mut slow_last,
-            &mut spinner_run_count,
-        );
-
-        let joined = folded.join("\n");
+        rev_parts.reverse();
+        let joined = rev_parts.join("\n");
         if joined.len() <= max_bytes {
             return joined;
         }
-        // Keep the trailing `max_bytes` on a valid UTF-8 char boundary.
-        let mut start = joined.len().saturating_sub(max_bytes);
-        while start < joined.len() && !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        joined[start..].to_owned()
+        truncate_tail_utf8_str(&joined, max_bytes).to_owned()
     }
 }
 
@@ -1133,5 +1520,167 @@ mod tests {
         let tail = tracker.build_deduplicated_tail(4_096);
         assert!(tail.contains("PASS [0.294s] (1/4) test_one"));
         assert!(tail.contains("[folded 610 identical nextest SLOW warnings: 60.000s..36600.000s]"));
+    }
+
+    #[test]
+    fn output_activity_tracker_bounds_memory_on_multi_mib_single_and_multi_line_streams() {
+        // (1) 4 MiB single line without newlines arriving in 4 KiB UTF-8 chunks.
+        let mut tracker = OutputActivityTracker::new(1_000, 256);
+        let chunk_4k = "🚀ab".repeat(682) + "xx"; // 682 * 6 + 2 = 4094 bytes (valid UTF-8)
+        let chunks = 1024usize;
+        let expected_bytes = (chunk_4k.len() * chunks) as u64;
+        for i in 0..chunks {
+            tracker.ingest_chunk(&chunk_4k, 2_000 + i as u64);
+        }
+        assert_eq!(tracker.raw_bytes_total, expected_bytes);
+        assert_eq!(tracker.meaningful_bytes_total, expected_bytes);
+        assert_eq!(
+            tracker.last_meaningful_output_ms,
+            2_000 + (chunks - 1) as u64
+        );
+        assert!(
+            tracker.pending.tail_excerpt.len() <= PENDING_TAIL_RETAIN_BYTES,
+            "pending tail_excerpt grew unboundedly: {}",
+            tracker.pending.tail_excerpt.len()
+        );
+        tracker.flush_pending(9_999);
+        assert_eq!(tracker.lines.len(), 1);
+        assert!(tracker.retained_bytes <= MAX_RETAINED_LINE_BYTES);
+        let tail = tracker.build_deduplicated_tail(128);
+        assert!(tail.len() <= 128);
+        assert!(tail.ends_with("🚀abxx"));
+
+        // (2) 4 MiB pure `\r` spinner without newlines must stay O(1) RAM and 0 meaningful bytes.
+        let mut spinner_tracker = OutputActivityTracker::new(1_000, 64);
+        let spin_chunk = "\r⠋\r⠙\r⠹\r⠸".repeat(256); // 4096 bytes
+        for i in 0..1024u64 {
+            spinner_tracker.ingest_chunk(&spin_chunk, 2_000 + i);
+        }
+        assert_eq!(
+            spinner_tracker.raw_bytes_total,
+            (spin_chunk.len() * 1024) as u64
+        );
+        assert_eq!(spinner_tracker.meaningful_bytes_total, 0);
+        assert_eq!(spinner_tracker.last_meaningful_output_ms, 1_000);
+        assert!(spinner_tracker.pending.tail_excerpt.len() <= PENDING_TAIL_RETAIN_BYTES);
+        spinner_tracker.ingest_chunk("\n", 9_000);
+        assert_eq!(spinner_tracker.wrapper_heartbeat_lines, 1);
+        assert_eq!(spinner_tracker.meaningful_bytes_total, 0);
+        assert_eq!(
+            spinner_tracker.build_deduplicated_tail(256),
+            "[folded 1 spinner redraw lines]"
+        );
+
+        // (3) 4 MiB SLOW heartbeat line must stay O(1) RAM and 0 meaningful bytes.
+        let mut slow_tracker = OutputActivityTracker::new(1_000, 64);
+        slow_tracker.ingest_chunk("   SLOW [> 60.000s] ", 2_000);
+        let filler = "a".repeat(4096);
+        for i in 0..1024u64 {
+            slow_tracker.ingest_chunk(&filler, 3_000 + i);
+        }
+        assert_eq!(slow_tracker.meaningful_bytes_total, 0);
+        assert!(slow_tracker.pending.tail_excerpt.is_empty());
+        slow_tracker.ingest_chunk("\n", 9_000);
+        assert_eq!(slow_tracker.wrapper_heartbeat_lines, 1);
+        assert_eq!(slow_tracker.meaningful_bytes_total, 0);
+        assert_eq!(
+            slow_tracker.build_deduplicated_tail(256),
+            "[folded 1 identical nextest SLOW warnings: 60.000s]"
+        );
+
+        // (4) 64 lines of 128 KiB each (8 MiB total) stay strictly within MAX_RING_RETAINED_BYTES.
+        let mut big_lines = OutputActivityTracker::new(0, 1_024);
+        let body = "m".repeat(128 * 1024);
+        for i in 0..64u64 {
+            let line = format!("{body}END_{i:03}\n");
+            big_lines.ingest_chunk(&line, i);
+        }
+        assert!(
+            big_lines.retained_bytes <= MAX_RING_RETAINED_BYTES,
+            "retained_bytes {} exceeded budget {}",
+            big_lines.retained_bytes,
+            MAX_RING_RETAINED_BYTES
+        );
+        let tail = big_lines.build_deduplicated_tail(2048);
+        assert!(tail.len() <= 2048);
+        assert!(tail.ends_with("END_063"));
+
+        // (5) Single chunk containing 40,000 short newline-delimited lines.
+        let mut many_lines = OutputActivityTracker::new(0, 64);
+        let payload = "012345678\n".repeat(40_000);
+        many_lines.ingest_chunk(&payload, 42);
+        assert_eq!(many_lines.raw_bytes_total, payload.len() as u64);
+        assert_eq!(many_lines.meaningful_bytes_total, payload.len() as u64);
+        assert_eq!(many_lines.last_meaningful_output_ms, 42);
+        assert!(
+            many_lines
+                .build_deduplicated_tail(64)
+                .ends_with("012345678")
+        );
+    }
+
+    #[test]
+    fn output_activity_tracker_preserves_split_ansi_heartbeat_and_utf8_boundaries() {
+        // Split right across an ANSI CSI escape and inside the SLOW duration token.
+        let mut tracker = OutputActivityTracker::new(1_000, 64);
+        for (i, part) in [
+            "   \x1b",
+            "[33mSLOW ",
+            "[> \x1b[1m60.0",
+            "00\x1b[0ms] hung_test",
+            "\n",
+        ]
+        .iter()
+        .enumerate()
+        {
+            tracker.ingest_chunk(part, 2_000 + i as u64);
+        }
+        assert_eq!(tracker.meaningful_bytes_total, 0);
+        assert_eq!(tracker.last_meaningful_output_ms, 1_000);
+        assert_eq!(tracker.wrapper_heartbeat_lines, 1);
+
+        // False `SLOW ` prefix turns meaningful once contradicted.
+        tracker.ingest_chunk("SLOW ", 3_000);
+        assert_eq!(tracker.meaningful_bytes_total, 0);
+        tracker.ingest_chunk("NOT_SLOW\n", 4_000);
+        assert_eq!(tracker.meaningful_bytes_total, 14);
+        assert_eq!(tracker.last_meaningful_output_ms, 4_000);
+
+        // Unclosed `SLOW [> 60.000s` terminated by newline is meaningful, not a heartbeat.
+        tracker.ingest_chunk("SLOW [> 60.000s\n", 5_000);
+        assert_eq!(tracker.meaningful_bytes_total, 30);
+        assert_eq!(tracker.wrapper_heartbeat_lines, 1);
+
+        // Dangling `\x1b` before newline counts as meaningful, not blank/spinner.
+        tracker.ingest_chunk("\x1b\n", 6_000);
+        assert_eq!(tracker.meaningful_bytes_total, 32);
+
+        // Multi-byte UTF-8 tail truncation lands cleanly on a char boundary.
+        let mut utf8_tracker = OutputActivityTracker::new(0, 16);
+        utf8_tracker.ingest_chunk("🚀🎉🔥\n", 10);
+        let tail = utf8_tracker.build_deduplicated_tail(5);
+        assert_eq!(tail, "🔥");
+
+        // Direct parser edge cases match original contract.
+        assert_eq!(
+            parse_nextest_slow_heartbeat("SLOW [> .5s]").as_deref(),
+            Some(".5s")
+        );
+        assert_eq!(
+            parse_nextest_slow_heartbeat("SLOW [> 5.s]").as_deref(),
+            Some("5.s")
+        );
+        assert_eq!(
+            parse_nextest_slow_heartbeat("SLOW [> 60s   ]").as_deref(),
+            Some("60s")
+        );
+        assert_eq!(parse_nextest_slow_heartbeat("SLOW [> .s]"), None);
+        assert_eq!(parse_nextest_slow_heartbeat("SLOW [> s]"), None);
+        assert_eq!(parse_nextest_slow_heartbeat("SLOW [> 60 0s]"), None);
+        assert!(is_pure_cr_spinner_line("\r\x1b[32m⠋\x1b[0m"));
+        assert!(is_pure_cr_spinner_line("\r   "));
+        assert!(!is_pure_cr_spinner_line("\r\x1b"));
+        assert!(!is_pure_cr_spinner_line("\rhello"));
+        assert!(!is_pure_cr_spinner_line("⠋"));
     }
 }
