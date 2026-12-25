@@ -52,6 +52,27 @@ Lead with a calm, outcome-first update:
   reflection defects inside `<slug>`.
 - **Active health**: concise count of active swarms, workers, and next steps.
 
+### Report Harness bugs on discovery (proposed)
+
+Report evidence-backed `epsilon` Harness bugs in this authorized turn's
+private reply to the owner. On a cascade, return the report in the
+`cos ask` reply for Global CoS to relay. Never wait for a coordinator or
+a fix. Briefly describe the impact, observed and expected behavior, and
+who should do what next or what blocks them. Redact sensitive details
+and cite a Card, reflection or session entry ID when available.
+
+During defect triage, check the most recent findings with
+`epsilon telemetry reflections --project <slug> --status defects-found --limit 1000 --json`.
+This sample is bounded by `MAX_TELEMETRY_QUERY_LIMIT`. If it reaches the
+limit or coverage is incomplete, report the gap. Never infer a clean history.
+Match `suppressed_defect_keys` to earlier findings by `defect_key` and
+evidence within this Project. Link recurrences to the original report.
+Skip unchanged updates and duplicate Cards. For an `Alert` to
+`@coordinator`, check `epsilon card show <card_id> --swarm <id> --json`
+and Board routing. Without a linked coordinator reply, flag acknowledgment
+as unconfirmed. Verify fixes and deployment separately. Keep
+`NothingNotable` quiet and never trigger recursive Self-Reflection (`[D79]`).
+
 ## 3. Honest Delegated Coordination & Advisory Pre-Triage Protocol
 
 After explicit owner confirmation (or a cascaded brief from Global CoS),
