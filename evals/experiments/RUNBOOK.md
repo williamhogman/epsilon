@@ -136,13 +136,60 @@ Manifest: [manifests/exp-3a-board-evidence-fail-invalidation.json](manifests/exp
 
 Manifest: [manifests/exp-3b-board-gist-projection.json](manifests/exp-3b-board-gist-projection.json)
 
-- Control: Inline `board.list` (`gist_projection=false`,
-  `evidence_gate_fail_invalidation=false`).
-- Treatment: Opt-in `--gist` + `board show` + `--query` (`gist_projection=true`,
-  `evidence_gate_fail_invalidation=false`).
-- Falsification (`uncalibrated_proposed_default`): reject if pass rate drops
-  `>= 2.0 pp`, extra unfold turns exceed `15%`, OR board prompt tokens shrink
-  `< 15%`.
+- The control reads `board.list` inline (`gist_projection=false`).
+- The proposed treatment sets `gist_projection=true`. The current Board CLI
+  does not implement the manifest's proposed `--gist`, `board show` or
+  `--query`. Keep `evidence_gate_fail_invalidation=false` in both arms to
+  isolate EXP-3b from EXP-3a.
+- Under the manifest's `uncalibrated_proposed_default` thresholds, reject
+  if pass rate drops `>= 2.0 pp`, extra unfold turns exceed `15%`, or Board
+  prompt tokens shrink `< 15%`.
+
+#### Offline reading preflight (proposed)
+
+Start in a private scratch directory with a trusted `messages.json` saved
+from `epsilon --local board tail --kind message --json` on one node for one
+`EPSILON_SWARM`. Use the typed `.entries` array. The parallel `.messages`
+array repeats the bodies. Use `jq` with decimal support to preserve sequence
+numbers. Stop on any command failure.
+
+```bash
+jq -ne 'have_decnum' >/dev/null &&
+jq -ce '
+  .swarm_id as $s | select(all(.entries[]; .swarm_id == $s))
+  | .entries[]
+' messages.json >full.jsonl &&
+jq -ce '{seq, from, reply_to, first: (.body | split("\n")[0])}' full.jsonl >index.jsonl
+```
+
+Use first lines only for navigation. Set `seq` to a reply's sequence number
+from `index.jsonl`. Read the full parent and reply in `pair.jsonl`.
+
+```bash
+jq -cse --arg seq "$seq" '
+  def only: if length == 1 then .[0] else error("missing or ambiguous") end;
+  (map(select((.seq | tostring) == $seq)) | only) as $reply
+  | $reply.reply_to as $id
+  | select($id | strings | length > 0)
+  | (map(select(.op_id == $id)) | only) as $parent
+  | select($parent.seq != $reply.seq)
+  | $parent, $reply
+' full.jsonl >pair.jsonl &&
+wc -c full.jsonl &&
+wc -c index.jsonl pair.jsonl
+```
+
+Leave missing or ambiguous links and replies outside the selection
+unknown. Never infer a parent from thread or sequence proximity. To
+reread a saved row on the original node and Swarm, first check
+`epsilon --local board get --help`. If available, substitute the row's
+`seq` in `epsilon --local board get SEQ --json` and verify `.entry`
+against the saved row before using its full body.
+
+Compare `full.jsonl` bytes with index bytes plus all follow-up bytes,
+including rereads. Count follow-up reads and tool truncations separately.
+Recover clipped text before drawing conclusions. This offline check
+yields no model token counts, extra turn rates or accuracy results.
 
 ### EXP-1 (Deliverable e): Safe Opt-In `swarm.renew` vs. Lossless `session.compact`
 
