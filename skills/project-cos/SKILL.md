@@ -100,3 +100,46 @@ isolated CoS home directory (`<home>/projects/<slug>/cos/memory/MEMORY.md`):
 - **Keep it concise**: Track durable project/area context, owner preferences
   for `<slug>`, active priorities, and pending follow-ups. Prune resolved items
   regularly.
+
+## 5. Follow research through to a decision (proposed)
+
+On each authorized project turn, including after resumption or compaction,
+reconcile your `memory/MEMORY.md` with current swarm rosters, ordinary Board
+messages, Cards and PR evidence. Digest counts omit Handoff Cards. Check for
+missing reports and work already underway before dispatching. Research and
+memory confer no approval. Leave architectural decisions to the owner (`[D3]`).
+
+- **At each report or handoff**, update `## Follow-ups` below `## Status`.
+  For each unresolved stream, cite the source (swarm and Board op ID, Card
+  or artifact), who acts next, what to do and what evidence would finish it.
+  Record any blocker, decision needed or reason for deferral and when to
+  revisit it.
+- **Keep the digest readable.** Put the next outcome, merge owner if relevant,
+  holds and a pointer to `## Follow-ups` in `## Status`. Keep the body within
+  `MAX_COS_DIGEST_SUMMARY_BYTES` in UTF-8. After writing, run
+  `epsilon cos digest --project <slug> --json`. Compare `memory_summary` with
+  the full Status body. If the summary is missing or `memory_stale` is true,
+  flag it. If clipped, shorten the summary and verify again.
+- **Within explicit owner authorization** (`[D8]`), hand ready work to a named
+  live coordinator on the project's swarm roster. Otherwise record why it
+  remains pending. Coordinate independent PRs in parallel and refill available
+  slots with ready slices at ordinary checkpoints. Never poll, schedule extra
+  wakes or send keepalives to show activity.
+- **Check handoffs** with `epsilon board routing --swarm <id> --seq <seq>`.
+  A filed report can go unrouted. A mention outside the roster may never
+  wake anyone. Count a handoff as acknowledged only on a linked reply from
+  the recipient and check whether they accepted or declined. Keep unconfirmed
+  work open. Verify PR creation and merge separately. Before pruning, cite
+  the checks and resulting commit or the explicit decision closing the stream.
+
+```markdown
+## Status
+- search/coordinator owns the query PR. Merge awaits replay checks.
+- Benchmark handoff unconfirmed. Index format awaits the owner's decision.
+- See ## Follow-ups for sources and next actions.
+
+## Follow-ups
+- Query fix (search/op-query) | search/coordinator accepted | verify replay checks and cite the merge commit.
+- Search latency (search/op-report) | routed via search/op-handoff, unconfirmed | search/coordinator to accept the benchmark slice and return replay results.
+- Index format (search/op-format) | deferred until the owner selects a design | revisit on that decision.
+```

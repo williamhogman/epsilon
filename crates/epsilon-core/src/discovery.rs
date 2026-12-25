@@ -1650,6 +1650,36 @@ mod tests {
     }
 
     #[test]
+    fn builtin_project_cos_handoffs_survive_memory_reload_outside_the_status_digest() {
+        let boot = crate::project_cos_boot_snapshot();
+        let block = boot
+            .prompt_text
+            .split("```markdown\n")
+            .find(|block| block.starts_with("## Status\n"))
+            .expect("project CoS memory example");
+        let (example, _) = block.split_once("\n```").expect("closed example");
+        let (status, follow_ups) = example
+            .strip_prefix("## Status\n")
+            .and_then(|body| body.split_once("\n## Follow-ups\n"))
+            .expect("separate Status and Follow-ups sections");
+        let status = status.trim();
+        assert!(status.len() <= crate::MAX_COS_DIGEST_SUMMARY_BYTES);
+        assert!(status.contains("## Follow-ups"));
+        assert!(follow_ups.contains("unconfirmed"));
+        assert!(follow_ups.contains("deferred"));
+
+        let fs = MemoryFs::default();
+        let home = "/home/sim/.epsilon/projects/search/cos";
+        fs.insert(&format!("{home}/memory/MEMORY.md"), example);
+        let memory = futures::executor::block_on(read_bounded_memory_markdown(&fs, home))
+            .expect("read isolated memory")
+            .expect("project CoS memory");
+        assert_eq!(memory, example);
+        let digest = crate::extract_cos_memory_digest(&memory, crate::MAX_COS_DIGEST_SUMMARY_BYTES);
+        assert_eq!(digest.as_deref(), Some(status));
+    }
+
+    #[test]
     fn builtin_contrastive_probe_embeds_real_skill_md_and_is_reserved() {
         let skill = get_builtin_skill("contrastive-probe").expect("builtin contrastive-probe");
         assert!(
