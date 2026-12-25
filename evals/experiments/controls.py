@@ -140,6 +140,26 @@ def is_unit_interval(value: Any) -> bool:
     return is_known_number(value) and 0.0 <= float(value) <= 1.0
 
 
+def _object(value: Any, name: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{name} must be a JSON object")
+    return value
+
+
+def _array(data: Mapping[str, Any], name: str) -> Sequence[Any]:
+    value = data.get(name, ())
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{name} must be a JSON array")
+    return value
+
+
+def _task_ids(value: Any) -> tuple[str, ...]:
+    """Keep the original order and duplicates, rejecting malformed IDs as a group."""
+    if not isinstance(value, (list, tuple)) or not all(is_nonempty_id(x) for x in value):
+        return ()
+    return tuple(value)
+
+
 # ---------------------------------------------------------------------------
 # Declarative threshold, budget, and experiment specs
 # ---------------------------------------------------------------------------
@@ -186,7 +206,7 @@ class ThresholdSpec:
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
-            "value": self.value,
+            "value": self.value if is_known_number(self.value) else None,
             "unit": self.unit,
             "calibration_status": self.calibration_status,
             "source": self.source,
@@ -209,7 +229,7 @@ class ThresholdSpec:
 class BudgetSpec:
     """Aggregate equal-budget contract B across all roles in an arm."""
 
-    aggregate_budget_b: float
+    aggregate_budget_b: int | float
     unit: str = "usd"  # "usd" or "tokens"
     worker_count_n: int = 2
     min_trials_k: int = 3
@@ -253,12 +273,14 @@ class BudgetSpec:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BudgetSpec":
         raw_b = data.get("aggregate_budget_b")
+        unit = data.get("unit", "usd")
+        cap = raw_b if is_known_number(raw_b) else float("nan")
         raw_n = data.get("worker_count_n", 2)
         raw_k = data.get("min_trials_k", 3)
         raw_d8 = data.get("owner_d8_budget_approved", False)
         return cls(
-            aggregate_budget_b=float(raw_b) if is_known_number(raw_b) else float("nan"),
-            unit=data.get("unit", "usd") if isinstance(data.get("unit", "usd"), str) else "",
+            aggregate_budget_b=cap if unit == "tokens" else float(cap),
+            unit=unit if isinstance(unit, str) else "",
             worker_count_n=raw_n,  # type: ignore[arg-type]
             min_trials_k=raw_k,  # type: ignore[arg-type]
             owner_d8_budget_approved=raw_d8,  # type: ignore[arg-type]
@@ -294,10 +316,11 @@ class BenchmarkProvenance:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BenchmarkProvenance":
+        data = _object(data, "provenance")
         return cls(
             benchmark=str(data.get("benchmark", "")),
             dataset_subset=str(data.get("dataset_subset", "")),
-            task_ids=tuple(str(x) for x in data.get("task_ids", ())),
+            task_ids=_task_ids(data.get("task_ids")),
             comparison_target=str(data.get("comparison_target", "internal_paired_control")),
             evaluator_commit_sha=(
                 str(data["evaluator_commit_sha"])
@@ -340,6 +363,49 @@ class ExperimentSpec:
     arm: str | None = None  # For EXP-2 ("A" or "B")
     recommendation_mode: str = "default"  # For EXP-4 ("default" or "speed_mode")
 
+    @property
+    def requires_deepswe_overlap(self) -> bool:
+        return (
+            self.experiment_id == "EXP-4"
+            or str(self.provenance.dataset_subset).lower() == "deepswe-4-overlap"
+        )
+
+    def _required_threshold_names(self) -> tuple[str, ...]:
+        """Only thresholds used by this decision path are required."""
+        if self.experiment_id == "EXP-4":
+            if self.recommendation_mode == "speed_mode":
+                return ("speed_mode_max_usd_multiplier", "speed_mode_max_wall_clock_multiplier")
+            return ("min_pass_rate_gain_over_best_single_pp", "max_swarm_overhead_share")
+        if self.experiment_id == "EXP-3a":
+            return ("max_harness_friction_rise_pp",)
+        if self.experiment_id == "EXP-3b":
+            return (
+                "max_pass_rate_drop_pp",
+                "max_extra_unfold_turn_rate",
+                "min_board_prompt_token_shrink_ratio",
+            )
+        if self.experiment_id == "EXP-1":
+            return (
+                "min_pass_rate_gain_pp",
+                "max_compaction_retention_drop_pp",
+                "max_usd_per_solved_multiplier",
+                "max_cache_hit_drop_pp",
+                "cache_drop_offset_min_pass_gain_pp",
+                "max_quick_noop_renewal_rate",
+            )
+        if self.experiment_id == "EXP-2":
+            common = (
+                "min_pass_rate_gain_pp",
+                "max_usd_per_solved_multiplier",
+                "usd_rise_offset_min_pass_gain_pp",
+                "max_false_positive_adoption_rate",
+                "min_verified_useful_adoption_rate",
+            )
+            if self.arm == "B":
+                return (*common, "arm_b_max_harness_friction_rise_pp", "arm_b_max_cache_hit_drop_pp")
+            return common
+        return ()
+
     def validate(self) -> list[str]:
         errors: list[str] = []
         if self.schema_version != "epsilon-paired-experiment-spec/v1":
@@ -364,6 +430,9 @@ class ExperimentSpec:
         errors.extend(self.budget.validate())
         if not self.thresholds:
             errors.append("experiment spec must declare explicit thresholds")
+        for name in self._required_threshold_names():
+            if name not in self.thresholds:
+                errors.append(f"{self.experiment_id} missing required threshold '{name}'")
         for key, spec in self.thresholds.items():
             if spec.name != key:
                 errors.append(f"threshold key '{key}' does not match spec.name '{spec.name}'")
@@ -375,14 +444,24 @@ class ExperimentSpec:
                 f"EXP-4 recommendation_mode must be 'default' or 'speed_mode' "
                 f"(got {self.recommendation_mode!r})"
             )
-        errors.extend(check_benchmark_anti_bias(self.provenance))
+        errors.extend(
+            check_benchmark_anti_bias(
+                self.provenance, require_deepswe_overlap=self.requires_deepswe_overlap
+            )
+        )
+        if self.requires_deepswe_overlap and "harbor_commit_sha" in self.locked_controls:
+            if self.locked_controls["harbor_commit_sha"] != DEEPSWE_HARBOR_TAG_V0240_SHA:
+                errors.append("deepswe-4-overlap locked harbor_commit_sha differs from the Harbor pin")
         return errors
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ExperimentSpec":
+        data = _object(data, "manifest")
         raw_thresholds = data.get("thresholds", {})
+        if not isinstance(raw_thresholds, Mapping):
+            raw_thresholds = {}
         thresholds = {
-            str(k): ThresholdSpec.from_dict(v)
+            str(k): ThresholdSpec.from_dict(v if isinstance(v, Mapping) else {})
             for k, v in raw_thresholds.items()
         }
         return cls(
@@ -390,9 +469,9 @@ class ExperimentSpec:
             experiment_id=str(data.get("experiment_id", "")),
             deliverable=str(data.get("deliverable", "")),
             title=str(data.get("title", "")),
-            treatment_variables=tuple(str(x) for x in data.get("treatment_variables", ())),
-            locked_controls=dict(data.get("locked_controls", {})),
-            budget=BudgetSpec.from_dict(data.get("budget", {})),
+            treatment_variables=tuple(str(x) for x in _array(data, "treatment_variables")),
+            locked_controls=dict(_object(data.get("locked_controls", {}), "locked_controls")),
+            budget=BudgetSpec.from_dict(_object(data.get("budget", {}), "budget")),
             provenance=BenchmarkProvenance.from_dict(data.get("provenance", {})),
             thresholds=thresholds,
             calibration_disclaimer=str(data.get("calibration_disclaimer", CALIBRATION_DISCLAIMER)),
@@ -586,6 +665,7 @@ class TrialTelemetry:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TrialTelemetry":
+        data = _object(data, "trial")
         raw_tid = data.get("trial_id")
         return cls(
             trial_id=raw_tid if isinstance(raw_tid, str) else "",
@@ -617,9 +697,13 @@ class TrialTelemetry:
             planted_false_notes_count=data.get("planted_false_notes_count"),
             causal_link_rate=data.get("causal_link_rate"),
             independent_tree_check_verified=data.get("independent_tree_check_verified"),
-            role_spends=tuple(RoleSpend.from_dict(r) for r in data.get("role_spends", ())),
+            role_spends=tuple(
+                RoleSpend.from_dict(_object(r, "role_spends entry"))
+                for r in _array(data, "role_spends")
+            ),
             s2_candidates=tuple(
-                BestOfKCandidate.from_dict(c) for c in data.get("s2_candidates", ())
+                BestOfKCandidate.from_dict(_object(c, "s2_candidates entry"))
+                for c in _array(data, "s2_candidates")
             ),
         )
 
@@ -630,7 +714,7 @@ class ArmReport:
 
     arm_id: str  # "control", "treatment", "S1", "S2", "M"
     trials: tuple[TrialTelemetry, ...]
-    budget_cap: float | None
+    budget_cap: int | float | None
     budget_unit: str = "usd"
     locked_controls: Mapping[str, Any] = field(default_factory=dict)
     feature_flags: Mapping[str, Any] = field(default_factory=dict)
@@ -639,16 +723,17 @@ class ArmReport:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ArmReport":
+        data = _object(data, "arm")
         prov_raw = data.get("provenance")
         raw_arm_id = data.get("arm_id")
         raw_unit = data.get("budget_unit", "usd")
         return cls(
             arm_id=raw_arm_id if isinstance(raw_arm_id, str) else "",
-            trials=tuple(TrialTelemetry.from_dict(t) for t in data.get("trials", ())),
+            trials=tuple(TrialTelemetry.from_dict(t) for t in _array(data, "trials")),
             budget_cap=data.get("budget_cap"),
             budget_unit=raw_unit if isinstance(raw_unit, str) else "",
-            locked_controls=dict(data.get("locked_controls", {})),
-            feature_flags=dict(data.get("feature_flags", {})),
+            locked_controls=dict(_object(data.get("locked_controls", {}), "locked_controls")),
+            feature_flags=dict(_object(data.get("feature_flags", {}), "feature_flags")),
             provenance=BenchmarkProvenance.from_dict(prov_raw) if prov_raw is not None else None,
             llm_judge_used=data.get("llm_judge_used", False),  # type: ignore[arg-type]
         )
@@ -662,13 +747,16 @@ class ArmReport:
 def check_benchmark_anti_bias(
     provenance: BenchmarkProvenance,
     other_provenances: Sequence[BenchmarkProvenance] = (),
+    *,
+    require_deepswe_overlap: bool = False,
 ) -> list[str]:
     """Enforce subset-selection anti-bias and ProgramBench pin separation (#4, #11, #13).
 
     Specifically rejects:
     1. Comparing `deepswe-hard.yaml` (10 tasks; only 4/20 paper IDs) against
        `REPRODUCE.md §4.6` / paper Fig. 4 (20 tasks).
-    2. Mismatched `task_ids` across paired arms.
+    2. Invalid or repeated task IDs, a different selection for the DeepSWE
+       overlap, or mismatched `task_ids` across paired arms.
     3. ProgramBench evaluator SHA drift (`27f02157` paper replication vs
        `895f6591` prospective) or missing HF dataset revision pin.
     4. ProgramBench reporting raw CLI summary instead of `CANONICAL-KEPT` via
@@ -676,17 +764,33 @@ def check_benchmark_anti_bias(
        on a synthetic fixture.
     """
     errors: list[str] = []
-    subset_lower = provenance.dataset_subset.lower()
-    target_lower = provenance.comparison_target.lower()
-    bench_lower = provenance.benchmark.lower()
+    subset_lower = str(provenance.dataset_subset).lower()
+    target_lower = str(provenance.comparison_target).lower()
+    bench_lower = str(provenance.benchmark).lower()
 
     if not is_strict_bool(provenance.is_synthetic_fixture):
         errors.append(
             f"provenance.is_synthetic_fixture must be a strict JSON boolean "
             f"(got {provenance.is_synthetic_fixture!r})"
         )
-    if not provenance.task_ids:
-        errors.append("provenance.task_ids must be non-empty")
+    base_tasks = sorted(_task_ids(provenance.task_ids))
+    if not base_tasks:
+        errors.append("provenance.task_ids must be a non-empty array of non-empty, stripped strings")
+    elif len(set(base_tasks)) != len(base_tasks):
+        errors.append("provenance.task_ids contains duplicate task IDs")
+
+    # Agreement between arms alone cannot establish the prescribed task set.
+    if require_deepswe_overlap or subset_lower == "deepswe-4-overlap":
+        if base_tasks != sorted(DEEPSWE_4_OVERLAP_TASKS):
+            errors.append("deepswe-4-overlap requires the exact DeepSWE 1.1 overlap task_ids")
+        for source in (provenance, *other_provenances):
+            if str(source.benchmark).lower() != "deepswe-1.1":
+                errors.append("deepswe-4-overlap requires benchmark 'deepswe-1.1'")
+            if (
+                source.evaluator_commit_sha is not None
+                and source.evaluator_commit_sha != DEEPSWE_HARBOR_TAG_V0240_SHA
+            ):
+                errors.append("deepswe-4-overlap evaluator_commit_sha differs from the Harbor pin")
 
     # Trap 1: DeepSWE deepswe-hard.yaml vs REPRODUCE.md §4.6 (20-task paper numbers)
     is_deepswe_hard = any(m in subset_lower for m in _DEEPSWE_HARD_SUBSET_MARKERS)
@@ -700,12 +804,12 @@ def check_benchmark_anti_bias(
     if (
         "deepswe" in bench_lower
         and is_paper_fig4_target
-        and len(provenance.task_ids) != 20
+        and len(base_tasks) != 20
     ):
         errors.append(
             f"subset-selection anti-bias violation: comparison target "
             f"'{provenance.comparison_target}' requires all 20 REPRODUCE.md §4.6 "
-            f"paper task IDs (got {len(provenance.task_ids)})"
+            f"paper task IDs (got {len(base_tasks)})"
         )
 
     # Trap 2: ProgramBench pin separation & CANONICAL-KEPT rules (#4, #11, #13, #15)
@@ -744,12 +848,11 @@ def check_benchmark_anti_bias(
             )
 
     # Cross-arm task_id and ProgramBench SHA parity
-    base_tasks = tuple(sorted(provenance.task_ids))
     for other in other_provenances:
-        if tuple(sorted(other.task_ids)) != base_tasks:
+        other_tasks = sorted(_task_ids(other.task_ids))
+        if other_tasks != base_tasks:
             errors.append(
-                f"paired arm task_ids mismatch: expected {list(base_tasks)}, "
-                f"got {sorted(other.task_ids)}"
+                f"paired arm task_ids mismatch: expected {base_tasks}, got {other_tasks}"
             )
         if (
             "programbench" in bench_lower
@@ -772,7 +875,10 @@ def check_locked_controls(
     """Verify every arm matches the locked controls and minimum trial count K >= 3."""
     errors: list[str] = []
     for arm in arms:
-        if len(arm.trials) < spec.budget.min_trials_k:
+        if (
+            is_known_positive_int(spec.budget.min_trials_k)
+            and len(arm.trials) < spec.budget.min_trials_k
+        ):
             errors.append(
                 f"arm '{arm.arm_id}' has {len(arm.trials)} trials, below minimum "
                 f"K >= {spec.budget.min_trials_k}"
@@ -798,7 +904,21 @@ def check_locked_controls(
                 "all grading and S2 selection must be strictly deterministic)"
             )
         if arm.provenance is not None:
-            errors.extend(check_benchmark_anti_bias(arm.provenance, (spec.provenance,)))
+            errors.extend(
+                f"arm '{arm.arm_id}': {error}"
+                for error in check_benchmark_anti_bias(
+                    arm.provenance,
+                    (spec.provenance,),
+                    require_deepswe_overlap=spec.requires_deepswe_overlap,
+                )
+            )
+        if (
+            spec.requires_deepswe_overlap
+            and "harbor_commit_sha" not in spec.locked_controls
+            and "harbor_commit_sha" in arm.locked_controls
+            and arm.locked_controls["harbor_commit_sha"] != DEEPSWE_HARBOR_TAG_V0240_SHA
+        ):
+            errors.append(f"arm '{arm.arm_id}' harbor_commit_sha differs from the Harbor pin")
     return errors
 
 
@@ -906,7 +1026,7 @@ def check_paired_trial_integrity(
     7. Distinct, non-empty `candidate_id` within every trial's `s2_candidates`.
     """
     errors: list[str] = []
-    expected_task_count = len(spec.provenance.task_ids) if spec.provenance.task_ids else None
+    expected_task_count = len(_task_ids(spec.provenance.task_ids)) or None
     arm_trial_id_sets: dict[str, set[str]] = {}
     tasks_by_trial_id: dict[str, dict[str, int]] = {}
 
@@ -1302,27 +1422,13 @@ def check_telemetry_completeness(
     return errors
 
 
-def _trial_budget_spend(trial: TrialTelemetry, unit: str) -> float | None:
+def _budget_spend(
+    entry: TrialTelemetry | RoleSpend | BestOfKCandidate, unit: str
+) -> int | float | None:
     if unit == "usd":
-        return float(trial.estimated_usd) if is_known_non_negative(trial.estimated_usd) else None
+        return float(entry.estimated_usd) if is_known_non_negative(entry.estimated_usd) else None
     if unit == "tokens":
-        return float(trial.total_tokens) if is_known_non_negative(trial.total_tokens) else None
-    return None
-
-
-def _role_budget_spend(rs: RoleSpend, unit: str) -> float | None:
-    if unit == "usd":
-        return float(rs.estimated_usd) if is_known_non_negative(rs.estimated_usd) else None
-    if unit == "tokens":
-        return float(rs.total_tokens) if is_known_non_negative(rs.total_tokens) else None
-    return None
-
-
-def _candidate_budget_spend(cand: BestOfKCandidate, unit: str) -> float | None:
-    if unit == "usd":
-        return float(cand.estimated_usd) if is_known_non_negative(cand.estimated_usd) else None
-    if unit == "tokens":
-        return float(cand.total_tokens) if is_known_non_negative(cand.total_tokens) else None
+        return entry.total_tokens if is_known_non_negative_int(entry.total_tokens) else None
     return None
 
 
@@ -1340,12 +1446,18 @@ def check_budget_parity(
     - For multi-role arms (`role_spends` present), the sum across ALL roles
       (Coordinator + N workers + fresh-context Reviewer) <= B AND reported
       trial spend does not under-report role sum (prevents hiding reviewer spend).
-    - For S2, exactly K = N independent candidates exist, each capped at <= B / N,
-      and aggregate candidate spend <= B.
+    - Every supplied candidate breakdown fits within the reported trial spend.
+      For S2, exactly K = N independent candidates exist, each capped at <= B / N.
     """
     errors: list[str] = []
     cap_b = budget.aggregate_budget_b
     unit = budget.unit
+    tokens = unit == "tokens"
+    # Even adding 0.0 would round an integer token count through a float.
+    tolerance = 0 if tokens else BUDGET_EPSILON
+
+    def amount(value: int | float) -> str:
+        return str(value) if tokens else f"{value:.6f}"
 
     for arm in arms:
         if arm.budget_unit != unit:
@@ -1353,9 +1465,13 @@ def check_budget_parity(
                 f"arm '{arm.arm_id}' budget_unit '{arm.budget_unit}' != spec unit '{unit}'"
             )
         if arm.arm_id not in allow_speed_mode_overrun_for:
-            if not is_known_positive(arm.budget_cap):
+            if arm.budget_cap is None or not is_known_positive(arm.budget_cap):
                 errors.append(f"arm '{arm.arm_id}' missing positive budget_cap")
-            elif abs(float(arm.budget_cap) - cap_b) > BUDGET_EPSILON:  # type: ignore[arg-type]
+            elif (
+                arm.budget_cap != cap_b
+                if tokens
+                else abs(float(arm.budget_cap) - cap_b) > BUDGET_EPSILON
+            ):
                 errors.append(
                     f"arm '{arm.arm_id}' budget_cap {arm.budget_cap} != matched aggregate "
                     f"budget B={cap_b} ({unit})"
@@ -1363,41 +1479,41 @@ def check_budget_parity(
 
         for trial in arm.trials:
             prefix = f"arm '{arm.arm_id}' trial '{trial.trial_id}'"
-            spend = _trial_budget_spend(trial, unit)
+            spend = _budget_spend(trial, unit)
             if (
                 spend is not None
                 and arm.arm_id not in allow_speed_mode_overrun_for
-                and spend > cap_b + BUDGET_EPSILON
+                and spend > cap_b + tolerance
             ):
                 errors.append(
-                    f"{prefix}: aggregate spend {spend:.6f} {unit} exceeds matched budget "
-                    f"B={cap_b:.6f} {unit}"
+                    f"{prefix}: aggregate spend {amount(spend)} {unit} exceeds matched budget "
+                    f"B={amount(cap_b)} {unit}"
                 )
 
             if trial.role_spends:
                 known_role_spends = [
-                    v for v in (_role_budget_spend(rs, unit) for rs in trial.role_spends)
+                    v for v in (_budget_spend(rs, unit) for rs in trial.role_spends)
                     if v is not None
                 ]
                 if known_role_spends:
                     role_total = sum(known_role_spends)
-                    if not math.isfinite(role_total):
+                    if not tokens and not math.isfinite(role_total):
                         errors.append(
                             f"{prefix}: sum across known role_spends overflowed to non-finite value"
                         )
                     else:
                         if (
                             arm.arm_id not in allow_speed_mode_overrun_for
-                            and role_total > cap_b + BUDGET_EPSILON
+                            and role_total > cap_b + tolerance
                         ):
                             errors.append(
-                                f"{prefix}: sum across known roles ({role_total:.6f} {unit}) "
-                                f"exceeds matched budget B={cap_b:.6f} {unit}"
+                                f"{prefix}: sum across known roles ({amount(role_total)} {unit}) "
+                                f"exceeds matched budget B={amount(cap_b)} {unit}"
                             )
-                        if spend is not None and spend + BUDGET_EPSILON < role_total:
+                        if spend is not None and spend + tolerance < role_total:
                             errors.append(
-                                f"{prefix}: reported trial spend ({spend:.6f} {unit}) is less "
-                                f"than sum of role_spends ({role_total:.6f} {unit}); "
+                                f"{prefix}: reported trial spend ({amount(spend)} {unit}) is less "
+                                f"than sum of role_spends ({amount(role_total)} {unit}); "
                                 "all roles including reviewer must be counted inside B"
                             )
 
@@ -1421,41 +1537,51 @@ def check_budget_parity(
                                 f"is less than sum of role_spends ({role_usd_total:.6f} usd)"
                             )
 
-            if arm.arm_id == "S2" and trial.s2_candidates:
-                if len(trial.s2_candidates) != budget.worker_count_n:
+            if trial.s2_candidates:
+                if arm.arm_id == "S2" and len(trial.s2_candidates) != budget.worker_count_n:
                     errors.append(
                         f"{prefix}: S2 must run K=N={budget.worker_count_n} independent "
                         f"candidates (got {len(trial.s2_candidates)})"
                     )
-                per_cap = budget.per_agent_s2_cap
-                cand_total = 0.0
+                cand_total: int | float = 0
                 known_cand_count = 0
                 for cand in trial.s2_candidates:
-                    cspend = _candidate_budget_spend(cand, unit)
+                    cspend = _budget_spend(cand, unit)
                     if cspend is None:
                         continue
                     known_cand_count += 1
                     cand_total += cspend
-                    if cspend > per_cap + BUDGET_EPSILON:
+                    if arm.arm_id != "S2":
+                        continue
+                    if tokens:
+                        over_cap = cspend * budget.worker_count_n > cap_b
+                        per_cap = f"{cap_b}/{budget.worker_count_n}"
+                    else:
+                        over_cap = cspend > budget.per_agent_s2_cap + BUDGET_EPSILON
+                        per_cap = amount(budget.per_agent_s2_cap)
+                    if over_cap:
                         errors.append(
                             f"{prefix}: S2 candidate '{cand.candidate_id}' spend "
-                            f"{cspend:.6f} {unit} exceeds per-agent cap B/N={per_cap:.6f} {unit}"
+                            f"{amount(cspend)} {unit} exceeds per-agent cap B/N={per_cap} {unit}"
                         )
                 if known_cand_count > 0:
-                    if not math.isfinite(cand_total):
+                    if not tokens and not math.isfinite(cand_total):
                         errors.append(
-                            f"{prefix}: S2 aggregate candidate spend overflowed to non-finite value"
+                            f"{prefix}: aggregate candidate spend overflowed to non-finite value"
                         )
                     else:
-                        if cand_total > cap_b + BUDGET_EPSILON:
+                        if (
+                            (arm.arm_id == "S2" or arm.arm_id not in allow_speed_mode_overrun_for)
+                            and cand_total > cap_b + tolerance
+                        ):
                             errors.append(
-                                f"{prefix}: S2 aggregate candidate spend {cand_total:.6f} {unit} "
-                                f"exceeds matched budget B={cap_b:.6f} {unit}"
+                                f"{prefix}: aggregate candidate spend {amount(cand_total)} {unit} "
+                                f"exceeds matched budget B={amount(cap_b)} {unit}"
                             )
-                        if spend is not None and spend + BUDGET_EPSILON < cand_total:
+                        if spend is not None and spend + tolerance < cand_total:
                             errors.append(
-                                f"{prefix}: reported trial spend ({spend:.6f} {unit}) is less "
-                                f"than sum of s2_candidates ({cand_total:.6f} {unit})"
+                                f"{prefix}: reported trial spend ({amount(spend)} {unit}) is less "
+                                f"than sum of s2_candidates ({amount(cand_total)} {unit})"
                             )
 
                 # Always enforce candidate USD <= trial estimated_usd regardless of budget unit
@@ -1529,10 +1655,15 @@ def aggregate_arm_metrics(arm: ArmReport) -> dict[str, float | int | None]:
     solved_complete = True
 
     for t in trials:
-        if is_known_non_negative(t.passed_tasks) and is_known_positive(t.total_tasks):
-            p = int(t.passed_tasks)  # type: ignore[arg-type]
-            n = int(t.total_tasks)  # type: ignore[arg-type]
-            pass_rates.append(float(p) / float(n))
+        p, n = t.passed_tasks, t.total_tasks
+        if (
+            p is not None
+            and n is not None
+            and is_known_non_negative_int(p)
+            and is_known_positive_int(n)
+            and p <= n
+        ):
+            pass_rates.append(p / n)
             total_solved += p
             total_tasks += n
         else:
@@ -1547,14 +1678,14 @@ def aggregate_arm_metrics(arm: ArmReport) -> dict[str, float | int | None]:
         usd_complete = False
 
     usd_per_solved: float | None = None
-    if usd_complete and solved_complete and total_solved > 0:
+    if usd_complete and solved_complete and is_known_positive_int(total_solved):
         candidate_ups = total_usd / float(total_solved)
         if math.isfinite(candidate_ups):
             usd_per_solved = candidate_ups
 
     uncommitted_lost_vals = [t.uncommitted_edits_lost for t in trials]
     total_uncommitted_lost: int | None
-    if all(is_known_non_negative(v) for v in uncommitted_lost_vals):
+    if all(is_known_non_negative_int(v) for v in uncommitted_lost_vals):
         total_uncommitted_lost = sum(int(v) for v in uncommitted_lost_vals)  # type: ignore[arg-type]
     else:
         total_uncommitted_lost = None
