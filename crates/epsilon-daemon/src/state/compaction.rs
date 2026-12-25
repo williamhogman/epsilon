@@ -1,11 +1,12 @@
 //! Lossless session-tree compaction selection, summary synthesis, and between-turn auto-compaction
 //! (`ADR 0004`).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use async_trait::async_trait;
 #[cfg(test)]
 pub(super) use epsilon_core::select_lossless_compaction_replaces_idx;
-use epsilon_core::{AgentLoop, CoreError, CoreResult, plan_lossless_compaction};
+use epsilon_core::{AgentLoop, CoreError, CoreResult, TokenBudgetHook, plan_lossless_compaction};
 #[cfg(test)]
 use epsilon_core::{
     MAX_LOSSLESS_COMPACTION_SUMMARY_BYTES, SessionTree, WorkspaceFs,
@@ -14,11 +15,73 @@ use epsilon_core::{
 pub(super) use epsilon_core::{has_orphaned_tool_result, persist_verified_compaction_entry};
 #[cfg(test)]
 use epsilon_proto::{AssistantPart, CoreTool, ToolCall};
-use epsilon_proto::{DaemonEvent, EntryId, EntryKind, SessionEntry};
+use epsilon_proto::{DaemonEvent, EntryId, EntryKind, SessionEntry, SessionId, TokenUsage};
 
 use super::{DaemonState, SessionRecord};
 
+/// Model-backed compaction records the last cumulative usage once through this hook, even
+/// on a stream error or cancellation. A Compaction node carries no AssistantTurn usage.
+struct CompactionUsageHook {
+    state: Weak<DaemonState>,
+    session_id: SessionId,
+    budget: Option<Arc<dyn TokenBudgetHook>>,
+}
+
+#[async_trait]
+impl TokenBudgetHook for CompactionUsageHook {
+    async fn check_budget(&self) -> CoreResult<()> {
+        if let Some(budget) = &self.budget {
+            budget.check_budget().await?;
+        }
+        Ok(())
+    }
+
+    async fn record_usage(&self, usage: TokenUsage) -> CoreResult<()> {
+        // Normalize per attempt before accumulation. Keep the observation even if budget
+        // persistence fails, and forward the original sample to the existing budget hook.
+        if let Some(state) = self.state.upgrade() {
+            let mut observed = usage;
+            observed.total_tokens = usage
+                .total_tokens
+                .max(usage.prompt_tokens.saturating_add(usage.output_tokens));
+            state.record_session_unpersisted_usage(&self.session_id, observed);
+        }
+        if let Some(budget) = &self.budget {
+            budget.record_usage(usage).await?;
+        }
+        Ok(())
+    }
+}
+
 impl DaemonState {
+    pub(super) async fn compact_with_model(
+        self: &Arc<Self>,
+        agent: &mut AgentLoop,
+        focus: Option<&str>,
+    ) -> CoreResult<SessionEntry> {
+        // Ordinary turns account via their transcript and TurnRunSummary. Restore their
+        // hook even if the compaction future is dropped before returning.
+        struct RestoreBudget<'a> {
+            agent: &'a mut AgentLoop,
+            budget: Option<Arc<dyn TokenBudgetHook>>,
+        }
+        impl Drop for RestoreBudget<'_> {
+            fn drop(&mut self) {
+                self.agent.set_token_budget_hook(self.budget.take());
+            }
+        }
+
+        self.ensure_session_unpersisted_usage_baseline(agent.session_id(), agent.tree());
+        let budget = agent.token_budget_hook();
+        agent.set_token_budget_hook(Some(Arc::new(CompactionUsageHook {
+            state: Arc::downgrade(self),
+            session_id: agent.session_id().clone(),
+            budget: budget.clone(),
+        })));
+        let guard = RestoreBudget { agent, budget };
+        guard.agent.compact(focus).await
+    }
+
     pub(super) async fn append_lossless_compaction(
         self: &Arc<Self>,
         record: &Arc<SessionRecord>,
