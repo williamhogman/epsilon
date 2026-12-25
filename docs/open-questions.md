@@ -352,6 +352,69 @@ correction and fresh ADR 0015 review `(proposed)`, or keep the candidate on
 continued hold. This entry is an escalation record only; the held staged
 candidate `9f77cd22` remains strictly frozen pending explicit owner decision.
 
+### [Q-WORKTREE-FAULT-R2] Phase 1 `#27`/`#28` worktree ownership and fault-halt candidate
+
+**Open** (ADR 0015). Phase 1 `#27`/`#28` worktree ownership and fault-halt
+candidate (`worktree-fault-r2`) remains **HELD** and strictly frozen (zero
+edits or publication) pending explicit owner decision after exhausting its
+single allowed ADR 0015 bounded fix round following
+`reviewer-worktree-fault-r2` `REFUTE`. Fresh static Correctness Reviewer
+`reviewer-worktree-fault-r3` passed all 4 production daemon fixes statically
+(`driver.rs`, `drain.rs`, `rpc_swarm.rs`, `rpc_session.rs`, `mod.rs`) but
+returned `REFUTE` on integration test harness failures.
+
+Verified root-cause evidence from an independent offline Rust integration
+rebuild at base `22966ce9` plus the exact 6 SHA-256 files (reconstructed tree
+`7a28d64d91347782d6c237f4f0eef77198dbd5f5`; 8 tests total, 5 passed, 3
+failed):
+
+1. Line 1475: coordinator kill returned `-32010` (`rpc_swarm_kill` forbids
+   killing the swarm coordinator).
+2. Line 1906: assertion expected `agent_name`, while the actual error names
+   the session ID.
+3. Lines 421 to 435: condition timed out after 15s before collision assertions
+   because `wt-stopped` (new worktree with `start=false` and no brief)
+   initializes as `Waiting` per `crates/epsilon-core/src/swarm.rs:1936-1940`,
+   whereas line 432 requires `Stopped`.
+
+Owner decision needed (`@user`): authorize a separate narrowly scoped
+test-harness remediation (which must preserve real stopped-owner coverage by
+actually transitioning a non-killed member to `Stopped`, never merely
+loosening expected state or raising timeout, with fresh ADR 0015 review and
+full gates) `(proposed)`, or keep the candidate on continued hold. This entry
+is an escalation record only; the held candidate `7a28d64d` remains strictly
+frozen pending explicit owner decision.
+
+### [Q-WIRE-USAGE-DUPLICATES] Recovered H1 `WIRE-01` and `WIRE-02` wire usage duplicate-key handling
+
+**Open** (ADR 0015). Recovered H1 `WIRE-01` and `WIRE-02` wire usage
+duplicate-key handling candidate remains **HELD** and strictly frozen with
+Codex (zero edits or publication) pending explicit owner decision after using
+its single allowed ADR 0015 bounded correction (42 Gemini and 27 OpenAI
+regular client tests passed). Fresh Correctness Reviewer `review_wire_partial`
+returned `REFUTE` on staged tree `4bf0fab8cb9506f33af9c1add11af87f73928669`
+(base `93ed7e7e`, diff SHA-256
+`d392c327aba11f8f6b522de042cc8f703be915ebe201699c8daa8969401f9219`),
+independently confirmed via native Rust and mock HTTP (23 hashed probe
+artifacts).
+
+Verified root-cause evidence:
+
+- Original OpenAI Persistent rejects raw positional usage arrays with
+  duplicate `cached_tokens` or `reasoning_tokens`; the candidate folds
+  duplicates through `serde_json::Value` and emits `ToolCall` and `Done`
+  (named duplicates remain rejected).
+- Gemini direct `GenerateContentResponse` newly accepts two duplicate named
+  counters.
+- Staged candidate regression only (no tool execution, no real provider, no
+  credential).
+
+Owner decision needed (`@user`): authorize a separate scoped repair with
+raw-byte negative controls, fresh independent ADR 0015 review, and full gates
+`(proposed)`, or keep the candidate on continued hold. This entry is an
+escalation record only; the held staged candidate `4bf0fab8` remains strictly
+frozen pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
