@@ -2733,6 +2733,7 @@
       stack.removeChild(stack.firstChild);
     }
     timerId = window.setTimeout(dismiss, urgent ? 9000 : 6000);
+    return toast;
   }
 
   function handleNotifyUserEffect(eff) {
@@ -2776,6 +2777,18 @@
         writeClipboardText(eff.text).catch(() => {});
       } else if (eff.effect === "notify_user") {
         handleNotifyUserEffect(eff);
+      } else if (eff.effect === "sign_approval_decision") {
+        // Only refresh our own alert. Incoming notifications can use any ID.
+        ensureNotificationToastStack()
+          .querySelector("[data-decision-unavailable]")
+          ?.remove();
+        const toast = showInAppNotificationToast(
+          "approval-decision-unavailable",
+          "Decision not sent",
+          "This browser can’t sign approval decisions.",
+          true
+        );
+        toast?.setAttribute("data-decision-unavailable", "");
       }
     }
   }
