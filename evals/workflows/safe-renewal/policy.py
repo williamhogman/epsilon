@@ -22,6 +22,7 @@ from fractions import Fraction
 import math
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import tempfile
@@ -128,6 +129,17 @@ def _is_strict_bool(value: Any) -> bool:
 
 def _is_non_empty_str(value: Any) -> bool:
     return isinstance(value, str) and value.strip() != ""
+
+
+def _is_swarm_member_name(value: Any) -> bool:
+    """Check possible names only. A snapshot cannot prove roster membership."""
+    # epsilon-core/src/swarm.rs reserves coordinator at spawn, but it is
+    # already a member (ADR 0007). The grammar excludes cos/ and builtin:.
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[a-z0-9][a-z0-9_-]*", value) is not None
+        and value not in ("all", "user", "system", "self-reflect", "chief-of-staff")
+    )
 
 
 def _has_required_keys(mapping: Mapping[str, Any], keys: tuple[str, ...]) -> bool:
@@ -484,11 +496,10 @@ def _check_worker(worker: Any, reasons: list[ReasonCode]) -> str | None:
         return None
 
     worker_name = worker["name"]
-    if not _is_non_empty_str(worker_name):
+    if not _is_swarm_member_name(worker_name):
         _add_reason(reasons, ReasonCode.MALFORMED_STATE)
-        worker_name_clean: str | None = None
-    else:
-        worker_name_clean = worker_name.strip()
+    # Trim only for the self-acknowledgment diagnostic.
+    worker_name_clean = worker_name.strip() if _is_non_empty_str(worker_name) else None
 
     worker_state = worker["state"]
     if not isinstance(worker_state, str):
@@ -626,13 +637,13 @@ def _check_completion_handoff_and_claims(
             return None
 
         if acknowledged:
-            if not _is_non_empty_str(acknowledged_by):
+            if isinstance(acknowledged_by, str) and acknowledged_by.strip() == worker_name:
+                handoff_self_acknowledged = True
+            elif _is_swarm_member_name(acknowledged_by):
+                handoff_acknowledged = True
+            else:
                 _add_reason(reasons, ReasonCode.MALFORMED_STATE)
                 return None
-            if worker_name is not None and acknowledged_by.strip() == worker_name:
-                handoff_self_acknowledged = True
-            else:
-                handoff_acknowledged = True
         elif acknowledged_by is not None:
             _add_reason(reasons, ReasonCode.MALFORMED_STATE)
             return None
