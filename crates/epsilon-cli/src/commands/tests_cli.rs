@@ -798,6 +798,95 @@ fn schedule_cancel_remains_distinct_from_task_kill() {
 }
 
 #[test]
+fn swarm_add_rejects_conflicting_persistence_flags() {
+    for (command, first, second) in [
+        ("add", "--persistent", "--no-persistent"),
+        ("spawn", "--no-persistent", "--persistent"),
+    ] {
+        let err = parse_cli_from(["epsilon", "swarm", command, "worker", first, second])
+            .expect_err("conflicting persistence flags");
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+}
+
+#[tokio::test]
+async fn swarm_add_forwards_only_explicit_persistent_mode() {
+    use epsilon_daemon::RpcClient;
+    use epsilon_proto::{RpcRequest, RpcResponse, ServerFrame};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let cases: [(&str, &[&str], Value); _] = [
+        ("add", &[], json!({})),
+        ("add", &["--persistent"], json!({"persistent_mode": true})),
+        (
+            "add",
+            &["--no-persistent"],
+            json!({"persistent_mode": false}),
+        ),
+        ("add", &["--ephemeral"], json!({"ephemeral": true})),
+        (
+            "spawn",
+            &["--ephemeral", "--no-persistent"],
+            json!({"ephemeral": true, "persistent_mode": false}),
+        ),
+        (
+            "add",
+            &[
+                "--no-persistent",
+                "--model=gemini-4-neon",
+                "--google-search",
+                "--no-cached-content",
+            ],
+            json!({
+                "persistent_mode": false, "model": "gemini-4-neon",
+                "google_search": true, "cached_content": null,
+            }),
+        ),
+    ];
+    for (command, flags, mut expected) in cases {
+        let prefix = [
+            "epsilon",
+            "swarm",
+            command,
+            "worker",
+            "--swarm=sw-1",
+            "--requester=coordinator",
+            "--workspace=worktree",
+        ];
+        let cli = parse_cli_from(prefix.into_iter().chain(flags.iter().copied())).unwrap();
+        let Some(Commands::Swarm(args)) = cli.command else {
+            panic!("expected swarm command");
+        };
+        expected["swarm_id"] = json!("sw-1");
+        expected["requester"] = json!("coordinator");
+        expected["name"] = json!("worker");
+        expected["workspace_mode"] = json!("worktree");
+        expected["start"] = json!(true);
+
+        let (client, server) = tokio::io::duplex(1024);
+        let (reader, writer) = tokio::io::split(client);
+        let rpc = RpcClient::connect_io(reader, writer);
+        let (result, ()) = tokio::join!(
+            async move { run_swarm_command(&rpc, false, args).await },
+            async move {
+                let (reader, mut writer) = tokio::io::split(server);
+                let mut lines = BufReader::new(reader).lines();
+                let line = lines.next_line().await.unwrap().expect("missing request");
+                let request: RpcRequest = serde_json::from_str(&line).unwrap();
+                assert_eq!(request.method, "swarm.add");
+                assert_eq!(request.params, expected, "{command} {flags:?}");
+                let reply = RpcResponse::ok(request.id, json!({"members": []}));
+                let mut wire = serde_json::to_vec(&ServerFrame::response(reply)).unwrap();
+                wire.push(b'\n');
+                writer.write_all(&wire).await.unwrap();
+                assert!(lines.next_line().await.unwrap().is_none());
+            }
+        );
+        result.unwrap();
+    }
+}
+
+#[test]
 fn persistent_flag_parses_across_all_session_and_swarm_commands() {
     let run = Cli::try_parse_from(["epsilon", "run", "--persistent", "hello"])
         .expect("parse run --persistent");

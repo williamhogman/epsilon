@@ -1482,8 +1482,11 @@ pub enum SwarmCommands {
         #[arg(long, conflicts_with = "cached_content")]
         no_cached_content: bool,
         /// Enable persistent mode on the spawned worker session(s).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_persistent")]
         persistent: bool,
+        /// Disable persistent mode on the spawned worker session(s), even when inherited.
+        #[arg(long)]
+        no_persistent: bool,
         /// Auto-retire (`force = false`) after completing a clean turn (preserves dirty worktrees).
         #[arg(long, conflicts_with = "persistent")]
         ephemeral: bool,
