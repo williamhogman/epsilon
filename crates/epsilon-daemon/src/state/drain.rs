@@ -2254,6 +2254,12 @@ impl DaemonState {
             )));
         }
 
+        if lease.is_expired() {
+            return Err(CoreError::InvalidState(format!(
+                "refusing to release pending_sync_revives for scope '{scope_id}': ActiveWriterLease has expired"
+            )));
+        }
+
         self.register_scope_lease(scope_id.clone(), lease.clone());
 
         let entries = {

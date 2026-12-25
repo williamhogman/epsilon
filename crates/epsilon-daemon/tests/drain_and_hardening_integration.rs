@@ -1244,6 +1244,105 @@ async fn int_f2_09_mesh_sync_pending_hold_and_active_writer_lease_gate() {
     running2.shutdown().await.expect("shutdown #2");
 }
 
+#[tokio::test]
+async fn int_f2_09_expired_lease_preserves_pending_revive_for_either_holder() {
+    use epsilon_daemon::{DaemonState, SessionSummary};
+    use epsilon_proto::{RpcId, RpcOutcome, RpcRequest};
+
+    let home = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let model = Arc::new(GatedModelClient::new(None));
+    let config = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let (initial, _) = DaemonState::initialize(config.clone()).await.unwrap();
+    let response = initial
+        .handle_request(RpcRequest::new(
+            RpcId::Number(1),
+            "session.create",
+            json!({ "workspace_path": workspace.path() }),
+        ))
+        .await;
+    let RpcOutcome::Ok(created) = response.outcome else {
+        panic!("session.create failed");
+    };
+    let session: SessionSummary = serde_json::from_value(created).unwrap();
+    initial.shutdown().await;
+    drop(initial);
+
+    let scope = ScopeId::new("scope-expired-lease").unwrap();
+    let manifest = DrainReviveManifest {
+        version: 2,
+        created_at_ms: 0,
+        entries: vec![DrainReviveEntry {
+            session_id: session.session_id.clone(),
+            swarm_id: None,
+            member: None,
+            member_state: None,
+            scope_id: Some(scope.clone()),
+            mesh_replicated: true,
+            queued_prompts: vec![],
+            pending_work: vec![DrainReviveWork::Prompt {
+                revive_op_id: "revive:mesh:expired".to_owned(),
+                text: "keep this prompt pending".to_owned(),
+                mode: PromptMode::FollowUp,
+                expected_epoch: None,
+            }],
+        }],
+    };
+    let path = home.path().join(DRAIN_REVIVE_FILENAME);
+    std::fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    let (state, _) = DaemonState::initialize(config).await.unwrap();
+    let held = std::fs::read(&path).unwrap();
+    let log = std::fs::read(&session.session_path).unwrap();
+    let pending = state.pending_sync_revives_snapshot().await;
+    assert_eq!(pending[&scope].len(), 1);
+
+    let local = PeerId::from("peer-local");
+    let remote = PeerId::from("peer-remote");
+    for holder in [&local, &remote] {
+        let mut lease = ActiveWriterLease::new_default(1, holder.clone(), 0).unwrap();
+        lease.mark_sync_ready();
+        lease.observe_clock(lease.expires_at_mono_ms());
+        assert!(lease.is_sync_ready() && lease.is_expired());
+
+        let err = state
+            .complete_scope_anti_entropy_and_revive(&scope, lease, &local)
+            .await
+            .expect_err("expired lease must neither apply nor discard queued work");
+        assert!(matches!(err, CoreError::InvalidState(msg) if msg.contains("expired")));
+        assert_eq!(
+            serde_json::to_value(state.pending_sync_revives_snapshot().await).unwrap(),
+            serde_json::to_value(&pending).unwrap()
+        );
+        assert_eq!(
+            state.session_disposition(&session.session_id),
+            Some(AgentDisposition::Blocked {
+                reason: BlockReason::SyncPending
+            })
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), held);
+        assert_eq!(std::fs::read(&session.session_path).unwrap(), log);
+        assert!(model.requests().is_empty());
+    }
+
+    let mut fresh = ActiveWriterLease::new_default(2, remote.clone(), 0).unwrap();
+    fresh.mark_sync_ready();
+    assert_eq!(
+        state
+            .complete_scope_anti_entropy_and_revive(&scope, fresh, &local)
+            .await
+            .unwrap(),
+        ScopeSyncReviveOutcome::DiscardedRemoteLeaseHolder {
+            holder_peer: remote,
+            discarded_count: 1,
+        }
+    );
+    assert!(state.pending_sync_revives_snapshot().await.is_empty());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&session.session_path).unwrap(), log);
+    assert!(model.requests().is_empty());
+    state.shutdown().await;
+}
+
 // =============================================================================
 // INT-F2-10: Terminal member (`Stopped`/`Killed`) NEVER resurrected on boot
 // even when stale `drain_revive.json` claims `member_state: Some(Working)` (`LB-5`)!
