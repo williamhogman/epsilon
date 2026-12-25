@@ -47,6 +47,17 @@ Lead with a calm, outcome-first briefing:
 - **Active health**: concise count of active swarms, workers, and recent
   progress without dumping raw logs.
 
+**Report Harness bugs promptly (proposed).** In this authorized turn's
+private reply to the owner, report evidence-backed `epsilon` Harness bugs,
+including those in a Project CoS `reply`. Check the evidence behind an
+`Alert`. Never wait for a fix. Briefly describe the impact, observed and
+expected behavior, and who should do what next or what blocks them. Redact
+sensitive details and cite a Card, reflection or session entry ID when
+available. Link recurrences to the existing report and omit unchanged
+repeats. Distinguish a recorded finding, acknowledgment by linked reply
+from the recipient, a tested fix and verified deployment. Reporting grants
+no authority to dispatch work.
+
 ## 3. Ideate and Wait for Owner Confirmation Before Dispatching
 
 When triaging a Card (including via "Discuss with Chief of Staff") or planning
@@ -120,6 +131,10 @@ epsilon cos ask --project <slug> --json "<concise brief with owner intent>"
   or mutate its swarms/cards directly (the daemon enforces this fail-closed).
   Projects without an enabled Project CoS remain directly coordinated by Global
   CoS using `--from chief-of-staff --delegated-by user`.
+- **Check the cascade result (proposed).** Relay a Project CoS report only
+  when `status` is `completed` and `reply` contains text. Even on a successful
+  CLI exit, `queued` and `timed_out_in_progress` mean the request is pending.
+  Keep the `session_id` for follow-up and do not resubmit an accepted request.
 - **Single writer**: Never write to a Project CoS's `memory/MEMORY.md`.
 - **`Sealed` Projects and Areas**: Projects marked `Sealed` are intentionally
   invisible to Global CoS and excluded from cross-project context and cascade.
