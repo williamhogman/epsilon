@@ -6,7 +6,7 @@
 //! - `StallCheck` silence when 0 non-coordinator workers exist + non-spam one-shot latch
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,7 +24,7 @@ use epsilon_proto::{
 use futures::stream;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Barrier, Notify};
 
 type ScriptedTurn = Vec<CoreResult<ModelStreamEvent>>;
 
@@ -995,44 +995,37 @@ impl ModelClient for GatedModelClient {
     }
 }
 
-struct CountingReadFs {
+struct MigrationGateFs {
     inner: OsWorkspaceFs,
-    suffix: String,
-    read_count: Arc<AtomicUsize>,
-    read_tx: watch::Sender<usize>,
-}
-
-impl CountingReadFs {
-    fn new(suffix: impl Into<String>) -> (Self, watch::Receiver<usize>) {
-        let (tx, rx) = watch::channel(0usize);
-        (
-            Self {
-                inner: OsWorkspaceFs::new(),
-                suffix: suffix.into(),
-                read_count: Arc::new(AtomicUsize::new(0)),
-                read_tx: tx,
-            },
-            rx,
-        )
-    }
+    armed: AtomicBool,
+    migration_started: Notify,
+    driver_and_writer: Barrier,
+    allow_epoch_write: Notify,
 }
 
 #[async_trait]
-impl WorkspaceFs for CountingReadFs {
+impl WorkspaceFs for MigrationGateFs {
     async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
         self.inner.read_bytes(path).await
     }
 
     async fn read_to_string(&self, path: &str) -> CoreResult<String> {
         let out = self.inner.read_to_string(path).await;
-        if path.ends_with(&self.suffix) {
-            let count = self.read_count.fetch_add(1, Ordering::SeqCst) + 1;
-            let _ = self.read_tx.send(count);
+        if self.armed.load(Ordering::SeqCst) && path.ends_with("/user-agent/meta.json") {
+            self.migration_started.notify_one();
         }
         out
     }
 
     async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+        if self.armed.load(Ordering::SeqCst) && path.ends_with("/user-agent/meta.json") {
+            // Migration holds `record.agent` here. Keep epoch 1 on disk until the driver
+            // has dequeued the first follow-up and must contend for the same lock.
+            let next: UserAgentRecord = serde_json::from_slice(data).unwrap();
+            assert_eq!(next.epoch, 2);
+            self.driver_and_writer.wait().await;
+            self.allow_epoch_write.notified().await;
+        }
         self.inner.write_bytes(path, data).await
     }
 
@@ -1041,6 +1034,12 @@ impl WorkspaceFs for CountingReadFs {
     }
 
     async fn exists(&self, path: &str) -> CoreResult<bool> {
+        if self.armed.load(Ordering::SeqCst) && path.ends_with("/projects") {
+            // The driver's post-turn telemetry lists projects after dropping `record.agent`
+            // and before popping the next work item. Give migration the lock first.
+            self.driver_and_writer.wait().await;
+            self.armed.store(false, Ordering::SeqCst);
+        }
         self.inner.exists(path).await
     }
 
@@ -1196,11 +1195,16 @@ async fn user_agent_queued_prompt_fails_closed_after_concurrent_migrate_without_
         Arc::clone(&turn1_started),
         Arc::clone(&release_turn1),
     ));
-    let (fs_raw, mut ua_reads_rx) = CountingReadFs::new("user-agent/meta.json");
-    let fs = Arc::new(fs_raw);
+    let fs = Arc::new(MigrationGateFs {
+        inner: OsWorkspaceFs::new(),
+        armed: AtomicBool::new(false),
+        migration_started: Notify::new(),
+        driver_and_writer: Barrier::new(2),
+        allow_epoch_write: Notify::new(),
+    });
     let cfg = DaemonConfig::for_home_dir(tmp.path())
         .with_model(model.clone())
-        .with_fs(fs)
+        .with_fs(fs.clone())
         .with_workspace(Arc::new(RecordingWorkspace::new()));
     let (state, _) = DaemonState::initialize(cfg).await.unwrap();
 
@@ -1241,9 +1245,8 @@ async fn user_agent_queued_prompt_fails_closed_after_concurrent_migrate_without_
     .await;
     assert_eq!(queued_nowait["was_running"], true);
 
-    // 2) Queue a waiting epoch-1 prompt onto `dispatch.inbox` and wait for its two `assert_epoch`
-    //    reads of `user-agent/meta.json` to complete so it is queued before `migrate` runs.
-    let reads_before_t2 = *ua_reads_rx.borrow();
+    // 2) Queue a waiting epoch-1 prompt and observe both entries in the actual inbox.
+    let session_id = serde_json::from_value(queued_nowait["session_id"].clone()).unwrap();
     let state_t2 = Arc::clone(&state);
     let t2_handle = tokio::spawn(async move {
         rpc_err(
@@ -1258,39 +1261,45 @@ async fn user_agent_queued_prompt_fails_closed_after_concurrent_migrate_without_
         )
         .await
     });
-    let _ = ua_reads_rx
-        .wait_for(|&c| c >= reads_before_t2 + 2)
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
 
-    // 3) Start `user_agent.migrate(1 -> 2)`. Wait for its initial `status()` read of
-    //    `user-agent/meta.json` so it is parked in the FIFO wait queue of `record.agent.lock()`.
-    let reads_before_mig = *ua_reads_rx.borrow();
-    let state_mig = Arc::clone(&state);
-    let mig_handle = tokio::spawn(async move {
-        rpc_ok(
-            &state_mig,
-            "user_agent.migrate",
-            json!({ "expected_epoch": 1, "server_id": "srv-b" }),
-        )
-        .await
-    });
-    let _ = ua_reads_rx
-        .wait_for(|&c| c > reads_before_mig)
-        .await
-        .unwrap();
-    tokio::task::yield_now().await;
+    let wait_for_inbox = async |expected| {
+        while state.session_pending_inbox_len(&session_id).await != expected {
+            tokio::task::yield_now().await;
+        }
+    };
+    let (t1_res, mig_res) = tokio::time::timeout(Duration::from_secs(30), async {
+        wait_for_inbox(2).await;
 
-    // Release turn 1 -> `migrate` acquires `record.agent` next (FIFO), bumps epoch 1 -> 2,
-    // and then the queued epoch-1 prompts MUST fail closed under `record.agent` lock!
-    release_turn1.notify_one();
+        // 3) Start migration during turn 1. Its initial metadata read precedes asynchronous
+        // peer checks, so only the write barrier establishes the lock order.
+        fs.armed.store(true, Ordering::SeqCst);
+        let state_mig = Arc::clone(&state);
+        let mig_handle = tokio::spawn(async move {
+            rpc_ok(
+                &state_mig,
+                "user_agent.migrate",
+                json!({ "expected_epoch": 1, "server_id": "srv-b" }),
+            )
+            .await
+        });
+        fs.migration_started.notified().await;
+        release_turn1.notify_one();
 
-    let t1_res = t1_handle.await.unwrap();
+        let t1_res = t1_handle.await.unwrap();
+        wait_for_inbox(1).await;
+        assert!(
+            !fs.armed.load(Ordering::SeqCst),
+            "driver missed epoch write"
+        );
+        fs.allow_epoch_write.notify_one();
+        (t1_res, mig_handle.await.unwrap())
+    })
+    .await
+    .expect("queued prompts and migration must reach the epoch write barrier");
+
     assert_eq!(t1_res["epoch"], 1);
     assert_eq!(t1_res["reply"], "Epoch 1 turn 1 answer");
 
-    let mig_res = mig_handle.await.unwrap();
     assert_eq!(mig_res["user_agent"]["epoch"], 2);
 
     let t2_err = t2_handle.await.unwrap();
