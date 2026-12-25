@@ -2576,6 +2576,55 @@ impl SwarmManager {
         Ok(updated)
     }
 
+    /// Contiguously advance a local active member's `last_board_seq` cursor after a `board.tail`
+    /// read that returned all deliverable messages strictly after `effective_since_seq` through
+    /// `read_up_to_seq` (`PR-06`).
+    ///
+    /// Preserves non-skipping guarantees:
+    /// - Only advances when `effective_since_seq <= member.last_board_seq` (zero unread gap).
+    /// - Clamps `read_up_to_seq` to `self.last_seq`.
+    /// - Strictly monotonic (`target > member.last_board_seq`); no disk write if unchanged.
+    /// - Ignores killed, mismatched-session, or remote-proxy (`host_peer.is_some()`) members.
+    pub async fn advance_member_board_cursor(
+        &mut self,
+        name: &str,
+        expected_session_id: &SessionId,
+        effective_since_seq: u64,
+        read_up_to_seq: u64,
+    ) -> CoreResult<bool> {
+        let clamped_target = read_up_to_seq.min(self.last_seq);
+        let prev_seq = {
+            let Some(member) = self.roster.members.get_mut(name) else {
+                return Ok(false);
+            };
+            if member.session_id != *expected_session_id
+                || member.state == MemberState::Killed
+                || member.host_peer.is_some()
+            {
+                return Ok(false);
+            }
+            if effective_since_seq <= member.last_board_seq
+                && clamped_target > member.last_board_seq
+            {
+                let prev = member.last_board_seq;
+                member.last_board_seq = clamped_target;
+                Some(prev)
+            } else {
+                None
+            }
+        };
+        if let Some(prev) = prev_seq {
+            if let Err(err) = self.persist_roster().await {
+                if let Some(member) = self.roster.members.get_mut(name) {
+                    member.last_board_seq = prev;
+                }
+                return Err(err);
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Mark all non-killed members as `Stopped` (for example after a daemon restart), ready
     /// to be revived cleanly by a subsequent `@mention` (ADR 0007).
     pub async fn mark_all_stopped(&mut self) -> CoreResult<()> {
@@ -7972,6 +8021,239 @@ mod tests {
             assert!(
                 wakes.is_empty(),
                 "mentioning @cos/<slug> must produce ZERO automatic wakeups, got: {wakes:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn advance_member_board_cursor_preserves_pr06_non_skipping_and_persists() {
+        futures::executor::block_on(async {
+            let fs: Arc<dyn WorkspaceFs> = Arc::new(TestFs::default());
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(91))),
+                fs: Arc::clone(&fs),
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-cursor")),
+                    title: "Cursor test".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-cursor".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "worker-a".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: Some(ModelConfig::new("test-model")),
+                brief: String::new(),
+                shards: None,
+                ephemeral: false,
+            })
+            .await
+            .expect("add worker");
+
+            // Post 3 unmentioned messages from worker-a (coordinator cursor stays at 0).
+            for idx in 1..=3 {
+                sw.post_board("worker-a", format!("status-{idx}"), &[], false)
+                    .await
+                    .expect("post");
+            }
+            let coord_sid = sw
+                .member(COORDINATOR_NAME)
+                .expect("coord")
+                .session_id
+                .clone();
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                0
+            );
+
+            // Gap read (`effective_since_seq = 1 > 0`) MUST NOT advance cursor (`PR-06`).
+            assert!(
+                !sw.advance_member_board_cursor(COORDINATOR_NAME, &coord_sid, 1, 3)
+                    .await
+                    .expect("gap cursor"),
+                "non-contiguous read must not advance last_board_seq"
+            );
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                0
+            );
+
+            // Wrong session_id MUST NOT advance cursor.
+            assert!(
+                !sw.advance_member_board_cursor(
+                    COORDINATOR_NAME,
+                    &SessionId::from("sess-wrong"),
+                    0,
+                    3
+                )
+                .await
+                .expect("wrong sid"),
+            );
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                0
+            );
+
+            // Contiguous read (`effective_since_seq = 0 <= 0`) advances and clamps to `last_seq = 3`.
+            assert!(
+                sw.advance_member_board_cursor(COORDINATOR_NAME, &coord_sid, 0, 99)
+                    .await
+                    .expect("contiguous cursor"),
+            );
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                3
+            );
+
+            // Reload from disk and verify durable persistence (`PR-02`, `PR-06`).
+            let deps2 = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(92))),
+                fs,
+                workspace: Arc::new(TestWorkspace),
+            };
+            let reloaded = SwarmManager::load(deps2, "/sw-cursor")
+                .await
+                .expect("reload swarm");
+            assert_eq!(
+                reloaded
+                    .member(COORDINATOR_NAME)
+                    .expect("coord")
+                    .last_board_seq,
+                3
+            );
+        });
+    }
+
+    #[test]
+    fn advance_member_board_cursor_rolls_back_in_memory_cursor_on_persist_error() {
+        struct ToggleFailFs {
+            inner: TestFs,
+            fail_writes: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl WorkspaceFs for ToggleFailFs {
+            async fn read_to_string(&self, path: &str) -> CoreResult<String> {
+                self.inner.read_to_string(path).await
+            }
+            async fn read_bytes(&self, path: &str) -> CoreResult<Vec<u8>> {
+                self.inner.read_bytes(path).await
+            }
+            async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
+                if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(CoreError::Io("simulated ENOSPC".to_owned()));
+                }
+                self.inner.write_bytes(path, data).await
+            }
+            async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
+                self.inner.append_line(path, line).await
+            }
+            async fn create_dir_all(&self, path: &str) -> CoreResult<()> {
+                self.inner.create_dir_all(path).await
+            }
+            async fn exists(&self, path: &str) -> CoreResult<bool> {
+                self.inner.exists(path).await
+            }
+            async fn list_dir(&self, path: &str) -> CoreResult<Vec<String>> {
+                self.inner.list_dir(path).await
+            }
+            async fn remove_file(&self, path: &str) -> CoreResult<()> {
+                self.inner.remove_file(path).await
+            }
+        }
+
+        futures::executor::block_on(async {
+            let toggle_fs = Arc::new(ToggleFailFs {
+                inner: TestFs::default(),
+                fail_writes: std::sync::atomic::AtomicBool::new(false),
+            });
+            let fs: Arc<dyn WorkspaceFs> = toggle_fs.clone();
+            let deps = SwarmDeps {
+                clock: Arc::new(TestClock(1_700_000_000_000)),
+                rng: Arc::new(TestRng(std::sync::atomic::AtomicU64::new(93))),
+                fs,
+                workspace: Arc::new(TestWorkspace),
+            };
+            let mut sw = SwarmManager::create(
+                deps,
+                CreateSwarmConfig {
+                    swarm_id: Some(SwarmId::from("sw-cursor-rollback")),
+                    title: "Rollback test".to_owned(),
+                    base_repo_path: "/repo".to_owned(),
+                    swarm_dir: "/sw-cursor-rollback".to_owned(),
+                    coordinator_model: ModelConfig::new("test-model"),
+                    stall_timeout_ms: None,
+                    project: None,
+                },
+            )
+            .await
+            .expect("create swarm");
+            sw.add_worker(AddWorkerRequest {
+                requester: COORDINATOR_NAME.to_owned(),
+                name: "worker-a".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                fork_from_member: None,
+                model: Some(ModelConfig::new("test-model")),
+                brief: String::new(),
+                shards: None,
+                ephemeral: false,
+            })
+            .await
+            .expect("add worker");
+            sw.post_board("worker-a", "unmentioned-1", &[], false)
+                .await
+                .expect("post 1");
+            let coord_sid = sw
+                .member(COORDINATOR_NAME)
+                .expect("coord")
+                .session_id
+                .clone();
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                0
+            );
+
+            // Simulate persist_roster I/O failure -> cursor MUST roll back to 0 (`PR-06`).
+            toggle_fs
+                .fail_writes
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let err = sw
+                .advance_member_board_cursor(COORDINATOR_NAME, &coord_sid, 0, 1)
+                .await
+                .expect_err("persist_roster failure must propagate");
+            assert!(err.to_string().contains("ENOSPC"), "unexpected err: {err}");
+            assert_eq!(
+                sw.member(COORDINATOR_NAME).expect("coord").last_board_seq,
+                0,
+                "failed persist_roster must roll back in-memory last_board_seq to preserve PR-06"
+            );
+
+            // Once writes recover, next @coordinator mention still delivers unread #1 alongside #2!
+            toggle_fs
+                .fail_writes
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let (_m2, wakes) = sw
+                .post_board("worker-a", "@coordinator ping-2", &[], false)
+                .await
+                .expect("post 2");
+            let seqs: Vec<u64> = wakes[0].unread_messages.iter().map(|m| m.seq).collect();
+            assert_eq!(
+                seqs,
+                vec![1, 2],
+                "unread #1 must not be skipped after rollback"
             );
         });
     }
