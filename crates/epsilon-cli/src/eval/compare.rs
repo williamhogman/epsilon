@@ -1,10 +1,14 @@
 //! A/B scorecard comparison engine producing Markdown and JSON diffs between two `eval-report.json` files.
+//!
+//! Preserves strict equal-budget accounting integrity ("unknown stays unknown"):
+//! missing usage telemetry or unmeasured container CPU-s are rendered explicitly as
+//! `unknown` and NEVER coerced to `0`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::schema::{CaseResult, CaseStatus, EvalReport, round4};
+use super::schema::{CaseReport, CaseStatus, EvalReport, UsageStatus, round4, round6};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricDelta {
@@ -21,13 +25,36 @@ pub struct OptionalMetricDelta {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RoleAccountingDelta {
+    pub role: String,
+    pub turns: MetricDelta,
+    pub observed_tokens: MetricDelta,
+    pub actual_tokens: OptionalMetricDelta,
+    pub cached_input_tokens: OptionalMetricDelta,
+    pub cache_write_tokens: OptionalMetricDelta,
+    pub reasoning_tokens: OptionalMetricDelta,
+    pub cache_hit_ratio: OptionalMetricDelta,
+    pub retry_count: MetricDelta,
+    pub missing_usage_count: MetricDelta,
+    pub baseline_usage_status: Option<UsageStatus>,
+    pub candidate_usage_status: Option<UsageStatus>,
+    pub estimated_usd: OptionalMetricDelta,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct CaseDiff {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trial_index: Option<usize>,
     pub suite: String,
     pub baseline_status: Option<CaseStatus>,
     pub candidate_status: Option<CaseStatus>,
     pub token_delta: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_token_delta: Option<i64>,
     pub duration_ms_delta: i64,
+    pub baseline_usage_complete: Option<bool>,
+    pub candidate_usage_complete: Option<bool>,
     pub classification: String,
 }
 
@@ -43,6 +70,26 @@ pub struct CompareReport {
     pub p95_duration_ms: MetricDelta,
     pub compaction_retention: OptionalMetricDelta,
     pub swarm_overhead: OptionalMetricDelta,
+    pub baseline_usage_complete: bool,
+    pub candidate_usage_complete: bool,
+    pub baseline_usage_status: UsageStatus,
+    pub candidate_usage_status: UsageStatus,
+    pub missing_usage_count: MetricDelta,
+    pub observed_tokens: MetricDelta,
+    pub actual_tokens: OptionalMetricDelta,
+    pub capped_tokens: OptionalMetricDelta,
+    pub cap_exceeded_count: MetricDelta,
+    pub usd_cap_exceeded_count: MetricDelta,
+    pub usd_cap_unknown_count: MetricDelta,
+    pub cached_input_tokens: OptionalMetricDelta,
+    pub cache_write_tokens: OptionalMetricDelta,
+    pub reasoning_tokens: OptionalMetricDelta,
+    pub cache_hit_ratio: OptionalMetricDelta,
+    pub retry_count: MetricDelta,
+    pub estimated_usd: OptionalMetricDelta,
+    pub wall_clock_ms: MetricDelta,
+    pub container_cpu_secs: OptionalMetricDelta,
+    pub role_deltas: BTreeMap<String, RoleAccountingDelta>,
     pub regressions: Vec<CaseDiff>,
     pub improvements: Vec<CaseDiff>,
     pub added: Vec<CaseDiff>,
@@ -51,10 +98,16 @@ pub struct CompareReport {
 }
 
 pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
-    let base_map: BTreeMap<&str, &CaseResult> =
-        base.cases.iter().map(|c| (c.id.as_str(), c)).collect();
-    let cand_map: BTreeMap<&str, &CaseResult> =
-        cand.cases.iter().map(|c| (c.id.as_str(), c)).collect();
+    let base_map: BTreeMap<(&str, Option<usize>), &CaseReport> = base
+        .cases
+        .iter()
+        .map(|c| ((c.id.as_str(), c.accounting.trial_index), c))
+        .collect();
+    let cand_map: BTreeMap<(&str, Option<usize>), &CaseReport> = cand
+        .cases
+        .iter()
+        .map(|c| ((c.id.as_str(), c.accounting.trial_index), c))
+        .collect();
 
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
@@ -62,29 +115,44 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
     let mut removed = Vec::new();
     let mut unchanged_count = 0usize;
 
-    for (id, b) in &base_map {
-        match cand_map.get(id) {
+    for (&(id, trial_idx), b) in &base_map {
+        match cand_map.get(&(id, trial_idx)) {
             Some(c) => {
-                let token_delta = (c.total_tokens as i64) - (b.total_tokens as i64);
-                let dur_delta = (c.duration_ms as i64) - (b.duration_ms as i64);
+                let token_delta =
+                    (c.effective_observed_tokens() as i64) - (b.effective_observed_tokens() as i64);
+                let actual_token_delta =
+                    match (b.effective_actual_tokens(), c.effective_actual_tokens()) {
+                        (Some(ba), Some(ca)) => Some((ca as i64) - (ba as i64)),
+                        _ => None,
+                    };
+                let dur_delta =
+                    (c.effective_wall_clock_ms() as i64) - (b.effective_wall_clock_ms() as i64);
                 if b.status == CaseStatus::Pass && c.status != CaseStatus::Pass {
                     regressions.push(CaseDiff {
-                        id: (*id).to_owned(),
+                        id: id.to_owned(),
+                        trial_index: trial_idx,
                         suite: c.suite.as_str().to_owned(),
                         baseline_status: Some(b.status),
                         candidate_status: Some(c.status),
                         token_delta,
+                        actual_token_delta,
                         duration_ms_delta: dur_delta,
+                        baseline_usage_complete: Some(b.is_usage_complete()),
+                        candidate_usage_complete: Some(c.is_usage_complete()),
                         classification: "regression".to_owned(),
                     });
                 } else if b.status != CaseStatus::Pass && c.status == CaseStatus::Pass {
                     improvements.push(CaseDiff {
-                        id: (*id).to_owned(),
+                        id: id.to_owned(),
+                        trial_index: trial_idx,
                         suite: c.suite.as_str().to_owned(),
                         baseline_status: Some(b.status),
                         candidate_status: Some(c.status),
                         token_delta,
+                        actual_token_delta,
                         duration_ms_delta: dur_delta,
+                        baseline_usage_complete: Some(b.is_usage_complete()),
+                        candidate_usage_complete: Some(c.is_usage_complete()),
                         classification: "improvement".to_owned(),
                     });
                 } else {
@@ -93,30 +161,156 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
             }
             None => {
                 removed.push(CaseDiff {
-                    id: (*id).to_owned(),
+                    id: id.to_owned(),
+                    trial_index: trial_idx,
                     suite: b.suite.as_str().to_owned(),
                     baseline_status: Some(b.status),
                     candidate_status: None,
-                    token_delta: -(b.total_tokens as i64),
-                    duration_ms_delta: -(b.duration_ms as i64),
+                    token_delta: -(b.effective_observed_tokens() as i64),
+                    actual_token_delta: b.effective_actual_tokens().map(|v| -(v as i64)),
+                    duration_ms_delta: -(b.effective_wall_clock_ms() as i64),
+                    baseline_usage_complete: Some(b.is_usage_complete()),
+                    candidate_usage_complete: None,
                     classification: "removed".to_owned(),
                 });
             }
         }
     }
 
-    for (id, c) in &cand_map {
-        if !base_map.contains_key(id) {
+    for (&(id, trial_idx), c) in &cand_map {
+        if !base_map.contains_key(&(id, trial_idx)) {
             added.push(CaseDiff {
-                id: (*id).to_owned(),
+                id: id.to_owned(),
+                trial_index: trial_idx,
                 suite: c.suite.as_str().to_owned(),
                 baseline_status: None,
                 candidate_status: Some(c.status),
-                token_delta: c.total_tokens as i64,
-                duration_ms_delta: c.duration_ms as i64,
+                token_delta: c.effective_observed_tokens() as i64,
+                actual_token_delta: c.effective_actual_tokens().map(|v| v as i64),
+                duration_ms_delta: c.effective_wall_clock_ms() as i64,
+                baseline_usage_complete: None,
+                candidate_usage_complete: Some(c.is_usage_complete()),
                 classification: "added".to_owned(),
             });
         }
+    }
+
+    let base_complete = base.summary.usage_complete && base.summary.missing_usage_count == 0;
+    let cand_complete = cand.summary.usage_complete && cand.summary.missing_usage_count == 0;
+    let base_observed = if base.summary.observed_tokens > 0 || base.summary.total_tokens == 0 {
+        base.summary.observed_tokens
+    } else {
+        base.summary.total_tokens
+    };
+    let cand_observed = if cand.summary.observed_tokens > 0 || cand.summary.total_tokens == 0 {
+        cand.summary.observed_tokens
+    } else {
+        cand.summary.total_tokens
+    };
+    let base_actual = if base_complete {
+        Some(
+            base.summary
+                .actual_tokens
+                .unwrap_or(base.summary.total_tokens) as f64,
+        )
+    } else {
+        None
+    };
+    let cand_actual = if cand_complete {
+        Some(
+            cand.summary
+                .actual_tokens
+                .unwrap_or(cand.summary.total_tokens) as f64,
+        )
+    } else {
+        None
+    };
+    let base_capped = if base_complete {
+        base.summary
+            .capped_tokens
+            .or(base.summary.actual_tokens)
+            .map(|v| v as f64)
+    } else {
+        None
+    };
+    let cand_capped = if cand_complete {
+        cand.summary
+            .capped_tokens
+            .or(cand.summary.actual_tokens)
+            .map(|v| v as f64)
+    } else {
+        None
+    };
+    let base_wall = if base.summary.wall_clock_ms > 0 || base.summary.total_duration_ms == 0 {
+        base.summary.wall_clock_ms
+    } else {
+        base.summary.total_duration_ms
+    };
+    let cand_wall = if cand.summary.wall_clock_ms > 0 || cand.summary.total_duration_ms == 0 {
+        cand.summary.wall_clock_ms
+    } else {
+        cand.summary.total_duration_ms
+    };
+
+    let mut role_names: BTreeSet<&str> = BTreeSet::new();
+    for k in base.summary.role_accounting.keys() {
+        role_names.insert(k.as_str());
+    }
+    for k in cand.summary.role_accounting.keys() {
+        role_names.insert(k.as_str());
+    }
+    let mut role_deltas = BTreeMap::new();
+    for role in role_names {
+        let br = base.summary.role_accounting.get(role);
+        let cr = cand.summary.role_accounting.get(role);
+        role_deltas.insert(
+            role.to_owned(),
+            RoleAccountingDelta {
+                role: role.to_owned(),
+                turns: delta(
+                    br.map_or(0.0, |r| r.turns as f64),
+                    cr.map_or(0.0, |r| r.turns as f64),
+                ),
+                observed_tokens: delta(
+                    br.map_or(0.0, |r| r.observed_tokens as f64),
+                    cr.map_or(0.0, |r| r.observed_tokens as f64),
+                ),
+                actual_tokens: opt_delta(
+                    br.and_then(|r| r.actual_tokens.map(|v| v as f64)),
+                    cr.and_then(|r| r.actual_tokens.map(|v| v as f64)),
+                ),
+                cached_input_tokens: opt_delta(
+                    br.and_then(|r| r.cached_input_tokens.map(|v| v as f64)),
+                    cr.and_then(|r| r.cached_input_tokens.map(|v| v as f64)),
+                ),
+                cache_write_tokens: opt_delta(
+                    br.and_then(|r| r.cache_write_tokens.map(|v| v as f64)),
+                    cr.and_then(|r| r.cache_write_tokens.map(|v| v as f64)),
+                ),
+                reasoning_tokens: opt_delta(
+                    br.and_then(|r| r.reasoning_tokens.map(|v| v as f64)),
+                    cr.and_then(|r| r.reasoning_tokens.map(|v| v as f64)),
+                ),
+                cache_hit_ratio: opt_delta(
+                    br.and_then(|r| r.cache_hit_ratio),
+                    cr.and_then(|r| r.cache_hit_ratio),
+                ),
+                retry_count: delta(
+                    br.map_or(0.0, |r| r.retry_count as f64),
+                    cr.map_or(0.0, |r| r.retry_count as f64),
+                ),
+                missing_usage_count: delta(
+                    br.map_or(0.0, |r| r.missing_usage_count as f64),
+                    cr.map_or(0.0, |r| r.missing_usage_count as f64),
+                ),
+                baseline_usage_status: br.map(|r| r.usage_status),
+                candidate_usage_status: cr.map(|r| r.usage_status),
+                estimated_usd: opt_delta_usd(
+                    br.and_then(|r| r.estimated_usd),
+                    cr.and_then(|r| r.estimated_usd),
+                ),
+            },
+        );
     }
 
     CompareReport {
@@ -139,6 +333,53 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
             cand.summary.compaction_retention,
         ),
         swarm_overhead: opt_delta(base.summary.swarm_overhead, cand.summary.swarm_overhead),
+        baseline_usage_complete: base_complete,
+        candidate_usage_complete: cand_complete,
+        baseline_usage_status: base.summary.usage_status,
+        candidate_usage_status: cand.summary.usage_status,
+        missing_usage_count: delta(
+            base.summary.missing_usage_count as f64,
+            cand.summary.missing_usage_count as f64,
+        ),
+        observed_tokens: delta(base_observed as f64, cand_observed as f64),
+        actual_tokens: opt_delta(base_actual, cand_actual),
+        capped_tokens: opt_delta(base_capped, cand_capped),
+        cap_exceeded_count: delta(
+            base.summary.cap_exceeded_count as f64,
+            cand.summary.cap_exceeded_count as f64,
+        ),
+        usd_cap_exceeded_count: delta(
+            base.summary.usd_cap_exceeded_count as f64,
+            cand.summary.usd_cap_exceeded_count as f64,
+        ),
+        usd_cap_unknown_count: delta(
+            base.summary.usd_cap_unknown_count as f64,
+            cand.summary.usd_cap_unknown_count as f64,
+        ),
+        cached_input_tokens: opt_delta(
+            base.summary.cached_input_tokens.map(|v| v as f64),
+            cand.summary.cached_input_tokens.map(|v| v as f64),
+        ),
+        cache_write_tokens: opt_delta(
+            base.summary.cache_write_tokens.map(|v| v as f64),
+            cand.summary.cache_write_tokens.map(|v| v as f64),
+        ),
+        reasoning_tokens: opt_delta(
+            base.summary.reasoning_tokens.map(|v| v as f64),
+            cand.summary.reasoning_tokens.map(|v| v as f64),
+        ),
+        cache_hit_ratio: opt_delta(base.summary.cache_hit_ratio, cand.summary.cache_hit_ratio),
+        retry_count: delta(
+            base.summary.retry_count as f64,
+            cand.summary.retry_count as f64,
+        ),
+        estimated_usd: opt_delta_usd(base.summary.estimated_usd, cand.summary.estimated_usd),
+        wall_clock_ms: delta(base_wall as f64, cand_wall as f64),
+        container_cpu_secs: opt_delta(
+            base.summary.container_cpu_secs,
+            cand.summary.container_cpu_secs,
+        ),
+        role_deltas,
         regressions,
         improvements,
         added,
@@ -151,9 +392,27 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
     let mut out = String::new();
     out.push_str("# Epsilon Harness Eval A/B Scorecard Diff\n\n");
     out.push_str(&format!(
-        "- Baseline commit: `{}`\n- Candidate commit: `{}`\n\n",
-        diff.baseline_commit, diff.candidate_commit
+        "- Baseline commit: `{}` (usage: `{}`)\n- Candidate commit: `{}` (usage: `{}`)\n",
+        diff.baseline_commit,
+        diff.baseline_usage_status.as_str(),
+        diff.candidate_commit,
+        diff.candidate_usage_status.as_str(),
     ));
+    if !diff.baseline_usage_complete || !diff.candidate_usage_complete {
+        out.push_str(&format!(
+            "- **Usage Integrity Notice:** missing usage telemetry detected (baseline missing={}, candidate missing={}); unknown totals and costs are marked `unknown` and NEVER treated as `0`.\n",
+            diff.missing_usage_count.baseline as u64,
+            diff.missing_usage_count.candidate as u64,
+        ));
+    }
+    if diff.usd_cap_unknown_count.baseline > 0.0 || diff.usd_cap_unknown_count.candidate > 0.0 {
+        out.push_str(&format!(
+            "- **USD Cap Verification Notice:** case(s) with a configured `usd_cap` had unknown `estimated_usd` (baseline unknown={}, candidate unknown={}); unknown spend is NEVER treated as within-cap. Note: `--max-usd` / `usd_cap` is an eval-side accounting/post-turn ceiling; hard daemon runtime enforcement requires `--max-tokens`.\n",
+            diff.usd_cap_unknown_count.baseline as u64,
+            diff.usd_cap_unknown_count.candidate as u64,
+        ));
+    }
+    out.push('\n');
 
     out.push_str("| Metric | Baseline | Candidate | Delta |\n");
     out.push_str("| --- | ---: | ---: | ---: |\n");
@@ -200,6 +459,131 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
         fmt_opt_pct_delta(diff.swarm_overhead.delta),
     ));
 
+    out.push_str("\n## Equal-Budget & Fair Accounting\n\n");
+    out.push_str("_Scope note: `--max-usd` / `usd_cap` is an eval-side accounting/post-turn ceiling (never a daemon mid-stream hard dollar cutoff); hard runtime enforcement requires `--max-tokens`._\n\n");
+    out.push_str("| Accounting Metric | Baseline | Candidate | Delta |\n");
+    out.push_str("| --- | ---: | ---: | ---: |\n");
+    out.push_str(&format!(
+        "| Usage Completeness | {} (missing={}) | {} (missing={}) | {:+} |\n",
+        diff.baseline_usage_status.as_str(),
+        diff.missing_usage_count.baseline as u64,
+        diff.candidate_usage_status.as_str(),
+        diff.missing_usage_count.candidate as u64,
+        diff.missing_usage_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| Actual Tokens | {} | {} | {} |\n",
+        fmt_opt_int(diff.actual_tokens.baseline),
+        fmt_opt_int(diff.actual_tokens.candidate),
+        fmt_opt_int_delta(diff.actual_tokens.delta),
+    ));
+    out.push_str(&format!(
+        "| Capped Tokens | {} | {} | {} |\n",
+        fmt_opt_int(diff.capped_tokens.baseline),
+        fmt_opt_int(diff.capped_tokens.candidate),
+        fmt_opt_int_delta(diff.capped_tokens.delta),
+    ));
+    out.push_str(&format!(
+        "| Observed Tokens (incl. partial) | {} | {} | {:+} |\n",
+        diff.observed_tokens.baseline as u64,
+        diff.observed_tokens.candidate as u64,
+        diff.observed_tokens.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| Cap Exceeded Cases (Token or USD) | {} | {} | {:+} |\n",
+        diff.cap_exceeded_count.baseline as u64,
+        diff.cap_exceeded_count.candidate as u64,
+        diff.cap_exceeded_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| USD Cap Exceeded Cases | {} | {} | {:+} |\n",
+        diff.usd_cap_exceeded_count.baseline as u64,
+        diff.usd_cap_exceeded_count.candidate as u64,
+        diff.usd_cap_exceeded_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| USD Cap Unknown Cases | {} | {} | {:+} |\n",
+        diff.usd_cap_unknown_count.baseline as u64,
+        diff.usd_cap_unknown_count.candidate as u64,
+        diff.usd_cap_unknown_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| Estimated USD | {} | {} | {} |\n",
+        fmt_opt_usd(diff.estimated_usd.baseline),
+        fmt_opt_usd(diff.estimated_usd.candidate),
+        fmt_opt_usd_delta(diff.estimated_usd.delta),
+    ));
+    out.push_str(&format!(
+        "| Cached Input Tokens | {} | {} | {} |\n",
+        fmt_opt_int(diff.cached_input_tokens.baseline),
+        fmt_opt_int(diff.cached_input_tokens.candidate),
+        fmt_opt_int_delta(diff.cached_input_tokens.delta),
+    ));
+    out.push_str(&format!(
+        "| Cache Write Tokens | {} | {} | {} |\n",
+        fmt_opt_int(diff.cache_write_tokens.baseline),
+        fmt_opt_int(diff.cache_write_tokens.candidate),
+        fmt_opt_int_delta(diff.cache_write_tokens.delta),
+    ));
+    out.push_str(&format!(
+        "| Reasoning Tokens | {} | {} | {} |\n",
+        fmt_opt_int(diff.reasoning_tokens.baseline),
+        fmt_opt_int(diff.reasoning_tokens.candidate),
+        fmt_opt_int_delta(diff.reasoning_tokens.delta),
+    ));
+    out.push_str(&format!(
+        "| Cache Hit Ratio | {} | {} | {} |\n",
+        fmt_opt_pct_or_unknown(diff.cache_hit_ratio.baseline),
+        fmt_opt_pct_or_unknown(diff.cache_hit_ratio.candidate),
+        fmt_opt_pct_delta_or_unknown(diff.cache_hit_ratio.delta),
+    ));
+    out.push_str(&format!(
+        "| Retries | {} | {} | {:+} |\n",
+        diff.retry_count.baseline as u64,
+        diff.retry_count.candidate as u64,
+        diff.retry_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| Wall Clock (ms) | {} | {} | {:+} |\n",
+        diff.wall_clock_ms.baseline as u64,
+        diff.wall_clock_ms.candidate as u64,
+        diff.wall_clock_ms.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| Container CPU (s) | {} | {} | {} |\n",
+        fmt_opt_f2(diff.container_cpu_secs.baseline),
+        fmt_opt_f2(diff.container_cpu_secs.candidate),
+        fmt_opt_f2_delta(diff.container_cpu_secs.delta),
+    ));
+
+    if !diff.role_deltas.is_empty() {
+        out.push_str("\n## Per-Role Accounting Breakdown\n\n");
+        out.push_str("| Role | Actual Tokens (Base -> Cand) | Cached Read (Base -> Cand) | Cache Write (Base -> Cand) | Retries (Base -> Cand) | Usage Status | Estimated USD (Base -> Cand) |\n");
+        out.push_str("| --- | ---: | ---: | ---: | ---: | --- | ---: |\n");
+        for rd in diff.role_deltas.values() {
+            let status_pair = format!(
+                "{} -> {}",
+                rd.baseline_usage_status.map_or("n/a", UsageStatus::as_str),
+                rd.candidate_usage_status.map_or("n/a", UsageStatus::as_str),
+            );
+            out.push_str(&format!(
+                "| `{}` | {} -> {} | {} -> {} | {} -> {} | {} -> {} | {} | {} -> {} |\n",
+                rd.role,
+                fmt_role_opt_int(rd.baseline_usage_status, rd.actual_tokens.baseline),
+                fmt_role_opt_int(rd.candidate_usage_status, rd.actual_tokens.candidate),
+                fmt_role_opt_int(rd.baseline_usage_status, rd.cached_input_tokens.baseline),
+                fmt_role_opt_int(rd.candidate_usage_status, rd.cached_input_tokens.candidate),
+                fmt_role_opt_int(rd.baseline_usage_status, rd.cache_write_tokens.baseline),
+                fmt_role_opt_int(rd.candidate_usage_status, rd.cache_write_tokens.candidate),
+                rd.retry_count.baseline as u64,
+                rd.retry_count.candidate as u64,
+                status_pair,
+                fmt_role_opt_usd(rd.baseline_usage_status, rd.estimated_usd.baseline),
+                fmt_role_opt_usd(rd.candidate_usage_status, rd.estimated_usd.candidate),
+            ));
+        }
+    }
+
     out.push_str("\n## Per-Case Changes\n\n");
     if diff.regressions.is_empty()
         && diff.improvements.is_empty()
@@ -211,7 +595,7 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
             diff.unchanged_count
         ));
     } else {
-        out.push_str("| Case | Suite | Change | Tokens Delta | Wall Time Delta (ms) |\n");
+        out.push_str("| Case | Suite | Change | Actual Tokens Delta | Wall Time Delta (ms) |\n");
         out.push_str("| --- | --- | --- | ---: | ---: |\n");
         for item in diff
             .regressions
@@ -231,9 +615,17 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
                 (Some(b), None) => format!("REMOVED (was {})", b.as_str()),
                 (None, None) => item.classification.clone(),
             };
+            let label = match item.trial_index {
+                Some(t) => format!("{}#t{}", item.id, t),
+                None => item.id.clone(),
+            };
+            let tok_cell = match item.actual_token_delta {
+                Some(d) => format!("{d:+}"),
+                None => format!("unknown (obs {:+})", item.token_delta),
+            };
             out.push_str(&format!(
-                "| `{}` | {} | {} | {:+} | {:+} |\n",
-                item.id, item.suite, change, item.token_delta, item.duration_ms_delta
+                "| `{}` | {} | {} | {} | {:+} |\n",
+                label, item.suite, change, tok_cell, item.duration_ms_delta
             ));
         }
         out.push_str(&format!(
@@ -266,6 +658,18 @@ fn opt_delta(baseline: Option<f64>, candidate: Option<f64>) -> OptionalMetricDel
     }
 }
 
+fn opt_delta_usd(baseline: Option<f64>, candidate: Option<f64>) -> OptionalMetricDelta {
+    let d = match (baseline, candidate) {
+        (Some(b), Some(c)) => Some(round6(c - b)),
+        _ => None,
+    };
+    OptionalMetricDelta {
+        baseline: baseline.map(round6),
+        candidate: candidate.map(round6),
+        delta: d,
+    }
+}
+
 fn fmt_opt_pct(v: Option<f64>) -> String {
     match v {
         Some(x) => format!("{:.1}%", x * 100.0),
@@ -280,13 +684,85 @@ fn fmt_opt_pct_delta(v: Option<f64>) -> String {
     }
 }
 
+fn fmt_opt_pct_or_unknown(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:.1}%", x * 100.0),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_pct_delta_or_unknown(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:+.1}%", x * 100.0),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_int(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{}", x.round() as i64),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_int_delta(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{:+}", x.round() as i64),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_role_opt_int(role_present: Option<UsageStatus>, v: Option<f64>) -> String {
+    match (role_present, v) {
+        (None, _) => "n/a".to_owned(),
+        (Some(_), Some(x)) => format!("{}", x.round() as i64),
+        (Some(_), None) => "unknown".to_owned(),
+    }
+}
+
+fn fmt_role_opt_usd(role_present: Option<UsageStatus>, v: Option<f64>) -> String {
+    match (role_present, v) {
+        (None, _) => "n/a".to_owned(),
+        (Some(_), Some(x)) => format!("${x:.6}"),
+        (Some(_), None) => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_usd(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("${x:.6}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_usd_delta(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:+.6}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_f2(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:.2}"),
+        None => "unknown".to_owned(),
+    }
+}
+
+fn fmt_opt_f2_delta(v: Option<f64>) -> String {
+    match v {
+        Some(x) => format!("{x:+.2}"),
+        None => "unknown".to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::schema::{EvalSuite, RunMode};
+    use crate::eval::schema::{CaseResult, EvalSuite, RoleAccounting, RunMode};
 
-    fn sample_case(id: &str, status: CaseStatus, tokens: u64, dur: u64) -> CaseResult {
-        CaseResult {
+    fn sample_case(id: &str, status: CaseStatus, tokens: u64, dur: u64) -> CaseReport {
+        CaseReport::from_result(CaseResult {
             id: id.to_owned(),
             suite: EvalSuite::Trajectory,
             category: "compaction".to_owned(),
@@ -302,7 +778,7 @@ mod tests {
             compaction_retention: Some(if status == CaseStatus::Pass { 1.0 } else { 0.5 }),
             swarm_overhead: Some(0.2),
             failure_reason: None,
-        }
+        })
     }
 
     #[test]
@@ -337,5 +813,158 @@ mod tests {
         let md = render_compare_markdown(&diff);
         assert!(md.contains("REGRESSION"));
         assert!(md.contains("IMPROVEMENT"));
+        assert!(md.contains("Equal-Budget & Fair Accounting"));
+        assert!(md.contains("| Container CPU (s) | unknown | unknown | unknown |"));
+    }
+
+    #[test]
+    fn compare_renders_unknown_for_missing_usage_and_per_role_breakdown() {
+        let mut base_case = sample_case("sw1", CaseStatus::Pass, 400, 500);
+        base_case.accounting.estimated_usd = Some(0.0012);
+        base_case.accounting.cached_input_tokens = Some(100);
+        base_case.accounting.observed_cached_input_tokens = Some(100);
+        base_case.accounting.retry_count = 1;
+        base_case.accounting.role_accounting.insert(
+            "coordinator".to_owned(),
+            RoleAccounting {
+                role: "coordinator".to_owned(),
+                turns: 1,
+                observed_prompt_tokens: 100,
+                observed_output_tokens: 50,
+                observed_tokens: 150,
+                actual_tokens: Some(150),
+                cached_input_tokens: Some(50),
+                observed_cached_input_tokens: Some(50),
+                cache_write_tokens: None,
+                observed_cache_write_tokens: None,
+                reasoning_tokens: None,
+                observed_reasoning_tokens: None,
+                cache_hit_ratio: Some(0.5),
+                retry_count: 0,
+                missing_usage_count: 0,
+                usage_complete: true,
+                usage_status: UsageStatus::Complete,
+                estimated_usd: Some(0.0006),
+                tool_calls: 1,
+                tool_errors: 0,
+            },
+        );
+
+        let mut cand_case = sample_case("sw1", CaseStatus::Pass, 250, 450);
+        cand_case.accounting.missing_usage_count = 1;
+        cand_case.accounting.usage_complete = false;
+        cand_case.accounting.usage_status = UsageStatus::Partial;
+        cand_case.accounting.actual_tokens = None;
+        cand_case.accounting.capped_tokens = None;
+        cand_case.accounting.estimated_usd = None;
+        cand_case.accounting.role_accounting.insert(
+            "reviewer".to_owned(),
+            RoleAccounting {
+                role: "reviewer".to_owned(),
+                turns: 1,
+                observed_prompt_tokens: 0,
+                observed_output_tokens: 0,
+                observed_tokens: 0,
+                actual_tokens: None,
+                cached_input_tokens: None,
+                observed_cached_input_tokens: None,
+                cache_write_tokens: None,
+                observed_cache_write_tokens: None,
+                reasoning_tokens: None,
+                observed_reasoning_tokens: None,
+                cache_hit_ratio: None,
+                retry_count: 0,
+                missing_usage_count: 1,
+                usage_complete: false,
+                usage_status: UsageStatus::Unknown,
+                estimated_usd: None,
+                tool_calls: 0,
+                tool_errors: 0,
+            },
+        );
+
+        let base = EvalReport::from_cases(
+            1,
+            "aaa".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![base_case],
+        );
+        let cand = EvalReport::from_cases(
+            2,
+            "bbb".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![cand_case],
+        );
+        let diff = compare_reports(&base, &cand);
+
+        assert!(diff.baseline_usage_complete);
+        assert!(!diff.candidate_usage_complete);
+        assert_eq!(diff.actual_tokens.baseline, Some(400.0));
+        assert_eq!(diff.actual_tokens.candidate, None);
+        assert_eq!(diff.actual_tokens.delta, None);
+        assert_eq!(diff.estimated_usd.candidate, None);
+        assert!(diff.role_deltas.contains_key("coordinator"));
+        assert!(diff.role_deltas.contains_key("reviewer"));
+
+        let md = render_compare_markdown(&diff);
+        assert!(md.contains("Usage Integrity Notice"));
+        assert!(md.contains("| Actual Tokens | 400 | unknown | unknown |"));
+        assert!(md.contains("| Estimated USD | $0.001200 | unknown | unknown |"));
+        assert!(md.contains("Per-Role Accounting Breakdown"));
+        assert!(md.contains("`reviewer`"));
+    }
+
+    #[test]
+    fn compare_warns_explicitly_when_usd_cap_is_unknown_and_tracks_usd_cap_exceeded() {
+        use crate::eval::schema::UsdCapStatus;
+
+        let mut base_case = sample_case("c-usd", CaseStatus::Pass, 500, 200);
+        base_case.accounting.usd_cap = Some(0.01);
+        base_case.accounting.estimated_usd = Some(0.02);
+        base_case.accounting.usd_cap_exceeded = Some(true);
+        base_case.accounting.usd_cap_status = Some(UsdCapStatus::Exceeded);
+        base_case.accounting.cap_exceeded = true;
+
+        let mut cand_case = sample_case("c-usd", CaseStatus::Pass, 300, 180);
+        cand_case.accounting.usd_cap = Some(0.01);
+        cand_case.accounting.estimated_usd = None;
+        cand_case.accounting.missing_usage_count = 1;
+        cand_case.accounting.usage_complete = false;
+        cand_case.accounting.usage_status = UsageStatus::Partial;
+        cand_case.accounting.usd_cap_exceeded = None;
+        cand_case.accounting.usd_cap_status = Some(UsdCapStatus::Unknown);
+        cand_case.accounting.cap_exceeded = false;
+
+        let base = EvalReport::from_cases(
+            1,
+            "aaa".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![base_case],
+        );
+        let cand = EvalReport::from_cases(
+            2,
+            "bbb".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![cand_case],
+        );
+        let diff = compare_reports(&base, &cand);
+        assert_eq!(diff.cap_exceeded_count.baseline, 1.0);
+        assert_eq!(diff.usd_cap_exceeded_count.baseline, 1.0);
+        assert_eq!(diff.usd_cap_unknown_count.candidate, 1.0);
+
+        let md = render_compare_markdown(&diff);
+        assert!(md.contains("USD Cap Verification Notice"));
+        assert!(md.contains("NEVER treated as within-cap"));
+        assert!(md.contains("eval-side accounting/post-turn ceiling"));
+        assert!(md.contains("| USD Cap Exceeded Cases | 1 | 0 | -1 |"));
+        assert!(md.contains("| USD Cap Unknown Cases | 0 | 1 | +1 |"));
     }
 }

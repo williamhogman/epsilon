@@ -4,17 +4,33 @@
 //! mechanical `grade.sh` verification in both `--mock` (loopback scripted server,
 //! 0 API cost) and `--live --model <m> --max-tokens <cap>` (opt-in live LLM) modes.
 
+use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fs;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, RETRY_AFTER};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
 
 use super::mock_server::LoopbackMockServer;
 use super::sandbox::{EvalSandbox, ProviderEnv};
 use super::schema::{
-    CaseResult, CaseStatus, EvalSuite, LoadedCase, RunMode, TrajectorySpec, round4,
+    CaseAccounting, CaseReport, CaseResult, CaseStatus, DiffHygiene, EvalSuite, LoadedCase,
+    MockReplySpec, RoleAccounting, RunMode, TrajectorySpec, UsageStatus, UsdCapStatus,
+    estimate_cost_usd, evaluate_usd_cap, round4,
 };
 
 #[derive(Debug, Clone)]
@@ -22,89 +38,458 @@ pub struct TrajectoryRunOptions {
     pub mode: RunMode,
     pub live_model: Option<String>,
     pub max_tokens_cap: Option<u64>,
+    pub usd_cap: Option<f64>,
     pub keep_temp: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+struct RoleAccumulator {
+    turns: u64,
+    observed_turns_with_usage: u64,
+    missing_usage_count: u64,
+    observed_prompt_tokens: u64,
+    observed_output_tokens: u64,
+    observed_tokens: u64,
+    observed_cached_input_tokens: Option<u64>,
+    observed_cache_write_tokens: Option<u64>,
+    observed_reasoning_tokens: Option<u64>,
+    retry_count: u64,
+    tool_calls: u64,
+    tool_errors: u64,
+}
+
+impl RoleAccumulator {
+    /// Record a usage JSON object without zero-filling missing core counters.
+    /// If either `prompt_tokens`/`input_tokens` or `output_tokens` is missing, any present
+    /// counters are preserved in `observed_*` AND `missing_usage_count` is incremented so
+    /// `usage_complete` stays `false` ("unknown stays unknown").
+    fn record_usage_obj(&mut self, usage: &Value) {
+        let p_opt = usage
+            .get("prompt_tokens")
+            .or_else(|| usage.get("input_tokens"))
+            .and_then(Value::as_u64);
+        let o_opt = usage.get("output_tokens").and_then(Value::as_u64);
+        let t_opt = usage.get("total_tokens").and_then(Value::as_u64);
+
+        let p = p_opt.unwrap_or(0);
+        let o = o_opt.unwrap_or(0);
+        let t = t_opt
+            .unwrap_or(p.saturating_add(o))
+            .max(p.saturating_add(o));
+
+        self.observed_prompt_tokens = self.observed_prompt_tokens.saturating_add(p);
+        self.observed_output_tokens = self.observed_output_tokens.saturating_add(o);
+        self.observed_tokens = self.observed_tokens.saturating_add(t);
+
+        if p_opt.is_some() && o_opt.is_some() {
+            self.observed_turns_with_usage = self.observed_turns_with_usage.saturating_add(1);
+        } else {
+            self.missing_usage_count = self.missing_usage_count.saturating_add(1);
+        }
+
+        if let Some(cached) = usage
+            .get("cached_tokens")
+            .or_else(|| usage.get("cached_input_tokens"))
+            .or_else(|| {
+                usage
+                    .get("input_tokens_details")
+                    .and_then(|d| d.get("cached_tokens"))
+            })
+            .and_then(Value::as_u64)
+        {
+            self.observed_cached_input_tokens = Some(
+                self.observed_cached_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cached),
+            );
+        }
+
+        if let Some(cw) = usage
+            .get("cache_write_tokens")
+            .or_else(|| usage.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64)
+        {
+            self.observed_cache_write_tokens = Some(
+                self.observed_cache_write_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cw),
+            );
+        }
+
+        if let Some(reasoning) = usage
+            .get("thought_tokens")
+            .or_else(|| usage.get("reasoning_tokens"))
+            .or_else(|| {
+                usage
+                    .get("output_tokens_details")
+                    .and_then(|d| d.get("reasoning_tokens"))
+            })
+            .and_then(Value::as_u64)
+        {
+            self.observed_reasoning_tokens = Some(
+                self.observed_reasoning_tokens
+                    .unwrap_or(0)
+                    .saturating_add(reasoning),
+            );
+        }
+    }
+
+    fn record_unpersisted_usage_obj(&mut self, usage: &Value) {
+        let p = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let o = usage
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let t = usage
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(p.saturating_add(o))
+            .max(p.saturating_add(o));
+        if t == 0 && p == 0 && o == 0 {
+            return;
+        }
+        self.observed_prompt_tokens = self.observed_prompt_tokens.saturating_add(p);
+        self.observed_output_tokens = self.observed_output_tokens.saturating_add(o);
+        self.observed_tokens = self.observed_tokens.saturating_add(t);
+        if let Some(cached) = usage.get("cached_tokens").and_then(Value::as_u64) {
+            self.observed_cached_input_tokens = Some(
+                self.observed_cached_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(cached),
+            );
+        }
+        if let Some(reasoning) = usage.get("thought_tokens").and_then(Value::as_u64) {
+            self.observed_reasoning_tokens = Some(
+                self.observed_reasoning_tokens
+                    .unwrap_or(0)
+                    .saturating_add(reasoning),
+            );
+        }
+        if self.retry_count == 0 {
+            self.retry_count = 1;
+        }
+    }
+
+    fn finalize(&self, role: &str, model: Option<&str>) -> RoleAccounting {
+        let usage_complete = self.missing_usage_count == 0;
+        let usage_status =
+            UsageStatus::from_counts(self.missing_usage_count, self.observed_turns_with_usage);
+        let actual_tokens = usage_complete.then_some(self.observed_tokens);
+        let cached_input_tokens = if usage_complete {
+            self.observed_cached_input_tokens
+        } else {
+            None
+        };
+        let cache_write_tokens = if usage_complete {
+            self.observed_cache_write_tokens
+        } else {
+            None
+        };
+        let reasoning_tokens = if usage_complete {
+            self.observed_reasoning_tokens
+        } else {
+            None
+        };
+        let cache_hit_ratio = if usage_complete && self.observed_prompt_tokens > 0 {
+            cached_input_tokens.map(|c| {
+                round4(((c as f64) / (self.observed_prompt_tokens as f64)).clamp(0.0, 1.0))
+            })
+        } else {
+            None
+        };
+        let estimated_usd = estimate_cost_usd(
+            model,
+            self.observed_prompt_tokens,
+            cached_input_tokens,
+            cache_write_tokens,
+            self.observed_output_tokens,
+            usage_complete,
+        );
+        RoleAccounting {
+            role: role.to_owned(),
+            turns: self.turns,
+            observed_prompt_tokens: self.observed_prompt_tokens,
+            observed_output_tokens: self.observed_output_tokens,
+            observed_tokens: self.observed_tokens,
+            actual_tokens,
+            cached_input_tokens,
+            observed_cached_input_tokens: self.observed_cached_input_tokens,
+            cache_write_tokens,
+            observed_cache_write_tokens: self.observed_cache_write_tokens,
+            reasoning_tokens,
+            observed_reasoning_tokens: self.observed_reasoning_tokens,
+            cache_hit_ratio,
+            retry_count: self.retry_count,
+            missing_usage_count: self.missing_usage_count,
+            usage_complete,
+            usage_status,
+            estimated_usd,
+            tool_calls: self.tool_calls,
+            tool_errors: self.tool_errors,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 struct ExtractedTelemetry {
-    turns: u64,
-    prompt_tokens: u64,
-    output_tokens: u64,
-    total_tokens: u64,
-    tool_calls: u64,
-    tool_errors: u64,
+    roles: BTreeMap<String, RoleAccumulator>,
     tool_commands: Vec<String>,
-    coordinator_tokens: u64,
-    worker_tokens: u64,
     session_ids: Vec<String>,
+    session_roles: Vec<(String, String)>,
     over_budget_rejected: bool,
+    board_entries: Vec<Value>,
+    board_causal_replies: Vec<Value>,
+    diff_hygiene: Option<DiffHygiene>,
+    model_name: Option<String>,
+    effective_token_cap: Option<u64>,
+    effective_usd_cap: Option<f64>,
+    container_cpu_secs: Option<f64>,
 }
 
 impl ExtractedTelemetry {
-    fn absorb_run_jsonl(&mut self, frames: &[Value], is_coordinator: bool) {
-        let mut saw_summary_usage = false;
-        let mut saw_summary_turns = false;
-        let mut saw_summary_tools = false;
-        let mut frame_total_tokens = 0u64;
-        let mut ev_prompt = 0u64;
-        let mut ev_output = 0u64;
-        let mut ev_total = 0u64;
+    fn role_mut(&mut self, role: &str) -> &mut RoleAccumulator {
+        self.roles.entry(role.to_owned()).or_default()
+    }
+
+    fn record_session(&mut self, sid: String, role: &str) {
+        if !self.session_ids.iter().any(|s| s == &sid) {
+            self.session_ids.push(sid.clone());
+        }
+        if !self.session_roles.iter().any(|(s, _)| s == &sid) {
+            self.session_roles.push((sid, role.to_owned()));
+        }
+    }
+
+    fn total_turns(&self) -> u64 {
+        self.roles.values().map(|r| r.turns).sum()
+    }
+
+    fn total_prompt_tokens(&self) -> u64 {
+        self.roles.values().map(|r| r.observed_prompt_tokens).sum()
+    }
+
+    fn total_output_tokens(&self) -> u64 {
+        self.roles.values().map(|r| r.observed_output_tokens).sum()
+    }
+
+    fn total_observed_tokens(&self) -> u64 {
+        self.roles.values().map(|r| r.observed_tokens).sum()
+    }
+
+    fn total_tool_calls(&self) -> u64 {
+        self.roles.values().map(|r| r.tool_calls).sum()
+    }
+
+    fn total_tool_errors(&self) -> u64 {
+        self.roles.values().map(|r| r.tool_errors).sum()
+    }
+
+    fn total_retry_count(&self) -> u64 {
+        self.roles.values().map(|r| r.retry_count).sum()
+    }
+
+    fn total_missing_usage_count(&self) -> u64 {
+        self.roles.values().map(|r| r.missing_usage_count).sum()
+    }
+
+    fn coordinator_observed_tokens(&self) -> u64 {
+        self.roles
+            .get("coordinator")
+            .map_or(0, |r| r.observed_tokens)
+    }
+
+    fn is_usage_complete(&self) -> bool {
+        self.total_missing_usage_count() == 0
+    }
+
+    fn usage_status(&self) -> UsageStatus {
+        let missing = self.total_missing_usage_count();
+        let observed_turns: u64 = self
+            .roles
+            .values()
+            .map(|r| r.observed_turns_with_usage)
+            .sum();
+        UsageStatus::from_counts(missing, observed_turns)
+    }
+
+    fn build_accounting(&self, wall_clock_ms: u64) -> CaseAccounting {
+        let model = self.model_name.as_deref();
+        let role_accounting: BTreeMap<String, RoleAccounting> = self
+            .roles
+            .iter()
+            .map(|(role, acc)| (role.clone(), acc.finalize(role, model)))
+            .collect();
+
+        let observed_tokens = self.total_observed_tokens();
+        let observed_prompt = self.total_prompt_tokens();
+        let observed_output = self.total_output_tokens();
+        let missing_usage_count = self.total_missing_usage_count();
+        let usage_complete = missing_usage_count == 0;
+        let usage_status = self.usage_status();
+
+        let sum_role_opt = |f: fn(&RoleAccumulator) -> Option<u64>| -> Option<u64> {
+            let mut any = false;
+            let mut sum = 0u64;
+            for acc in self.roles.values() {
+                if let Some(v) = f(acc) {
+                    any = true;
+                    sum = sum.saturating_add(v);
+                }
+            }
+            any.then_some(sum)
+        };
+
+        let observed_cached_input_tokens = sum_role_opt(|r| r.observed_cached_input_tokens);
+        let observed_cache_write_tokens = sum_role_opt(|r| r.observed_cache_write_tokens);
+        let observed_reasoning_tokens = sum_role_opt(|r| r.observed_reasoning_tokens);
+
+        let cached_input_tokens = if usage_complete {
+            observed_cached_input_tokens
+        } else {
+            None
+        };
+        let cache_write_tokens = if usage_complete {
+            observed_cache_write_tokens
+        } else {
+            None
+        };
+        let reasoning_tokens = if usage_complete {
+            observed_reasoning_tokens
+        } else {
+            None
+        };
+        let cache_hit_ratio = if usage_complete && observed_prompt > 0 {
+            cached_input_tokens
+                .map(|c| round4(((c as f64) / (observed_prompt as f64)).clamp(0.0, 1.0)))
+        } else {
+            None
+        };
+
+        let actual_tokens = usage_complete.then_some(observed_tokens);
+        let capped_tokens = actual_tokens.map(|actual| match self.effective_token_cap {
+            Some(cap) => actual.min(cap),
+            None => actual,
+        });
+
+        let estimated_usd = estimate_cost_usd(
+            model,
+            observed_prompt,
+            cached_input_tokens,
+            cache_write_tokens,
+            observed_output,
+            usage_complete,
+        );
+        // Strict lower bound from already-observed partial tokens (used only to detect definite
+        // usd_cap exceedance even when usage is incomplete; NEVER leaked into `estimated_usd`).
+        let observed_usd = estimate_cost_usd(
+            model,
+            observed_prompt,
+            observed_cached_input_tokens,
+            observed_cache_write_tokens,
+            observed_output,
+            true,
+        );
+        let (usd_cap_exceeded, usd_cap_status) =
+            evaluate_usd_cap(self.effective_usd_cap, estimated_usd, observed_usd);
+
+        let token_cap_exceeded = self
+            .effective_token_cap
+            .is_some_and(|cap| observed_tokens > cap);
+        let cap_exceeded = token_cap_exceeded || usd_cap_exceeded == Some(true);
+
+        CaseAccounting {
+            trial_index: None,
+            model: self.model_name.clone(),
+            cached_input_tokens,
+            observed_cached_input_tokens,
+            cache_write_tokens,
+            observed_cache_write_tokens,
+            reasoning_tokens,
+            observed_reasoning_tokens,
+            cache_hit_ratio,
+            retry_count: self.total_retry_count(),
+            missing_usage_count,
+            usage_complete,
+            usage_status,
+            observed_tokens: Some(observed_tokens),
+            token_cap: self.effective_token_cap,
+            actual_tokens,
+            capped_tokens,
+            cap_exceeded,
+            estimated_usd,
+            usd_cap: self.effective_usd_cap,
+            usd_cap_exceeded,
+            usd_cap_status,
+            wall_clock_ms: Some(wall_clock_ms),
+            container_cpu_secs: self.container_cpu_secs,
+            diff_hygiene: self.diff_hygiene.clone(),
+            role_accounting,
+        }
+    }
+
+    fn absorb_run_jsonl(&mut self, frames: &[Value], role: &str) {
         let mut ev_turns = 0u64;
         let mut ev_tools = 0u64;
+        let mut ev_tool_errors = 0u64;
+        let mut ev_retries = 0u64;
+        let mut ev_acc = RoleAccumulator::default();
+
+        let mut summary_turns: Option<u64> = None;
+        let mut summary_tools: Option<u64> = None;
+        let mut summary_total_usage: Option<Value> = None;
+        let mut summary_unpersisted_usage: Option<Value> = None;
 
         for frame in frames {
-            if let Some(usage) = frame.get("total_usage").or_else(|| frame.get("usage")) {
-                let p = usage
-                    .get("prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let o = usage
-                    .get("output_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let t = usage
-                    .get("total_tokens")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(p + o);
-                self.prompt_tokens = self.prompt_tokens.saturating_add(p);
-                self.output_tokens = self.output_tokens.saturating_add(o);
-                self.total_tokens = self.total_tokens.saturating_add(t);
-                frame_total_tokens = frame_total_tokens.saturating_add(t);
-                saw_summary_usage = true;
+            // Check nested `summary` (authoritative `epsilon run --json` response envelope)
+            // as well as legacy top-level fields.
+            let summary_obj = frame.get("summary").unwrap_or(frame);
+            if let Some(mt) = summary_obj.get("model_turns").and_then(Value::as_u64) {
+                summary_turns = Some(summary_turns.unwrap_or(0).saturating_add(mt));
             }
-            if let Some(mt) = frame.get("model_turns").and_then(Value::as_u64) {
-                self.turns = self.turns.saturating_add(mt);
-                saw_summary_turns = true;
+            if let Some(tc) = summary_obj
+                .get("tool_calls_executed")
+                .and_then(Value::as_u64)
+            {
+                summary_tools = Some(summary_tools.unwrap_or(0).saturating_add(tc));
             }
-            if let Some(tc) = frame.get("tool_calls_executed").and_then(Value::as_u64) {
-                self.tool_calls = self.tool_calls.saturating_add(tc);
-                saw_summary_tools = true;
+            if let Some(usage) = summary_obj
+                .get("total_usage")
+                .or_else(|| frame.get("total_usage"))
+                .or_else(|| frame.get("usage"))
+                && usage.is_object()
+            {
+                summary_total_usage = Some(usage.clone());
             }
+            if let Some(unpersisted) = summary_obj.get("unpersisted_usage")
+                && unpersisted.is_object()
+            {
+                summary_unpersisted_usage = Some(unpersisted.clone());
+            }
+
             if let Some(ev) = frame.get("event") {
                 let ev_kind = ev.get("type").and_then(Value::as_str).unwrap_or("");
                 match ev_kind {
                     "turn_completed" | "TurnCompleted" => {
-                        ev_turns += 1;
-                        if let Some(usage) = ev.get("usage") {
-                            let p = usage
-                                .get("prompt_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let o = usage
-                                .get("output_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            let t = usage
-                                .get("total_tokens")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(p + o);
-                            ev_prompt = ev_prompt.saturating_add(p);
-                            ev_output = ev_output.saturating_add(o);
-                            ev_total = ev_total.saturating_add(t);
+                        ev_turns = ev_turns.saturating_add(1);
+                        ev_acc.turns = ev_acc.turns.saturating_add(1);
+                        match ev.get("usage") {
+                            Some(usage) if usage.is_object() => {
+                                ev_acc.record_usage_obj(usage);
+                            }
+                            _ => {
+                                ev_acc.missing_usage_count =
+                                    ev_acc.missing_usage_count.saturating_add(1);
+                            }
                         }
                     }
-                    "tool_call_started" | "ToolCallStarted" => {
-                        ev_tools += 1;
+                    "turn_retry_scheduled" | "TurnRetryScheduled" | "turn_error" | "TurnError" => {
+                        ev_retries = ev_retries.saturating_add(1);
+                    }
+                    "tool_started" | "tool_call_started" | "ToolStarted" | "ToolCallStarted" => {
+                        ev_tools = ev_tools.saturating_add(1);
                         if let Some(cmd) = ev
                             .get("call")
                             .and_then(|c| c.get("arguments"))
@@ -114,104 +499,235 @@ impl ExtractedTelemetry {
                             self.tool_commands.push(cmd.to_owned());
                         }
                     }
-                    "tool_call_completed" | "ToolCallCompleted"
-                        if ev.get("is_error").and_then(Value::as_bool).unwrap_or(false) =>
-                    {
-                        self.tool_errors += 1;
+                    "tool_completed"
+                    | "tool_call_completed"
+                    | "ToolCompleted"
+                    | "ToolCallCompleted" => {
+                        let is_err = ev
+                            .get("result")
+                            .and_then(|r| r.get("is_error"))
+                            .or_else(|| ev.get("is_error"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_err {
+                            ev_tool_errors = ev_tool_errors.saturating_add(1);
+                        }
                     }
                     _ => {}
                 }
             }
         }
-        if !saw_summary_usage {
-            self.prompt_tokens = self.prompt_tokens.saturating_add(ev_prompt);
-            self.output_tokens = self.output_tokens.saturating_add(ev_output);
-            self.total_tokens = self.total_tokens.saturating_add(ev_total);
-            frame_total_tokens = frame_total_tokens.saturating_add(ev_total);
-        }
-        if !saw_summary_turns {
-            self.turns = self.turns.saturating_add(ev_turns);
-        }
-        if !saw_summary_tools {
-            self.tool_calls = self.tool_calls.saturating_add(ev_tools);
-        }
-        if is_coordinator {
-            self.coordinator_tokens = self.coordinator_tokens.saturating_add(frame_total_tokens);
-        } else {
-            self.worker_tokens = self.worker_tokens.saturating_add(frame_total_tokens);
+
+        let acc = self.role_mut(role);
+        acc.retry_count = acc.retry_count.saturating_add(ev_retries);
+        acc.tool_errors = acc.tool_errors.saturating_add(ev_tool_errors);
+        acc.tool_calls = acc
+            .tool_calls
+            .saturating_add(summary_tools.unwrap_or(ev_tools).max(ev_tools));
+
+        if ev_turns > 0 {
+            acc.turns = acc.turns.saturating_add(ev_turns);
+            acc.observed_turns_with_usage = acc
+                .observed_turns_with_usage
+                .saturating_add(ev_acc.observed_turns_with_usage);
+            acc.missing_usage_count = acc
+                .missing_usage_count
+                .saturating_add(ev_acc.missing_usage_count);
+            acc.observed_prompt_tokens = acc
+                .observed_prompt_tokens
+                .saturating_add(ev_acc.observed_prompt_tokens);
+            acc.observed_output_tokens = acc
+                .observed_output_tokens
+                .saturating_add(ev_acc.observed_output_tokens);
+            acc.observed_tokens = acc.observed_tokens.saturating_add(ev_acc.observed_tokens);
+            if let Some(v) = ev_acc.observed_cached_input_tokens {
+                acc.observed_cached_input_tokens = Some(
+                    acc.observed_cached_input_tokens
+                        .unwrap_or(0)
+                        .saturating_add(v),
+                );
+            }
+            if let Some(v) = ev_acc.observed_cache_write_tokens {
+                acc.observed_cache_write_tokens = Some(
+                    acc.observed_cache_write_tokens
+                        .unwrap_or(0)
+                        .saturating_add(v),
+                );
+            }
+            if let Some(v) = ev_acc.observed_reasoning_tokens {
+                acc.observed_reasoning_tokens =
+                    Some(acc.observed_reasoning_tokens.unwrap_or(0).saturating_add(v));
+            }
+            if let Some(mt) = summary_turns
+                && mt > ev_turns
+            {
+                let missed = mt.saturating_sub(ev_turns);
+                acc.turns = acc.turns.saturating_add(missed);
+                acc.missing_usage_count = acc.missing_usage_count.saturating_add(missed);
+            }
+            if let Some(unpersisted) = summary_unpersisted_usage.as_ref() {
+                acc.record_unpersisted_usage_obj(unpersisted);
+            }
+        } else if let Some(mt) = summary_turns
+            && mt > 0
+        {
+            acc.turns = acc.turns.saturating_add(mt);
+            if let Some(usage) = summary_total_usage.as_ref() {
+                let p = usage
+                    .get("prompt_tokens")
+                    .or_else(|| usage.get("input_tokens"))
+                    .and_then(Value::as_u64);
+                let o = usage.get("output_tokens").and_then(Value::as_u64);
+                let t = usage.get("total_tokens").and_then(Value::as_u64);
+                if p.is_some()
+                    && o.is_some()
+                    && (t.unwrap_or(0) > 0 || p.unwrap_or(0) > 0 || o.unwrap_or(0) > 0)
+                {
+                    acc.record_usage_obj(usage);
+                } else {
+                    // Never zero-fill missing or empty summary usage counters.
+                    acc.missing_usage_count = acc.missing_usage_count.saturating_add(mt);
+                }
+            } else {
+                acc.missing_usage_count = acc.missing_usage_count.saturating_add(mt);
+            }
+            if let Some(unpersisted) = summary_unpersisted_usage.as_ref() {
+                acc.record_unpersisted_usage_obj(unpersisted);
+            }
         }
     }
 
-    fn absorb_session_open_json(&mut self, open_json: &Value, is_coordinator: bool) {
+    fn absorb_session_open_json(&mut self, open_json: &Value, role: &str) {
         let Some(entries) = open_json.get("entries").and_then(Value::as_array) else {
+            // Never silently zero-fill a session response that lacks `entries`.
+            self.role_mut(role).missing_usage_count =
+                self.role_mut(role).missing_usage_count.saturating_add(1);
             return;
         };
-        let mut session_tokens = 0u64;
-        for entry in entries {
-            let Some(kind) = entry.get("kind") else {
-                continue;
-            };
-            let kind_type = kind.get("type").and_then(Value::as_str).unwrap_or("");
-            match kind_type {
-                "assistant_turn" | "AssistantTurn" => {
-                    self.turns += 1;
-                    if let Some(usage) = kind.get("usage") {
-                        let p = usage
-                            .get("prompt_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let o = usage
-                            .get("output_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let t = usage
-                            .get("total_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(p + o);
-                        self.prompt_tokens = self.prompt_tokens.saturating_add(p);
-                        self.output_tokens = self.output_tokens.saturating_add(o);
-                        self.total_tokens = self.total_tokens.saturating_add(t);
-                        session_tokens = session_tokens.saturating_add(t);
-                    }
-                    if let Some(parts) = kind.get("parts").and_then(Value::as_array) {
-                        for part in parts {
-                            if let Some(call) = part.get("call").or_else(|| {
-                                if part.get("type").and_then(Value::as_str) == Some("tool_call") {
-                                    Some(part)
-                                } else {
-                                    None
-                                }
-                            }) {
-                                self.tool_calls += 1;
-                                if let Some(cmd) = call
-                                    .get("arguments")
-                                    .and_then(|a| a.get("command"))
-                                    .and_then(Value::as_str)
-                                {
-                                    self.tool_commands.push(cmd.to_owned());
+        let mut commands = Vec::new();
+        {
+            let acc = self.role_mut(role);
+            for entry in entries {
+                let Some(kind) = entry.get("kind") else {
+                    continue;
+                };
+                let kind_type = kind.get("type").and_then(Value::as_str).unwrap_or("");
+                match kind_type {
+                    "assistant_turn" | "AssistantTurn" => {
+                        acc.turns = acc.turns.saturating_add(1);
+                        match kind.get("usage") {
+                            Some(usage) if usage.is_object() => {
+                                acc.record_usage_obj(usage);
+                            }
+                            _ => {
+                                acc.missing_usage_count = acc.missing_usage_count.saturating_add(1);
+                            }
+                        }
+                        if let Some(parts) = kind.get("parts").and_then(Value::as_array) {
+                            for part in parts {
+                                if let Some(call) = part.get("call").or_else(|| {
+                                    if part.get("kind").and_then(Value::as_str) == Some("tool_call")
+                                        || part.get("type").and_then(Value::as_str)
+                                            == Some("tool_call")
+                                    {
+                                        Some(part)
+                                    } else {
+                                        None
+                                    }
+                                }) {
+                                    acc.tool_calls = acc.tool_calls.saturating_add(1);
+                                    if let Some(cmd) = call
+                                        .get("arguments")
+                                        .and_then(|a| a.get("command"))
+                                        .and_then(Value::as_str)
+                                    {
+                                        commands.push(cmd.to_owned());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                "tool_result" | "ToolResult" => {
-                    let is_err = kind
-                        .get("result")
-                        .and_then(|r| r.get("is_error"))
-                        .or_else(|| kind.get("is_error"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if is_err {
-                        self.tool_errors += 1;
+                    "tool_result" | "ToolResult" => {
+                        let is_err = kind
+                            .get("result")
+                            .and_then(|r| r.get("is_error"))
+                            .or_else(|| kind.get("is_error"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_err {
+                            acc.tool_errors = acc.tool_errors.saturating_add(1);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
-        if is_coordinator {
-            self.coordinator_tokens = self.coordinator_tokens.saturating_add(session_tokens);
-        } else {
-            self.worker_tokens = self.worker_tokens.saturating_add(session_tokens);
+        for cmd in commands {
+            if !self.tool_commands.iter().any(|existing| existing == &cmd) {
+                self.tool_commands.push(cmd);
+            }
+        }
+    }
+
+    fn absorb_daemon_log_retries(&mut self, daemon_log: &str) {
+        let mut by_role: BTreeMap<String, u64> = BTreeMap::new();
+        for line in daemon_log.lines() {
+            if !line.contains("transient model error (retry ") {
+                continue;
+            }
+            let matched_role = self
+                .session_roles
+                .iter()
+                .find(|(sid, _)| line.contains(sid.as_str()))
+                .map(|(_, role)| role.clone())
+                .unwrap_or_else(|| "unknown".to_owned());
+            *by_role.entry(matched_role).or_insert(0) += 1;
+        }
+        for (role, count) in by_role {
+            let acc = self.role_mut(&role);
+            acc.retry_count = acc.retry_count.max(count);
+        }
+    }
+
+    fn absorb_mock_wire_metrics(&mut self, wire: &ExtendedMockMetrics) {
+        for (role, retries) in &wire.retries_by_role {
+            if *retries > 0 {
+                let acc = self.role_mut(role);
+                acc.retry_count = acc.retry_count.max(*retries);
+            }
+        }
+        for (role, cw) in &wire.cache_write_by_role {
+            let acc = self.role_mut(role);
+            acc.observed_cache_write_tokens =
+                Some(acc.observed_cache_write_tokens.unwrap_or(0).max(*cw));
+        }
+    }
+}
+
+enum ActiveMockServer {
+    Standard(LoopbackMockServer),
+    Extended(ExtendedTrajectoryMockServer),
+}
+
+impl ActiveMockServer {
+    fn base_url(&self) -> String {
+        match self {
+            Self::Standard(s) => s.base_url(),
+            Self::Extended(e) => e.base_url(),
+        }
+    }
+
+    fn extended_metrics(&self) -> Option<ExtendedMockMetrics> {
+        match self {
+            Self::Standard(_) => None,
+            Self::Extended(e) => Some(e.metrics()),
+        }
+    }
+
+    async fn shutdown(self) {
+        match self {
+            Self::Standard(s) => s.shutdown().await,
+            Self::Extended(e) => e.shutdown().await,
         }
     }
 }
@@ -220,15 +736,16 @@ pub async fn run_trajectory_case(
     case: &LoadedCase,
     epsilon_bin: &Path,
     opts: &TrajectoryRunOptions,
-) -> CaseResult {
+) -> CaseReport {
     let start = Instant::now();
     let Some(traj) = case.spec.trajectory.as_ref() else {
-        return CaseResult {
+        let duration_ms = start.elapsed().as_millis() as u64;
+        return CaseReport::from_result(CaseResult {
             id: case.spec.id.clone(),
             suite: EvalSuite::Trajectory,
             category: case.spec.category.clone(),
             status: CaseStatus::Error,
-            duration_ms: start.elapsed().as_millis() as u64,
+            duration_ms,
             turns: 0,
             prompt_tokens: 0,
             output_tokens: 0,
@@ -239,53 +756,69 @@ pub async fn run_trajectory_case(
             compaction_retention: None,
             swarm_overhead: None,
             failure_reason: Some("trajectory case missing [trajectory] section".to_owned()),
-        };
+        });
     };
 
-    let res = execute_trajectory(case, traj, epsilon_bin, opts).await;
+    let res = execute_trajectory(case, traj, epsilon_bin, opts, start).await;
     let duration_ms = start.elapsed().as_millis() as u64;
 
     match res {
-        Ok((telemetry, compaction_retention, swarm_overhead)) => CaseResult {
-            id: case.spec.id.clone(),
-            suite: EvalSuite::Trajectory,
-            category: case.spec.category.clone(),
-            status: CaseStatus::Pass,
-            duration_ms,
-            turns: telemetry.turns,
-            prompt_tokens: telemetry.prompt_tokens,
-            output_tokens: telemetry.output_tokens,
-            total_tokens: telemetry.total_tokens,
-            tool_calls: telemetry.tool_calls,
-            tool_errors: telemetry.tool_errors,
-            harness_friction_rate: CaseResult::compute_friction_rate(
-                telemetry.tool_calls,
-                telemetry.tool_errors,
-            ),
-            compaction_retention,
-            swarm_overhead,
-            failure_reason: None,
-        },
-        Err((telemetry, reason)) => CaseResult {
-            id: case.spec.id.clone(),
-            suite: EvalSuite::Trajectory,
-            category: case.spec.category.clone(),
-            status: CaseStatus::Fail,
-            duration_ms,
-            turns: telemetry.turns,
-            prompt_tokens: telemetry.prompt_tokens,
-            output_tokens: telemetry.output_tokens,
-            total_tokens: telemetry.total_tokens,
-            tool_calls: telemetry.tool_calls,
-            tool_errors: telemetry.tool_errors,
-            harness_friction_rate: CaseResult::compute_friction_rate(
-                telemetry.tool_calls,
-                telemetry.tool_errors,
-            ),
-            compaction_retention: None,
-            swarm_overhead: None,
-            failure_reason: Some(reason),
-        },
+        Ok((telemetry, compaction_retention, swarm_overhead)) => {
+            let accounting = telemetry.build_accounting(duration_ms);
+            let tool_calls = telemetry.total_tool_calls();
+            let tool_errors = telemetry.total_tool_errors();
+            CaseReport {
+                result: CaseResult {
+                    id: case.spec.id.clone(),
+                    suite: EvalSuite::Trajectory,
+                    category: case.spec.category.clone(),
+                    status: CaseStatus::Pass,
+                    duration_ms,
+                    turns: telemetry.total_turns(),
+                    prompt_tokens: telemetry.total_prompt_tokens(),
+                    output_tokens: telemetry.total_output_tokens(),
+                    total_tokens: telemetry.total_observed_tokens(),
+                    tool_calls,
+                    tool_errors,
+                    harness_friction_rate: CaseResult::compute_friction_rate(
+                        tool_calls,
+                        tool_errors,
+                    ),
+                    compaction_retention,
+                    swarm_overhead,
+                    failure_reason: None,
+                },
+                accounting,
+            }
+        }
+        Err((telemetry, reason)) => {
+            let accounting = telemetry.build_accounting(duration_ms);
+            let tool_calls = telemetry.total_tool_calls();
+            let tool_errors = telemetry.total_tool_errors();
+            CaseReport {
+                result: CaseResult {
+                    id: case.spec.id.clone(),
+                    suite: EvalSuite::Trajectory,
+                    category: case.spec.category.clone(),
+                    status: CaseStatus::Fail,
+                    duration_ms,
+                    turns: telemetry.total_turns(),
+                    prompt_tokens: telemetry.total_prompt_tokens(),
+                    output_tokens: telemetry.total_output_tokens(),
+                    total_tokens: telemetry.total_observed_tokens(),
+                    tool_calls,
+                    tool_errors,
+                    harness_friction_rate: CaseResult::compute_friction_rate(
+                        tool_calls,
+                        tool_errors,
+                    ),
+                    compaction_retention: None,
+                    swarm_overhead: None,
+                    failure_reason: Some(reason),
+                },
+                accounting,
+            }
+        }
     }
 }
 
@@ -295,6 +828,7 @@ async fn execute_trajectory(
     traj: &TrajectorySpec,
     epsilon_bin: &Path,
     opts: &TrajectoryRunOptions,
+    start: Instant,
 ) -> Result<(ExtractedTelemetry, Option<f64>, Option<f64>), (ExtractedTelemetry, String)> {
     let mut telemetry = ExtractedTelemetry::default();
 
@@ -320,14 +854,29 @@ async fn execute_trajectory(
             (None, ProviderEnv::live(model.clone()), model)
         }
         RunMode::Mock | RunMode::Deterministic => {
-            let rules = LoopbackMockServer::from_mock_replies(&traj.mock_replies);
-            let server = LoopbackMockServer::start(rules)
-                .await
-                .map_err(|e| (ExtractedTelemetry::default(), e))?;
+            let server = if traj
+                .mock_replies
+                .iter()
+                .any(MockReplySpec::uses_extended_accounting)
+            {
+                let ext = ExtendedTrajectoryMockServer::start(&traj.mock_replies)
+                    .await
+                    .map_err(|e| (ExtractedTelemetry::default(), e))?;
+                ActiveMockServer::Extended(ext)
+            } else {
+                let rules = LoopbackMockServer::from_mock_replies(&traj.mock_replies);
+                let std_srv = LoopbackMockServer::start(rules)
+                    .await
+                    .map_err(|e| (ExtractedTelemetry::default(), e))?;
+                ActiveMockServer::Standard(std_srv)
+            };
             let env = ProviderEnv::mock_openai(server.base_url());
             (Some(server), env, "gpt-5".to_owned())
         }
     };
+
+    telemetry.model_name = Some(model_name.clone());
+    telemetry.container_cpu_secs = resolve_container_cpu_secs(traj);
 
     let mut sb = EvalSandbox::new(epsilon_bin.to_path_buf(), provider_env, opts.keep_temp)
         .map_err(|e| (ExtractedTelemetry::default(), e))?;
@@ -350,6 +899,14 @@ async fn execute_trajectory(
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
+    telemetry.effective_token_cap = effective_cap;
+    telemetry.effective_usd_cap = match (traj.usd_cap, opts.usd_cap) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
     let project_slug = format!(
         "eval-{}",
         case.spec
@@ -388,7 +945,9 @@ async fn execute_trajectory(
     let mut swarm_overhead = None;
     match traj.workflow.as_str() {
         "single" | "compaction" | "background" | "budget" => {
-            if let Err(err) = run_sequential_prompts(&sb, traj, &model_name, &mut telemetry).await {
+            if let Err(err) =
+                run_sequential_prompts(&sb, traj, &model_name, opts.usd_cap, &mut telemetry).await
+            {
                 let _ = sb.stop_daemon();
                 if let Some(ms) = mock_server {
                     ms.shutdown().await;
@@ -414,7 +973,7 @@ async fn execute_trajectory(
         )
         .await
         {
-            Ok(overhead) => swarm_overhead = Some(overhead),
+            Ok(overhead) => swarm_overhead = overhead,
             Err(err) => {
                 let _ = sb.stop_daemon();
                 if let Some(ms) = mock_server {
@@ -436,25 +995,41 @@ async fn execute_trajectory(
     }
 
     // Pull authoritative token/tool telemetry from `session --json open` for all touched sessions
-    // when run_jsonl didn't capture full tool calls (e.g. swarm member sessions).
-    if telemetry.turns == 0 || (traj.workflow == "swarm" && telemetry.total_tokens == 0) {
-        let sids = telemetry.session_ids.clone();
-        for (idx, sid) in sids.iter().enumerate() {
+    // when run_jsonl didn't capture full turns (e.g., if events were missed).
+    if telemetry.total_turns() == 0 {
+        let sroles = telemetry.session_roles.clone();
+        for (sid, role) in &sroles {
             if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
                 && open.success()
                 && let Ok(val) = open.parse_json()
             {
-                telemetry.absorb_session_open_json(&val, idx == 0 && traj.workflow == "swarm");
+                telemetry.absorb_session_open_json(&val, role);
             }
         }
     }
 
-    // Recompute swarm_overhead cleanly if workflow == "swarm".
-    if traj.workflow == "swarm" && telemetry.total_tokens > 0 {
-        swarm_overhead = Some(round4(
-            (telemetry.coordinator_tokens as f64) / (telemetry.total_tokens as f64),
-        ));
+    // Capture daemon-logged transient retries and mock wire-level metrics (retries + cache_write).
+    telemetry.absorb_daemon_log_retries(&sb.daemon_log_contents());
+    if let Some(ref ms) = mock_server
+        && let Some(wire_metrics) = ms.extended_metrics()
+    {
+        telemetry.absorb_mock_wire_metrics(&wire_metrics);
     }
+
+    // Recompute swarm_overhead cleanly if workflow == "swarm" and usage is complete.
+    if traj.workflow == "swarm" {
+        let total = telemetry.total_observed_tokens();
+        swarm_overhead = if telemetry.is_usage_complete() && total > 0 {
+            Some(round4(
+                (telemetry.coordinator_observed_tokens() as f64) / (total as f64),
+            ))
+        } else {
+            None
+        };
+    }
+
+    // Compute diff hygiene cheaply from isolated workspace git state.
+    telemetry.diff_hygiene = compute_diff_hygiene(&sb.workspace_dir);
 
     // Compute compaction_retention mechanically when retention_markers are specified.
     let compaction_retention = if !traj.retention_markers.is_empty() {
@@ -476,23 +1051,54 @@ async fn execute_trajectory(
         None
     };
 
+    // Build authoritative accounting snapshot for EVAL_TRACE before running grade.sh.
+    let wall_clock_ms = start.elapsed().as_millis() as u64;
+    let accounting = telemetry.build_accounting(wall_clock_ms);
+
     // Write trace JSON for the mechanical grader script (`grade.sh`).
     let trace_path = sb.root_path().join("eval-trace.json");
     let trace_payload = json!({
         "case_id": case.spec.id,
         "mode": opts.mode.as_str(),
         "model": model_name,
-        "turns": telemetry.turns,
-        "prompt_tokens": telemetry.prompt_tokens,
-        "output_tokens": telemetry.output_tokens,
-        "total_tokens": telemetry.total_tokens,
-        "tool_calls": telemetry.tool_calls,
-        "tool_errors": telemetry.tool_errors,
+        "turns": telemetry.total_turns(),
+        "prompt_tokens": telemetry.total_prompt_tokens(),
+        "output_tokens": telemetry.total_output_tokens(),
+        "total_tokens": telemetry.total_observed_tokens(),
+        "observed_tokens": accounting.observed_tokens,
+        "actual_tokens": accounting.actual_tokens,
+        "token_cap": accounting.token_cap,
+        "capped_tokens": accounting.capped_tokens,
+        "cap_exceeded": accounting.cap_exceeded,
+        "cached_input_tokens": accounting.cached_input_tokens,
+        "observed_cached_input_tokens": accounting.observed_cached_input_tokens,
+        "cache_write_tokens": accounting.cache_write_tokens,
+        "observed_cache_write_tokens": accounting.observed_cache_write_tokens,
+        "reasoning_tokens": accounting.reasoning_tokens,
+        "observed_reasoning_tokens": accounting.observed_reasoning_tokens,
+        "cache_hit_ratio": accounting.cache_hit_ratio,
+        "retry_count": accounting.retry_count,
+        "missing_usage_count": accounting.missing_usage_count,
+        "usage_complete": accounting.usage_complete,
+        "usage_status": accounting.usage_status,
+        "estimated_usd": accounting.estimated_usd,
+        "usd_cap": accounting.usd_cap,
+        "usd_cap_exceeded": accounting.usd_cap_exceeded,
+        "usd_cap_status": accounting.usd_cap_status,
+        "wall_clock_ms": accounting.wall_clock_ms,
+        "container_cpu_secs": accounting.container_cpu_secs,
+        "role_accounting": accounting.role_accounting,
+        "diff_hygiene": accounting.diff_hygiene,
+        "tool_calls": telemetry.total_tool_calls(),
+        "tool_errors": telemetry.total_tool_errors(),
         "tool_commands": telemetry.tool_commands,
         "session_ids": telemetry.session_ids,
         "over_budget_rejected": telemetry.over_budget_rejected,
         "compaction_retention": compaction_retention,
         "swarm_overhead": swarm_overhead,
+        "board_message_count": telemetry.board_entries.len(),
+        "board_entries": telemetry.board_entries,
+        "board_causal_replies": telemetry.board_causal_replies,
     });
     fs::write(
         &trace_path,
@@ -557,6 +1163,35 @@ async fn execute_trajectory(
         ));
     }
 
+    // Fail closed when the caller explicitly passed CLI `--max-usd`: eval-side post-turn
+    // ceiling MUST fail the case if spend exceeded `usd_cap` OR could not be verified (`Unknown`).
+    if let Some(cli_usd_cap) = opts.usd_cap {
+        let effective_cap = accounting.usd_cap.unwrap_or(cli_usd_cap);
+        match accounting.usd_cap_status {
+            Some(UsdCapStatus::Exceeded) => {
+                return Err((
+                    telemetry,
+                    format!(
+                        "eval-side --max-usd ceiling exceeded (estimated_usd={:?}, usd_cap=${:.6}; note: --max-usd is an eval-side accounting/post-turn ceiling, hard daemon enforcement requires --max-tokens)",
+                        accounting.estimated_usd, effective_cap
+                    ),
+                ));
+            }
+            Some(UsdCapStatus::Unknown) | None => {
+                return Err((
+                    telemetry,
+                    format!(
+                        "eval-side --max-usd ceiling (${:.6}) could not be verified because estimated_usd is unknown (usage_status={}, missing_usage_count={}); failing closed instead of treating unknown spend as within-cap",
+                        effective_cap,
+                        accounting.usage_status.as_str(),
+                        accounting.missing_usage_count
+                    ),
+                ));
+            }
+            Some(UsdCapStatus::WithinCap) => {}
+        }
+    }
+
     Ok((telemetry, compaction_retention, swarm_overhead))
 }
 
@@ -564,6 +1199,7 @@ async fn run_sequential_prompts(
     sb: &EvalSandbox,
     traj: &TrajectorySpec,
     model_name: &str,
+    cli_usd_cap: Option<f64>,
     telemetry: &mut ExtractedTelemetry,
 ) -> Result<(), String> {
     let mut session_id: Option<String> = None;
@@ -593,10 +1229,10 @@ async fn run_sequential_prompts(
             ));
         }
         let frames = res.parse_jsonl();
-        telemetry.absorb_run_jsonl(&frames, false);
+        telemetry.absorb_run_jsonl(&frames, "worker");
         if session_id.is_none() {
             let sid = extract_session_id(&frames)?;
-            telemetry.session_ids.push(sid.clone());
+            telemetry.record_session(sid.clone(), "worker");
             session_id = Some(sid);
         }
 
@@ -609,6 +1245,20 @@ async fn run_sequential_prompts(
                 return Err(format!(
                     "session compact failed: stdout={} stderr={}",
                     compact.stdout, compact.stderr
+                ));
+            }
+        }
+
+        // Post-turn eval-side USD ceiling check when CLI `--max-usd` is active: stop further turns
+        // immediately if observed/estimated spend already exceeded the ceiling.
+        if let Some(cap) = cli_usd_cap {
+            let snapshot = telemetry.build_accounting(0);
+            if snapshot.usd_cap_exceeded == Some(true) {
+                return Err(format!(
+                    "eval-side --max-usd post-turn ceiling exceeded after prompt #{} (estimated_usd={:?}, usd_cap=${:.6})",
+                    idx + 1,
+                    snapshot.estimated_usd,
+                    cap
                 ));
             }
         }
@@ -662,9 +1312,8 @@ async fn run_steer_workflow(
             return Err(format!("steer seed turn failed: {}", seed.stderr));
         }
         let frames = seed.parse_jsonl();
-        telemetry.absorb_run_jsonl(&frames, false);
         let sid = extract_session_id(&frames)?;
-        telemetry.session_ids.push(sid.clone());
+        telemetry.record_session(sid.clone(), "worker");
         (sid, 1usize, 2usize)
     } else {
         let seed = sb.run_cli(&["run", "--json", "--model", model_name, "Initialize session"])?;
@@ -672,9 +1321,8 @@ async fn run_steer_workflow(
             return Err(format!("steer init turn failed: {}", seed.stderr));
         }
         let frames = seed.parse_jsonl();
-        telemetry.absorb_run_jsonl(&frames, false);
         let sid = extract_session_id(&frames)?;
-        telemetry.session_ids.push(sid.clone());
+        telemetry.record_session(sid.clone(), "worker");
         (sid, 0usize, 1usize)
     };
 
@@ -717,18 +1365,56 @@ async fn run_steer_workflow(
         return Err(format!("steer prompt failed: {}", steer_res.stderr));
     }
 
+    // Under mid-turn `--mode steer`, `CLI-04` prompt ownership handoff splits live JSONL
+    // event output across the two concurrent CLI invocations. Collect authoritative per-turn
+    // usage/tool telemetry from `session --json open` (zero double-counting, zero dropped turns),
+    // plus any retries or unpersisted partial-stream usage from both CLI streams.
+    match sb.run_cli(&["session", "--json", "open", &session_id]) {
+        Ok(open) if open.success() => match open.parse_json() {
+            Ok(val) => {
+                telemetry.absorb_session_open_json(&val, "worker");
+                extract_tool_commands_from_session(&val, &mut telemetry.tool_commands);
+            }
+            Err(_) => {
+                telemetry.role_mut("worker").missing_usage_count = telemetry
+                    .role_mut("worker")
+                    .missing_usage_count
+                    .saturating_add(1);
+            }
+        },
+        _ => {
+            telemetry.role_mut("worker").missing_usage_count = telemetry
+                .role_mut("worker")
+                .missing_usage_count
+                .saturating_add(1);
+        }
+    }
+
     let active_stdout = String::from_utf8_lossy(&active_out.stdout);
     let active_frames: Vec<Value> = active_stdout
         .lines()
         .filter_map(|l| serde_json::from_str(l.trim()).ok())
         .collect();
-    telemetry.absorb_run_jsonl(&active_frames, false);
-
-    if let Ok(open) = sb.run_cli(&["session", "--json", "open", &session_id])
-        && open.success()
-        && let Ok(val) = open.parse_json()
-    {
-        extract_tool_commands_from_session(&val, &mut telemetry.tool_commands);
+    let steer_frames = steer_res.parse_jsonl();
+    for frame in active_frames.iter().chain(steer_frames.iter()) {
+        if let Some(ev) = frame.get("event")
+            && matches!(
+                ev.get("type").and_then(Value::as_str).unwrap_or(""),
+                "turn_retry_scheduled" | "TurnRetryScheduled" | "turn_error" | "TurnError"
+            )
+        {
+            telemetry.role_mut("worker").retry_count =
+                telemetry.role_mut("worker").retry_count.saturating_add(1);
+        }
+        if let Some(unpersisted) = frame
+            .get("summary")
+            .and_then(|s| s.get("unpersisted_usage"))
+            && unpersisted.is_object()
+        {
+            telemetry
+                .role_mut("worker")
+                .record_unpersisted_usage_obj(unpersisted);
+        }
     }
 
     Ok(())
@@ -740,7 +1426,7 @@ async fn run_swarm_workflow(
     model_name: &str,
     project_slug: Option<&str>,
     telemetry: &mut ExtractedTelemetry,
-) -> Result<f64, String> {
+) -> Result<Option<f64>, String> {
     let swarm_id = "sw-traj-eval";
     let ws_str = sb.workspace_dir.to_str().unwrap();
     let mut create_args = vec![
@@ -778,7 +1464,7 @@ async fn run_swarm_workflow(
         .and_then(Value::as_str)
         .map(str::to_owned);
     if let Some(ref csid) = coord_sid {
-        telemetry.session_ids.push(csid.clone());
+        telemetry.record_session(csid.clone(), "coordinator");
     }
 
     // Spawn each worker in its configured workspace mode (`worktree` or `inherit`) and await completion.
@@ -807,6 +1493,7 @@ async fn run_swarm_workflow(
             ));
         }
         let add_json = add.parse_json()?;
+        let member_role = classify_swarm_member_role(&worker.name);
         let first_member = add_json
             .get("members")
             .and_then(Value::as_array)
@@ -817,7 +1504,13 @@ async fn run_swarm_workflow(
             .or_else(|| add_json.get("session_id"))
             .and_then(Value::as_str)
         {
-            telemetry.session_ids.push(sid.to_owned());
+            telemetry.record_session(sid.to_owned(), member_role);
+        } else {
+            // Never silently zero-fill a spawned member whose session_id could not be resolved.
+            telemetry.role_mut(member_role).missing_usage_count = telemetry
+                .role_mut(member_role)
+                .missing_usage_count
+                .saturating_add(1);
         }
         if let Some(wpath) = first_member
             .and_then(|m| m.get("workspace_path"))
@@ -880,7 +1573,12 @@ async fn run_swarm_workflow(
             .or_else(|| rev_json.get("session_id"))
             .and_then(Value::as_str)
         {
-            telemetry.session_ids.push(sid.to_owned());
+            telemetry.record_session(sid.to_owned(), "reviewer");
+        } else {
+            telemetry.role_mut("reviewer").missing_usage_count = telemetry
+                .role_mut("reviewer")
+                .missing_usage_count
+                .saturating_add(1);
         }
         let wait_rev = sb.run_cli(&[
             "swarm",
@@ -943,34 +1641,218 @@ async fn run_swarm_workflow(
                 coord_run.stderr
             ));
         }
-        telemetry.absorb_run_jsonl(&coord_run.parse_jsonl(), true);
+        telemetry.absorb_run_jsonl(&coord_run.parse_jsonl(), "coordinator");
     }
 
-    // Cleanly collect worker session telemetry from `session open`!
-    let all_sids = telemetry.session_ids.clone();
-    for sid in &all_sids {
+    // Optional budget-exhaustion check on coordinator session for swarm budget cases.
+    if let (Some(csid), Some(followup)) = (
+        coord_sid.as_deref(),
+        traj.over_budget_followup_prompt.as_deref(),
+    ) {
+        let over = sb.run_cli(&["run", "--json", "--session", csid, followup])?;
+        if over.success() {
+            return Err(
+                "expected over-budget follow-up prompt to fail closed, but it succeeded".to_owned(),
+            );
+        }
+        telemetry.over_budget_rejected = true;
+    }
+
+    // Cleanly collect worker + reviewer session telemetry from `session open` (preserving exact role)!
+    // Never zero-fill missing or unreadable sessions: flag `missing_usage_count` if `session open` fails.
+    let sroles = telemetry.session_roles.clone();
+    for (sid, role) in &sroles {
         if coord_sid.as_deref() == Some(sid.as_str()) {
             continue;
         }
-        if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
-            && open.success()
-            && let Ok(val) = open.parse_json()
-        {
-            telemetry.absorb_session_open_json(&val, false);
+        match sb.run_cli(&["session", "--json", "open", sid]) {
+            Ok(open) if open.success() => match open.parse_json() {
+                Ok(val) => telemetry.absorb_session_open_json(&val, role),
+                Err(_) => {
+                    telemetry.role_mut(role).missing_usage_count = telemetry
+                        .role_mut(role)
+                        .missing_usage_count
+                        .saturating_add(1);
+                }
+            },
+            _ => {
+                telemetry.role_mut(role).missing_usage_count = telemetry
+                    .role_mut(role)
+                    .missing_usage_count
+                    .saturating_add(1);
+            }
         }
     }
 
-    // Clean up worktree workers cleanly (fail closed if dirty? Workers should have committed!).
+    // Capture authoritative Board entries + causal `reply_to` links before teardown!
+    collect_board_telemetry(sb, swarm_id, telemetry);
+
+    // Clean up worktree workers cleanly.
     for (wname, _) in &worker_paths {
         let _ = sb.run_cli(&["swarm", "kill", wname, "--swarm", swarm_id, "--force"]);
     }
 
-    let overhead = if telemetry.total_tokens > 0 {
-        round4((telemetry.coordinator_tokens as f64) / (telemetry.total_tokens as f64))
+    let total = telemetry.total_observed_tokens();
+    let overhead = if telemetry.is_usage_complete() && total > 0 {
+        Some(round4(
+            (telemetry.coordinator_observed_tokens() as f64) / (total as f64),
+        ))
     } else {
-        0.0
+        None
     };
     Ok(overhead)
+}
+
+fn collect_board_telemetry(sb: &EvalSandbox, swarm_id: &str, telemetry: &mut ExtractedTelemetry) {
+    // Prefer the authoritative append-only Board v2 journal (`<home>/swarms/<id>/board.jsonl`)
+    // so full v2 causal fields (`op_id`, `thread_id`, `reply_to`, `resolves_op_id`) are never
+    // stripped by legacy `board.tail` v1 projection.
+    let board_path = sb
+        .home_dir
+        .join("swarms")
+        .join(swarm_id)
+        .join("board.jsonl");
+    let entries: Vec<Value> = if let Ok(raw) = fs::read_to_string(&board_path) {
+        raw.lines()
+            .filter_map(|line| {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    serde_json::from_str::<Value>(trimmed).ok()
+                }
+            })
+            .collect()
+    } else {
+        let Ok(tail) = sb.run_cli(&["board", "--json", "tail", "--swarm", swarm_id]) else {
+            return;
+        };
+        if !tail.success() {
+            return;
+        }
+        let Ok(val) = tail.parse_json() else {
+            return;
+        };
+        val.get("entries")
+            .or_else(|| val.get("messages"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+
+    let mut by_op_id: BTreeMap<String, (String, u64, Option<String>)> = BTreeMap::new();
+    for entry in &entries {
+        if let Some(op_id) = entry.get("op_id").and_then(Value::as_str) {
+            let from = entry
+                .get("from")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let thread_id = entry
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            by_op_id.insert(op_id.to_owned(), (from, seq, thread_id));
+        }
+    }
+
+    let mut causal_replies = Vec::new();
+    for entry in &entries {
+        let Some(reply_to) = entry.get("reply_to").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((parent_from, parent_seq, _)) = by_op_id.get(reply_to) {
+            let from = entry.get("from").and_then(Value::as_str).unwrap_or("");
+            let op_id = entry.get("op_id").and_then(Value::as_str).unwrap_or("");
+            let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let thread_id = entry.get("thread_id").and_then(Value::as_str);
+            causal_replies.push(json!({
+                "op_id": op_id,
+                "seq": seq,
+                "from": from,
+                "reply_to": reply_to,
+                "parent_from": parent_from,
+                "parent_seq": parent_seq,
+                "cross_agent": !from.is_empty() && !parent_from.is_empty() && from != parent_from,
+                "thread_id": thread_id,
+            }));
+        }
+    }
+
+    telemetry.board_entries = entries;
+    telemetry.board_causal_replies = causal_replies;
+}
+
+fn compute_diff_hygiene(workspace: &Path) -> Option<DiffHygiene> {
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let mut untracked = 0u64;
+    let mut staged = 0u64;
+    let mut modified = 0u64;
+    for line in String::from_utf8_lossy(&status.stdout).lines() {
+        let bytes = line.as_bytes();
+        if bytes.len() < 2 {
+            continue;
+        }
+        if bytes[0] == b'?' && bytes[1] == b'?' {
+            untracked += 1;
+        } else {
+            if bytes[0] != b' ' && bytes[0] != b'?' {
+                staged += 1;
+            }
+            if bytes[1] != b' ' && bytes[1] != b'?' {
+                modified += 1;
+            }
+        }
+    }
+
+    let commit_count = Command::new("git")
+        .args(["rev-list", "--count", "HEAD"])
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or(0);
+
+    Some(DiffHygiene {
+        clean_working_tree: untracked == 0 && staged == 0 && modified == 0,
+        untracked_files: untracked,
+        modified_files: modified,
+        staged_files: staged,
+        commit_count,
+    })
+}
+
+fn resolve_container_cpu_secs(traj: &TrajectorySpec) -> Option<f64> {
+    if let Some(v) = traj.container_cpu_secs
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return Some(round4(v));
+    }
+    if let Ok(raw) = std::env::var("EPSILON_EVAL_CONTAINER_CPU_SECS")
+        && let Ok(v) = raw.trim().parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return Some(round4(v));
+    }
+    None
 }
 
 fn extract_session_id(frames: &[Value]) -> Result<String, String> {
@@ -1019,5 +1901,866 @@ fn extract_tool_commands_from_session(open_json: &Value, out: &mut Vec<String>) 
                 out.push(c.to_owned());
             }
         }
+    }
+}
+
+// ============================================================================
+// Eval-only Extended Loopback Mock Server (cache / reasoning / retries / omit_usage)
+// ============================================================================
+
+#[derive(Debug, Default, Clone)]
+struct ExtendedMockMetrics {
+    retries_by_role: BTreeMap<String, u64>,
+    cache_write_by_role: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+struct ExtendedMockRule {
+    call_id: String,
+    match_contains: Option<String>,
+    bash_command: Option<String>,
+    bash_background: bool,
+    text: String,
+    delay_ms: u64,
+    prompt_tokens: u64,
+    output_tokens: u64,
+    cached_input_tokens: Option<u64>,
+    cache_write_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    omit_usage: bool,
+    remaining_retries: u64,
+    role: Option<String>,
+}
+
+struct ExtendedMockState {
+    rules: Vec<ExtendedMockRule>,
+    call_seq: u64,
+    metrics: ExtendedMockMetrics,
+}
+
+struct ExtendedTrajectoryMockServer {
+    addr: SocketAddr,
+    state: Arc<Mutex<ExtendedMockState>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ExtendedTrajectoryMockServer {
+    async fn start(replies: &[MockReplySpec]) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind extended mock server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("extended mock server local_addr: {e}"))?;
+
+        let rules = replies
+            .iter()
+            .enumerate()
+            .map(|(idx, spec)| ExtendedMockRule {
+                call_id: format!("call_eval_{}", idx + 1),
+                match_contains: spec.match_contains.clone(),
+                bash_command: spec.bash_command.clone(),
+                bash_background: spec.bash_background,
+                text: spec
+                    .text
+                    .clone()
+                    .unwrap_or_else(|| "Task completed.".to_owned()),
+                delay_ms: spec.delay_ms.unwrap_or(0),
+                prompt_tokens: spec.prompt_tokens,
+                output_tokens: spec.output_tokens,
+                cached_input_tokens: spec.cached_input_tokens,
+                cache_write_tokens: spec.cache_write_tokens,
+                reasoning_tokens: spec.reasoning_tokens,
+                omit_usage: spec.omit_usage,
+                remaining_retries: spec.retry_before_success,
+                role: spec.role.clone(),
+            })
+            .collect();
+
+        let state = Arc::new(Mutex::new(ExtendedMockState {
+            rules,
+            call_seq: 0,
+            metrics: ExtendedMockMetrics::default(),
+        }));
+
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let accept_state = Arc::clone(&state);
+
+        let join_handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut shutdown_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            break;
+                        };
+                        let conn_state = Arc::clone(&accept_state);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let req_state = Arc::clone(&conn_state);
+                                async move { Ok::<_, Infallible>(handle_extended_request(req, req_state).await) }
+                            });
+                            let _ = http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            state,
+            shutdown_tx: Some(shutdown_tx),
+            join_handle: Some(join_handle),
+        })
+    }
+
+    fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn metrics(&self) -> ExtendedMockMetrics {
+        self.state.lock().unwrap().metrics.clone()
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for ExtendedTrajectoryMockServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.join_handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn classify_swarm_member_role(member_name: &str) -> &'static str {
+    let lower = member_name.trim().to_ascii_lowercase();
+    if lower == "coordinator"
+        || lower.starts_with("coordinator-")
+        || lower.ends_with("-coordinator")
+    {
+        "coordinator"
+    } else if lower == "reviewer"
+        || lower.starts_with("reviewer-")
+        || lower.ends_with("-reviewer")
+        || lower.contains("review")
+    {
+        "reviewer"
+    } else {
+        "worker"
+    }
+}
+
+fn infer_role_from_body(explicit: Option<&str>, body: &str) -> String {
+    if let Some(r) = explicit {
+        return classify_swarm_member_role(r).to_owned();
+    }
+    if body.contains("FRESH_REVIEW") || body.contains("reviewer") {
+        "reviewer".to_owned()
+    } else if body.contains("COORD_") || body.contains("coordinator") {
+        "coordinator".to_owned()
+    } else {
+        "worker".to_owned()
+    }
+}
+
+enum ExtendedDispatch {
+    Transient503,
+    Rule(Box<ExtendedMockRule>),
+}
+
+async fn handle_extended_request(
+    req: Request<Incoming>,
+    state: Arc<Mutex<ExtendedMockState>>,
+) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let body_bytes = req
+        .into_body()
+        .collect()
+        .await
+        .map(|c| c.to_bytes())
+        .unwrap_or_default();
+    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+    let parsed_json = serde_json::from_str::<Value>(&body_str).ok();
+
+    if method == Method::GET && path == "/v1/models" {
+        return ext_json_response(
+            StatusCode::OK,
+            json!({
+                "object": "list",
+                "data": [{ "id": "gpt-5", "object": "model" }]
+            }),
+        );
+    }
+
+    if method != Method::POST || path != "/v1/responses" {
+        return ext_error_response(
+            StatusCode::NOT_FOUND,
+            &format!("extended mock unhandled route {method} {path}"),
+            None,
+        );
+    }
+
+    let is_background = parsed_json
+        .as_ref()
+        .and_then(|v| v.get("background"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (dispatch, resp_id) = {
+        let mut guard = state.lock().unwrap();
+        let pos = guard
+            .rules
+            .iter()
+            .position(|r| {
+                r.match_contains
+                    .as_deref()
+                    .is_some_and(|needle| body_str.contains(needle))
+            })
+            .or_else(|| guard.rules.iter().position(|r| r.match_contains.is_none()));
+
+        if let Some(idx) = pos {
+            let role = infer_role_from_body(guard.rules[idx].role.as_deref(), &body_str);
+            if guard.rules[idx].remaining_retries > 0 {
+                guard.rules[idx].remaining_retries -= 1;
+                *guard.metrics.retries_by_role.entry(role).or_insert(0) += 1;
+                (ExtendedDispatch::Transient503, String::new())
+            } else {
+                let rule = guard.rules.remove(idx);
+                if let Some(cw) = rule.cache_write_tokens {
+                    *guard.metrics.cache_write_by_role.entry(role).or_insert(0) += cw;
+                }
+                guard.call_seq += 1;
+                let id = format!("resp_eval_{}", guard.call_seq);
+                (ExtendedDispatch::Rule(Box::new(rule)), id)
+            }
+        } else {
+            guard.call_seq += 1;
+            let id = format!("resp_eval_{}", guard.call_seq);
+            (
+                ExtendedDispatch::Rule(Box::new(ExtendedMockRule {
+                    call_id: format!("call_eval_fb_{}", guard.call_seq),
+                    match_contains: None,
+                    bash_command: None,
+                    bash_background: false,
+                    text: "Mock turn completed.".to_owned(),
+                    delay_ms: 0,
+                    prompt_tokens: 60,
+                    output_tokens: 20,
+                    cached_input_tokens: None,
+                    cache_write_tokens: None,
+                    reasoning_tokens: None,
+                    omit_usage: false,
+                    remaining_retries: 0,
+                    role: None,
+                })),
+                id,
+            )
+        }
+    };
+
+    match dispatch {
+        ExtendedDispatch::Transient503 => ext_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "simulated transient 503 for retry accounting",
+            Some(0),
+        ),
+        ExtendedDispatch::Rule(rule) => {
+            if rule.delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(rule.delay_ms)).await;
+            }
+            if let Some(ref command) = rule.bash_command {
+                let mut args_obj = serde_json::Map::new();
+                args_obj.insert("command".to_owned(), Value::String(command.clone()));
+                if rule.bash_background {
+                    args_obj.insert("background".to_owned(), Value::Bool(true));
+                }
+                let args_str = Value::Object(args_obj).to_string();
+                let completed_obj = ext_build_completed_response(
+                    &resp_id,
+                    "",
+                    Some((&rule.call_id, "bash", &args_str)),
+                    &rule,
+                );
+                if is_background {
+                    return ext_json_response(StatusCode::OK, completed_obj);
+                }
+                ext_sse_response(ext_build_tool_call_sse(
+                    &resp_id,
+                    &rule.call_id,
+                    "bash",
+                    &args_str,
+                    completed_obj,
+                ))
+            } else {
+                let completed_obj = ext_build_completed_response(&resp_id, &rule.text, None, &rule);
+                if is_background {
+                    return ext_json_response(StatusCode::OK, completed_obj);
+                }
+                ext_sse_response(ext_build_text_sse(&resp_id, &rule.text, completed_obj))
+            }
+        }
+    }
+}
+
+fn ext_build_completed_response(
+    resp_id: &str,
+    text: &str,
+    tool_call: Option<(&str, &str, &str)>,
+    rule: &ExtendedMockRule,
+) -> Value {
+    let mut output = Vec::new();
+    if !text.is_empty() {
+        output.push(json!({
+            "type": "message",
+            "id": format!("msg_{resp_id}"),
+            "role": "assistant",
+            "status": "completed",
+            "content": [{
+                "type": "output_text",
+                "text": text
+            }]
+        }));
+    }
+    if let Some((call_id, name, arguments)) = tool_call {
+        output.push(json!({
+            "type": "function_call",
+            "id": format!("fc_{resp_id}"),
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "status": "completed"
+        }));
+    }
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), json!(resp_id));
+    obj.insert("object".to_owned(), json!("response"));
+    obj.insert("status".to_owned(), json!("completed"));
+    obj.insert("output".to_owned(), Value::Array(output));
+
+    if !rule.omit_usage {
+        let mut usage = serde_json::Map::new();
+        usage.insert("input_tokens".to_owned(), json!(rule.prompt_tokens));
+        usage.insert("output_tokens".to_owned(), json!(rule.output_tokens));
+        usage.insert(
+            "total_tokens".to_owned(),
+            json!(rule.prompt_tokens.saturating_add(rule.output_tokens)),
+        );
+        if let Some(cached) = rule.cached_input_tokens {
+            usage.insert(
+                "input_tokens_details".to_owned(),
+                json!({ "cached_tokens": cached }),
+            );
+        }
+        if let Some(reasoning) = rule.reasoning_tokens {
+            usage.insert(
+                "output_tokens_details".to_owned(),
+                json!({ "reasoning_tokens": reasoning }),
+            );
+        }
+        obj.insert("usage".to_owned(), Value::Object(usage));
+    }
+    Value::Object(obj)
+}
+
+fn ext_build_text_sse(resp_id: &str, text: &str, completed_response: Value) -> String {
+    let created = json!({
+        "type": "response.created",
+        "response": { "id": resp_id, "status": "in_progress" }
+    });
+    let delta = json!({
+        "type": "response.output_text.delta",
+        "item_id": format!("msg_{resp_id}"),
+        "output_index": 0,
+        "delta": text
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": completed_response
+    });
+    format!(
+        "event: response.created\ndata: {created}\n\n\
+         event: response.output_text.delta\ndata: {delta}\n\n\
+         event: response.completed\ndata: {completed}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+fn ext_build_tool_call_sse(
+    resp_id: &str,
+    call_id: &str,
+    name: &str,
+    arguments: &str,
+    completed_response: Value,
+) -> String {
+    let created = json!({
+        "type": "response.created",
+        "response": { "id": resp_id, "status": "in_progress" }
+    });
+    let item_added = json!({
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "id": format!("fc_{resp_id}"),
+            "call_id": call_id,
+            "name": name,
+            "arguments": "",
+            "status": "in_progress"
+        }
+    });
+    let args_done = json!({
+        "type": "response.function_call_arguments.done",
+        "item_id": format!("fc_{resp_id}"),
+        "output_index": 0,
+        "arguments": arguments
+    });
+    let item_done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "function_call",
+            "id": format!("fc_{resp_id}"),
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "status": "completed"
+        }
+    });
+    let completed = json!({
+        "type": "response.completed",
+        "response": completed_response
+    });
+    format!(
+        "event: response.created\ndata: {created}\n\n\
+         event: response.output_item.added\ndata: {item_added}\n\n\
+         event: response.function_call_arguments.done\ndata: {args_done}\n\n\
+         event: response.output_item.done\ndata: {item_done}\n\n\
+         event: response.completed\ndata: {completed}\n\n\
+         data: [DONE]\n\n"
+    )
+}
+
+fn ext_sse_response(body: String) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp
+}
+
+fn ext_json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from(body.to_string())));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+fn ext_error_response(
+    status: StatusCode,
+    message: &str,
+    retry_after: Option<u64>,
+) -> Response<Full<Bytes>> {
+    let mut resp = ext_json_response(
+        status,
+        json!({
+            "error": {
+                "message": message,
+                "type": "server_error",
+                "code": status.as_u16().to_string()
+            }
+        }),
+    );
+    if let Some(secs) = retry_after
+        && let Ok(hv) = HeaderValue::from_str(&secs.to_string())
+    {
+        resp.headers_mut().insert(RETRY_AFTER, hv);
+    }
+    resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn telemetry_preserves_unknown_on_missing_usage_per_role_and_aggregate() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(500),
+            ..ExtractedTelemetry::default()
+        };
+        t.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "turn_retry_scheduled",
+                        "session_id": "s1"
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s1",
+                        "usage": {
+                            "prompt_tokens": 120,
+                            "cached_tokens": 60,
+                            "thought_tokens": 10,
+                            "output_tokens": 40,
+                            "total_tokens": 160
+                        }
+                    }
+                }),
+            ],
+            "worker",
+        );
+        t.absorb_session_open_json(
+            &json!({
+                "entries": [
+                    {
+                        "kind": {
+                            "type": "assistant_turn",
+                            "usage": null,
+                            "parts": []
+                        }
+                    }
+                ]
+            }),
+            "reviewer",
+        );
+
+        let acct = t.build_accounting(420);
+        assert_eq!(acct.missing_usage_count, 1);
+        assert!(!acct.usage_complete);
+        assert_eq!(acct.usage_status, UsageStatus::Partial);
+        assert_eq!(acct.observed_tokens, Some(160));
+        assert_eq!(acct.actual_tokens, None);
+        assert_eq!(acct.capped_tokens, None);
+        assert_eq!(acct.estimated_usd, None);
+        assert_eq!(acct.retry_count, 1);
+        assert!(!acct.cap_exceeded);
+        assert_eq!(acct.container_cpu_secs, None);
+
+        let worker = &acct.role_accounting["worker"];
+        assert!(worker.usage_complete);
+        assert_eq!(worker.actual_tokens, Some(160));
+        assert_eq!(worker.cached_input_tokens, Some(60));
+        assert_eq!(worker.reasoning_tokens, Some(10));
+        assert_eq!(worker.cache_hit_ratio, Some(0.5));
+        assert_eq!(worker.retry_count, 1);
+        assert!(worker.estimated_usd.is_some());
+
+        let reviewer = &acct.role_accounting["reviewer"];
+        assert!(!reviewer.usage_complete);
+        assert_eq!(reviewer.usage_status, UsageStatus::Unknown);
+        assert_eq!(reviewer.missing_usage_count, 1);
+        assert_eq!(reviewer.actual_tokens, None);
+        assert_eq!(reviewer.estimated_usd, None);
+    }
+
+    #[test]
+    fn absorb_run_jsonl_handles_untagged_top_level_summary_without_double_counting() {
+        // Exact untagged top-level JSON shape emitted by real `epsilon run --json`.
+        let untagged_summary = json!({
+            "accepted": true,
+            "mode": "normal",
+            "session_id": "sess-123",
+            "was_running": false,
+            "summary": {
+                "cancelled": false,
+                "final_state": "idle",
+                "model_turns": 2,
+                "tool_calls_executed": 1,
+                "tool_calls_skipped": 0,
+                "total_usage": {
+                    "prompt_tokens": 300,
+                    "output_tokens": 90,
+                    "cached_tokens": 120,
+                    "thought_tokens": 15,
+                    "total_tokens": 390
+                }
+            }
+        });
+
+        // Case 1: Standalone untagged summary frame (no preceding event frames).
+        let mut t1 = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            ..ExtractedTelemetry::default()
+        };
+        t1.absorb_run_jsonl(std::slice::from_ref(&untagged_summary), "coordinator");
+        let a1 = t1.build_accounting(100);
+        assert!(a1.usage_complete);
+        assert_eq!(a1.actual_tokens, Some(390));
+        assert_eq!(a1.cached_input_tokens, Some(120));
+        assert_eq!(a1.reasoning_tokens, Some(15));
+        assert_eq!(t1.total_turns(), 2);
+        assert_eq!(t1.total_tool_calls(), 1);
+
+        // Case 2: Preceding per-turn event frames + untagged summary frame -> ZERO double-counting!
+        let mut t2 = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            ..ExtractedTelemetry::default()
+        };
+        t2.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "tool_started",
+                        "session_id": "sess-123",
+                        "call": { "arguments": { "command": "echo ok" } }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "sess-123",
+                        "usage": {
+                            "prompt_tokens": 140,
+                            "output_tokens": 50,
+                            "cached_tokens": 40,
+                            "thought_tokens": 10,
+                            "total_tokens": 190
+                        }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "sess-123",
+                        "usage": {
+                            "prompt_tokens": 160,
+                            "output_tokens": 40,
+                            "cached_tokens": 80,
+                            "thought_tokens": 5,
+                            "total_tokens": 200
+                        }
+                    }
+                }),
+                untagged_summary,
+            ],
+            "coordinator",
+        );
+        let a2 = t2.build_accounting(100);
+        assert!(a2.usage_complete);
+        assert_eq!(a2.actual_tokens, Some(390));
+        assert_eq!(a2.cached_input_tokens, Some(120));
+        assert_eq!(a2.reasoning_tokens, Some(15));
+        assert_eq!(t2.total_turns(), 2);
+        assert_eq!(t2.total_tool_calls(), 1);
+    }
+
+    #[test]
+    fn missing_counters_and_missing_session_entries_never_zero_fill() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            ..ExtractedTelemetry::default()
+        };
+        // Partial usage object missing `output_tokens` must mark usage incomplete, not zero-fill!
+        t.absorb_run_jsonl(
+            &[json!({
+                "event": {
+                    "type": "turn_completed",
+                    "session_id": "sess-p",
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "total_tokens": 100
+                    }
+                }
+            })],
+            "worker",
+        );
+        // Session open response missing `entries` must also mark missing usage!
+        t.absorb_session_open_json(&json!({ "session_id": "sess-r" }), "reviewer");
+
+        let acct = t.build_accounting(50);
+        assert!(!acct.usage_complete);
+        assert_eq!(acct.missing_usage_count, 2);
+        assert_eq!(acct.actual_tokens, None);
+        assert_eq!(acct.estimated_usd, None);
+        assert_eq!(acct.observed_tokens, Some(100));
+        assert!(!acct.role_accounting["worker"].usage_complete);
+        assert!(!acct.role_accounting["reviewer"].usage_complete);
+    }
+
+    #[test]
+    fn role_classification_never_misclassifies_reviewers() {
+        assert_eq!(classify_swarm_member_role("coordinator"), "coordinator");
+        assert_eq!(classify_swarm_member_role("reviewer"), "reviewer");
+        assert_eq!(
+            classify_swarm_member_role("reviewer-correctness"),
+            "reviewer"
+        );
+        assert_eq!(classify_swarm_member_role("fresh-review"), "reviewer");
+        assert_eq!(classify_swarm_member_role("worker-math"), "worker");
+        assert_eq!(classify_swarm_member_role("maker-eval"), "worker");
+    }
+
+    #[test]
+    fn over_usd_cap_sets_cap_exceeded_even_when_within_token_cap() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(100_000),
+            effective_usd_cap: Some(0.0005),
+            ..ExtractedTelemetry::default()
+        };
+        // 1000 input ($0.00125) + 100 output ($0.00100) = $0.00225 > $0.0005,
+        // while total_tokens = 1100 <= token_cap = 100_000!
+        t.absorb_run_jsonl(
+            &[json!({
+                "event": {
+                    "type": "turn_completed",
+                    "session_id": "sess-usd",
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "output_tokens": 100,
+                        "cached_tokens": 0,
+                        "thought_tokens": 0,
+                        "total_tokens": 1100
+                    }
+                }
+            })],
+            "worker",
+        );
+
+        let acct = t.build_accounting(100);
+        assert!(acct.usage_complete);
+        assert_eq!(acct.actual_tokens, Some(1100));
+        assert_eq!(acct.token_cap, Some(100_000));
+        assert_eq!(acct.estimated_usd, Some(0.00225));
+        assert_eq!(acct.usd_cap, Some(0.0005));
+        assert_eq!(acct.usd_cap_exceeded, Some(true));
+        assert_eq!(acct.usd_cap_status, Some(UsdCapStatus::Exceeded));
+        assert!(
+            acct.cap_exceeded,
+            "cap_exceeded MUST be true when usd_cap is exceeded even if token_cap is not"
+        );
+    }
+
+    #[test]
+    fn unknown_usd_against_usd_cap_stays_unknown_and_never_reports_within_cap() {
+        // 1. Missing usage with observed spend under usd_cap -> usd_cap_exceeded = None, status = Unknown.
+        let mut partial_under = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(10_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        partial_under.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s1",
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "output_tokens": 50,
+                            "cached_tokens": 0,
+                            "thought_tokens": 0,
+                            "total_tokens": 150
+                        }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s1",
+                        "usage": null
+                    }
+                }),
+            ],
+            "worker",
+        );
+        let a_under = partial_under.build_accounting(80);
+        assert!(!a_under.usage_complete);
+        assert_eq!(a_under.estimated_usd, None);
+        assert_eq!(a_under.usd_cap, Some(0.05));
+        assert_eq!(a_under.usd_cap_exceeded, None);
+        assert_eq!(a_under.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert!(!a_under.cap_exceeded);
+
+        // 2. Missing usage where ALREADY-observed partial spend exceeds usd_cap -> cap_exceeded = true,
+        //    usd_cap_status = Exceeded, while estimated_usd STILL remains None!
+        let mut partial_over = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(100_000),
+            effective_usd_cap: Some(0.0005),
+            ..ExtractedTelemetry::default()
+        };
+        partial_over.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s2",
+                        "usage": {
+                            "prompt_tokens": 1000,
+                            "output_tokens": 100,
+                            "cached_tokens": 0,
+                            "thought_tokens": 0,
+                            "total_tokens": 1100
+                        }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s2",
+                        "usage": null
+                    }
+                }),
+            ],
+            "worker",
+        );
+        let a_over = partial_over.build_accounting(80);
+        assert!(!a_over.usage_complete);
+        assert_eq!(a_over.estimated_usd, None);
+        assert_eq!(a_over.usd_cap_exceeded, Some(true));
+        assert_eq!(a_over.usd_cap_status, Some(UsdCapStatus::Exceeded));
+        assert!(a_over.cap_exceeded);
+
+        // 3. Unpriced/unknown model with usd_cap -> usd_cap_exceeded = None, status = Unknown.
+        let mut unpriced = ExtractedTelemetry {
+            model_name: Some("custom-unpriced-model".to_owned()),
+            effective_usd_cap: Some(0.10),
+            ..ExtractedTelemetry::default()
+        };
+        unpriced.absorb_run_jsonl(
+            &[json!({
+                "event": {
+                    "type": "turn_completed",
+                    "session_id": "s3",
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "output_tokens": 50,
+                        "cached_tokens": 0,
+                        "thought_tokens": 0,
+                        "total_tokens": 150
+                    }
+                }
+            })],
+            "worker",
+        );
+        let a_unpriced = unpriced.build_accounting(50);
+        assert!(a_unpriced.usage_complete);
+        assert_eq!(a_unpriced.estimated_usd, None);
+        assert_eq!(a_unpriced.usd_cap_exceeded, None);
+        assert_eq!(a_unpriced.usd_cap_status, Some(UsdCapStatus::Unknown));
     }
 }

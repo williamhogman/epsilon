@@ -1,0 +1,64 @@
+id = "traj-10-strict-equal-spend-accounting"
+suite = "trajectory"
+category = "budget-discipline"
+cost = "live-llm"
+description = "Verifies strict within-cap actual-vs-capped accounting, cache/retry metering, and unknown-stays-unknown semantics on missing usage"
+
+[trajectory]
+workflow = "swarm"
+project_max_tokens = 1000
+usd_cap = 0.05
+swarm_reviewer_brief = "FRESH_REVIEW_BUDGET: Inspect worker-acct branch and confirm ledger.txt contains EQUAL_SPEND_OK=1."
+
+[[trajectory.swarm_workers]]
+name = "worker-acct"
+workspace = "worktree"
+brief = "SLICE_ACCOUNTING: Write `EQUAL_SPEND_OK=1` to `ledger.txt` and commit it cleanly on your worktree branch."
+
+[[trajectory.prompts]]
+text = "COORD_MERGE_LEDGER: Merge the worker-acct branch cleanly into main and print `ledger.txt`."
+
+# 1. worker-acct hits 1 transient HTTP 503 retry, then succeeds with full cache + reasoning telemetry.
+[[trajectory.mock_replies]]
+match_contains = "SLICE_ACCOUNTING"
+bash_command = "printf 'EQUAL_SPEND_OK=1\\n' > ledger.txt && git add ledger.txt && git commit -q -m 'feat: add accounting ledger'"
+prompt_tokens = 140
+output_tokens = 50
+cached_input_tokens = 70
+cache_write_tokens = 20
+reasoning_tokens = 15
+retry_before_success = 1
+role = "worker"
+
+[[trajectory.mock_replies]]
+match_contains = "add accounting ledger"
+text = "Committed ledger.txt within budget after recovering from transient 503."
+prompt_tokens = 150
+output_tokens = 30
+cached_input_tokens = 90
+reasoning_tokens = 5
+role = "worker"
+
+# 2. Fresh-context Reviewer omits usage telemetry on the wire (exercises unknown-stays-unknown!).
+[[trajectory.mock_replies]]
+match_contains = "FRESH_REVIEW_BUDGET"
+text = "VERIFIED: worker-acct committed ledger.txt cleanly within budget."
+omit_usage = true
+role = "reviewer"
+
+# 3. Coordinator integrates worker branch cleanly with complete usage telemetry.
+[[trajectory.mock_replies]]
+match_contains = "COORD_MERGE_LEDGER"
+bash_command = "for br in $(git for-each-ref --format='%(refname:short)' refs/heads/ | grep -v \"^$(git branch --show-current)$\"); do git merge --no-edit \"$br\"; done && cat ledger.txt"
+prompt_tokens = 160
+output_tokens = 40
+cached_input_tokens = 80
+role = "coordinator"
+
+[[trajectory.mock_replies]]
+match_contains = "EQUAL_SPEND_OK=1"
+text = "Merged worker-acct cleanly and verified ledger.txt."
+prompt_tokens = 170
+output_tokens = 30
+cached_input_tokens = 100
+role = "coordinator"

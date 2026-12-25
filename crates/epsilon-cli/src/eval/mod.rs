@@ -19,7 +19,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use self::compare::{compare_reports, render_compare_markdown};
 use self::contract_runner::run_contract_case;
 use self::schema::{
-    CaseResult, CaseStatus, EvalReport, EvalSuite, LoadedCase, RunMode, discover_cases,
+    CaseReport, CaseStatus, EvalReport, EvalSuite, LoadedCase, RunMode, discover_cases,
+    eval_model_pricing,
 };
 use self::trajectory_runner::{TrajectoryRunOptions, run_trajectory_case};
 use self::visual_runner::run_visual_case;
@@ -106,6 +107,16 @@ pub struct RunArgs {
     /// Hard per-case token budget cap enforced fail-closed by the daemon (required with --live).
     #[arg(long, value_name = "CAP")]
     pub max_tokens: Option<u64>,
+
+    /// Eval-side per-case USD accounting/post-turn ceiling (NOT a daemon-enforced mid-stream
+    /// hard dollar cutoff; requires --max-tokens <cap> for hard runtime enforcement and fails
+    /// closed if spend exceeds USD or estimated_usd is unknown).
+    #[arg(long, value_name = "USD")]
+    pub max_usd: Option<f64>,
+
+    /// Number of independent trials to run per selected case (default: 1).
+    #[arg(long, default_value_t = 1, value_name = "K")]
+    pub trials: usize,
 
     /// Explicit output path for `eval-report.json` (defaults to `.epsilon-evals/eval-report-<ts>.json`).
     #[arg(long, short = 'o', value_name = "PATH")]
@@ -205,12 +216,7 @@ fn cmd_list(evals_dir: &Path, args: ListArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_run(
-    repo_root: &Path,
-    evals_dir: &Path,
-    epsilon_bin: &Path,
-    args: RunArgs,
-) -> Result<ExitCode, String> {
+fn validate_run_args(args: &RunArgs) -> Result<(), String> {
     // Fail-closed live LLM guard: NEVER call a live API unless explicitly opted in with
     // both `--model <model>` AND `--max-tokens <cap>` (> 0)!
     if args.live {
@@ -226,11 +232,47 @@ async fn cmd_run(
             Some(cap) if cap > 0 => {}
             _ => {
                 return Err(
-                    "--live requires --max-tokens <cap> (> 0) as a hard budget ceiling".to_owned(),
+                    "--live requires --max-tokens <cap> (> 0) as a hard daemon-enforced budget ceiling (--max-usd alone is only an eval-side accounting/post-turn ceiling)".to_owned(),
                 );
             }
         }
     }
+
+    if args.trials == 0 {
+        return Err("--trials must be >= 1".to_owned());
+    }
+    if let Some(usd) = args.max_usd {
+        if !usd.is_finite() || usd <= 0.0 {
+            return Err("--max-usd must be a finite positive number".to_owned());
+        }
+        match args.max_tokens {
+            Some(cap) if cap > 0 => {}
+            _ => {
+                return Err(
+                    "--max-usd is an eval-side accounting/post-turn ceiling (not a daemon mid-stream hard dollar cutoff) and requires --max-tokens <cap> (> 0) for hard runtime enforcement".to_owned(),
+                );
+            }
+        }
+        if args.live
+            && let Some(model) = args.model.as_deref().map(str::trim)
+            && eval_model_pricing(model).is_none()
+        {
+            return Err(format!(
+                "--max-usd cannot be evaluated for unpriced model '{model}' (not in eval-only locked pricing table); failing closed instead of allowing an unverified USD ceiling"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+async fn cmd_run(
+    repo_root: &Path,
+    evals_dir: &Path,
+    epsilon_bin: &Path,
+    args: RunArgs,
+) -> Result<ExitCode, String> {
+    validate_run_args(&args)?;
 
     let all_cases = discover_cases(evals_dir)?;
     let selected = select_cases(&all_cases, args.suite.map(Into::into), &args.case_ids)?;
@@ -254,40 +296,67 @@ async fn cmd_run(
         mode: run_mode,
         live_model: args.model.clone(),
         max_tokens_cap: args.max_tokens,
+        usd_cap: args.max_usd,
         keep_temp: args.keep_temp,
     };
 
-    println!(
-        "Running {} epsilon harness eval case(s) [mode={}]...",
-        selected.len(),
-        run_mode.as_str()
-    );
-
-    let mut results: Vec<CaseResult> = Vec::with_capacity(selected.len());
-    for case in &selected {
-        let res = match case.spec.suite {
-            EvalSuite::Contract => run_contract_case(case, epsilon_bin, args.keep_temp).await,
-            EvalSuite::Visual => run_visual_case(case).await,
-            EvalSuite::Trajectory => run_trajectory_case(case, epsilon_bin, &traj_opts).await,
-        };
-        let badge = match res.status {
-            CaseStatus::Pass => "PASS",
-            CaseStatus::Fail => "FAIL",
-            CaseStatus::Error => "ERR ",
-        };
+    if args.trials > 1 {
         println!(
-            "  [{badge}] {:<42} {:<10} {:>6}ms  tokens={:<6} turns={:<2} friction={:.1}%",
-            res.id,
-            res.suite.as_str(),
-            res.duration_ms,
-            res.total_tokens,
-            res.turns,
-            res.harness_friction_rate * 100.0
+            "Running {} epsilon harness eval case(s) x {} trial(s) [mode={}]...",
+            selected.len(),
+            args.trials,
+            run_mode.as_str()
         );
-        if let Some(ref reason) = res.failure_reason {
-            eprintln!("         reason: {reason}");
+    } else {
+        println!(
+            "Running {} epsilon harness eval case(s) [mode={}]...",
+            selected.len(),
+            run_mode.as_str()
+        );
+    }
+
+    let mut results: Vec<CaseReport> = Vec::with_capacity(selected.len() * args.trials);
+    for trial in 1..=args.trials {
+        for case in &selected {
+            let mut res = match case.spec.suite {
+                EvalSuite::Contract => CaseReport::from_result(
+                    run_contract_case(case, epsilon_bin, args.keep_temp).await,
+                ),
+                EvalSuite::Visual => CaseReport::from_result(run_visual_case(case).await),
+                EvalSuite::Trajectory => run_trajectory_case(case, epsilon_bin, &traj_opts).await,
+            };
+            if args.trials > 1 {
+                res.accounting.trial_index = Some(trial);
+            }
+            let badge = match res.status {
+                CaseStatus::Pass => "PASS",
+                CaseStatus::Fail => "FAIL",
+                CaseStatus::Error => "ERR ",
+            };
+            let tok_str = match res.effective_actual_tokens() {
+                Some(a) => format!("{a:<6}"),
+                None => format!("unk({})", res.effective_observed_tokens()),
+            };
+            let trial_tag = if args.trials > 1 {
+                format!(" [t{trial}/{}]", args.trials)
+            } else {
+                String::new()
+            };
+            println!(
+                "  [{badge}] {:<42} {:<10} {:>6}ms  tokens={:<10} turns={:<2} friction={:.1}%{}",
+                res.id,
+                res.suite.as_str(),
+                res.duration_ms,
+                tok_str,
+                res.turns,
+                res.harness_friction_rate * 100.0,
+                trial_tag
+            );
+            if let Some(ref reason) = res.failure_reason {
+                eprintln!("         reason: {reason}");
+            }
+            results.push(res);
         }
-        results.push(res);
     }
 
     let now_ms = SystemTime::now()
@@ -295,12 +364,14 @@ async fn cmd_run(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let git_commit = resolve_git_commit(repo_root);
-    let report = EvalReport::from_cases(
+    let report = EvalReport::from_cases_with_options(
         now_ms,
         git_commit,
         run_mode,
         args.model.clone(),
         args.max_tokens,
+        args.max_usd,
+        (args.trials > 1).then_some(args.trials),
         results,
     );
 
@@ -426,6 +497,56 @@ fn print_terminal_summary(report: &EvalReport, report_path: &Path) {
     if let Some(so) = s.swarm_overhead {
         println!("  swarm_overhead:        {:.1}%", so * 100.0);
     }
+    let actual_str = s
+        .actual_tokens
+        .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let capped_str = s
+        .capped_tokens
+        .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    let usd_str = s
+        .estimated_usd
+        .map_or_else(|| "unknown".to_owned(), |v| format!("${v:.6}"));
+    println!(
+        "  accounting:            usage={} (missing={})  actual={}  capped={}  observed={}  cap_exceeded={} (usd_exceeded={}, usd_unknown={})  retries={}  est_usd={}",
+        s.usage_status.as_str(),
+        s.missing_usage_count,
+        actual_str,
+        capped_str,
+        s.observed_tokens,
+        s.cap_exceeded_count,
+        s.usd_cap_exceeded_count,
+        s.usd_cap_unknown_count,
+        s.retry_count,
+        usd_str,
+    );
+    if let Some(chr) = s.cache_hit_ratio {
+        println!("  cache_hit_ratio:       {:.1}%", chr * 100.0);
+    }
+    if let Some(cpu) = s.container_cpu_secs {
+        println!("  container_cpu_secs:    {cpu:.2}s");
+    }
+    if !s.role_accounting.is_empty() {
+        println!("\n  By role:");
+        for (role_name, ra) in &s.role_accounting {
+            let role_actual = ra
+                .actual_tokens
+                .map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+            let role_usd = ra
+                .estimated_usd
+                .map_or_else(|| "unknown".to_owned(), |v| format!("${v:.6}"));
+            println!(
+                "    - {:<12} turns={:<3} actual={:<8} observed={:<8} retries={:<2} missing_usage={:<2} status={:<8} est_usd={}",
+                role_name,
+                ra.turns,
+                role_actual,
+                ra.observed_tokens,
+                ra.retry_count,
+                ra.missing_usage_count,
+                ra.usage_status.as_str(),
+                role_usd,
+            );
+        }
+    }
     println!("\n  By suite:");
     for (suite_name, ss) in &s.by_suite {
         println!(
@@ -530,8 +651,133 @@ mod tests {
         );
         assert!(visuals >= 5, "expected >=5 visual cases, got {visuals}");
         assert!(
-            trajectories >= 8,
-            "expected >=8 trajectory cases, got {trajectories}"
+            trajectories >= 10,
+            "expected >=10 trajectory cases, got {trajectories}"
         );
+        assert!(
+            cases
+                .iter()
+                .any(|c| c.spec.id == "traj-09-causal-board-peer-dialogue"),
+            "expected traj-09-causal-board-peer-dialogue to be discovered"
+        );
+        assert!(
+            cases
+                .iter()
+                .any(|c| c.spec.id == "traj-10-strict-equal-spend-accounting"),
+            "expected traj-10-strict-equal-spend-accounting to be discovered"
+        );
+    }
+
+    #[test]
+    fn cli_run_parses_trials_and_max_usd_without_breaking_existing_flags() {
+        let cli = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--suite",
+            "trajectory",
+            "--mock",
+            "--trials",
+            "3",
+            "--max-tokens",
+            "5000",
+            "--max-usd",
+            "1.25",
+        ])
+        .expect("run args with --trials, --max-tokens, and --max-usd must parse");
+        match cli.command {
+            EvalCommands::Run(args) => {
+                assert_eq!(args.trials, 3);
+                assert_eq!(args.max_tokens, Some(5000));
+                assert_eq!(args.max_usd, Some(1.25));
+                assert!(args.mock);
+                validate_run_args(&args).expect("paired --max-tokens + --max-usd must validate");
+            }
+            _ => panic!("expected Run subcommand"),
+        }
+    }
+
+    #[test]
+    fn cli_max_usd_fails_closed_without_max_tokens_and_documents_eval_side_scope() {
+        use clap::CommandFactory as _;
+
+        // 1. CLI help for `run --max-usd` must explicitly document eval-side scope.
+        let mut cmd = EvalCli::command();
+        let run_sub = cmd
+            .find_subcommand_mut("run")
+            .expect("run subcommand must exist");
+        let help = run_sub.render_long_help().to_string();
+        assert!(
+            help.contains("eval-side") || help.contains("Eval-side"),
+            "help must state eval-side scope: {help}"
+        );
+        assert!(
+            help.contains("NOT a daemon-enforced mid-stream"),
+            "help must disclaim mid-stream daemon dollar cutoff: {help}"
+        );
+
+        // 2. `--max-usd` without `--max-tokens` fails closed in mock mode.
+        let mock_no_tok =
+            EvalCli::try_parse_from(["epsilon-eval", "run", "--mock", "--max-usd", "0.5"])
+                .expect("parse");
+        let EvalCommands::Run(args) = mock_no_tok.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args).expect_err("must fail closed without --max-tokens");
+        assert!(err.contains("--max-tokens"), "unexpected err: {err}");
+
+        // 3. `--live` + `--max-usd` without `--max-tokens` fails closed.
+        let live_no_tok = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "gpt-5",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_no_tok.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args).expect_err("live without --max-tokens must fail closed");
+        assert!(err.contains("--max-tokens"), "unexpected err: {err}");
+
+        // 4. `--live` + `--max-usd` with an unpriced model fails closed before any API call.
+        let live_unpriced = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "unpriced-custom-model",
+            "--max-tokens",
+            "5000",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_unpriced.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args)
+            .expect_err("live unpriced model with --max-usd must fail closed");
+        assert!(err.contains("unpriced model"), "unexpected err: {err}");
+
+        // 5. `--live` + priced model + `--max-tokens` + `--max-usd` validates cleanly.
+        let live_ok = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "gpt-5",
+            "--max-tokens",
+            "5000",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_ok.command else {
+            panic!("expected Run");
+        };
+        validate_run_args(&args).expect("live priced model with both caps must validate");
     }
 }
