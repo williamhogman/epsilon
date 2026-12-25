@@ -40,6 +40,8 @@ is_known_non_negative = _controls.is_known_non_negative
 is_known_positive_int = _controls.is_known_positive_int
 is_strict_bool = _controls.is_strict_bool
 is_unit_interval = _controls.is_unit_interval
+json_field_values = _controls.json_field_values
+load_experiment_json = _controls.load_experiment_json
 load_experiment_spec = _controls.load_experiment_spec
 select_best_of_k_deterministic = _controls.select_best_of_k_deterministic
 
@@ -1034,6 +1036,69 @@ def evaluate_paired_experiment(
     )
 
 
+def _ambiguous_loss_vetoes(payload: Any) -> tuple[str, ...]:
+    """Follow actual EXP-1 trial paths, never combinations of duplicate fields."""
+    members = (
+        (name, arm)
+        for arms in json_field_values(payload, "arms")
+        for name in ("control", "treatment")
+        for arm in json_field_values(arms, name)
+    )
+    for name, arm in members:
+        for trials in json_field_values(arm, "trials"):
+            if not isinstance(trials, list):
+                continue
+            for trial in trials:
+                counts = json_field_values(trial, "uncommitted_edits_lost")
+                # Contradictory counts alone cannot establish loss. If every
+                # reading is positive, the fact of loss is sufficient [D35].
+                if counts and all(is_known_positive_int(count) for count in counts):
+                    return (
+                        f"[D35] HARD VETO: arm '{name}' reported lost uncommitted "
+                        "dirty/untracked edits (zero tolerance; automatic REJECT)",
+                    )
+    return ()
+
+
+def _evaluate_files(manifest: str, report: str) -> DecisionReport:
+    errors: list[str] = []
+    experiment_id = ""
+    spec = None
+    payload = None
+    try:
+        spec = load_experiment_spec(manifest)
+        experiment_id = spec.experiment_id
+    except _controls.DuplicateJsonFields as exc:
+        errors.append(f"invalid manifest: {exc}")
+        ids = json_field_values(exc.document, "experiment_id")
+        if ids and all(value == "EXP-1" for value in ids):
+            experiment_id = "EXP-1"
+    except (OSError, ValueError) as exc:
+        errors.append(f"invalid manifest: {exc}")
+
+    if spec is not None or experiment_id == "EXP-1":
+        try:
+            payload = load_experiment_json(report)
+        except _controls.DuplicateJsonFields as exc:
+            errors.append(f"invalid report: {exc}")
+            payload = exc.document
+        except (OSError, ValueError) as exc:
+            errors.append(f"invalid report: {exc}")
+
+    if spec is not None and not errors:
+        return evaluate_paired_experiment(spec, payload)
+
+    vetoes = _ambiguous_loss_vetoes(payload) if experiment_id == "EXP-1" else ()
+    return DecisionReport(
+        experiment_id=experiment_id,
+        verdict=Verdict.REJECT if vetoes else Verdict.INVALID_EXPERIMENT_DESIGN,
+        reasons=(*vetoes, *errors),
+        vetoes=vetoes,
+        arm_summaries={},
+        thresholds={},
+    )
+
+
 def _cmd_validate_manifests(manifests_dir: Path) -> int:
     paths = sorted(manifests_dir.glob("*.json"))
     if not paths:
@@ -1079,10 +1144,14 @@ def _cmd_selftest(base_dir: Path) -> int:
 
     failures = 0
     for fpath in fixture_paths:
-        payload = json.loads(fpath.read_text(encoding="utf-8"))
-        manifest_name = payload["manifest"]
-        expected = payload["expected_verdict"]
-        spec = load_experiment_spec(manifests_dir / manifest_name)
+        try:
+            payload = load_experiment_json(fpath)
+            expected = payload["expected_verdict"]
+            spec = load_experiment_spec(manifests_dir / payload["manifest"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            failures += 1
+            print(f"FAIL {fpath.name}: invalid fixture or manifest ({exc})")
+            continue
         decision = evaluate_paired_experiment(spec, payload)
         if decision.verdict.value != expected:
             failures += 1
@@ -1131,22 +1200,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "validate-manifests":
         return _cmd_validate_manifests(Path(args.manifests_dir))
     if args.command == "evaluate":
-        spec = None
-        try:
-            spec = load_experiment_spec(args.manifest)
-            payload = json.loads(Path(args.report).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            decision = DecisionReport(
-                experiment_id=spec.experiment_id if spec else "",
-                verdict=Verdict.INVALID_EXPERIMENT_DESIGN,
-                reasons=(f"invalid {'report' if spec else 'manifest'}: {exc}",),
-                vetoes=(),
-                arm_summaries={},
-                thresholds=_serialize_thresholds(spec) if spec else {},
-                calibration_disclaimer=spec.calibration_disclaimer if spec else CALIBRATION_DISCLAIMER,
-            )
-        else:
-            decision = evaluate_paired_experiment(spec, payload)
+        decision = _evaluate_files(args.manifest, args.report)
         print(decision.to_json() if args.as_json else decision.to_markdown())
         return 0 if decision.verdict == Verdict.ADOPT_CANDIDATE else 2
     if args.command == "selftest":

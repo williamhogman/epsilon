@@ -496,10 +496,52 @@ class ExperimentSpec:
         )
 
 
+@dataclass(frozen=True)
+class _AmbiguousObject:
+    pairs: list[tuple[str, Any]]
+
+
+class DuplicateJsonFields(ValueError):
+    """Keep ambiguous evidence available only for checking the [D35] veto."""
+
+    def __init__(self, document: Any) -> None:
+        super().__init__("duplicate JSON field name")
+        self.document = document
+
+
+def json_field_values(obj: Any, name: str) -> tuple[Any, ...]:
+    """Read each occurrence without choosing between repeated names."""
+    if isinstance(obj, _AmbiguousObject):
+        return tuple(v for k, v in obj.pairs if k == name)
+    if isinstance(obj, dict) and name in obj:
+        return (obj[name],)
+    return ()
+
+
+def load_experiment_json(path: str | Path) -> Any:
+    """Reject duplicates after decoding so unrelated [D35] evidence survives."""
+    ambiguous = False
+
+    def decode_object(pairs: list[tuple[str, Any]]) -> dict[str, Any] | _AmbiguousObject:
+        nonlocal ambiguous
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            ambiguous = True
+            return _AmbiguousObject(pairs)
+        return fields
+
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=decode_object)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    if ambiguous:
+        raise DuplicateJsonFields(document)
+    return document
+
+
 def load_experiment_spec(path: str | Path) -> ExperimentSpec:
     """Load and parse a declarative JSON experiment manifest."""
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    return ExperimentSpec.from_dict(raw)
+    return ExperimentSpec.from_dict(load_experiment_json(path))
 
 
 # ---------------------------------------------------------------------------
