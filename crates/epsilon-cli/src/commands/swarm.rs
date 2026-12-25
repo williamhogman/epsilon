@@ -1662,6 +1662,57 @@ fn build_cos_enable_params(
     Value::Object(map)
 }
 
+/// Human digest (proposed). Read only displayed fields from the original reply:
+/// ProjectCosDigest's serde defaults would turn absent observations into zeros.
+fn format_cos_digest(reply: &Value, requested_project: Option<&str>) -> CliResult<String> {
+    let projects = reply
+        .get("projects")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CliError::Usage("invalid cos.digest projects list".into()))?;
+    if projects.is_empty() {
+        return Ok("no projects in digest\n".into());
+    }
+
+    let mut output = String::new();
+    let mut previous_slug: Option<&str> = None;
+    for (index, project) in projects.iter().enumerate() {
+        // Keep arbitrary reply text out of diagnostics as well as stdout.
+        let invalid =
+            |key: &str| CliError::Usage(format!("invalid cos.digest projects[{index}].{key}"));
+        let slug = project
+            .get("slug")
+            .and_then(Value::as_str)
+            .filter(|s| epsilon_proto::ProjectSlug::is_valid(s))
+            .ok_or_else(|| invalid("slug"))?;
+        if requested_project.is_some_and(|expected| expected != slug)
+            || previous_slug.is_some_and(|prev| prev >= slug)
+        {
+            return Err(invalid("slug"));
+        }
+        previous_slug = Some(slug);
+
+        let field = |key: &str, valid: fn(&Value) -> bool| match project.get(key) {
+            None => Ok("unknown".to_owned()),
+            Some(value) if valid(value) => Ok(value.to_string()),
+            Some(_) => Err(invalid(key)),
+        };
+        let count = |key| field(key, Value::is_u64);
+        // Working is a roster state. Blocked and Faulted are dispositions.
+        output.push_str(&format!(
+            "{slug}: members working={} blocked/faulted={}  unarchived_swarms={}\n  \
+             open_approvals={} open_questions={} open_alerts={}  cos_enabled={}\n",
+            count("working_members")?,
+            count("blocked_or_stalled_members")?,
+            count("active_swarms")?,
+            count("open_approvals")?,
+            count("open_questions")?,
+            count("open_alerts")?,
+            field("cos_enabled", Value::is_boolean)?,
+        ));
+    }
+    Ok(output)
+}
+
 pub(super) async fn run_user_agent_command(
     client: &RpcClient,
     args: UserAgentArgs,
@@ -1829,36 +1880,15 @@ pub(super) async fn run_user_agent_command(
         }
         UserAgentCommands::Digest { project, no_memory } => {
             let mut map = serde_json::Map::new();
-            if let Some(slug) = project {
-                map.insert("project".to_owned(), Value::String(slug));
+            if let Some(slug) = &project {
+                map.insert("project".to_owned(), Value::String(slug.clone()));
             }
             map.insert("include_memory".to_owned(), Value::Bool(!no_memory));
             let val = client.call("cos.digest", Value::Object(map)).await?;
             if json_out {
                 print_json(&val)?;
-            } else if let Some(projects) = val.get("projects").and_then(Value::as_array) {
-                if projects.is_empty() {
-                    println!("no projects in digest");
-                } else {
-                    for p in projects {
-                        let slug = p.get("slug").and_then(Value::as_str).unwrap_or("-");
-                        let cos_enabled = p
-                            .get("cos_enabled")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        let active_swarms =
-                            p.get("active_swarms").and_then(Value::as_u64).unwrap_or(0);
-                        let open_cards =
-                            p.get("open_approvals").and_then(Value::as_u64).unwrap_or(0)
-                                + p.get("open_questions").and_then(Value::as_u64).unwrap_or(0)
-                                + p.get("open_alerts").and_then(Value::as_u64).unwrap_or(0);
-                        println!(
-                            "{slug}: cos_enabled={cos_enabled} active_swarms={active_swarms} open_cards={open_cards}"
-                        );
-                    }
-                }
             } else {
-                print_json(&val)?;
+                print!("{}", format_cos_digest(&val, project.as_deref())?);
             }
         }
         UserAgentCommands::Migrate {
@@ -2250,6 +2280,93 @@ mod tests {
 
     use super::*;
     use crate::commands::{Cli, Commands, ProjectArgs, ProjectCommands};
+
+    #[test]
+    fn cos_digest_shows_roster_and_open_counts_per_project_without_private_text() {
+        let snapshot: epsilon_proto::CosDigestSnapshot = serde_json::from_value(json!({
+            "generated_at_ms": 1000,
+            "projects": [{
+                "slug": "alpha", "title": "Private title", "cos_enabled": true,
+                "active_swarms": 53, "working_members": 1, "blocked_or_stalled_members": 0,
+                "open_approvals": 0, "open_questions": 1, "open_alerts": 45,
+                "latest_activity_ms": 900, "memory_summary": "Private\n\u{1b}[2J"
+            }, {
+                "slug": "beta", "title": "Private area", "kind": "area", "boundary": "sealed",
+                "cos_enabled": false, "active_swarms": 1, "working_members": 0,
+                "blocked_or_stalled_members": 2, "open_approvals": 3,
+                "open_questions": 0, "open_alerts": 0
+            }]
+        }))
+        .unwrap();
+        let reply = serde_json::to_value(snapshot).unwrap();
+        assert_eq!(
+            format_cos_digest(&reply, None).unwrap(),
+            concat!(
+                "alpha: members working=1 blocked/faulted=0  unarchived_swarms=53\n",
+                "  open_approvals=0 open_questions=1 open_alerts=45  cos_enabled=true\n",
+                "beta: members working=0 blocked/faulted=2  unarchived_swarms=1\n",
+                "  open_approvals=3 open_questions=0 open_alerts=0  cos_enabled=false\n",
+            )
+        );
+        assert!(format_cos_digest(&reply, Some("alpha")).is_err());
+    }
+
+    #[test]
+    fn cos_digest_preserves_empty_output_and_distinguishes_missing_from_zero() {
+        assert_eq!(
+            format_cos_digest(&json!({"projects": []}), None).unwrap(),
+            "no projects in digest\n"
+        );
+        let legacy = json!({"projects": [{"slug": "alpha", "open_questions": 0}]});
+        assert_eq!(
+            format_cos_digest(&legacy, Some("alpha")).unwrap(),
+            concat!(
+                "alpha: members working=unknown blocked/faulted=unknown  unarchived_swarms=unknown\n",
+                "  open_approvals=unknown open_questions=0 open_alerts=unknown  cos_enabled=unknown\n",
+            )
+        );
+    }
+
+    #[test]
+    fn cos_digest_rejects_malformed_replies_without_echoing_values_or_partial_rows() {
+        for reply in [
+            json!({}),
+            json!({"projects": null}),
+            json!({"projects": {}}),
+        ] {
+            assert!(format_cos_digest(&reply, None).is_err());
+        }
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"slug": "private\n\u{1b}[2J"}),
+            json!({"slug": "alpha"}),
+            json!({"slug": "beta", "cos_enabled": "private"}),
+            json!({"slug": "beta", "active_swarms": null}),
+            json!({"slug": "beta", "working_members": -1}),
+            json!({"slug": "beta", "blocked_or_stalled_members": 1.5}),
+            json!({"slug": "beta", "open_approvals": true}),
+            json!({"slug": "beta", "open_questions": []}),
+            json!({"slug": "beta", "open_alerts": "private"}),
+        ] {
+            let reply = json!({"projects": [{"slug": "alpha"}, bad]});
+            let error = format_cos_digest(&reply, None).unwrap_err().to_string();
+            assert!(error.starts_with("invalid cos.digest projects[1]."));
+            assert!(!error.contains("private") && !error.contains("alpha"));
+        }
+    }
+
+    #[test]
+    fn cos_digest_keeps_full_width_counts_separate() {
+        let max = u64::MAX;
+        let reply = json!({"projects": [{
+            "slug": "alpha", "open_approvals": max, "open_questions": max, "open_alerts": max
+        }]});
+        let text = format_cos_digest(&reply, None).unwrap();
+        assert!(text.contains(&format!(
+            "open_approvals={max} open_questions={max} open_alerts={max}"
+        )));
+    }
 
     #[test]
     fn project_create_remote_and_resolve_slug_cli_flags_parse() {
