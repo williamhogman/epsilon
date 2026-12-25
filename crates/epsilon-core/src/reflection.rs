@@ -6,7 +6,7 @@
 //! Zero OS I/O, zero network, zero LLM tokens, and `BTreeMap`/`BTreeSet` only (`PR-01`).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map::Entry};
 
 use epsilon_proto::reflection::{
     DefectOutcomeSummary, MAX_DEFECT_KEY_LEN, OutcomeVerificationReport, OutcomeVerificationStatus,
@@ -151,20 +151,16 @@ pub fn extract_session_metrics_with_context(
 ) -> SessionMetrics {
     let mut assistant_turns: u32 = 0;
     let mut user_prompts: u32 = 0;
-    let mut tool_calls: u32 = 0;
     let mut tool_errors: u32 = 0;
-    let mut sleep_calls: u32 = 0;
     let mut compactions: u32 = 0;
     let mut prompt_tokens: u64 = 0;
     let mut cached_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
     let mut total_tokens: u64 = 0;
 
-    let mut seen_call_ids: BTreeSet<String> = BTreeSet::new();
-    let mut bash_cmd_by_call_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut failed_bash_cmd_counts: BTreeMap<String, u32> = BTreeMap::new();
     let mut derived_outcome = SessionOutcome::Unknown;
 
+    // Keep outcome and raw error accounting in append order across the full tree.
     for entry in entries {
         match &entry.kind {
             EntryKind::SessionMeta(_) | EntryKind::ModelChange { .. } => {}
@@ -175,22 +171,11 @@ pub fn extract_session_metrics_with_context(
                 }
             }
             EntryKind::AssistantTurn {
-                parts,
                 usage,
                 finish_reason,
+                ..
             } => {
                 assistant_turns = assistant_turns.saturating_add(1);
-                for part in parts {
-                    if let AssistantPart::ToolCall(call) = part {
-                        record_tool_call_entry(
-                            call,
-                            &mut seen_call_ids,
-                            &mut bash_cmd_by_call_id,
-                            &mut tool_calls,
-                            &mut sleep_calls,
-                        );
-                    }
-                }
                 if let Some(u) = usage {
                     prompt_tokens = prompt_tokens.saturating_add(u.prompt_tokens);
                     cached_tokens = cached_tokens.saturating_add(u.cached_tokens);
@@ -206,29 +191,10 @@ pub fn extract_session_metrics_with_context(
                     derived_outcome = SessionOutcome::Completed;
                 }
             }
-            EntryKind::ToolCall(call) => {
-                record_tool_call_entry(
-                    call,
-                    &mut seen_call_ids,
-                    &mut bash_cmd_by_call_id,
-                    &mut tool_calls,
-                    &mut sleep_calls,
-                );
-            }
+            EntryKind::ToolCall(_) => {}
             EntryKind::ToolResult(res) => {
-                if !res.skipped && !seen_call_ids.contains(&res.call_id) {
-                    tool_calls = tool_calls.saturating_add(1);
-                }
-                let failed =
-                    !res.skipped && (res.is_error || res.exit_code.is_some_and(|code| code != 0));
-                if failed {
+                if tool_result_failed(res) {
                     tool_errors = tool_errors.saturating_add(1);
-                    if res.tool == CoreTool::Bash
-                        && let Some(norm_cmd) = bash_cmd_by_call_id.get(&res.call_id)
-                    {
-                        let count = failed_bash_cmd_counts.entry(norm_cmd.clone()).or_insert(0);
-                        *count = count.saturating_add(1);
-                    }
                     derived_outcome = SessionOutcome::Error;
                 } else if derived_outcome == SessionOutcome::Unknown {
                     derived_outcome = SessionOutcome::Completed;
@@ -251,6 +217,27 @@ pub fn extract_session_metrics_with_context(
                 derived_outcome = SessionOutcome::Aborted;
             }
             EntryKind::CardRef { .. } => {}
+        }
+    }
+
+    let (occurrences, orphan_results) = tool_call_occurrences(entries);
+    let mut tool_calls = orphan_results;
+    let mut sleep_calls: u32 = 0;
+    let mut failed_bash_cmd_counts: BTreeMap<String, u32> = BTreeMap::new();
+    for ToolOccurrence { call, failed } in occurrences {
+        tool_calls = tool_calls.saturating_add(1);
+        if call.tool == CoreTool::Bash
+            && let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str())
+        {
+            if contains_sleep_heuristic(cmd) {
+                sleep_calls = sleep_calls.saturating_add(1);
+            }
+            if failed && !cmd.trim().is_empty() {
+                let count = failed_bash_cmd_counts
+                    .entry(normalize_command(cmd))
+                    .or_insert(0);
+                *count = count.saturating_add(1);
+            }
         }
     }
 
@@ -1171,28 +1158,105 @@ pub fn evaluate_synthesis_gate(
     }
 }
 
-fn record_tool_call_entry(
-    call: &ToolCall,
-    seen_call_ids: &mut BTreeSet<String>,
-    bash_cmd_by_call_id: &mut BTreeMap<String, String>,
-    tool_calls: &mut u32,
-    sleep_calls: &mut u32,
-) {
-    if !seen_call_ids.insert(call.id.clone()) {
-        return;
+fn tool_result_failed(res: &epsilon_proto::ToolResult) -> bool {
+    !res.skipped && (res.is_error || res.exit_code.is_some_and(|code| code != 0))
+}
+
+struct ToolOccurrence<'a> {
+    call: &'a ToolCall,
+    failed: bool,
+}
+
+// Providers allocate IDs against projected context. Match pending calls along each
+// branch, but count a declaration only once across all its descendant results.
+fn tool_call_occurrences<'a>(entries: &'a [SessionEntry]) -> (Vec<ToolOccurrence<'a>>, u32) {
+    enum Step<'a> {
+        Visit(usize),
+        UndoCall(&'a str),
+        UndoResult(&'a str, usize),
     }
-    *tool_calls = tool_calls.saturating_add(1);
-    if call.tool == CoreTool::Bash
-        && let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str())
-    {
-        if contains_sleep_heuristic(cmd) {
-            *sleep_calls = sleep_calls.saturating_add(1);
-        }
-        let norm = normalize_command(cmd);
-        if !norm.is_empty() {
-            bash_cmd_by_call_id.insert(call.id.clone(), norm);
+
+    // Split at the same batch boundaries as repair_unmatched_tool_calls (ADR 0021).
+    // Parentless linear transcripts use append order. Only link to earlier entries.
+    let mut by_id: BTreeMap<_, usize> = BTreeMap::new();
+    let mut children = vec![Vec::new(); entries.len()];
+    let mut stack = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        let parent = match &entry.parent_id {
+            Some(id) => by_id.get(id).copied(),
+            None => i.checked_sub(1),
+        };
+        by_id.insert(&entry.id, i);
+        if matches!(
+            &entry.kind,
+            EntryKind::ToolCall(_)
+                | EntryKind::ToolResult(_)
+                | EntryKind::ModelChange { .. }
+                | EntryKind::CardRef { .. }
+                | EntryKind::SessionMeta(_)
+        ) && let Some(parent) = parent
+        {
+            children[parent].push(i);
+        } else {
+            stack.push(Step::Visit(i));
         }
     }
+    drop(by_id);
+
+    // Iterative depth-first traversal. Undo each pending-map change after the
+    // subtree, so even a fork at every result uses linear space and no recursion.
+    let mut pending = BTreeMap::new();
+    let mut occurrences = Vec::new();
+    let mut orphan_results: u32 = 0;
+    while let Some(step) = stack.pop() {
+        let i = match step {
+            Step::Visit(i) => i,
+            Step::UndoCall(id) => {
+                pending.remove(id);
+                continue;
+            }
+            Step::UndoResult(id, index) => {
+                pending.insert(id, index);
+                continue;
+            }
+        };
+        let mut declare = |call: &'a ToolCall| {
+            // An AssistantPart and a standalone ToolCall can describe one call.
+            if let Entry::Vacant(slot) = pending.entry(call.id.as_str()) {
+                slot.insert(occurrences.len());
+                occurrences.push(ToolOccurrence {
+                    call,
+                    failed: false,
+                });
+                stack.push(Step::UndoCall(&call.id));
+            }
+        };
+        match &entries[i].kind {
+            EntryKind::AssistantTurn { parts, .. } => {
+                for part in parts {
+                    if let AssistantPart::ToolCall(call) = part {
+                        declare(call);
+                    }
+                }
+            }
+            EntryKind::ToolCall(call) => declare(call),
+            EntryKind::ToolResult(res) => {
+                if let Some((id, index)) = pending.remove_entry(res.call_id.as_str()) {
+                    // A sibling crash repair can close the same call as a real result.
+                    // Its raw error still counts, but it cannot repeat the command.
+                    if res.tool == CoreTool::Bash && tool_result_failed(res) {
+                        occurrences[index].failed = true;
+                    }
+                    stack.push(Step::UndoResult(id, index));
+                } else if !res.skipped {
+                    orphan_results = orphan_results.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+        stack.extend(children[i].iter().copied().map(Step::Visit));
+    }
+    (occurrences, orphan_results)
 }
 
 fn is_error_finish_reason(reason: &str) -> bool {
@@ -2892,6 +2956,208 @@ mod tests {
             kind,
             idempotency_key: None,
         }
+    }
+
+    fn bash_call(id: &str, command: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            tool: CoreTool::Bash,
+            arguments: json!({ "command": command }),
+            thought_signature: None,
+        }
+    }
+
+    fn tool_turn(calls: impl IntoIterator<Item = ToolCall>) -> EntryKind {
+        EntryKind::AssistantTurn {
+            parts: calls.into_iter().map(AssistantPart::ToolCall).collect(),
+            usage: None,
+            finish_reason: None,
+        }
+    }
+
+    fn bash_result(id: &str, exit_code: Option<i32>) -> EntryKind {
+        EntryKind::ToolResult(ToolResult {
+            call_id: id.into(),
+            tool: CoreTool::Bash,
+            output: String::new(),
+            is_error: exit_code.is_some_and(|code| code != 0),
+            skipped: exit_code.is_none(),
+            exit_code,
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        })
+    }
+
+    // Each row names its parent's index in append order, with SessionMeta at zero.
+    fn tool_metrics(rows: impl IntoIterator<Item = (usize, EntryKind)>) -> SessionMetrics {
+        let meta = sample_meta("sess-tools", false);
+        let mut entries = vec![entry("ent-0", 100, EntryKind::SessionMeta(meta.clone()))];
+        for (parent, kind) in rows {
+            let i = entries.len();
+            let mut next = entry(&format!("ent-{i}"), 100 + i as u64, kind);
+            next.parent_id = Some(entries[parent].id.clone());
+            entries.push(next);
+        }
+        extract_session_metrics_with_context(
+            &meta,
+            &entries,
+            None,
+            Some(SessionOutcome::Completed),
+            200,
+            100,
+        )
+    }
+
+    #[test]
+    fn reused_call_id_after_compaction_groups_only_matching_failures() {
+        let compact = EntryKind::Compaction {
+            summary: "checkpoint".into(),
+            replaces_through_id: EntryId::from("ent-2"),
+        };
+        let metrics = tool_metrics([
+            (0, tool_turn([bash_call("same", "exit 8")])),
+            (1, bash_result("same", Some(8))),
+            (2, compact),
+            (3, tool_turn([bash_call("same", "exit 7")])),
+            (4, bash_result("same", Some(7))),
+        ]);
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.tool_errors, 2);
+        assert_eq!(metrics.repeated_failed_cmds, 0);
+        assert!(!should_reflect(&metrics, ReflectionPolicy::OnAnomaly, None).should_reflect);
+    }
+
+    #[test]
+    fn reused_call_id_after_success_preserves_a_real_repeat_and_sleep() {
+        let metrics = tool_metrics([
+            (0, tool_turn([bash_call("same", "true")])),
+            (1, bash_result("same", Some(0))),
+            (
+                2,
+                EntryKind::Compaction {
+                    summary: "checkpoint".into(),
+                    replaces_through_id: EntryId::from("ent-2"),
+                },
+            ),
+            (3, tool_turn([bash_call("same", "sleep 1 && exit 7")])),
+            (4, bash_result("same", Some(7))),
+            (5, tool_turn([bash_call("other", "sleep  1 && exit 7")])),
+            (6, bash_result("other", Some(7))),
+        ]);
+        assert_eq!(metrics.tool_calls, 3);
+        assert_eq!(metrics.tool_errors, 2);
+        assert_eq!(metrics.repeated_failed_cmds, 1);
+        assert_eq!(metrics.sleep_calls, 2);
+    }
+
+    #[test]
+    fn reused_call_id_on_sibling_branches_restores_the_parent_batch() {
+        let metrics = tool_metrics([
+            (0, tool_turn([bash_call("same", "exit 8")])),
+            (0, tool_turn([bash_call("same", "exit 7")])),
+            (2, bash_result("same", Some(7))),
+            (1, bash_result("same", Some(8))),
+        ]);
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.tool_errors, 2);
+        assert_eq!(metrics.repeated_failed_cmds, 0);
+    }
+
+    #[test]
+    fn pending_calls_deduplicate_dual_records_and_consume_skips() {
+        let sleep = bash_call("same", "sleep 1");
+        let metrics = tool_metrics([
+            (0, tool_turn([bash_call("first", "exit 7"), sleep.clone()])),
+            (1, bash_result("first", Some(7))),
+            (2, EntryKind::ToolCall(sleep.clone())),
+            (3, bash_result("same", None)),
+            (4, EntryKind::ToolCall(sleep)),
+            (5, bash_result("same", Some(0))),
+            (6, bash_result("orphan", None)),
+            (7, bash_result("orphan", Some(7))),
+        ]);
+        assert_eq!(metrics.tool_calls, 4);
+        assert_eq!(metrics.sleep_calls, 2);
+        assert_eq!(metrics.tool_errors, 2);
+        assert_eq!(metrics.repeated_failed_cmds, 0);
+    }
+
+    #[test]
+    fn sibling_crash_repair_counts_an_error_without_repeating_the_call() {
+        let image = ToolCall {
+            id: "same".into(),
+            tool: CoreTool::ViewImage,
+            arguments: json!({ "path": "image.png" }),
+            thought_signature: None,
+        };
+        let skipped = ToolResult {
+            call_id: "same".into(),
+            tool: CoreTool::ViewImage,
+            output: String::new(),
+            is_error: false,
+            skipped: true,
+            exit_code: None,
+            spilled_log_path: None,
+            task_id: None,
+            image: None,
+        };
+        let turn = tool_turn([bash_call("same", "exit 7")]);
+        let repair =
+            crate::repair_unmatched_tool_calls(&[entry("ent-3", 103, turn.clone())], 105, || {
+                EntryId::from("ent-5")
+            })
+            .pop()
+            .expect("interrupted call");
+        let mut rows = vec![
+            (0, tool_turn([image])),
+            (1, EntryKind::ToolResult(skipped)),
+            (0, turn),
+            (3, bash_result("same", Some(7))),
+            (3, repair.kind),
+        ];
+        let metrics = tool_metrics(rows.clone());
+        assert_eq!(metrics.tool_calls, 2);
+        assert_eq!(metrics.tool_errors, 2);
+        assert_eq!(metrics.repeated_failed_cmds, 0);
+        assert!(!should_reflect(&metrics, ReflectionPolicy::OnAnomaly, None).should_reflect);
+
+        rows.push((0, tool_turn([bash_call("same", "exit 7")])));
+        rows.push((6, bash_result("same", Some(7))));
+        assert_eq!(tool_metrics(rows).repeated_failed_cmds, 1);
+    }
+
+    #[test]
+    fn forks_at_each_result_preserve_pending_calls_through_model_and_card_entries() {
+        let batch = 64;
+        let calls = (0..batch).map(|i| bash_call(&i.to_string(), "true"));
+        let mut rows = vec![(0, tool_turn(calls))];
+        for i in 0..batch {
+            rows.push((i + 1, bash_result(&i.to_string(), Some(0))));
+        }
+        for i in 0..batch {
+            for anchor in [
+                EntryKind::ModelChange {
+                    model: ModelConfig::new("gemini-4-neon"),
+                },
+                EntryKind::CardRef {
+                    scope_id: epsilon_proto::ScopeId::new("scope").unwrap(),
+                    card_id: format!("card-{i}"),
+                    role: Default::default(),
+                    tool_call_id: None,
+                    title: None,
+                    media_type: None,
+                    file_count: None,
+                },
+            ] {
+                rows.push((i + 1, anchor));
+                rows.push((rows.len(), bash_result(&i.to_string(), Some(0))));
+            }
+        }
+        let metrics = tool_metrics(rows);
+        assert_eq!(metrics.tool_calls, batch as u32);
+        assert_eq!(metrics.tool_errors, 0);
+        assert_eq!(metrics.repeated_failed_cmds, 0);
     }
 
     #[test]
