@@ -10,12 +10,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::reflection::{
     DefectOutcomeSummary, MAX_DEFECT_KEY_LEN, OutcomeVerificationReport, OutcomeVerificationStatus,
+    is_valid_defect_key,
 };
 use epsilon_proto::{
     AssistantPart, BoardEventKind, CausalClock, CausalProvenance, CoreTool, EntryKind, PeerId,
     ProjectSlug, ReflectionFinding, ReflectionPolicy, ReflectionRecord, ReflectionStatus,
-    SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome, SkillNamespace, SkillRef,
-    SwarmId, SynthesisDigest, TokenUsage, ToolCall,
+    ReflectionTarget, SessionEntry, SessionId, SessionMeta, SessionMetrics, SessionOutcome,
+    SkillNamespace, SkillRef, SwarmId, SynthesisDigest, TokenUsage, ToolCall,
 };
 use serde::{Deserialize, Serialize};
 
@@ -558,12 +559,7 @@ pub fn build_synthesis_digest(
     recurring_categories
         .sort_by(|a, b| Reverse(a.1).cmp(&Reverse(b.1)).then_with(|| a.0.cmp(&b.0)));
 
-    let mut suggested_focus = Vec::new();
-    for (cat, count) in recurring_categories.iter().take(3) {
-        suggested_focus.push(format!(
-            "Investigate recurring defect category '{cat}' ({count} finding(s))"
-        ));
-    }
+    let mut suggested_focus = defect_focus(reflections, &recurring_categories);
     if total_repeated_failed_cmds > 0 {
         suggested_focus.push(format!(
             "Eliminate repeated failed bash commands ({total_repeated_failed_cmds} repeated command cluster(s))"
@@ -593,6 +589,93 @@ pub fn build_synthesis_digest(
         recurring_categories,
         suggested_focus,
     }
+}
+
+/// Prioritize recurring coordinator findings in the existing category slots (proposed, `[D82]`).
+/// Even a stored key can be derived from private summary text. Use it only for grouping and
+/// point to the exact finding in `telemetry reflections --json`.
+fn defect_focus(reflections: &[ReflectionRecord], categories: &[(String, u32)]) -> Vec<String> {
+    const LIMIT: usize = 3; // Existing category suggestion budget.
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for r in reflections {
+        let project = r.project.as_ref().map(ProjectSlug::as_str);
+        if r.status != ReflectionStatus::DefectsFound
+            || project.is_some_and(|p| !ProjectSlug::is_valid(p))
+        {
+            continue;
+        }
+        for (index, f) in r.findings.iter().enumerate() {
+            // Only a missing legacy key qualifies for the summary fallback.
+            if f.defect_key.as_ref().is_some_and(|k| k.trim().is_empty()) {
+                continue;
+            }
+            let key = normalize_defect_key(f);
+            if is_valid_defect_key(&key) {
+                groups
+                    .entry((project, key))
+                    .or_default()
+                    .push((r, index, f));
+            }
+        }
+    }
+
+    let mut ranked = Vec::new();
+    for ((project, _), reports) in groups {
+        let resolved = reports
+            .iter()
+            .filter_map(|(r, _, f)| f.resolved_at_ms.or(r.resolved_at_ms))
+            .max();
+        let mut ids = BTreeSet::new();
+        let mut latest = None;
+        for (r, index, f) in reports {
+            if f.target != ReflectionTarget::Coordinator
+                || f.resolved_at_ms.is_some()
+                || r.resolved_at_ms.is_some()
+                || resolved.is_some_and(|at| r.recorded_at_ms <= at)
+                || is_synthesis_trigger_id(r.source_session_id.as_str())
+                // Generated reflection IDs and categories share the safe project slug alphabet.
+                || !ProjectSlug::is_valid(&r.reflection_id)
+                || !ProjectSlug::is_valid(&f.category)
+            {
+                continue;
+            }
+            ids.insert(&r.reflection_id);
+            latest = latest.max(Some((
+                r.recorded_at_ms,
+                &r.reflection_id,
+                Reverse(index),
+                &f.category,
+            )));
+        }
+        if ids.len() >= DEFAULT_SYNTHESIS_RECURRING_THRESHOLD as usize
+            && let Some((_, id, Reverse(index), category)) = latest
+        {
+            ranked.push((ids.len(), project, category, id, index));
+        }
+    }
+    // Stable sort preserves project/key order for ties.
+    ranked.sort_by_key(|row| Reverse(row.0));
+    let mut covered = BTreeSet::new();
+    let mut focus = Vec::new();
+    for (count, project, category, id, index) in ranked.into_iter().take(LIMIT) {
+        covered.insert(category);
+        let scope = project
+            .map(|p| format!(" in project '{p}'"))
+            .unwrap_or_default();
+        focus.push(format!(
+            "Investigate recurring '{category}' defect{scope} ({count} unresolved reflections, latest {id} findings[{index}])"
+        ));
+    }
+    for (cat, count) in categories
+        .iter()
+        .filter(|(cat, _)| !covered.contains(cat) && ProjectSlug::is_valid(cat))
+        .take(LIMIT - focus.len())
+    {
+        focus.push(format!(
+            "Investigate recurring defect category '{cat}' ({count} finding(s))"
+        ));
+    }
+    focus
 }
 
 /// Reason why a [`ReflectionFinding`] Card emission was suppressed by per-defect deduplication
@@ -3421,6 +3504,126 @@ mod tests {
             resolved_by_commit: None,
             resolved_at_ms: None,
             recurrence_count: 0,
+        }
+    }
+
+    #[test]
+    fn synthesis_focus_counts_distinct_reflections_even_when_cards_are_suppressed() {
+        let key = "harness_bug:retry";
+        let first = make_defect_record(
+            "refl-a",
+            1,
+            Some("api"),
+            vec![make_finding("harness_bug", "First", Some(key))],
+            vec!["card-a".into()],
+        );
+        let repeated = make_finding(
+            "harness_bug",
+            "Different summary",
+            Some(" Harness_Bug:Retry "),
+        );
+        let mut second = make_defect_record(
+            "refl-b",
+            2,
+            Some("api"),
+            vec![
+                make_finding("tool_error", "Other", None),
+                repeated.clone(),
+                repeated,
+            ],
+            vec![],
+        );
+        second.suppressed_defect_keys.push(key.into());
+        let mut records = vec![first, second.clone(), second];
+        let gate = evaluate_synthesis_gate(&[], &records, 0);
+        assert!(gate.should_synthesize);
+        assert_eq!(
+            gate.reasons,
+            [
+                "unresolved_defects=7",
+                "recurring_category=harness_bug:5",
+                "recurring_category=tool_error:2"
+            ]
+        );
+        assert_eq!(gate.digest.total_reflections, 3);
+        assert_eq!(
+            gate.digest.recurring_categories,
+            [("harness_bug".into(), 5), ("tool_error".into(), 2)]
+        );
+        assert_eq!(
+            gate.digest.suggested_focus[0],
+            "Investigate recurring 'harness_bug' defect in project 'api' (2 unresolved reflections, latest refl-b findings[1])"
+        );
+        records.reverse();
+        assert_eq!(gate.digest, build_synthesis_digest(&[], &records));
+    }
+
+    #[test]
+    fn synthesis_focus_only_counts_coordinator_reports_after_the_latest_project_fix() {
+        let report = |id, at, project| {
+            make_defect_record(
+                id,
+                at,
+                Some(project),
+                vec![make_finding("tool_error", "Flag", Some("tool_error:flag"))],
+                vec![],
+            )
+        };
+        let mut records = vec![
+            report("old", 1, "api"),
+            report("boundary", 3, "api"),
+            report("new", 4, "api"),
+            report("other", 5, "web"),
+        ];
+        let mut fixed = report("fixed", 2, "api");
+        fixed.findings[0].resolved_at_ms = Some(3);
+        records.push(fixed);
+        let mut owner = report("question", 5, "api");
+        owner.findings[0].target = ReflectionTarget::Owner;
+        records.push(owner);
+        let has_repeat = |records: &[ReflectionRecord]| {
+            build_synthesis_digest(&[], records)
+                .suggested_focus
+                .iter()
+                .any(|s| s.contains("unresolved reflections"))
+        };
+        assert!(!has_repeat(&records));
+        records.push(report("again", 6, "api"));
+        assert!(has_repeat(&records));
+        records.last_mut().unwrap().resolved_at_ms = Some(7);
+        assert!(!has_repeat(&records));
+    }
+
+    #[test]
+    fn synthesis_focus_keeps_summary_keys_and_unsafe_references_private() {
+        let finding = make_finding("tool_error", "Private value", None);
+        let mut saved = finding.clone();
+        saved.defect_key = Some(normalize_defect_key(&finding));
+        saved.card_id = Some("private\ncard".into());
+        let mut records = vec![
+            make_defect_record("legacy", 1, None, vec![finding], vec![]),
+            make_defect_record("saved", 2, None, vec![saved], vec![]),
+        ];
+        let focus =
+            |records: &[ReflectionRecord]| build_synthesis_digest(&[], records).suggested_focus;
+        assert_eq!(
+            focus(&records)[0],
+            "Investigate recurring 'tool_error' defect (2 unresolved reflections, latest saved findings[0])"
+        );
+        records[1].reflection_id = "private\nref".into();
+        assert_eq!(
+            focus(&records),
+            ["Investigate recurring defect category 'tool_error' (2 finding(s))"]
+        );
+        for invalid in ["private\nkey", " "] {
+            for r in &mut records {
+                r.reflection_id = format!("safe-{}", r.recorded_at_ms);
+                r.findings[0].defect_key = Some(invalid.into());
+            }
+            assert_eq!(
+                focus(&records),
+                ["Investigate recurring defect category 'tool_error' (2 finding(s))"]
+            );
         }
     }
 
