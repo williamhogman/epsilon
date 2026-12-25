@@ -819,6 +819,8 @@ pub(super) struct BoardTailParams {
     pub(super) since_seq: Option<u64>,
     #[serde(default)]
     pub(super) canonical: Option<bool>,
+    #[serde(default)]
+    pub(super) limit: Option<usize>,
 }
 
 /// Wire parameters for durable `card.triage` snooze / unsnooze RPC (`OPP-06`, `[D83]`, `[D85]`, ADR 0021).
