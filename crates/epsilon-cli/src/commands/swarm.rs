@@ -239,6 +239,7 @@ pub(super) async fn run_swarm_command(
             gemini_tools,
             no_cached_content,
             persistent,
+            no_persistent,
             ephemeral,
             shard,
             brief,
@@ -297,8 +298,8 @@ pub(super) async fn run_swarm_command(
                 if no_cached_content {
                     obj.insert("cached_content".to_owned(), Value::Null);
                 }
-                if persistent {
-                    obj.insert("persistent_mode".to_owned(), json!(true));
+                if let Some(enabled) = bool_toggle_pair(persistent, no_persistent) {
+                    obj.insert("persistent_mode".to_owned(), json!(enabled));
                 }
                 if ephemeral {
                     obj.insert("ephemeral".to_owned(), json!(true));
