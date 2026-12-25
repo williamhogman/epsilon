@@ -337,6 +337,15 @@ pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
                     }
                 }
             }
+            // Let ready browser input refresh the deadline, but never let a steady
+            // stream of outbound frames starve an expired deadline.
+            () = &mut pong_deadline => {
+                warn!("WebSocket client heartbeat pong timeout elapsed; tearing down stale bridge");
+                break Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "websocket heartbeat timeout".into(),
+                });
+            }
             _ = ping_interval.tick() => {
                 match tokio::time::timeout(
                     heartbeat.write_timeout,
@@ -403,13 +412,6 @@ pub async fn bridge_ws_to_daemon_io_with_heartbeat<S, R, W>(
                         });
                     }
                 }
-            }
-            () = &mut pong_deadline => {
-                warn!("WebSocket client heartbeat pong timeout elapsed; tearing down stale bridge");
-                break Some(CloseFrame {
-                    code: CloseCode::Away,
-                    reason: "websocket heartbeat timeout".into(),
-                });
             }
         }
     };
@@ -565,6 +567,64 @@ mod tests {
         let mut daemon_buf = Vec::new();
         let _ = daemon_rx.read_to_end(&mut daemon_buf).await;
         assert!(daemon_buf.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ws_bridge_times_out_silent_client_with_daemon_backlog() {
+        use futures::StreamExt;
+        use tokio::sync::watch;
+        use tokio::time::{Instant, interval_at};
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::Message;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        use super::{WS_PONG_TIMEOUT, WsHeartbeatConfig, bridge_ws_to_daemon_io_with_heartbeat};
+
+        // Test a ready daemon line both alone and alongside a due Ping. No earlier
+        // Ping can trigger an automatic Pong from the client.
+        for ping_interval in [WS_PONG_TIMEOUT * 2, WS_PONG_TIMEOUT] {
+            let heartbeat = WsHeartbeatConfig {
+                ping_interval,
+                write_timeout: WS_PONG_TIMEOUT * 2,
+                ..WsHeartbeatConfig::default()
+            };
+            let (client_io, server_io) = tokio::io::duplex(1);
+            let mut client = WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+            let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+            let start = Instant::now();
+            let bridge = tokio::spawn(bridge_ws_to_daemon_io_with_heartbeat(
+                server_io,
+                b"{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n".as_slice(),
+                tokio::io::sink(),
+                64 * 1024,
+                shutdown_rx,
+                heartbeat,
+            ));
+
+            // Once the first frame arrives, stop reading. The one-byte socket holds
+            // the second write in flight with the third line already buffered.
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::text(r#"{"seq":1}"#)
+            );
+            assert_eq!(Instant::now(), start);
+            let deadline = start + heartbeat.pong_timeout;
+            interval_at(deadline, heartbeat.pong_timeout).tick().await;
+
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                Message::text(r#"{"seq":2}"#)
+            );
+            let close = match client.next().await {
+                Some(Ok(Message::Close(Some(close)))) => close,
+                other => panic!("expected heartbeat timeout before new writes, got {other:?}"),
+            };
+            assert_eq!(close.code, CloseCode::Away);
+            assert_eq!(close.reason.as_str(), "websocket heartbeat timeout");
+            bridge.await.expect("bridge join");
+            assert_eq!(Instant::now(), deadline);
+        }
     }
 
     #[tokio::test(start_paused = true)]
