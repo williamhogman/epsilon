@@ -439,6 +439,50 @@ pub(crate) enum PendingSessionWork {
     ConsumeCancel,
 }
 
+const MAX_SPARSE_TAILED_BOARD_SEQS: usize = 4096;
+
+/// Bounded per-swarm tracker of exact board message `seq`s already returned to a session via
+/// `board.tail`, closing the in-flight race window between `board.post` releasing the swarm lock
+/// and enqueuing `PendingSessionWork::SwarmMention` into `DispatchState::inbox` (`PR-06`).
+#[derive(Default)]
+pub(super) struct BoardTailReadTracker {
+    /// Highest `seq` such that every deliverable board message `1..=contiguous_seq` was returned
+    /// contiguously to this session via `board.tail`.
+    contiguous_seq: u64,
+    /// Exact `seq`s strictly above `contiguous_seq` returned by partial `board.tail` calls
+    /// (e.g. `since_seq > contiguous_seq` or `limit`-truncated reads).
+    sparse_seqs: BTreeSet<u64>,
+}
+
+impl BoardTailReadTracker {
+    pub(super) fn record_read(
+        &mut self,
+        contiguous_read_since: Option<u64>,
+        last_seq: u64,
+        returned_seqs: &BTreeSet<u64>,
+    ) {
+        if let Some(effective_since) = contiguous_read_since
+            && effective_since <= self.contiguous_seq
+            && last_seq > self.contiguous_seq
+        {
+            self.contiguous_seq = last_seq;
+            self.sparse_seqs.retain(|seq| *seq > self.contiguous_seq);
+        }
+        for &seq in returned_seqs {
+            if seq > self.contiguous_seq {
+                self.sparse_seqs.insert(seq);
+            }
+        }
+        while self.sparse_seqs.len() > MAX_SPARSE_TAILED_BOARD_SEQS {
+            let _ = self.sparse_seqs.pop_first();
+        }
+    }
+
+    pub(super) fn contains(&self, seq: u64) -> bool {
+        seq <= self.contiguous_seq || self.sparse_seqs.contains(&seq)
+    }
+}
+
 #[derive(Default)]
 struct DispatchState {
     running: bool,
@@ -454,6 +498,7 @@ struct DispatchState {
     pending_cancel_reason: Option<String>,
     inbox: VecDeque<PendingSessionWork>,
     control_waiters: Vec<oneshot::Sender<CoreResult<TurnWaitOutcome>>>,
+    tailed_board_reads: BTreeMap<SwarmId, BoardTailReadTracker>,
 }
 
 impl DispatchState {

@@ -3148,20 +3148,92 @@ impl DaemonState {
             Some(&not_found_msg),
         )
         .await?;
-        let swarm = swarm_arc.lock().await;
-        let since_seq = params.since_seq.unwrap_or(0);
-        let messages = if params.canonical.unwrap_or(false) {
-            swarm
-                .canonical_board_messages()
-                .into_iter()
-                .filter(|m| m.seq > since_seq)
-                .collect()
-        } else {
-            swarm.board_tail(since_seq)
+        let (messages, last_seq, contiguous_read_since, caller_session_id) = {
+            let mut swarm = swarm_arc.lock().await;
+            let since_seq = params.since_seq.unwrap_or(0);
+            let canonical = params.canonical.unwrap_or(false);
+            let mut messages = if canonical {
+                swarm
+                    .canonical_board_messages()
+                    .into_iter()
+                    .filter(|m| m.seq > since_seq)
+                    .collect()
+            } else {
+                swarm.board_tail(since_seq)
+            };
+            let last_seq = swarm.last_board_seq();
+            let (truncated, dropped_last_seq) = if let Some(limit) = params.limit {
+                if messages.len() > limit {
+                    let drop_count = messages.len() - limit;
+                    let last_dropped = messages[drop_count - 1].seq;
+                    messages.drain(..drop_count);
+                    (true, Some(last_dropped))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            };
+
+            let caller_member = match &caller {
+                CallerKind::Agent(identity)
+                    if identity.swarm_id.as_ref() == Some(&params.swarm_id) =>
+                {
+                    identity.member_name.as_deref().and_then(|member_name| {
+                        swarm
+                            .member(member_name)
+                            .filter(|m| {
+                                m.session_id == identity.session_id
+                                    && m.state != MemberState::Killed
+                                    && m.host_peer.is_none()
+                            })
+                            .map(|_| (member_name.to_owned(), identity.session_id.clone()))
+                    })
+                }
+                _ => None,
+            };
+
+            let contiguous_read_since = if params.limit == Some(0) || (canonical && truncated) {
+                None
+            } else {
+                Some(dropped_last_seq.unwrap_or(since_seq))
+            };
+
+            let caller_session_id = if let Some((member_name, session_id)) = caller_member {
+                if let Some(effective_since_seq) = contiguous_read_since {
+                    swarm
+                        .advance_member_board_cursor(
+                            &member_name,
+                            &session_id,
+                            effective_since_seq,
+                            last_seq,
+                        )
+                        .await
+                        .map_err(map_core_err)?;
+                }
+                Some(session_id)
+            } else {
+                None
+            };
+
+            (messages, last_seq, contiguous_read_since, caller_session_id)
         };
+
+        if let Some(session_id) = caller_session_id {
+            let returned_seqs: BTreeSet<u64> = messages.iter().map(|m| m.seq).collect();
+            self.record_board_tail_read(
+                &session_id,
+                &params.swarm_id,
+                contiguous_read_since,
+                last_seq,
+                &returned_seqs,
+            )
+            .await;
+        }
+
         Ok(json!({
             "swarm_id": params.swarm_id,
-            "last_seq": swarm.last_board_seq(),
+            "last_seq": last_seq,
             "messages": messages,
         }))
     }
@@ -3302,9 +3374,9 @@ impl DaemonState {
         .map(|_| ())
     }
 
-    /// Deliver local Board wake-ups and return the exact member names into whose live local
-    /// sessions work was **actually enqueued** (excluding remote proxies `host_peer.is_some()`,
-    /// concurrently killed sessions, and failed session loads).
+    /// Deliver local Board wake-ups and return the exact member names whose live local sessions
+    /// received delivery (either newly enqueued or already satisfied via `board.tail`, excluding
+    /// remote proxies `host_peer.is_some()`, concurrently killed sessions, and failed session loads).
     pub(crate) async fn deliver_board_wakeups_reporting(
         self: &Arc<Self>,
         swarm_id: &SwarmId,
