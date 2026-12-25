@@ -847,47 +847,60 @@ impl OutputCapture {
                 self.spill_failed = true;
                 self.truncated = true;
             }
-            if chunk.len() >= self.tail_max_bytes {
-                let (tail, _) = truncate_tail_utf8(chunk, self.tail_max_bytes);
-                self.tail_buf = tail.to_owned();
-                self.truncated = true;
-            } else {
-                self.tail_buf.push_str(chunk);
-                self.keep_bounded_tail();
-            }
+            self.push_bounded_tail(chunk);
             return;
         }
 
-        self.tail_buf.push_str(chunk);
-        if self.tail_buf.len() > self.tail_max_bytes {
+        if self.tail_buf.len().saturating_add(chunk.len()) > self.tail_max_bytes {
             if !self.spill_failed
                 && let Some(path) = self.log_path.clone()
-                && !self.activate_log_file(&path).await
+                && !self.activate_log_file_with_chunk(&path, chunk).await
             {
                 self.spill_failed = true;
                 self.truncated = true;
             }
-            self.keep_bounded_tail();
+            self.push_bounded_tail(chunk);
+            return;
         }
+
+        self.tail_buf.push_str(chunk);
     }
 
     async fn activate_log_file(&mut self, path: &str) -> bool {
+        self.activate_log_file_with_chunk(path, "").await
+    }
+
+    async fn activate_log_file_with_chunk(&mut self, path: &str, chunk: &str) -> bool {
         if self.log_file.is_some() {
             return true;
         }
         let Ok((mut file, actual_path)) = create_unique_log_file(path).await else {
             return false;
         };
-        if !self.tail_buf.is_empty()
-            && (file.write_all(self.tail_buf.as_bytes()).await.is_err()
-                || file.flush().await.is_err())
-        {
+        let wrote_tail =
+            self.tail_buf.is_empty() || file.write_all(self.tail_buf.as_bytes()).await.is_ok();
+        let wrote_chunk =
+            wrote_tail && (chunk.is_empty() || file.write_all(chunk.as_bytes()).await.is_ok());
+        let flushed = wrote_chunk
+            && ((self.tail_buf.is_empty() && chunk.is_empty()) || file.flush().await.is_ok());
+        if !flushed {
             return false;
         }
         self.log_path = Some(actual_path);
         self.log_file = Some(file);
         self.spilled = true;
         true
+    }
+
+    fn push_bounded_tail(&mut self, chunk: &str) {
+        if chunk.len() >= self.tail_max_bytes {
+            let (tail, _) = truncate_tail_utf8(chunk, self.tail_max_bytes);
+            self.tail_buf = tail.to_owned();
+            self.truncated = true;
+        } else {
+            self.tail_buf.push_str(chunk);
+            self.keep_bounded_tail();
+        }
     }
 
     fn keep_bounded_tail(&mut self) {
@@ -5324,5 +5337,107 @@ mod tests {
                 .unwrap()
                 .contains("COLLIDE_TWO_")
         );
+    }
+
+    #[tokio::test]
+    async fn output_capture_append_chunk_scales_linearly_on_multi_mib_lines() {
+        // Case A: multi-MiB single line (no newlines) arriving in 4 KiB pipe-read chunks.
+        async fn run_single_line(chunk: &str, total_bytes: usize) -> std::time::Duration {
+            let mut cap = OutputCapture::new(32 * 1024, None, None);
+            let chunks = total_bytes / chunk.len();
+            let start = std::time::Instant::now();
+            for _ in 0..chunks {
+                cap.append_chunk(chunk).await;
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(cap.total_bytes, total_bytes);
+            assert_eq!(cap.activity_tracker.raw_bytes_total, total_bytes as u64);
+            assert_eq!(
+                cap.activity_tracker.meaningful_bytes_total,
+                total_bytes as u64
+            );
+            elapsed
+        }
+
+        let chunk_4k = "x".repeat(4096);
+        let t_1m = run_single_line(&chunk_4k, 1024 * 1024).await;
+        let t_2m = run_single_line(&chunk_4k, 2 * 1024 * 1024).await;
+        eprintln!(
+            "single-line 4KiB chunks: 1MiB={:?}, 2MiB={:?}, ratio={:.2}",
+            t_1m,
+            t_2m,
+            t_2m.as_secs_f64() / t_1m.as_secs_f64().max(1e-9)
+        );
+        assert!(
+            t_2m < std::time::Duration::from_secs(1),
+            "2MiB single-line chunked ingest stalled (O(N^2)): 1MiB={t_1m:?}, 2MiB={t_2m:?}"
+        );
+
+        // Case B: single chunk containing tens of thousands of short newline-delimited lines.
+        let many_lines = "012345678\n".repeat(40_000); // 400 KiB, 40,000 lines
+        let mut cap_lines = OutputCapture::new(32 * 1024, None, None);
+        let start = std::time::Instant::now();
+        cap_lines.append_chunk(&many_lines).await;
+        let t_lines = start.elapsed();
+        eprintln!("40k lines single chunk (400KiB): {t_lines:?}");
+        assert!(
+            t_lines < std::time::Duration::from_secs(1),
+            "40k-line chunk ingest stalled (O(M^2) drain): {t_lines:?}"
+        );
+
+        // Case C: multi-MiB single UTF-8 line with spill log preserves exact spill completeness,
+        // UTF-8 boundaries, and strictly bounded head/tail buffers.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_path = dir
+            .path()
+            .join("multi_mib_line.log")
+            .to_string_lossy()
+            .into_owned();
+        let tail_max = 1024usize;
+        let mut cap_spill = OutputCapture::new(tail_max, Some(log_path.clone()), None);
+        let utf8_chunk = "HEAD_🔥".to_owned() + &"éa".repeat(1360) + "TAIL"; // 4091 bytes
+        for _ in 0..512 {
+            cap_spill.append_chunk(&utf8_chunk).await;
+        }
+        let expected_total = utf8_chunk.len() * 512;
+        assert_eq!(cap_spill.total_bytes, expected_total);
+        assert!(cap_spill.head_buf.len() <= tail_max / 4);
+        assert!(cap_spill.tail_buf.len() <= tail_max.saturating_mul(2).max(4096));
+        let (summary, truncated, spilled_path) = cap_spill.tail_and_spill();
+        assert!(truncated);
+        assert_eq!(spilled_path.as_deref(), Some(log_path.as_str()));
+        assert!(summary.len() <= tail_max);
+        assert!(summary.starts_with("HEAD_🔥"));
+        assert!(summary.ends_with("TAIL"));
+        let spilled_meta = std::fs::metadata(&log_path).expect("spilled log exists");
+        assert_eq!(spilled_meta.len() as usize, expected_total);
+
+        // Case D: single 2 MiB chunk triggering initial spill writes prior + chunk completely
+        // without expanding `tail_buf` beyond `tail_max_bytes`.
+        let giant_log_path = dir
+            .path()
+            .join("giant_chunk.log")
+            .to_string_lossy()
+            .into_owned();
+        let mut cap_giant = OutputCapture::new(1024, Some(giant_log_path.clone()), None);
+        cap_giant.append_chunk("PREFIX_BEFORE_GIANT\n").await;
+        let giant_chunk = "z".repeat(2 * 1024 * 1024) + "END_OF_GIANT";
+        cap_giant.append_chunk(&giant_chunk).await;
+        assert_eq!(
+            cap_giant.total_bytes,
+            "PREFIX_BEFORE_GIANT\n".len() + giant_chunk.len()
+        );
+        assert!(
+            cap_giant.tail_buf.len() <= 1024,
+            "tail_buf must stay bounded on oversized initial spill chunk: {}",
+            cap_giant.tail_buf.len()
+        );
+        let (giant_summary, giant_truncated, giant_spilled) = cap_giant.tail_and_spill();
+        assert!(giant_truncated);
+        assert_eq!(giant_spilled.as_deref(), Some(giant_log_path.as_str()));
+        assert!(giant_summary.starts_with("PREFIX_BEFORE_GIANT"));
+        assert!(giant_summary.ends_with("END_OF_GIANT"));
+        let giant_meta = std::fs::metadata(&giant_log_path).expect("giant spilled log exists");
+        assert_eq!(giant_meta.len() as usize, cap_giant.total_bytes);
     }
 }
