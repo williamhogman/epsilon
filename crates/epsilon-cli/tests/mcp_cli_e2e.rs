@@ -22,6 +22,7 @@ const HERMETIC_STRIP_ENV_VARS: &[&str] = &[
     "EPSILON_MODEL",
     "EPSILON_SSH_BIN",
     "EPSILON_CALLER_TOKEN",
+    "EPSILON_NODE",
 ];
 
 struct UnconfiguredTestModel;
