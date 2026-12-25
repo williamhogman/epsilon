@@ -79,6 +79,8 @@ pub struct CompareReport {
     pub actual_tokens: OptionalMetricDelta,
     pub capped_tokens: OptionalMetricDelta,
     pub cap_exceeded_count: MetricDelta,
+    pub usd_cap_exceeded_count: MetricDelta,
+    pub usd_cap_unknown_count: MetricDelta,
     pub cached_input_tokens: OptionalMetricDelta,
     pub cache_write_tokens: OptionalMetricDelta,
     pub reasoning_tokens: OptionalMetricDelta,
@@ -346,6 +348,14 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
             base.summary.cap_exceeded_count as f64,
             cand.summary.cap_exceeded_count as f64,
         ),
+        usd_cap_exceeded_count: delta(
+            base.summary.usd_cap_exceeded_count as f64,
+            cand.summary.usd_cap_exceeded_count as f64,
+        ),
+        usd_cap_unknown_count: delta(
+            base.summary.usd_cap_unknown_count as f64,
+            cand.summary.usd_cap_unknown_count as f64,
+        ),
         cached_input_tokens: opt_delta(
             base.summary.cached_input_tokens.map(|v| v as f64),
             cand.summary.cached_input_tokens.map(|v| v as f64),
@@ -393,6 +403,13 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
             "- **Usage Integrity Notice:** missing usage telemetry detected (baseline missing={}, candidate missing={}); unknown totals and costs are marked `unknown` and NEVER treated as `0`.\n",
             diff.missing_usage_count.baseline as u64,
             diff.missing_usage_count.candidate as u64,
+        ));
+    }
+    if diff.usd_cap_unknown_count.baseline > 0.0 || diff.usd_cap_unknown_count.candidate > 0.0 {
+        out.push_str(&format!(
+            "- **USD Cap Verification Notice:** case(s) with a configured `usd_cap` had unknown `estimated_usd` (baseline unknown={}, candidate unknown={}); unknown spend is NEVER treated as within-cap. Note: `--max-usd` / `usd_cap` is an eval-side accounting/post-turn ceiling; hard daemon runtime enforcement requires `--max-tokens`.\n",
+            diff.usd_cap_unknown_count.baseline as u64,
+            diff.usd_cap_unknown_count.candidate as u64,
         ));
     }
     out.push('\n');
@@ -443,6 +460,7 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
     ));
 
     out.push_str("\n## Equal-Budget & Fair Accounting\n\n");
+    out.push_str("_Scope note: `--max-usd` / `usd_cap` is an eval-side accounting/post-turn ceiling (never a daemon mid-stream hard dollar cutoff); hard runtime enforcement requires `--max-tokens`._\n\n");
     out.push_str("| Accounting Metric | Baseline | Candidate | Delta |\n");
     out.push_str("| --- | ---: | ---: | ---: |\n");
     out.push_str(&format!(
@@ -472,10 +490,22 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
         diff.observed_tokens.delta as i64,
     ));
     out.push_str(&format!(
-        "| Cap Exceeded Cases | {} | {} | {:+} |\n",
+        "| Cap Exceeded Cases (Token or USD) | {} | {} | {:+} |\n",
         diff.cap_exceeded_count.baseline as u64,
         diff.cap_exceeded_count.candidate as u64,
         diff.cap_exceeded_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| USD Cap Exceeded Cases | {} | {} | {:+} |\n",
+        diff.usd_cap_exceeded_count.baseline as u64,
+        diff.usd_cap_exceeded_count.candidate as u64,
+        diff.usd_cap_exceeded_count.delta as i64,
+    ));
+    out.push_str(&format!(
+        "| USD Cap Unknown Cases | {} | {} | {:+} |\n",
+        diff.usd_cap_unknown_count.baseline as u64,
+        diff.usd_cap_unknown_count.candidate as u64,
+        diff.usd_cap_unknown_count.delta as i64,
     ));
     out.push_str(&format!(
         "| Estimated USD | {} | {} | {} |\n",
@@ -886,5 +916,55 @@ mod tests {
         assert!(md.contains("| Estimated USD | $0.001200 | unknown | unknown |"));
         assert!(md.contains("Per-Role Accounting Breakdown"));
         assert!(md.contains("`reviewer`"));
+    }
+
+    #[test]
+    fn compare_warns_explicitly_when_usd_cap_is_unknown_and_tracks_usd_cap_exceeded() {
+        use crate::eval::schema::UsdCapStatus;
+
+        let mut base_case = sample_case("c-usd", CaseStatus::Pass, 500, 200);
+        base_case.accounting.usd_cap = Some(0.01);
+        base_case.accounting.estimated_usd = Some(0.02);
+        base_case.accounting.usd_cap_exceeded = Some(true);
+        base_case.accounting.usd_cap_status = Some(UsdCapStatus::Exceeded);
+        base_case.accounting.cap_exceeded = true;
+
+        let mut cand_case = sample_case("c-usd", CaseStatus::Pass, 300, 180);
+        cand_case.accounting.usd_cap = Some(0.01);
+        cand_case.accounting.estimated_usd = None;
+        cand_case.accounting.missing_usage_count = 1;
+        cand_case.accounting.usage_complete = false;
+        cand_case.accounting.usage_status = UsageStatus::Partial;
+        cand_case.accounting.usd_cap_exceeded = None;
+        cand_case.accounting.usd_cap_status = Some(UsdCapStatus::Unknown);
+        cand_case.accounting.cap_exceeded = false;
+
+        let base = EvalReport::from_cases(
+            1,
+            "aaa".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![base_case],
+        );
+        let cand = EvalReport::from_cases(
+            2,
+            "bbb".to_owned(),
+            RunMode::Mock,
+            None,
+            None,
+            vec![cand_case],
+        );
+        let diff = compare_reports(&base, &cand);
+        assert_eq!(diff.cap_exceeded_count.baseline, 1.0);
+        assert_eq!(diff.usd_cap_exceeded_count.baseline, 1.0);
+        assert_eq!(diff.usd_cap_unknown_count.candidate, 1.0);
+
+        let md = render_compare_markdown(&diff);
+        assert!(md.contains("USD Cap Verification Notice"));
+        assert!(md.contains("NEVER treated as within-cap"));
+        assert!(md.contains("eval-side accounting/post-turn ceiling"));
+        assert!(md.contains("| USD Cap Exceeded Cases | 1 | 0 | -1 |"));
+        assert!(md.contains("| USD Cap Unknown Cases | 0 | 1 | +1 |"));
     }
 }

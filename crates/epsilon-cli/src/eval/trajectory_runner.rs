@@ -29,7 +29,8 @@ use super::mock_server::LoopbackMockServer;
 use super::sandbox::{EvalSandbox, ProviderEnv};
 use super::schema::{
     CaseAccounting, CaseReport, CaseResult, CaseStatus, DiffHygiene, EvalSuite, LoadedCase,
-    MockReplySpec, RoleAccounting, RunMode, TrajectorySpec, UsageStatus, estimate_cost_usd, round4,
+    MockReplySpec, RoleAccounting, RunMode, TrajectorySpec, UsageStatus, UsdCapStatus,
+    estimate_cost_usd, evaluate_usd_cap, round4,
 };
 
 #[derive(Debug, Clone)]
@@ -372,9 +373,6 @@ impl ExtractedTelemetry {
             Some(cap) => actual.min(cap),
             None => actual,
         });
-        let cap_exceeded = self
-            .effective_token_cap
-            .is_some_and(|cap| observed_tokens > cap);
 
         let estimated_usd = estimate_cost_usd(
             model,
@@ -384,6 +382,23 @@ impl ExtractedTelemetry {
             observed_output,
             usage_complete,
         );
+        // Strict lower bound from already-observed partial tokens (used only to detect definite
+        // usd_cap exceedance even when usage is incomplete; NEVER leaked into `estimated_usd`).
+        let observed_usd = estimate_cost_usd(
+            model,
+            observed_prompt,
+            observed_cached_input_tokens,
+            observed_cache_write_tokens,
+            observed_output,
+            true,
+        );
+        let (usd_cap_exceeded, usd_cap_status) =
+            evaluate_usd_cap(self.effective_usd_cap, estimated_usd, observed_usd);
+
+        let token_cap_exceeded = self
+            .effective_token_cap
+            .is_some_and(|cap| observed_tokens > cap);
+        let cap_exceeded = token_cap_exceeded || usd_cap_exceeded == Some(true);
 
         CaseAccounting {
             trial_index: None,
@@ -406,6 +421,8 @@ impl ExtractedTelemetry {
             cap_exceeded,
             estimated_usd,
             usd_cap: self.effective_usd_cap,
+            usd_cap_exceeded,
+            usd_cap_status,
             wall_clock_ms: Some(wall_clock_ms),
             container_cpu_secs: self.container_cpu_secs,
             diff_hygiene: self.diff_hygiene.clone(),
@@ -928,7 +945,9 @@ async fn execute_trajectory(
     let mut swarm_overhead = None;
     match traj.workflow.as_str() {
         "single" | "compaction" | "background" | "budget" => {
-            if let Err(err) = run_sequential_prompts(&sb, traj, &model_name, &mut telemetry).await {
+            if let Err(err) =
+                run_sequential_prompts(&sb, traj, &model_name, opts.usd_cap, &mut telemetry).await
+            {
                 let _ = sb.stop_daemon();
                 if let Some(ms) = mock_server {
                     ms.shutdown().await;
@@ -1064,6 +1083,8 @@ async fn execute_trajectory(
         "usage_status": accounting.usage_status,
         "estimated_usd": accounting.estimated_usd,
         "usd_cap": accounting.usd_cap,
+        "usd_cap_exceeded": accounting.usd_cap_exceeded,
+        "usd_cap_status": accounting.usd_cap_status,
         "wall_clock_ms": accounting.wall_clock_ms,
         "container_cpu_secs": accounting.container_cpu_secs,
         "role_accounting": accounting.role_accounting,
@@ -1142,6 +1163,35 @@ async fn execute_trajectory(
         ));
     }
 
+    // Fail closed when the caller explicitly passed CLI `--max-usd`: eval-side post-turn
+    // ceiling MUST fail the case if spend exceeded `usd_cap` OR could not be verified (`Unknown`).
+    if let Some(cli_usd_cap) = opts.usd_cap {
+        let effective_cap = accounting.usd_cap.unwrap_or(cli_usd_cap);
+        match accounting.usd_cap_status {
+            Some(UsdCapStatus::Exceeded) => {
+                return Err((
+                    telemetry,
+                    format!(
+                        "eval-side --max-usd ceiling exceeded (estimated_usd={:?}, usd_cap=${:.6}; note: --max-usd is an eval-side accounting/post-turn ceiling, hard daemon enforcement requires --max-tokens)",
+                        accounting.estimated_usd, effective_cap
+                    ),
+                ));
+            }
+            Some(UsdCapStatus::Unknown) | None => {
+                return Err((
+                    telemetry,
+                    format!(
+                        "eval-side --max-usd ceiling (${:.6}) could not be verified because estimated_usd is unknown (usage_status={}, missing_usage_count={}); failing closed instead of treating unknown spend as within-cap",
+                        effective_cap,
+                        accounting.usage_status.as_str(),
+                        accounting.missing_usage_count
+                    ),
+                ));
+            }
+            Some(UsdCapStatus::WithinCap) => {}
+        }
+    }
+
     Ok((telemetry, compaction_retention, swarm_overhead))
 }
 
@@ -1149,6 +1199,7 @@ async fn run_sequential_prompts(
     sb: &EvalSandbox,
     traj: &TrajectorySpec,
     model_name: &str,
+    cli_usd_cap: Option<f64>,
     telemetry: &mut ExtractedTelemetry,
 ) -> Result<(), String> {
     let mut session_id: Option<String> = None;
@@ -1194,6 +1245,20 @@ async fn run_sequential_prompts(
                 return Err(format!(
                     "session compact failed: stdout={} stderr={}",
                     compact.stdout, compact.stderr
+                ));
+            }
+        }
+
+        // Post-turn eval-side USD ceiling check when CLI `--max-usd` is active: stop further turns
+        // immediately if observed/estimated spend already exceeded the ceiling.
+        if let Some(cap) = cli_usd_cap {
+            let snapshot = telemetry.build_accounting(0);
+            if snapshot.usd_cap_exceeded == Some(true) {
+                return Err(format!(
+                    "eval-side --max-usd post-turn ceiling exceeded after prompt #{} (estimated_usd={:?}, usd_cap=${:.6})",
+                    idx + 1,
+                    snapshot.estimated_usd,
+                    cap
                 ));
             }
         }
@@ -2545,5 +2610,157 @@ mod tests {
         assert_eq!(classify_swarm_member_role("fresh-review"), "reviewer");
         assert_eq!(classify_swarm_member_role("worker-math"), "worker");
         assert_eq!(classify_swarm_member_role("maker-eval"), "worker");
+    }
+
+    #[test]
+    fn over_usd_cap_sets_cap_exceeded_even_when_within_token_cap() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(100_000),
+            effective_usd_cap: Some(0.0005),
+            ..ExtractedTelemetry::default()
+        };
+        // 1000 input ($0.00125) + 100 output ($0.00100) = $0.00225 > $0.0005,
+        // while total_tokens = 1100 <= token_cap = 100_000!
+        t.absorb_run_jsonl(
+            &[json!({
+                "event": {
+                    "type": "turn_completed",
+                    "session_id": "sess-usd",
+                    "usage": {
+                        "prompt_tokens": 1000,
+                        "output_tokens": 100,
+                        "cached_tokens": 0,
+                        "thought_tokens": 0,
+                        "total_tokens": 1100
+                    }
+                }
+            })],
+            "worker",
+        );
+
+        let acct = t.build_accounting(100);
+        assert!(acct.usage_complete);
+        assert_eq!(acct.actual_tokens, Some(1100));
+        assert_eq!(acct.token_cap, Some(100_000));
+        assert_eq!(acct.estimated_usd, Some(0.00225));
+        assert_eq!(acct.usd_cap, Some(0.0005));
+        assert_eq!(acct.usd_cap_exceeded, Some(true));
+        assert_eq!(acct.usd_cap_status, Some(UsdCapStatus::Exceeded));
+        assert!(
+            acct.cap_exceeded,
+            "cap_exceeded MUST be true when usd_cap is exceeded even if token_cap is not"
+        );
+    }
+
+    #[test]
+    fn unknown_usd_against_usd_cap_stays_unknown_and_never_reports_within_cap() {
+        // 1. Missing usage with observed spend under usd_cap -> usd_cap_exceeded = None, status = Unknown.
+        let mut partial_under = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(10_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        partial_under.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s1",
+                        "usage": {
+                            "prompt_tokens": 100,
+                            "output_tokens": 50,
+                            "cached_tokens": 0,
+                            "thought_tokens": 0,
+                            "total_tokens": 150
+                        }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s1",
+                        "usage": null
+                    }
+                }),
+            ],
+            "worker",
+        );
+        let a_under = partial_under.build_accounting(80);
+        assert!(!a_under.usage_complete);
+        assert_eq!(a_under.estimated_usd, None);
+        assert_eq!(a_under.usd_cap, Some(0.05));
+        assert_eq!(a_under.usd_cap_exceeded, None);
+        assert_eq!(a_under.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert!(!a_under.cap_exceeded);
+
+        // 2. Missing usage where ALREADY-observed partial spend exceeds usd_cap -> cap_exceeded = true,
+        //    usd_cap_status = Exceeded, while estimated_usd STILL remains None!
+        let mut partial_over = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(100_000),
+            effective_usd_cap: Some(0.0005),
+            ..ExtractedTelemetry::default()
+        };
+        partial_over.absorb_run_jsonl(
+            &[
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s2",
+                        "usage": {
+                            "prompt_tokens": 1000,
+                            "output_tokens": 100,
+                            "cached_tokens": 0,
+                            "thought_tokens": 0,
+                            "total_tokens": 1100
+                        }
+                    }
+                }),
+                json!({
+                    "event": {
+                        "type": "turn_completed",
+                        "session_id": "s2",
+                        "usage": null
+                    }
+                }),
+            ],
+            "worker",
+        );
+        let a_over = partial_over.build_accounting(80);
+        assert!(!a_over.usage_complete);
+        assert_eq!(a_over.estimated_usd, None);
+        assert_eq!(a_over.usd_cap_exceeded, Some(true));
+        assert_eq!(a_over.usd_cap_status, Some(UsdCapStatus::Exceeded));
+        assert!(a_over.cap_exceeded);
+
+        // 3. Unpriced/unknown model with usd_cap -> usd_cap_exceeded = None, status = Unknown.
+        let mut unpriced = ExtractedTelemetry {
+            model_name: Some("custom-unpriced-model".to_owned()),
+            effective_usd_cap: Some(0.10),
+            ..ExtractedTelemetry::default()
+        };
+        unpriced.absorb_run_jsonl(
+            &[json!({
+                "event": {
+                    "type": "turn_completed",
+                    "session_id": "s3",
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "output_tokens": 50,
+                        "cached_tokens": 0,
+                        "thought_tokens": 0,
+                        "total_tokens": 150
+                    }
+                }
+            })],
+            "worker",
+        );
+        let a_unpriced = unpriced.build_accounting(50);
+        assert!(a_unpriced.usage_complete);
+        assert_eq!(a_unpriced.estimated_usd, None);
+        assert_eq!(a_unpriced.usd_cap_exceeded, None);
+        assert_eq!(a_unpriced.usd_cap_status, Some(UsdCapStatus::Unknown));
     }
 }

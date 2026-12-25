@@ -20,6 +20,7 @@ use self::compare::{compare_reports, render_compare_markdown};
 use self::contract_runner::run_contract_case;
 use self::schema::{
     CaseReport, CaseStatus, EvalReport, EvalSuite, LoadedCase, RunMode, discover_cases,
+    eval_model_pricing,
 };
 use self::trajectory_runner::{TrajectoryRunOptions, run_trajectory_case};
 use self::visual_runner::run_visual_case;
@@ -107,7 +108,9 @@ pub struct RunArgs {
     #[arg(long, value_name = "CAP")]
     pub max_tokens: Option<u64>,
 
-    /// Optional per-case USD budget ceiling for eval-only equal-spend accounting.
+    /// Eval-side per-case USD accounting/post-turn ceiling (NOT a daemon-enforced mid-stream
+    /// hard dollar cutoff; requires --max-tokens <cap> for hard runtime enforcement and fails
+    /// closed if spend exceeds USD or estimated_usd is unknown).
     #[arg(long, value_name = "USD")]
     pub max_usd: Option<f64>,
 
@@ -213,12 +216,7 @@ fn cmd_list(evals_dir: &Path, args: ListArgs) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn cmd_run(
-    repo_root: &Path,
-    evals_dir: &Path,
-    epsilon_bin: &Path,
-    args: RunArgs,
-) -> Result<ExitCode, String> {
+fn validate_run_args(args: &RunArgs) -> Result<(), String> {
     // Fail-closed live LLM guard: NEVER call a live API unless explicitly opted in with
     // both `--model <model>` AND `--max-tokens <cap>` (> 0)!
     if args.live {
@@ -234,7 +232,7 @@ async fn cmd_run(
             Some(cap) if cap > 0 => {}
             _ => {
                 return Err(
-                    "--live requires --max-tokens <cap> (> 0) as a hard budget ceiling".to_owned(),
+                    "--live requires --max-tokens <cap> (> 0) as a hard daemon-enforced budget ceiling (--max-usd alone is only an eval-side accounting/post-turn ceiling)".to_owned(),
                 );
             }
         }
@@ -243,11 +241,38 @@ async fn cmd_run(
     if args.trials == 0 {
         return Err("--trials must be >= 1".to_owned());
     }
-    if let Some(usd) = args.max_usd
-        && (!usd.is_finite() || usd <= 0.0)
-    {
-        return Err("--max-usd must be a finite positive number".to_owned());
+    if let Some(usd) = args.max_usd {
+        if !usd.is_finite() || usd <= 0.0 {
+            return Err("--max-usd must be a finite positive number".to_owned());
+        }
+        match args.max_tokens {
+            Some(cap) if cap > 0 => {}
+            _ => {
+                return Err(
+                    "--max-usd is an eval-side accounting/post-turn ceiling (not a daemon mid-stream hard dollar cutoff) and requires --max-tokens <cap> (> 0) for hard runtime enforcement".to_owned(),
+                );
+            }
+        }
+        if args.live
+            && let Some(model) = args.model.as_deref().map(str::trim)
+            && eval_model_pricing(model).is_none()
+        {
+            return Err(format!(
+                "--max-usd cannot be evaluated for unpriced model '{model}' (not in eval-only locked pricing table); failing closed instead of allowing an unverified USD ceiling"
+            ));
+        }
     }
+
+    Ok(())
+}
+
+async fn cmd_run(
+    repo_root: &Path,
+    evals_dir: &Path,
+    epsilon_bin: &Path,
+    args: RunArgs,
+) -> Result<ExitCode, String> {
+    validate_run_args(&args)?;
 
     let all_cases = discover_cases(evals_dir)?;
     let selected = select_cases(&all_cases, args.suite.map(Into::into), &args.case_ids)?;
@@ -482,13 +507,15 @@ fn print_terminal_summary(report: &EvalReport, report_path: &Path) {
         .estimated_usd
         .map_or_else(|| "unknown".to_owned(), |v| format!("${v:.6}"));
     println!(
-        "  accounting:            usage={} (missing={})  actual={}  capped={}  observed={}  cap_exceeded={}  retries={}  est_usd={}",
+        "  accounting:            usage={} (missing={})  actual={}  capped={}  observed={}  cap_exceeded={} (usd_exceeded={}, usd_unknown={})  retries={}  est_usd={}",
         s.usage_status.as_str(),
         s.missing_usage_count,
         actual_str,
         capped_str,
         s.observed_tokens,
         s.cap_exceeded_count,
+        s.usd_cap_exceeded_count,
+        s.usd_cap_unknown_count,
         s.retry_count,
         usd_str,
     );
@@ -651,17 +678,106 @@ mod tests {
             "--mock",
             "--trials",
             "3",
+            "--max-tokens",
+            "5000",
             "--max-usd",
             "1.25",
         ])
-        .expect("run args with --trials and --max-usd must parse");
+        .expect("run args with --trials, --max-tokens, and --max-usd must parse");
         match cli.command {
             EvalCommands::Run(args) => {
                 assert_eq!(args.trials, 3);
+                assert_eq!(args.max_tokens, Some(5000));
                 assert_eq!(args.max_usd, Some(1.25));
                 assert!(args.mock);
+                validate_run_args(&args).expect("paired --max-tokens + --max-usd must validate");
             }
             _ => panic!("expected Run subcommand"),
         }
+    }
+
+    #[test]
+    fn cli_max_usd_fails_closed_without_max_tokens_and_documents_eval_side_scope() {
+        use clap::CommandFactory as _;
+
+        // 1. CLI help for `run --max-usd` must explicitly document eval-side scope.
+        let mut cmd = EvalCli::command();
+        let run_sub = cmd
+            .find_subcommand_mut("run")
+            .expect("run subcommand must exist");
+        let help = run_sub.render_long_help().to_string();
+        assert!(
+            help.contains("eval-side") || help.contains("Eval-side"),
+            "help must state eval-side scope: {help}"
+        );
+        assert!(
+            help.contains("NOT a daemon-enforced mid-stream"),
+            "help must disclaim mid-stream daemon dollar cutoff: {help}"
+        );
+
+        // 2. `--max-usd` without `--max-tokens` fails closed in mock mode.
+        let mock_no_tok =
+            EvalCli::try_parse_from(["epsilon-eval", "run", "--mock", "--max-usd", "0.5"])
+                .expect("parse");
+        let EvalCommands::Run(args) = mock_no_tok.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args).expect_err("must fail closed without --max-tokens");
+        assert!(err.contains("--max-tokens"), "unexpected err: {err}");
+
+        // 3. `--live` + `--max-usd` without `--max-tokens` fails closed.
+        let live_no_tok = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "gpt-5",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_no_tok.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args).expect_err("live without --max-tokens must fail closed");
+        assert!(err.contains("--max-tokens"), "unexpected err: {err}");
+
+        // 4. `--live` + `--max-usd` with an unpriced model fails closed before any API call.
+        let live_unpriced = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "unpriced-custom-model",
+            "--max-tokens",
+            "5000",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_unpriced.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args)
+            .expect_err("live unpriced model with --max-usd must fail closed");
+        assert!(err.contains("unpriced model"), "unexpected err: {err}");
+
+        // 5. `--live` + priced model + `--max-tokens` + `--max-usd` validates cleanly.
+        let live_ok = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--live",
+            "--model",
+            "gpt-5",
+            "--max-tokens",
+            "5000",
+            "--max-usd",
+            "0.5",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(args) = live_ok.command else {
+            panic!("expected Run");
+        };
+        validate_run_args(&args).expect("live priced model with both caps must validate");
     }
 }

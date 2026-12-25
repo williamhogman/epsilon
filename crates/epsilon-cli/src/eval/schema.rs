@@ -134,7 +134,8 @@ pub struct TrajectorySpec {
     /// Relative path to mechanical grader script (defaults to `grade.sh`).
     #[serde(default)]
     pub grader: Option<String>,
-    /// Optional per-case USD budget ceiling (eval-only accounting; never alters production defaults).
+    /// Optional per-case eval-side USD accounting/post-turn ceiling (not a daemon mid-stream cutoff;
+    /// hard runtime enforcement remains `project_max_tokens` / `--max-tokens`).
     #[serde(default)]
     pub usd_cap: Option<f64>,
     /// Optional externally measured container CPU-seconds (remains `None` unless measured).
@@ -254,6 +255,52 @@ pub enum UsageStatus {
     Complete,
     Partial,
     Unknown,
+}
+
+/// Evaluation status of an eval-side `usd_cap` / `--max-usd` ceiling.
+///
+/// Unknown spend (`estimated_usd == None` without observed spend already exceeding the cap)
+/// MUST remain `Unknown` (`usd_cap_exceeded = None`), never coerced to `WithinCap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum UsdCapStatus {
+    WithinCap,
+    Exceeded,
+    Unknown,
+}
+
+impl UsdCapStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WithinCap => "within-cap",
+            Self::Exceeded => "exceeded",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Evaluate an eval-side `usd_cap` against complete `estimated_usd` and lower-bound `observed_usd`.
+///
+/// - If `usd_cap` is `None`, returns `(None, None)`.
+/// - If complete `estimated_usd > cap` OR partial `observed_usd > cap`, returns `(Some(true), Some(Exceeded))`.
+/// - If complete `estimated_usd <= cap`, returns `(Some(false), Some(WithinCap))`.
+/// - Otherwise (unknown model or incomplete usage whose observed lower bound has not exceeded `cap`),
+///   returns `(None, Some(Unknown))` so unknown spend is never silently treated as within-cap.
+pub fn evaluate_usd_cap(
+    usd_cap: Option<f64>,
+    estimated_usd: Option<f64>,
+    observed_usd: Option<f64>,
+) -> (Option<bool>, Option<UsdCapStatus>) {
+    let Some(cap) = usd_cap else {
+        return (None, None);
+    };
+    if estimated_usd.is_some_and(|u| u > cap) || observed_usd.is_some_and(|u| u > cap) {
+        (Some(true), Some(UsdCapStatus::Exceeded))
+    } else if estimated_usd.is_some() {
+        (Some(false), Some(UsdCapStatus::WithinCap))
+    } else {
+        (None, Some(UsdCapStatus::Unknown))
+    }
 }
 
 impl UsageStatus {
@@ -482,6 +529,10 @@ pub struct CaseAccounting {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usd_cap: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_cap_exceeded: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd_cap_status: Option<UsdCapStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall_clock_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_cpu_secs: Option<f64>,
@@ -514,6 +565,8 @@ impl Default for CaseAccounting {
             cap_exceeded: false,
             estimated_usd: None,
             usd_cap: None,
+            usd_cap_exceeded: None,
+            usd_cap_status: None,
             wall_clock_ms: None,
             container_cpu_secs: None,
             diff_hygiene: None,
@@ -714,6 +767,10 @@ pub struct AggregateSummary {
     pub capped_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub cap_exceeded_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub usd_cap_exceeded_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub usd_cap_unknown_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -879,6 +936,23 @@ pub fn compute_summary(cases: &[CaseReport]) -> AggregateSummary {
     };
 
     let cap_exceeded_count = cases.iter().filter(|c| c.accounting.cap_exceeded).count();
+    let usd_cap_exceeded_count = cases
+        .iter()
+        .filter(|c| {
+            c.accounting.usd_cap_exceeded == Some(true)
+                || c.accounting.usd_cap_status == Some(UsdCapStatus::Exceeded)
+        })
+        .count();
+    let usd_cap_unknown_count = cases
+        .iter()
+        .filter(|c| {
+            c.accounting.usd_cap_status == Some(UsdCapStatus::Unknown)
+                || (c.accounting.usd_cap.is_some()
+                    && c.accounting.usd_cap_status.is_none()
+                    && c.accounting.usd_cap_exceeded.is_none()
+                    && c.accounting.estimated_usd.is_none())
+        })
+        .count();
 
     let sum_observed_opt = |f: fn(&CaseAccounting) -> Option<u64>| -> Option<u64> {
         let mut saw_any = false;
@@ -1036,6 +1110,8 @@ pub fn compute_summary(cases: &[CaseReport]) -> AggregateSummary {
         actual_tokens,
         capped_tokens,
         cap_exceeded_count,
+        usd_cap_exceeded_count,
+        usd_cap_unknown_count,
         cached_input_tokens,
         observed_cached_input_tokens,
         cache_write_tokens,
@@ -1480,5 +1556,33 @@ mod tests {
             None
         );
         assert_eq!(estimate_cost_usd(None, 1000, None, None, 200, true), None);
+    }
+
+    #[test]
+    fn evaluate_usd_cap_tracks_exceeded_within_cap_and_unknown_honestly() {
+        assert_eq!(evaluate_usd_cap(None, Some(1.0), Some(1.0)), (None, None));
+        assert_eq!(
+            evaluate_usd_cap(Some(0.05), Some(0.02), Some(0.02)),
+            (Some(false), Some(UsdCapStatus::WithinCap))
+        );
+        assert_eq!(
+            evaluate_usd_cap(Some(0.05), Some(0.06), Some(0.06)),
+            (Some(true), Some(UsdCapStatus::Exceeded))
+        );
+        // Incomplete usage whose observed lower bound already exceeds cap -> Exceeded!
+        assert_eq!(
+            evaluate_usd_cap(Some(0.05), None, Some(0.07)),
+            (Some(true), Some(UsdCapStatus::Exceeded))
+        );
+        // Incomplete usage whose observed lower bound is under cap -> Unknown, NEVER WithinCap!
+        assert_eq!(
+            evaluate_usd_cap(Some(0.05), None, Some(0.01)),
+            (None, Some(UsdCapStatus::Unknown))
+        );
+        // Unknown model (no observed or estimated USD) -> Unknown!
+        assert_eq!(
+            evaluate_usd_cap(Some(0.05), None, None),
+            (None, Some(UsdCapStatus::Unknown))
+        );
     }
 }
