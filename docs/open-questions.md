@@ -312,3 +312,16 @@ engineering trade-offs:
   commit trailer verdicts to `Tree == <commit>^{tree}`, required verification
   tier, and two-tier protected-set isolation, and binds fresh-context
   `NO REFUTATION` verdicts to exact commit/tree SHAs or reviewed path blobs.
+
+### [Q-RELAY-DNS-DISCOVERY-MVP] Relay and DNS discovery MVP browser pairing and WebSocket handshake bounds
+
+- Closed: 2026-12-24 by Owner (`"ys fully autohorized"`). Explicitly
+  authorized the focused 3-fix remediation on
+  `epsilon/relay-dns-discovery-mvp` (`c5c46a8b`, tree `a35e47fb`) covering
+  `pushFreshEphemeralSeed()` before `wasm.spake2_begin_web_pair`, bounded
+  `tokio::time::timeout` around `client_async_tls_with_config` at both
+  WebSocket upgrade sites (`crates/epsilon-daemon/src/relay_tunnel.rs` and
+  `crates/epsilon-coord/src/client.rs`), and stale-socket `close` handoff
+  guarding during `[coordA, coordB]` failover in
+  `crates/epsilon-web/assets/app.js`, with mandatory behavioral regression
+  tests, fresh-context ADR 0015 review, and full `tools/verify full`.
