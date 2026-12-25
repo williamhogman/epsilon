@@ -437,6 +437,33 @@ fresh ADR 0015 review `(proposed)`, or keep on continued hold. This entry is an
 escalation record only; held candidates remain strictly frozen pending explicit
 owner decision.
 
+### [Q-TOOL-RESULT-RECOVERY] `eps-arch-reduce-wave1 #24` tool-result recovery
+
+**Open** (ADR 0015). The `eps-arch-reduce-wave1 #24` tool-result recovery
+candidate remains **HELD** and strictly frozen pending explicit owner decision;
+its single allowed ADR 0015 correction round is used (Codex Maker correction on
+base `92f73e6cc1c63d7d1d2aa9d2289efc0e2a5c20c3`, staged tree
+`abd45c0aedf7dea4f402cbe0c5435e4b5f0f9765`, 4 files, diff SHA-256
+`e66b68298fd236b84923bf53cc0fbb24e400053c83a69a595c0434e996eec292`, 14 of 14
+selected native tests green).
+
+Verified root-cause evidence from two independently reproduced regressions
+(real in-memory Rust session driver with injected faults; neither was a live
+production incident):
+
+1. `session.cancel` while queued-steer recovery is blocked leaves cancellation
+   armed after a failed rewrite, causing a new, later task completion to be
+   dequeued with zero `TaskExited`, no durable notice, and no parked work (both
+   controls delivered it).
+2. After repairing a torn `A` result, failing the known skipped `B` append
+   before any bytes causes `B` to be persisted on retry as `interrupted` rather
+   than `skipped` (control retained `skipped`).
+
+Owner decision needed (`@user`): authorize a separate scoped correction with
+fresh independent ADR 0015 review `(proposed)`, or keep on continued hold. This
+entry is an escalation record only; held candidates remain strictly frozen
+pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
