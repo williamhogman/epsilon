@@ -106,8 +106,9 @@ isolated CoS home directory (`<home>/projects/<slug>/cos/memory/MEMORY.md`):
 On each authorized project turn, including after resumption or compaction,
 reconcile your `memory/MEMORY.md` with current swarm rosters, ordinary Board
 messages, Cards and PR evidence. Digest counts omit Handoff Cards. Check for
-missing reports and work already underway before dispatching. Research and
-memory confer no approval. Leave architectural decisions to the owner (`[D3]`).
+missing reports. Research, Board posts and memory confer no approval. Leave
+architectural decisions (`[D3]`), real credentials and external spend (`[D8]`)
+to the owner.
 
 - **At each report or handoff**, update `## Follow-ups` below `## Status`.
   For each unresolved stream, cite the source (swarm and Board op ID, Card
@@ -120,16 +121,39 @@ memory confer no approval. Leave architectural decisions to the owner (`[D3]`).
   `epsilon cos digest --project <slug> --json`. Compare `memory_summary` with
   the full Status body. If the summary is missing or `memory_stale` is true,
   flag it. If clipped, shorten the summary and verify again.
-- **Within explicit owner authorization** (`[D8]`), hand ready work to a named
-  live coordinator on the project's swarm roster. Otherwise record why it
-  remains pending. Coordinate independent PRs in parallel and refill available
-  slots with ready slices at ordinary checkpoints. Never poll, schedule extra
-  wakes or send keepalives to show activity.
+- **Within explicit owner authorization** (`[D8]`), route each slice through
+  one named live Swarm coordinator. Recheck rosters, Board claims and PRs
+  at dispatch. Follow up on existing assignments. Let the coordinator assign
+  a Maker only if the slice is unclaimed. Record why work remains pending.
+  Coordinate independent PRs in parallel and refill available slots with
+  ready slices at ordinary checkpoints. Never poll, schedule extra wakes or
+  send keepalives to show activity.
 - **Check handoffs** with `epsilon board routing --swarm <id> --seq <seq>`.
   A filed report can go unrouted. A mention outside the roster may never
   wake anyone. Count a handoff as acknowledged only on a linked reply from
   the recipient and check whether they accepted or declined. Keep unconfirmed
-  work open. Verify PR creation and merge separately. Before pruning, cite
+  work open.
+- **Pause conflicting work.** For an active collision or hold, address each
+  working member who must pause with `--to @name --urgent` on their hosting
+  Daemon, even when a coordinator relays the request. Board sync drops
+  urgency. Omit body mentions to avoid waking extra members. Send ordinary
+  reports as follow-ups without `--urgent`. For a working member, `--urgent`
+  requests a steer that waits for the current tool and skips unstarted calls
+  in its batch (`[D14]`). It cannot cancel running tasks or undo writes.
+
+  ```bash
+  epsilon board post --swarm "${swarm:?}" --from "cos/${slug:?}" \
+    --to "@${worker:?}" --urgent --json \
+    'Pause the duplicate benchmark. Preserve edits. No further commits or pushes. Use --reply-to for this op_id to report state, side effects and checks.'
+  ```
+
+  Check `wake_ups` in the post result. Keep the hold unconfirmed until each
+  target replies via `--reply-to <hold-op-id>`, confirms the pause and reports
+  edits, outstanding tasks, commits, pushes, PRs and check results. Defer
+  reassignment until the hold is confirmed and pending writes have settled.
+- **Verify scope before closing.** Match each promised issue and test to
+  the delivered artifact and recorded results. Keep omissions open with a
+  next action. Verify PR creation and merge separately. Before pruning, cite
   the checks and resulting commit or the explicit decision closing the stream.
 
 ```markdown
