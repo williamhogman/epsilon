@@ -415,6 +415,28 @@ raw-byte negative controls, fresh independent ADR 0015 review, and full gates
 escalation record only; the held staged candidate `4bf0fab8` remains strictly
 frozen pending explicit owner decision.
 
+### [Q-INBOX-ORDERED-WAKES] High-risk `CARD-07` and `CARD-08` ordered Attention Inbox wakes
+
+**Open** (ADR 0015). High-risk `CARD-07` and `CARD-08` candidate at base
+`24d58696` remains **HELD** and strictly frozen pending explicit owner decision
+(Codex holds both candidates privately; PR #51 remains intact). After 1 allowed
+ADR 0015 bounded correction, a fresh Correctness Reviewer returned `REFUTE` on
+staged tree `ed2c9e41`.
+
+Verified root-cause evidence from real private daemon tests (the 6 regressions
+and PR #51 pass, yet independent same fixtures versus baseline show):
+
+1. A qualified parent ID on a child Card leaves the parent `Snoozed` for both
+   Board and Inbox-only snoozes.
+2. An implicit-thread Board reply fails to wake the child despite recorded
+   activity (explicit thread still wakes).
+3. Original projection loses causal ordering at equal timestamps.
+
+Owner decision needed (`@user`): authorize a separate bounded correction and
+fresh ADR 0015 review `(proposed)`, or keep on continued hold. This entry is an
+escalation record only; held candidates remain strictly frozen pending explicit
+owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
