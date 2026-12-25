@@ -1577,3 +1577,182 @@ async fn agent_loop_after_next_item_cancel_exit_accounts_usage_for_normal_and_dr
         }
     }
 }
+
+mod compaction_usage {
+    use super::*;
+
+    fn reply(usage: TokenUsage) -> ScriptedTurn {
+        ScriptedTurn::Complete(vec![
+            Ok(ModelStreamEvent::Usage(usage_with_total(2, 1, 0, 1))),
+            Ok(ModelStreamEvent::TextDelta {
+                text: "done".to_owned(),
+                thought_signature: None,
+            }),
+            Ok(ModelStreamEvent::Done {
+                usage: Some(usage),
+                finish_reason: Some("STOP".to_owned()),
+            }),
+        ])
+    }
+
+    async fn prompt(state: &Arc<DaemonState>, sid: &str) -> Value {
+        rpc_ok(
+            state,
+            "session.prompt",
+            json!({ "session_id": sid, "text": "continue", "wait": true }),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn idle_compaction_counts_once_across_snapshots_and_restart() {
+        let turn = usage_with_total(7_010, 7_000, 6_900, 10);
+        let model = Arc::new(CountingScriptedModel::new(vec![
+            reply(turn),
+            reply(usage_with_total(7_100, 7_000, 0, 100)),
+            reply(turn),
+            reply(turn),
+        ]));
+        let slug = "compact-usage";
+        let (tmp, state, process, sid) =
+            setup_project_swarm_session(model.clone(), slug, 28_130).await;
+        prompt(&state, &sid).await;
+        let compact = rpc_ok(&state, "session.compact", json!({ "session_id": sid })).await;
+        assert_eq!(compact["compacted"], true);
+        assert_eq!(
+            project_spent_tokens(&state, slug).await,
+            (14_110, 14_000, 110)
+        );
+        assert_eq!(telemetry_rows(&state, &sid).await.len(), 1);
+        let response = prompt(&state, &sid).await;
+        assert_eq!(response["summary"]["total_usage"], json!(turn));
+        let rows = telemetry_rows(&state, &sid).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].total_tokens, 7_010);
+        assert_eq!(rows[1].total_tokens, 21_120);
+        assert_eq!((rows[1].turns, rows[1].compactions), (2, 1));
+        state.shutdown().await;
+
+        let state = init_daemon(tmp.path(), model.clone(), process).await;
+        let local = rpc_ok(
+            &state,
+            "session.compact",
+            json!({ "session_id": sid, "keep_recent": 0, "summary": "local" }),
+        )
+        .await;
+        assert_eq!(local["compacted"], true);
+        prompt(&state, &sid).await;
+        let rows = telemetry_rows(&state, &sid).await;
+        assert_eq!(rows.len(), 3);
+        let latest = &rows[2];
+        assert_eq!((latest.turns, latest.compactions), (3, 2));
+        assert_eq!(latest.total_tokens, 28_130);
+        assert_eq!(latest.prompt_tokens, 28_000);
+        assert_eq!(latest.cached_tokens, 20_700);
+        assert_eq!(latest.output_tokens, 130);
+        assert!((latest.cache_hit_ratio - 20_700.0 / 28_000.0).abs() < 1e-9);
+        let decision =
+            epsilon_core::should_reflect(latest, epsilon_proto::ReflectionPolicy::OnAnomaly, None);
+        assert_eq!(decision.reasons, ["low_cache_hit_ratio=0.739"]);
+        assert_eq!(
+            project_spent_tokens(&state, slug).await,
+            (28_130, 28_000, 130)
+        );
+        let err = rpc_err(&state, "session.compact", json!({ "session_id": sid })).await;
+        assert_budget_exceeded(&err);
+        assert_eq!(model.call_count(), 4);
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_compactions_normalize_each_attempt_only_for_the_requesting_session() {
+        let turn = usage_with_total(20, 15, 5, 5);
+        let model = Arc::new(CountingScriptedModel::new(vec![
+            ScriptedTurn::Complete(vec![
+                Ok(ModelStreamEvent::Usage(usage_with_total(0, 10, 2, 5))),
+                Err(CoreError::Model("stream failed".to_owned())),
+            ]),
+            ScriptedTurn::Complete(vec![
+                Ok(ModelStreamEvent::Usage(usage_with_total(17, 7, 1, 3))),
+                Ok(ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("MAX_TOKENS".to_owned()),
+                }),
+            ]),
+            ScriptedTurn::Complete(vec![Err(CoreError::Model("no sample".to_owned()))]),
+            reply(turn),
+            reply(turn),
+        ]));
+        let tmp = TempDir::new().unwrap();
+        let state = init_daemon(tmp.path(), model.clone(), Arc::default()).await;
+        for sid in ["source", "other"] {
+            rpc_ok(
+                &state,
+                "session.create",
+                json!({ "session_id": sid, "workspace_path": tmp.path() }),
+            )
+            .await;
+        }
+        // Neither Session has a Project budget hook.
+        for reason in ["stream failed", "MAX_TOKENS", "no sample"] {
+            let err = rpc_err(&state, "session.compact", json!({ "session_id": "source" })).await;
+            assert!(err.message.contains(reason), "{err:?}");
+        }
+        prompt(&state, "other").await;
+        assert_eq!(telemetry_rows(&state, "other").await[0].total_tokens, 20);
+        prompt(&state, "source").await;
+        let rows = telemetry_rows(&state, "source").await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!((row.turns, row.compactions), (1, 0));
+        assert_eq!(row.total_tokens, 15 + 17 + 20);
+        assert_eq!(
+            (row.prompt_tokens, row.cached_tokens, row.output_tokens),
+            (32, 8, 13)
+        );
+        assert_eq!(model.call_count(), 5);
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn deferred_compaction_preserves_cancelled_turn_usage() {
+        let model = Arc::new(CountingScriptedModel::new(vec![
+            ScriptedTurn::HoldOpen(vec![
+                Ok(ModelStreamEvent::Usage(usage_with_total(17, 12, 3, 5))),
+                Ok(ModelStreamEvent::TextDelta {
+                    text: "busy".to_owned(),
+                    thought_signature: None,
+                }),
+            ]),
+            reply(usage_with_total(21, 15, 4, 6)),
+            reply(usage_with_total(20, 15, 5, 5)),
+        ]));
+        let slug = "compact-deferred";
+        let (_tmp, state, _process, sid) =
+            setup_project_swarm_session(model.clone(), slug, 58).await;
+        let mut sub =
+            state.subscribe_events(EventScope::Session(SessionId::from(sid.as_str())), None);
+        rpc_ok(
+            &state,
+            "session.prompt",
+            json!({ "session_id": sid, "text": "start", "wait": false }),
+        )
+        .await;
+        wait_for_text_delta(&mut sub, "busy").await;
+        let compact = rpc_ok(&state, "session.compact", json!({ "session_id": sid })).await;
+        assert_eq!(compact["deferred"], true);
+        rpc_ok(&state, "session.cancel", json!({ "session_id": sid })).await;
+        wait_all_drivers_idle(&state).await;
+        assert_eq!(project_spent_tokens(&state, slug).await, (38, 27, 11));
+        prompt(&state, &sid).await;
+        let rows = telemetry_rows(&state, &sid).await;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].total_tokens, 17);
+        assert_eq!(rows[1].compactions, 1);
+        assert_eq!(rows[1].total_tokens, 58);
+        assert_eq!(rows[1].cached_tokens, 12);
+        assert_eq!(project_spent_tokens(&state, slug).await, (58, 42, 16));
+        assert_eq!(model.call_count(), 3);
+        state.shutdown().await;
+    }
+}

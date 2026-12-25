@@ -990,7 +990,7 @@ impl DaemonState {
                 // `summary` nor `keep_recent` was specified, run model-backed `agent.compact`
                 // rather than silently substituting `keep_recent = DEFAULT_COMPACT_KEEP_RECENT`.
                 let compact_res: CoreResult<()> = if summary.is_none() && keep_recent.is_none() {
-                    match agent.compact(focus.as_deref()).await {
+                    match self.compact_with_model(&mut agent, focus.as_deref()).await {
                         Ok(_) => {
                             self.flush_session_events(&record).await;
                             Ok(())

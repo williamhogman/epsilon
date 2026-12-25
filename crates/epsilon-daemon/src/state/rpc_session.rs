@@ -1382,8 +1382,8 @@ impl DaemonState {
                     .await
                     .map_err(map_core_err)?;
                 agent.set_token_budget_hook(self.make_session_budget_hook(&record));
-                let entry = agent
-                    .compact(focus.as_deref())
+                let entry = self
+                    .compact_with_model(&mut agent, focus.as_deref())
                     .await
                     .map_err(map_core_err)?;
                 self.flush_session_events(&record).await;
