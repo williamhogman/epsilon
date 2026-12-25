@@ -267,21 +267,38 @@ epsilon telemetry schedule-synthesis \
 epsilon telemetry schedule-synthesis --disable
 ```
 
-**3. Close the loop: mark defects resolved, verify non-recurrence, and calibrate thresholds:**
+**3. Record a resolution and check for later reports (proposed)**
+
+`mark-resolved` has no `--project` filter. `--reflection-id` alone selects every finding in that reflection. `--defect-key` alone selects matching findings across Projects. Together they select only matches within that reflection. The command records the commit reference, sets the resolution time (defaulting to the Daemon's clock) and resets each selected finding's recurrence count.
 
 ```bash
-# Mark a finding resolved by a fix commit (by --reflection-id or --defect-key)
+# Inspect the findings and substitute the ID, key and fix commit below
+epsilon telemetry reflections --project api-service --status defects-found --json
 epsilon telemetry mark-resolved \
+  --reflection-id refl-example \
   --defect-key repeated-cargo-lock-timeout \
   --commit a1b2c3d
+```
 
-# Verify whether resolved defects stayed gone in subsequent sessions
-epsilon telemetry verify-outcomes --project api-service
-# Dry-run without updating reflections.jsonl:
-epsilon telemetry verify-outcomes --project api-service --no-persist
+`verify-outcomes` updates changed recurrence counts in `reflections.jsonl` by default. `--no-persist` leaves those counts untouched. `--json` exposes the full report.
 
+```bash
+epsilon telemetry verify-outcomes --project api-service --no-persist --json
+```
+
+`--project` filters both session metrics and reflections. Each entry in `report.outcomes` uses the latest resolution for a normalized defect key. Only records strictly after `resolved_at_ms` count.
+
+| Status | Evidence |
+| --- | --- |
+| `recurred` | Another reflection reports the same key, even if there are no later session metrics. |
+| `awaiting_post_fix_sessions` | No later session metrics or matching reflections. |
+| `verified_non_recurring` | Later session metrics exist, but no matching reflection followed the resolution. |
+
+`post_fix_sessions` counts only the latest cumulative snapshot per session ID. `post_fix_anomalous_sessions` counts those snapshots that meet the general `on-anomaly` criteria. An unrelated anomaly can coexist with `verified_non_recurring`. Each matching later reflection counts once toward `recurrence_count`.
+
+The report cannot establish whether a session exercised the failing path. To test the fix, reproduce the original failure and rerun the same check with the same inputs on the fix commit (proposed).
+
+```bash
 # Compute zero-token quantile calibration tables once enough sessions exist (default min 10)
 epsilon telemetry calibrate --project api-service --min-samples 10
 ```
-
-Together, these commands let you track whether workflow improvements and bug fixes actually eliminate recurring failures over time rather than guessing from anecdotal runs.
