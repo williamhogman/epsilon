@@ -1167,9 +1167,6 @@ impl DaemonState {
             }
         }
 
-        let mut effective_next_state = params.next_state;
-        let mut effective_action = params.action.clone();
-
         match &target_card.kind {
             CardKind::Question {
                 choices,
@@ -1211,6 +1208,43 @@ impl DaemonState {
                     ));
                 }
             }
+            CardKind::Custom { actions, .. } => {
+                if let Some(ref action) = params.action
+                    && !actions.is_empty()
+                    && !actions.iter().any(|a| a == action)
+                {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!(
+                            "custom card action '{}' is not in allowed actions {:?}",
+                            action, actions
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        // Validate the exact payload we will post before committing a WebAuthn sign_count
+        // or deciding a receiver-backed approval.
+        let validated_response = |action, next_state| -> Result<CardResponsePayload, RpcError> {
+            let payload = CardResponsePayload {
+                card_id: params.card_id,
+                selected_choices,
+                action,
+                text: params.text,
+                data_json: params.data_json,
+                next_state,
+                delivery_status: Some(CardAnswerDeliveryStatus::Recorded),
+                resumed_targets: Vec::new(),
+            };
+            payload
+                .validate()
+                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+            Ok(payload)
+        };
+
+        let resp_payload = match &target_card.kind {
             CardKind::Approval {
                 approval_id,
                 dispatch_id,
@@ -1351,7 +1385,6 @@ impl DaemonState {
                     }
                     action.to_owned()
                 };
-                effective_action = Some(action_str.clone());
 
                 // Strictly verify against authoritative Layer-4 ApprovalStore fail-closed:
                 // unbacked, already-decided, expired, mismatched, or TTL-extended Approval cards
@@ -1454,6 +1487,11 @@ impl DaemonState {
                         params.webauthn_assertion.as_ref(),
                     )
                     .await?;
+
+                let response = validated_response(
+                    Some(action_str.clone()),
+                    Some(CardLifecycleState::Resolved),
+                )?;
 
                 // Route through Ed25519 owner-signature verification (`OPP-04`, `[D68]`, `[D70]`):
                 // - Mandatory for all `RpcCallerContext::MeshPeer` callers (enforced above and below).
@@ -1597,7 +1635,7 @@ impl DaemonState {
                                 &RpcCallerContext::LocalUnix,
                                 json!({
                                     "approval_id": approval_id,
-                                    "reason": params.text.clone().unwrap_or_else(|| "denied via card".to_owned()),
+                                    "reason": response.text.as_deref().unwrap_or("denied via card"),
                                 }),
                             )
                             .await?;
@@ -1605,25 +1643,10 @@ impl DaemonState {
                         _ => unreachable!(),
                     }
                 }
-                effective_next_state = Some(CardLifecycleState::Resolved);
+                response
             }
-
-            CardKind::Custom { actions, .. } => {
-                if let Some(ref action) = params.action
-                    && !actions.is_empty()
-                    && !actions.iter().any(|a| a == action)
-                {
-                    return Err(RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        format!(
-                            "custom card action '{}' is not in allowed actions {:?}",
-                            action, actions
-                        ),
-                    ));
-                }
-            }
-            _ => {}
-        }
+            _ => validated_response(params.action, params.next_state)?,
+        };
 
         // Phase 1 Deliverable 6 (Delivery Honesty): NEVER persist `Resumed` optimistically prior
         // to confirmed actual wake delivery! Always persist the owner's `CardResponse` entry
@@ -1631,21 +1654,7 @@ impl DaemonState {
         // after actual wake enqueue confirms `!actually_delivered.is_empty()` append a separate
         // lightweight `epsilon.card_delivery_confirm` meta-card (never mutating or re-signing the
         // owner's `CardResponse` entry and never resending).
-        let resp_payload = CardResponsePayload {
-            card_id: params.card_id.clone(),
-            selected_choices,
-            action: effective_action,
-            text: params.text.clone(),
-            data_json: params.data_json.clone(),
-            next_state: effective_next_state,
-            delivery_status: Some(CardAnswerDeliveryStatus::Recorded),
-            resumed_targets: Vec::new(),
-        };
-        resp_payload
-            .validate()
-            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-
-        let body = format_card_response_body(&params.card_id, &resp_payload);
+        let body = format_card_response_body(&resp_payload.card_id, &resp_payload);
 
         let (entry, mut updated_card, mut response, wake_ups, mut actually_delivered) =
             if let Some(ref swarm_arc) = existing_swarm {
