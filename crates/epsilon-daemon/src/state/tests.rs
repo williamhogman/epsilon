@@ -3389,3 +3389,320 @@ async fn enqueue_already_tailed_swarm_mention_handles_turn_exit_and_drain_races_
 
     state.shutdown().await;
 }
+
+fn make_test_board_message(
+    swarm_id: &SwarmId,
+    seq: u64,
+    from: &str,
+    body: impl Into<String>,
+    op_id: Option<&str>,
+) -> BoardMessage {
+    BoardMessage {
+        seq,
+        swarm_id: swarm_id.clone(),
+        from: from.to_owned(),
+        delegated_by: None,
+        mentions: vec!["worker-a".to_owned()],
+        body: body.into(),
+        ts_ms: 1_700_000_000_000 + seq,
+        op_id: op_id.map(str::to_owned),
+        origin_peer: None,
+        lamport_ts: None,
+    }
+}
+
+fn parse_entry_excerpt_and_omitted<'a>(line: &'a str, header: &str) -> (&'a str, usize, &'a str) {
+    let rest = line
+        .strip_prefix(header)
+        .unwrap_or_else(|| panic!("line missing expected header {header:?}: {line:?}"));
+    let marker_pos = rest
+        .rfind("... [")
+        .unwrap_or_else(|| panic!("line missing truncation marker: {line:?}"));
+    let excerpt = rest[..marker_pos]
+        .strip_suffix(' ')
+        .unwrap_or(&rest[..marker_pos]);
+    let marker = &rest[marker_pos..];
+    let after_bracket = marker
+        .strip_prefix("... [")
+        .expect("marker starts with ... [");
+    let bytes_end = after_bracket
+        .find(" bytes omitted;")
+        .unwrap_or_else(|| panic!("marker missing bytes omitted count: {marker:?}"));
+    let omitted: usize = after_bracket[..bytes_end]
+        .parse()
+        .expect("parse omitted byte count");
+    (excerpt, omitted, marker)
+}
+
+#[test]
+fn build_swarm_mention_notice_preserves_short_notices_byte_for_byte() {
+    let swarm_id = SwarmId::from("eps-build");
+
+    let empty = driver::build_swarm_mention_notice(&swarm_id, "coordinator", 0, &[], 1);
+    assert_eq!(empty.kind, SystemNoticeKind::SwarmMention);
+    assert_eq!(empty.source, "swarm:eps-build/coordinator");
+    assert_eq!(empty.body, "");
+    assert_eq!(
+        empty.metadata.get("swarm_id").map(String::as_str),
+        Some("eps-build")
+    );
+    assert_eq!(
+        empty.metadata.get("from").map(String::as_str),
+        Some("coordinator")
+    );
+    assert_eq!(
+        empty.metadata.get("board_seq").map(String::as_str),
+        Some("0")
+    );
+    assert!(!empty.metadata.contains_key("coalesced_count"));
+    assert!(!empty.metadata.contains_key("truncated"));
+
+    let msg2 = make_test_board_message(&swarm_id, 5, "reviewer", "@worker-a LGTM", Some("op-5"));
+    let msg1 =
+        make_test_board_message(&swarm_id, 3, "coordinator", "@worker-a please verify", None);
+    let dup1 = make_test_board_message(
+        &swarm_id,
+        3,
+        "coordinator",
+        "@worker-a updated prompt",
+        None,
+    );
+    let notice = driver::build_swarm_mention_notice(
+        &swarm_id,
+        "coordinator,reviewer",
+        5,
+        &[msg2, msg1, dup1],
+        2,
+    );
+    assert_eq!(
+        notice.body,
+        "[#3 from @coordinator] @worker-a updated prompt\n[#5 from @reviewer] @worker-a LGTM"
+    );
+    assert_eq!(
+        notice.metadata.get("coalesced_count").map(String::as_str),
+        Some("2")
+    );
+    assert!(!notice.metadata.contains_key("truncated"));
+
+    // Exact per-entry cap boundary remains 100% verbatim without truncation.
+    let header = "[#9 from @coordinator] ";
+    let exact_body = "x".repeat(driver::SWARM_MENTION_ENTRY_MAX_BYTES - header.len());
+    let exact_msg = make_test_board_message(&swarm_id, 9, "coordinator", exact_body.clone(), None);
+    let exact_notice =
+        driver::build_swarm_mention_notice(&swarm_id, "coordinator", 9, &[exact_msg], 1);
+    assert_eq!(
+        exact_notice.body.len(),
+        driver::SWARM_MENTION_ENTRY_MAX_BYTES
+    );
+    assert_eq!(exact_notice.body, format!("{header}{exact_body}"));
+    assert!(!exact_notice.metadata.contains_key("truncated"));
+}
+
+#[test]
+fn build_swarm_mention_notice_truncates_oversized_single_entry_with_exact_evidence_pointer() {
+    let swarm_id = SwarmId::from("eps-build");
+    let leading_card = "[Card: approval card-ops-42] Summary: deploy release candidate.\n";
+    let body = format!("{leading_card}{}", "A".repeat(40_000));
+    let mut msg =
+        make_test_board_message(&swarm_id, 17, "worker-a", body.clone(), Some("card-ops-42"));
+    msg.delegated_by = Some("owner".to_owned());
+
+    let notice = driver::build_swarm_mention_notice(&swarm_id, "worker-a", 17, &[msg], 1);
+
+    assert!(
+        notice.body.len() <= driver::SWARM_MENTION_ENTRY_MAX_BYTES,
+        "single oversized entry must fit per-entry cap: {} > {}",
+        notice.body.len(),
+        driver::SWARM_MENTION_ENTRY_MAX_BYTES
+    );
+    assert_eq!(
+        notice.metadata.get("truncated").map(String::as_str),
+        Some("true")
+    );
+
+    let header = "[#17 from @worker-a] ";
+    let (excerpt, omitted, marker) = parse_entry_excerpt_and_omitted(&notice.body, header);
+    assert!(
+        excerpt.starts_with(leading_card),
+        "leading card metadata must be preserved in excerpt: {excerpt:?}"
+    );
+    assert_eq!(
+        excerpt.len() + omitted,
+        body.len(),
+        "kept excerpt + omitted bytes must equal exact original body byte length"
+    );
+    assert!(omitted > 0);
+    assert!(marker.contains("seq=#17"));
+    assert!(marker.contains("op_id=card-ops-42"));
+    assert!(marker.contains("delegated_by=owner"));
+    assert!(marker.contains("epsilon board tail --swarm eps-build --since 16"));
+
+    // seq == 0 must use saturating_sub(1) == 0 without underflow.
+    let seq0 = make_test_board_message(&swarm_id, 0, "coordinator", "B".repeat(5_000), None);
+    let notice0 = driver::build_swarm_mention_notice(&swarm_id, "coordinator", 0, &[seq0], 1);
+    assert!(notice0.body.len() <= driver::SWARM_MENTION_ENTRY_MAX_BYTES);
+    assert!(
+        notice0
+            .body
+            .contains("epsilon board tail --swarm eps-build --since 0")
+    );
+}
+
+#[test]
+fn build_swarm_mention_notice_bounds_oversized_multi_message_batches() {
+    let swarm_id = SwarmId::from("eps-swarm");
+
+    // 1. Moderate oversized batch (6 messages x 2,000 bytes = 12 KiB > 8 KiB cap):
+    // fair-share tightening preserves every message header, excerpt, omitted byte count, and pointer.
+    let moderate_msgs: Vec<BoardMessage> = (1..=6u64)
+        .map(|seq| {
+            make_test_board_message(
+                &swarm_id,
+                seq,
+                &format!("worker-{seq}"),
+                format!("msg-{seq}-lead: {}", "D".repeat(1_950)),
+                Some(&format!("op-{seq}")),
+            )
+        })
+        .collect();
+    let moderate = driver::build_swarm_mention_notice(
+        &swarm_id,
+        "worker-6",
+        6,
+        &moderate_msgs,
+        moderate_msgs.len(),
+    );
+    assert!(
+        moderate.body.len() <= driver::SWARM_MENTION_NOTICE_MAX_BYTES,
+        "moderate batch must stay within aggregate cap: {} > {}",
+        moderate.body.len(),
+        driver::SWARM_MENTION_NOTICE_MAX_BYTES
+    );
+    assert_eq!(
+        moderate.metadata.get("truncated").map(String::as_str),
+        Some("true")
+    );
+    let moderate_lines: Vec<&str> = moderate.body.lines().collect();
+    assert_eq!(moderate_lines.len(), 6);
+    for (idx, line) in moderate_lines.iter().enumerate() {
+        let seq = (idx + 1) as u64;
+        let header = format!("[#{seq} from @worker-{seq}] ");
+        let (excerpt, omitted, marker) = parse_entry_excerpt_and_omitted(line, &header);
+        assert!(excerpt.starts_with(&format!("msg-{seq}-lead: ")));
+        assert_eq!(excerpt.len() + omitted, moderate_msgs[idx].body.len());
+        assert!(marker.contains(&format!("seq=#{seq} op_id=op-{seq}")));
+        assert!(marker.contains(&format!(
+            "epsilon board tail --swarm eps-swarm --since {}",
+            seq - 1
+        )));
+    }
+
+    // 2. Large unread flood (60 messages x 500 bytes = 30 KiB >> 8 KiB cap):
+    // rolls earlier messages into an explicit aggregate omission header while preserving the
+    // newest mentions in chronological order.
+    let flood_msgs: Vec<BoardMessage> = (1..=60u64)
+        .map(|seq| {
+            make_test_board_message(
+                &swarm_id,
+                seq,
+                "coordinator",
+                format!("flood-{seq:02}: {}", "E".repeat(480)),
+                Some(&format!("flood-op-{seq}")),
+            )
+        })
+        .collect();
+    let flood = driver::build_swarm_mention_notice(
+        &swarm_id,
+        "coordinator",
+        60,
+        &flood_msgs,
+        flood_msgs.len(),
+    );
+    assert!(
+        flood.body.len() <= driver::SWARM_MENTION_NOTICE_MAX_BYTES,
+        "flood batch must stay within aggregate cap: {} > {}",
+        flood.body.len(),
+        driver::SWARM_MENTION_NOTICE_MAX_BYTES
+    );
+    assert_eq!(
+        flood.metadata.get("truncated").map(String::as_str),
+        Some("true")
+    );
+    let flood_lines: Vec<&str> = flood.body.lines().collect();
+    assert!(
+        flood_lines.len() >= 2,
+        "expected aggregate omission header plus newest mentions: {:?}",
+        flood_lines
+    );
+    let agg_header = flood_lines[0];
+    let kept_count = flood_lines.len() - 1;
+    let omitted_count = flood_msgs.len() - kept_count;
+    let expected_omitted_bytes: usize = flood_msgs[..omitted_count]
+        .iter()
+        .map(|m| m.body.len())
+        .sum();
+    assert!(
+        agg_header.contains(&format!("{omitted_count} earlier unread messages omitted")),
+        "missing exact omitted message count in header: {agg_header:?}"
+    );
+    assert!(
+        agg_header.contains(&format!("({expected_omitted_bytes} bytes omitted;")),
+        "missing exact omitted byte count in header: {agg_header:?}"
+    );
+    assert!(
+        agg_header.contains(&format!("seq=#1..=#{omitted_count})")),
+        "missing exact omitted seq range in header: {agg_header:?}"
+    );
+    assert!(
+        agg_header.contains("epsilon board tail --swarm eps-swarm --since 0"),
+        "missing exact retrieval command in header: {agg_header:?}"
+    );
+    assert!(
+        flood_lines
+            .last()
+            .unwrap()
+            .starts_with("[#60 from @coordinator] flood-60: "),
+        "newest triggering mention must remain visible at the end: {:?}",
+        flood_lines.last()
+    );
+}
+
+#[test]
+fn build_swarm_mention_notice_handles_multibyte_utf8_boundaries_safely() {
+    let swarm_id = SwarmId::from("eps-utf8");
+    // Sweep ASCII prefix lengths 0..4 before repeating 4-byte (`🦀`), 3-byte (`中`), and 2-byte (`é`)
+    // codepoints so every possible mid-codepoint byte offset is exercised deterministically.
+    for pad in 0..4usize {
+        for (label, glyph) in [("4byte", "🦀"), ("3byte", "中"), ("2byte", "é")] {
+            let body = format!("{}{}", "p".repeat(pad), glyph.repeat(1_200));
+            let msg = make_test_board_message(
+                &swarm_id,
+                42,
+                "worker-utf8",
+                body.clone(),
+                Some("op-utf8"),
+            );
+            let notice =
+                driver::build_swarm_mention_notice(&swarm_id, "worker-utf8", 42, &[msg], 1);
+            assert!(
+                notice.body.len() <= driver::SWARM_MENTION_ENTRY_MAX_BYTES,
+                "pad={pad} {label}: exceeded entry cap ({} > {})",
+                notice.body.len(),
+                driver::SWARM_MENTION_ENTRY_MAX_BYTES
+            );
+            let header = "[#42 from @worker-utf8] ";
+            let (excerpt, omitted, marker) = parse_entry_excerpt_and_omitted(&notice.body, header);
+            assert!(
+                body.starts_with(excerpt),
+                "pad={pad} {label}: excerpt must be an exact valid UTF-8 prefix of body"
+            );
+            assert_eq!(
+                excerpt.len() + omitted,
+                body.len(),
+                "pad={pad} {label}: exact byte conservation failed"
+            );
+            assert!(marker.contains("seq=#42 op_id=op-utf8"));
+            assert!(marker.contains("epsilon board tail --swarm eps-utf8 --since 41"));
+        }
+    }
+}
