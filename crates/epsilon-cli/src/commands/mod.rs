@@ -225,10 +225,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             transport.require_local("ssh")?;
             run_ssh_tui_command(args, ssh_key.as_deref()).await
         }
-        Some(Commands::Run(args)) => {
-            let conn = transport.connect().await?;
-            run_prompt_command(conn.client(), conn.is_remote(), args).await
-        }
+        Some(Commands::Run(args)) => run_prompt_command(&transport, args).await,
         Some(Commands::Agent(args)) => {
             let conn = transport.connect().await?;
             crate::agent::run_agent_command(conn.client(), conn.is_remote(), args).await

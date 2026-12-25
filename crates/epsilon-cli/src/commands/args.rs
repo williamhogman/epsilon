@@ -1157,6 +1157,9 @@ pub struct RunArgs {
     /// Target an existing session ID (defaults to `$EPSILON_SESSION` or creates a fresh session).
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
+    /// Boot a fresh session with a skill (`builtin:`, `global:`, or `repo:`). Repeat for each skill.
+    #[arg(long = "skill", value_name = "NS:NAME", value_parser = crate::agent::parse_boot_skill)]
+    pub skills: Vec<String>,
     /// Workspace working directory used when creating a new session (defaults to cwd).
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<PathBuf>,

@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use epsilon_daemon::RpcClient;
 use epsilon_proto::{
     DaemonEvent, DirenvMode, EntryKind, EventEnvelope, EventScope, PromptMode, SessionId,
     SessionState, StreamChannel, SystemNoticeKind,
@@ -470,21 +469,50 @@ async fn create_session_via_transport<T: TuiTransport>(
 // Headless `epsilon run`
 // -----------------------------------------------------------------------------
 
+fn resolve_run_session(args: &RunArgs, env_session: Option<&str>) -> CliResult<Option<SessionId>> {
+    let session = args.session.as_deref().or(env_session);
+    if session.is_some() && !args.skills.is_empty() {
+        return Err(CliError::Usage(
+            "`--skill` requires a fresh session. Omit `--session` and unset `EPSILON_SESSION`."
+                .to_owned(),
+        ));
+    }
+    Ok(session.map(SessionId::from))
+}
+
+fn run_create_params(args: &RunArgs, cwd: &str) -> Value {
+    let mut params = json!({ "workspace_path": cwd });
+    if let Some(obj) = params.as_object_mut() {
+        if !args.skills.is_empty() {
+            obj.insert("skills".to_owned(), json!(args.skills));
+        }
+        if let Some(model) = args.model.as_deref() {
+            obj.insert("model".to_owned(), Value::String(model.to_owned()));
+        }
+        args.gemini_tools.insert_enabled_into(obj, true);
+        if args.persistent {
+            obj.insert("persistent_mode".to_owned(), json!(true));
+        }
+        if let Some(mode) = args.direnv {
+            obj.insert("direnv_mode".to_owned(), json!(mode));
+        }
+    }
+    params
+}
+
 pub(super) async fn run_prompt_command(
-    client: &RpcClient,
-    is_remote: bool,
+    transport: &DaemonTransport,
     args: RunArgs,
 ) -> CliResult<()> {
     if args.prompt.trim().is_empty() {
         return Err(CliError::Usage("prompt must not be empty".to_owned()));
     }
 
-    let session_id = match args
-        .session
-        .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
-    {
+    let target = resolve_run_session(&args, non_empty_env_string(ENV_EPSILON_SESSION).as_deref())?;
+    let conn = transport.connect().await?;
+    let client = conn.client();
+    let session_id = match target {
         Some(sid) => {
-            let sid = SessionId::from(sid);
             if args.model.is_some()
                 || args.gemini_tools.any_set()
                 || args.persistent
@@ -508,7 +536,7 @@ pub(super) async fn run_prompt_command(
             sid
         }
         None => {
-            let cwd = if is_remote {
+            let cwd = if conn.is_remote() {
                 match args.cwd.as_deref() {
                     Some(path) => path.to_string_lossy().into_owned(),
                     None => {
@@ -527,19 +555,7 @@ pub(super) async fn run_prompt_command(
             } else {
                 resolve_local_workspace(args.cwd.as_deref())?
             };
-            let mut create_params = json!({ "workspace_path": cwd });
-            if let Some(obj) = create_params.as_object_mut() {
-                if let Some(model) = args.model.as_deref() {
-                    obj.insert("model".to_owned(), Value::String(model.to_owned()));
-                }
-                args.gemini_tools.insert_enabled_into(obj, true);
-                if args.persistent {
-                    obj.insert("persistent_mode".to_owned(), json!(true));
-                }
-                if let Some(mode) = args.direnv {
-                    obj.insert("direnv_mode".to_owned(), json!(mode));
-                }
-            }
+            let create_params = run_create_params(&args, &cwd);
             let created = client.call("session.create", create_params).await?;
             let sid = created
                 .get("session_id")
@@ -823,5 +839,131 @@ impl RunEventRenderer {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod run_skill_tests {
+    use super::*;
+    use crate::commands::{Commands, parse_cli_from};
+
+    fn parse_run<const N: usize>(argv: [&str; N]) -> RunArgs {
+        let cli = parse_cli_from(argv).expect("valid run arguments");
+        let Some(Commands::Run(args)) = cli.command else {
+            panic!("expected run");
+        };
+        args
+    }
+
+    #[test]
+    fn run_skills_reach_create_in_order_with_model_options() {
+        let args = parse_run([
+            "epsilon",
+            "run",
+            "--skill",
+            " global:review ",
+            "check changes",
+            "--skill=builtin:contrastive-probe",
+            "--skill",
+            "repo:lint",
+            "--model",
+            "test-model",
+            "--google-search",
+            "--persistent",
+            "--direnv",
+            "off",
+        ]);
+        assert_eq!(args.prompt, "check changes");
+        assert_eq!(resolve_run_session(&args, None).unwrap(), None);
+        assert_eq!(
+            run_create_params(&args, "/workspace"),
+            json!({
+                "workspace_path": "/workspace",
+                "skills": ["global:review", "builtin:contrastive-probe", "repo:lint"],
+                "model": "test-model",
+                "google_search": true,
+                "persistent_mode": true,
+                "direnv_mode": "off",
+            })
+        );
+    }
+
+    #[test]
+    fn run_skills_reject_malformed_or_missing_references() {
+        for bad in [
+            "review",
+            "unknown:review",
+            "repo:../lint",
+            "global:",
+            "global:a,b",
+        ] {
+            let err = parse_cli_from([
+                "epsilon",
+                "run",
+                "check",
+                "--skill=global:ok",
+                "--skill",
+                bad,
+            ])
+            .expect_err("invalid second skill");
+            assert!(err.to_string().contains("--skill"), "{err}");
+        }
+        assert!(parse_cli_from(["epsilon", "run", "check", "--skill"]).is_err());
+    }
+
+    #[test]
+    fn prompt_alias_keeps_skill_like_text_after_separator_literal() {
+        let args = parse_run([
+            "epsilon",
+            "prompt",
+            "--skill",
+            "global:review",
+            "--",
+            "--skill=literal",
+        ]);
+        assert_eq!(args.prompt, "--skill=literal");
+        assert_eq!(args.skills, ["global:review"]);
+    }
+
+    #[test]
+    fn run_skills_reject_explicit_and_inherited_sessions() {
+        let explicit = parse_run([
+            "epsilon",
+            "run",
+            "check",
+            "--session",
+            "existing",
+            "--model",
+            "other",
+            "--skill=global:review",
+        ]);
+        let implicit = parse_run(["epsilon", "run", "check", "--skill=global:review"]);
+        for (args, env_session) in [(&explicit, None), (&implicit, Some("existing"))] {
+            let err = resolve_run_session(args, env_session)
+                .expect_err("cannot boot an existing session");
+            assert!(matches!(err, CliError::Usage(_)));
+            for hint in ["--skill", "fresh session", "--session", "EPSILON_SESSION"] {
+                assert!(err.to_string().contains(hint), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn run_without_skills_preserves_payload_and_session_precedence() {
+        let args = parse_run(["epsilon", "run", "--", "--skill"]);
+        assert_eq!(args.prompt, "--skill");
+        assert_eq!(
+            run_create_params(&args, "/workspace"),
+            json!({"workspace_path": "/workspace"})
+        );
+        assert_eq!(
+            resolve_run_session(&args, Some("inherited")).unwrap(),
+            Some(SessionId::from("inherited"))
+        );
+        let explicit = parse_run(["epsilon", "run", "check", "--session", "explicit"]);
+        assert_eq!(
+            resolve_run_session(&explicit, Some("inherited")).unwrap(),
+            Some(SessionId::from("explicit"))
+        );
     }
 }
