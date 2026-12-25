@@ -214,6 +214,44 @@ pub fn run_telemetry_contrast_offline(
     }
 }
 
+// Serde also accepts positional arrays for structs and {"pass": null} for
+// unit variants. Check the JSON shapes without retaining a second trial.
+struct ContrastJsonRecord;
+
+impl<'de> serde::Deserialize<'de> for ContrastJsonRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for ContrastJsonRecord {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a contrast trial record with named fields")
+    }
+
+    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        while let Some(field) = map.next_key::<String>()? {
+            match field.as_str() {
+                "baseline" | "budgets" => {
+                    map.next_value::<Self>()?;
+                }
+                "controls_spec" | "candidates" | "primary" | "controls" => {
+                    map.next_value::<Vec<Self>>()?;
+                }
+                "evidence_kind" | "outcome" => {
+                    map.next_value::<String>()?;
+                }
+                _ => {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
 /// Pure testable offline evaluator for `epsilon telemetry contrast`.
 ///
 /// Returns `(rendered_stdout, optional_exit_error)` so callers always receive the rendered report
@@ -245,7 +283,10 @@ pub(crate) fn evaluate_contrast_reader<R: Read>(
         ));
     }
 
+    // Decode the original bytes directly so duplicate keys (including null
+    // optionals) fail before the shape check. A Value would collapse them.
     let trial: ContrastTrial = serde_json::from_slice(&raw)?;
+    serde_json::from_slice::<ContrastJsonRecord>(&raw)?;
     let report = evaluate_contrast(&trial);
     let rendered = if json_out {
         serde_json::to_string_pretty(&report)?
@@ -904,5 +945,112 @@ mod tests {
                 min_samples: None
             }
         ));
+    }
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    const TRIAL: &str = r#"{
+        "schema_version":1, "trial_id":"paired", "description":null,
+        "budgets":{"max_cost_micros":null},
+        "baseline":{
+            "arm_id":"base", "evidence_kind":"source_isolated", "source_isolated":true,
+            "provenance_ref":"git:base", "requests":null, "cost_micros":0,
+            "primary":[{"case_id":"probe","outcome":"fail"}],
+            "controls":[{"case_id":"safety","outcome":"pass"}]
+        },
+        "candidates":[{
+            "arm_id":"fix", "evidence_kind":"source_isolated", "source_isolated":true,
+            "provenance_ref":"git:fix", "tokens":null, "cost_micros":1,
+            "primary":[{"case_id":"probe","outcome":"pass"}],
+            "controls":[{"case_id":"safety","outcome":"pass","detail":null}]
+        }]
+    }"#;
+
+    #[test]
+    fn contrast_preserves_defaults_and_optional_nulls() {
+        let (rendered, err) =
+            evaluate_contrast_reader(TRIAL.as_bytes(), true, false, true).unwrap();
+        assert!(err.is_none());
+        let report: ContrastReport = serde_json::from_str(&rendered).unwrap();
+        assert!(matches!(
+            report.decision,
+            ContrastDecision::Adopt {
+                mandatory_controls_passed: 1,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn contrast_rejects_positional_records_and_object_variants() {
+        let mut trial: Value = serde_json::from_str(TRIAL).unwrap();
+        trial["controls_spec"] = json!([]);
+        let base = &trial["baseline"];
+        let fix = &trial["candidates"][0];
+        let positional_arm = |arm: &Value| {
+            json!([
+                arm["arm_id"],
+                arm["evidence_kind"],
+                arm["source_isolated"],
+                arm["provenance_ref"],
+                arm["requests"],
+                arm["tokens"],
+                arm["cost_micros"],
+                false,
+                arm["primary"],
+                arm["controls"]
+            ])
+        };
+        for (path, replacement) in [
+            ("", json!([1, "paired", null, [], {}, base, [fix]])),
+            ("/budgets", json!([])),
+            ("/controls_spec", json!([["safety", true]])),
+            ("/baseline", positional_arm(base)),
+            ("/candidates/0", positional_arm(fix)),
+            ("/baseline/primary/0", json!(["probe", "fail"])),
+            ("/candidates/0/controls/0", json!(["safety", "pass"])),
+            ("/baseline/evidence_kind", json!({"source_isolated":null})),
+            (
+                "/candidates/0/evidence_kind",
+                json!({"source_isolated":null}),
+            ),
+            ("/baseline/primary/0/outcome", json!({"fail":null})),
+            ("/candidates/0/primary/0/outcome", json!({"pass":null})),
+            ("/candidates/0/controls/0/outcome", json!({"pass":null})),
+        ] {
+            let mut input = trial.clone();
+            *input.pointer_mut(path).unwrap() = replacement;
+            let raw = serde_json::to_vec(&input).unwrap();
+            assert!(
+                evaluate_contrast_reader(raw.as_slice(), true, false, true).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn contrast_rejects_duplicate_fields_before_projection() {
+        for (field, duplicate) in [
+            (
+                r#""max_cost_micros":null"#,
+                r#""max_cost_micros":0,"max_cost_micros":null"#,
+            ),
+            (r#""tokens":null"#, r#""tokens":null,"toke\u006es":1"#),
+            (r#""detail":null"#, r#""detail":null,"detail":"ok""#),
+            (
+                r#""outcome":"pass""#,
+                r#""outcome":"fail","outcome":"pass""#,
+            ),
+        ] {
+            let raw = TRIAL.replacen(field, duplicate, 1);
+            assert_ne!(raw, TRIAL);
+            assert!(
+                evaluate_contrast_reader(raw.as_bytes(), true, false, true).is_err(),
+                "{field}"
+            );
+        }
     }
 }
