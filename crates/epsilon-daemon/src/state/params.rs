@@ -295,6 +295,15 @@ pub(super) struct OptionalSessionIdParams {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(super) struct TaskListParams {
+    #[serde(default)]
+    pub(super) session_id: Option<SessionId>,
+    #[serde(default)]
+    pub(super) running: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct SessionPromptParams {
     pub(super) session_id: SessionId,
     pub(super) text: String,

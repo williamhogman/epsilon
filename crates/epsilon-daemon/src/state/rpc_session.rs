@@ -29,8 +29,8 @@ use super::params::{
     SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
     SessionListParams, SessionOpenParams, SessionPromoteParams, SessionPromptParams,
     SessionSetModelParams, SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams,
-    TaskInputParams, TaskStatusParams, apply_model_tool_overrides, error_codes, map_core_err,
-    map_serde_err, parse_optional_params, parse_params, resolve_updated_model_config,
+    TaskInputParams, TaskListParams, TaskStatusParams, apply_model_tool_overrides, error_codes,
+    map_core_err, map_serde_err, parse_optional_params, parse_params, resolve_updated_model_config,
     validate_id_slug, validate_model_config_rpc,
 };
 use super::{
@@ -38,6 +38,9 @@ use super::{
     DispatchState, PendingSessionWork, SessionRecord, SessionSnapshot, SessionSummary,
     TurnWaitOutcome, project_key_for_workspace, sanitize_id_component,
 };
+
+#[cfg(test)]
+mod task_list_tests;
 
 /// Headroom reserved below `MAX_FRAME_BYTES` for JSON-RPC/event framing envelopes and metadata.
 pub(super) const SESSION_OPEN_FRAME_HEADROOM_BYTES: usize = 512 * 1024;
@@ -2093,9 +2096,65 @@ impl DaemonState {
     }
 
     pub(super) async fn rpc_task_list(&self, params: Value) -> Result<Value, RpcError> {
-        let params: OptionalSessionIdParams = parse_optional_params(params)?;
-        let tasks = self.list_all_tasks(params.session_id.as_ref()).await;
+        let params: TaskListParams = parse_optional_params(params)?;
+        let session = params.session_id.as_ref();
+        let tasks = if params.running {
+            self.list_running_tasks(session).await
+        } else {
+            self.list_all_tasks(session).await
+        };
         Ok(json!({ "tasks": tasks }))
+    }
+
+    async fn list_running_tasks(&self, session: Option<&SessionId>) -> Vec<TaskInfo> {
+        let matches = |task: &TaskInfo| {
+            task.state == TaskState::Running && session.is_none_or(|sid| sid == &task.session_id)
+        };
+        // Keep the same last-known fallback as list_all_tasks when a runner is
+        // unavailable. Never hold the cache lock while consulting a runner.
+        let mut candidates: BTreeMap<_, _> = self
+            .tasks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .values()
+            .filter(|task| matches(task))
+            .map(|task| (task.id.clone(), task.clone()))
+            .collect();
+        // Runner snapshots supersede the cache, including terminal rows. Avoid
+        // looking up every historical task or writing a stale snapshot back.
+        for runner in std::iter::once(self.process.clone()).chain(self.bound_sandbox_runners()) {
+            for task in runner.list_tasks(None).await {
+                if matches(&task) {
+                    candidates.insert(task.id.clone(), task);
+                } else {
+                    candidates.remove(&task.id);
+                }
+            }
+        }
+        let mut unavailable = Vec::new();
+        for task in candidates.values_mut() {
+            if let Ok(fresh) = self.lookup_task_status(&task.id).await {
+                *task = fresh;
+            } else {
+                unavailable.push((task.id.clone(), task.session_id.clone()));
+            }
+        }
+        // Teardown can record an exit and unbind a sandbox during the lookup.
+        // Recheck failed lookups only, so stale cache entries cannot mask a fresh status.
+        if !unavailable.is_empty() {
+            let cache = self
+                .tasks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for (id, sid) in unavailable {
+                if cache.get(&id).is_some_and(|latest| {
+                    latest.state != TaskState::Running || latest.session_id != sid
+                }) {
+                    candidates.remove(&id);
+                }
+            }
+        }
+        candidates.into_values().filter(matches).collect()
     }
 
     pub(super) async fn rpc_task_status(&self, params: Value) -> Result<Value, RpcError> {

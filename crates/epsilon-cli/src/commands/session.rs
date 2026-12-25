@@ -7,9 +7,10 @@ use std::path::Path;
 
 use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
-    McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, ScheduleInfo, ScheduleKind, TaskInfo,
-    TaskState,
+    McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, RpcError, ScheduleInfo, ScheduleKind,
+    TaskInfo, TaskState,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
@@ -17,6 +18,9 @@ use super::{
     SessionCommands, TaskArgs, TaskCommands, bool_toggle_pair, parse_duration_ms, print_json,
     read_stdin_to_string, resolve_mcp_workspace_path, resolve_session_id,
 };
+
+#[cfg(test)]
+mod task_list_tests;
 
 /// Maximum visible character width for `task.command` in `epsilon task list`.
 const TASK_LIST_COMMAND_MAX_CHARS: usize = 80;
@@ -116,6 +120,78 @@ pub(super) fn read_bounded_tail_lines(
     Ok(Some(lines))
 }
 
+enum TaskListOutput {
+    Json(Value),
+    Human(Vec<TaskInfo>),
+}
+
+async fn task_list(
+    client: &RpcClient,
+    session: Option<&str>,
+    running: bool,
+    json_out: bool,
+) -> CliResult<TaskListOutput> {
+    let params = match session {
+        Some(sid) => json!({ "session_id": sid }),
+        None => json!({}),
+    };
+    let mut query = params.clone();
+    if running {
+        query["running"] = json!(true);
+    }
+
+    let mut reply = match client.call("task.list", query).await {
+        // Only a legacy Daemon rejecting this exact optional field warrants a retry.
+        Err(RpcClientError::Rpc {
+            code: RpcError::INVALID_PARAMS,
+            message,
+            data: None,
+        }) if running
+            && message == "invalid params: unknown field `running`, expected `session_id`" =>
+        {
+            client.call("task.list", params).await?
+        }
+        result => result?,
+    };
+
+    // Older Daemons can also ignore the filter. Validate every row before discarding
+    // terminal tasks, and preserve the original JSON including any extra fields.
+    let rows = reply
+        .get_mut("tasks")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| RpcClientError::Protocol("task.list requires a tasks array".into()))?;
+    let mut tasks = Vec::new();
+    for row in std::mem::take(rows) {
+        // Serde also accepts positional arrays for some tagged unit variants.
+        if !row.is_object() || !row["state"].is_object() || !row["state"]["state"].is_string() {
+            return Err(RpcClientError::Protocol("invalid task.list row".into()).into());
+        }
+        let task = TaskInfo::deserialize(&row)?;
+        if session.is_some_and(|sid| sid != task.session_id.as_str()) {
+            return Err(
+                RpcClientError::Protocol("task.list returned another session".into()).into(),
+            );
+        }
+        if task.state == TaskState::Running && task.finished_at_ms.is_some() {
+            return Err(RpcClientError::Protocol("running task has a finish time".into()).into());
+        }
+        if running && task.state != TaskState::Running {
+            continue;
+        }
+        if json_out {
+            rows.push(row);
+        } else {
+            tasks.push(task);
+        }
+    }
+    if json_out {
+        Ok(TaskListOutput::Json(reply))
+    } else {
+        tasks.sort_by_key(|task| task.state != TaskState::Running);
+        Ok(TaskListOutput::Human(tasks))
+    }
+}
+
 pub(super) async fn run_task_command(
     client: &RpcClient,
     is_remote: bool,
@@ -124,30 +200,10 @@ pub(super) async fn run_task_command(
     let json_out = args.json;
     match args.command {
         TaskCommands::List { session, running } => {
-            let params = match session {
-                Some(sid) => json!({ "session_id": sid }),
-                None => json!({}),
-            };
-            let mut val = client.call("task.list", params).await?;
-            if running && let Some(arr) = val.get_mut("tasks").and_then(Value::as_array_mut) {
-                arr.retain(|item| {
-                    item.get("state")
-                        .and_then(|s| s.get("state"))
-                        .and_then(Value::as_str)
-                        == Some("running")
-                });
-            }
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let tasks: Vec<TaskInfo> = val
-                    .get("tasks")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                if tasks.is_empty() {
-                    println!("no tasks");
-                } else {
+            match task_list(client, session.as_deref(), running, json_out).await? {
+                TaskListOutput::Json(val) => print_json(&val)?,
+                TaskListOutput::Human(tasks) if tasks.is_empty() => println!("no tasks"),
+                TaskListOutput::Human(tasks) => {
                     for task in tasks {
                         println!(
                             "{}\t{:?}\tsession={}\t{}",
