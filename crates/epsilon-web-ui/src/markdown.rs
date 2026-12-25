@@ -213,10 +213,11 @@ pub(crate) fn push_escaped(out: &mut String, input: &str) {
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
             c if is_bidi_control(c) => {
+                let warning = "Unicode BiDi control neutralized";
+                let code = c as u32;
                 let _ = write!(
                     out,
-                    r#"<span class="eps-bidi-warn" title="Unicode BiDi control neutralized">[U+{:04X}]</span>"#,
-                    c as u32
+                    r#"<span role="img" aria-label="{warning}: [U+{code:04X}]"><span class="eps-bidi-warn" title="{warning}">[U+{code:04X}]</span></span>"#
                 );
             }
             _ => out.push(ch),

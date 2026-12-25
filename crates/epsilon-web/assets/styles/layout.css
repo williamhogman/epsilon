@@ -3057,6 +3057,17 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
   font-weight: 500;
 }
 
+/* Size the warning to the focusable scroll area and let its containing
+   block span the full table so it stays visible during horizontal scrolling. */
+.eps-artifact-body:has(> .eps-csv-wrap) {
+  container-type: inline-size;
+}
+
+.eps-csv-wrap {
+  min-width: 100%;
+  width: min-content;
+}
+
 .eps-csv-table {
   width: 100%;
   border-collapse: collapse;
@@ -3087,17 +3098,18 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
   border-bottom: none;
 }
 
-.eps-csv-formula-warn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 6px;
+.eps-csv-formula-warn,
+.eps-csv-formula-banner {
+  position: sticky;
+  inset-inline-start: 0;
+  max-width: 100cqi;
+  padding: 8px 10px;
+  margin-bottom: 8px;
   border-radius: var(--radius-xs);
+  border: 1px solid var(--sandbox-banner-border);
   background: var(--status-warn-soft);
   color: var(--status-warn-text);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .eps-org-heading {
@@ -3120,7 +3132,9 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
   vertical-align: baseline;
 }
 
-.eps-bidi-badge {
+.eps-bidi-badge,
+.eps-bidi-warn,
+.eps-formula-badge {
   display: inline-block;
   padding: 0 5px;
   margin: 0 2px;
@@ -3130,7 +3144,13 @@ ol.eps-pair-steps li:not(:has(.eps-pair-step-num))::before {
   border: 1px solid var(--sandbox-banner-border);
   font-family: var(--font-mono);
   font-size: 10.5px;
+  font-style: normal;
   font-weight: 600;
+  white-space: nowrap;
+}
+
+.eps-formula-badge {
+  margin-inline: 0 6px;
 }
 
 /* Mobile & Tablet Full-Screen 100dvh Sheet (<=1024px) */

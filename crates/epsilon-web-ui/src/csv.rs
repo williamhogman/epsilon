@@ -222,14 +222,14 @@ pub fn render_csv_html(input: &str, is_tsv: bool) -> String {
     }
 
     if table.formula_cell_count > 0 {
-        let plural = if table.formula_cell_count == 1 {
-            ""
+        let subject = if table.formula_cell_count == 1 {
+            "cell starts"
         } else {
-            "s"
+            "cells start"
         };
         let _ = write!(
             out,
-            r#"<div class="eps-csv-formula-banner">Warning: {} cell{plural} start with spreadsheet formula characters (CWE-1236). Values are rendered inert as text.</div>"#,
+            r#"<div class="eps-csv-formula-banner">Warning: {} {subject} with spreadsheet formula characters (CWE-1236). This preview shows the values as text.</div>"#,
             table.formula_cell_count
         );
     }
@@ -270,9 +270,11 @@ pub fn render_csv_html(input: &str, is_tsv: bool) -> String {
 
 fn render_csv_cell(out: &mut String, tag: &str, cell: &str) {
     if is_cwe1236_formula_cell(cell) {
+        // Keep the prefix in the selected text when the whole cell is copied.
+        let warning = "Potential spreadsheet formula (CWE-1236)";
         let _ = write!(
             out,
-            r#"<{tag} class="eps-csv-cell eps-csv-formula" data-formula-warning="true"><span class="eps-formula-badge" title="Potential spreadsheet formula (CWE-1236)">!</span>"#
+            r#"<{tag} class="eps-csv-cell eps-csv-formula" data-formula-warning="true"><span role="img" aria-label="{warning}: !"><span class="eps-formula-badge" title="{warning}">!</span></span>"#
         );
     } else {
         let _ = write!(out, r#"<{tag} class="eps-csv-cell">"#);
@@ -359,5 +361,39 @@ mod tests {
         }
         let html = render_csv_html(&big, false);
         assert!(html.contains(r#"<div class="eps-csv-truncation">"#));
+    }
+
+    #[test]
+    fn formula_banner_uses_singular_for_one_flagged_cell_and_hides_for_none() {
+        let single = render_csv_html("amount\n=1+2\n!=1+2\n", false);
+        assert!(single.contains("1 cell starts with spreadsheet formula"));
+        let literal = render_csv_html("amount\n!=1+2\n", false);
+        assert!(!literal.contains("eps-csv-formula-banner"));
+        assert!(!literal.contains("eps-formula-badge"));
+    }
+
+    #[test]
+    fn csv_and_tsv_distinguish_warnings_from_literal_text_in_headers_and_cells() {
+        let formula_badge = r#"<span role="img" aria-label="Potential spreadsheet formula (CWE-1236): !"><span class="eps-formula-badge" title="Potential spreadsheet formula (CWE-1236)">!</span></span>"#;
+        let bidi_badge = r#"<span role="img" aria-label="Unicode BiDi control neutralized: [U+202E]"><span class="eps-bidi-warn" title="Unicode BiDi control neutralized">[U+202E]</span></span>"#;
+        for (is_tsv, separator) in [(false, ","), (true, "\t")] {
+            let row = ["=1+2", "!=1+2", "ab\u{202E}cd", "ab[U+202E]cd"].join(separator);
+            let html = render_csv_html(&format!("{row}\n{row}\n"), is_tsv);
+            assert!(html.contains("2 cells start with spreadsheet formula"));
+            assert!(!html.contains("tabindex"));
+            assert!(!html.contains('\u{202E}'));
+            for tag in ["th", "td"] {
+                assert!(html.contains(&format!(
+                    r#"<{tag} class="eps-csv-cell eps-csv-formula" data-formula-warning="true">{formula_badge}=1+2</{tag}>"#
+                )));
+                assert!(html.contains(&format!(r#"<{tag} class="eps-csv-cell">!=1+2</{tag}>"#)));
+                assert!(html.contains(&format!(
+                    r#"<{tag} class="eps-csv-cell">ab{bidi_badge}cd</{tag}>"#
+                )));
+                assert!(html.contains(&format!(
+                    r#"<{tag} class="eps-csv-cell">ab[U+202E]cd</{tag}>"#
+                )));
+            }
+        }
     }
 }
