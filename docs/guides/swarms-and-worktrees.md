@@ -63,7 +63,6 @@ epsilon swarm create "Refactor auth middleware" \
   --project api-service \
   --id auth-refactor \
   --model gemini-4-neon \
-  --persistent \
   --stall-timeout-ms 120000
 
 epsilon swarm list --project api-service
@@ -129,7 +128,7 @@ Promotion is lossless: the solo session becomes the new swarm's `coordinator` wh
 
 ### Common worker spawning patterns
 
-Spawn a single isolated worker with an assignment brief read from stdin so shell quotes stay clean:
+Pass a brief via stdin (proposed).
 
 ```bash
 epsilon swarm add maker-auth \
@@ -142,15 +141,17 @@ Run `cargo test -p auth` and post a summary to @coordinator on the board.
 EOF
 ```
 
-Useful flags on `epsilon swarm add` (alias `spawn`):
+`epsilon swarm add` and its alias `spawn` accept these options (proposed).
 
 - `--workspace worktree`: gives the worker its own isolated worktree and branch.
-- `--fork <member> --workspace fork`: clones both the session tree and workspace state of `<member>` to explore an alternative direction without disturbing the original worker.
+- `--fork <member> --workspace fork` copies the member's Session tree and workspace.
 - `--shard <N>`: fans out `<name>-1` through `<name>-<N>` in one command, each with its own workspace and brief.
 - `--brief <TEXT>` / `--brief-file <PATH|->`: delivers the initial assignment prompt.
-- `--no-start`: creates the worker and its worktree without starting its first LLM turn yet.
-- `--model <MODEL>`, `--persistent`, `--no-cached-content`: override model routing, persistent mode, or shared prefix caching per worker.
-- `--node <peer|label>` or `--node-selector <tag>`: dispatches the worker onto a paired remote machine in your Personal Mesh (see [Personal Mesh](personal-mesh.md)).
+- `--no-start` defers the first turn.
+- `--model <MODEL>` selects the worker's model. `--no-cached-content` skips the shared prefix.
+- `--persistent` enables OpenAI Persistent mode for background responses (ADR 0013). Session trees persist independently (ADR 0004).
+- `--ephemeral` lets local workers auto-retire after a clean turn. It conflicts with explicit or inherited Persistent mode. The Daemon skips auto-retirement for dirty isolated worktrees (ADR 0008).
+- `--on <peer|label>` or `--node-selector <tag>` dispatches to a paired [Personal Mesh](personal-mesh.md) node.
 
 To fan out a parallel sweep across four isolated shards:
 
@@ -172,11 +173,11 @@ epsilon swarm add maker-auth-alt \
   --brief "Explore constant-time signature parsing instead of the current approach."
 ```
 
-To switch a worker's model, native Gemini tools, or prefix cache mid-swarm without killing its session or worktree:
+`epsilon swarm model` preserves an idle worker's Persistent mode unless explicitly changed (proposed).
 
 ```bash
 epsilon swarm model maker-auth gpt-5 --swarm auth-refactor
-epsilon swarm model maker-auth --google-search --url-context --swarm auth-refactor
+epsilon swarm model maker-auth gemini-4-neon --no-persistent --google-search --url-context --swarm auth-refactor
 ```
 
 ## Instant CoW worktrees with hyperrepo and git worktree fallback
