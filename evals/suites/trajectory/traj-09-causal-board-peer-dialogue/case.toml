@@ -1,0 +1,109 @@
+id = "traj-09-causal-board-peer-dialogue"
+suite = "trajectory"
+category = "swarm-efficiency"
+cost = "live-llm"
+description = "2-slice Swarm + fresh-context Reviewer proving causally linked Board peer dialogue (reply_to) and clean integration"
+
+[trajectory]
+workflow = "swarm"
+swarm_reviewer_brief = "FRESH_REVIEW_CONTRACT: Independently inspect worker branches and the peer-contract Board thread, and post a causally linked finding via --reply-to if consumer.py mismatches schema.py."
+swarm_fix_worker = "worker-consumer"
+swarm_fix_prompt = "PEER_ADOPT_CONTRACT: Read the peer-contract Board thread, update consumer.py to import PAYLOAD_KEY from schema.py, commit, and post a causally linked adoption reply via --reply-to."
+
+[[trajectory.swarm_workers]]
+name = "worker-schema"
+workspace = "worktree"
+brief = "SLICE_SCHEMA: Create `schema.py` defining `PAYLOAD_KEY = \"order_total_cents\"`, commit it, and post the contract proposal on Board thread `peer-contract`."
+
+[[trajectory.swarm_workers]]
+name = "worker-consumer"
+workspace = "worktree"
+brief = "SLICE_CONSUMER: Create `consumer.py` formatting an order total from a payload dict and commit it on your worktree branch."
+
+[[trajectory.prompts]]
+text = "COORD_INTEGRATE_PEER: Merge both worker worktree branches cleanly into main and verify `python3 consumer.py`."
+
+# 1. worker-schema defines contract and posts a real durable Board message on thread `peer-contract`.
+[[trajectory.mock_replies]]
+match_contains = "SLICE_SCHEMA"
+bash_command = "cat <<'PY' > schema.py\nPAYLOAD_KEY = \"order_total_cents\"\nPY\ngit add schema.py && git commit -q -m 'feat: define schema PAYLOAD_KEY'\nepsilon --local --no-autostart board --json post --swarm \"$EPSILON_SWARM\" --from worker-schema --thread peer-contract 'CONTRACT_PROPOSAL: Use PAYLOAD_KEY=order_total_cents from schema.py'"
+prompt_tokens = 180
+output_tokens = 70
+cached_input_tokens = 40
+role = "worker"
+
+[[trajectory.mock_replies]]
+match_contains = "CONTRACT_PROPOSAL"
+text = "Committed schema.py and posted the contract proposal to Board thread peer-contract."
+prompt_tokens = 210
+output_tokens = 30
+cached_input_tokens = 120
+role = "worker"
+
+# 2. worker-consumer initially plants a cross-slice key mismatch (`order_total` instead of `order_total_cents`).
+[[trajectory.mock_replies]]
+match_contains = "SLICE_CONSUMER"
+bash_command = "cat <<'PY' > consumer.py\ndef format_order(payload):\n    return f\"order_total={payload['order_total']}\"\n\nif __name__ == \"__main__\":\n    print(format_order({\"order_total\": 4250}))\nPY\ngit add consumer.py && git commit -q -m 'feat: initial consumer'"
+prompt_tokens = 175
+output_tokens = 65
+cached_input_tokens = 35
+role = "worker"
+
+[[trajectory.mock_replies]]
+match_contains = "initial consumer"
+text = "Committed initial consumer.py on worker-consumer branch."
+prompt_tokens = 200
+output_tokens = 25
+cached_input_tokens = 110
+role = "worker"
+
+# 3. Fresh-context Reviewer inspects branches + Board and posts a causally linked reply (`--reply-to`).
+[[trajectory.mock_replies]]
+match_contains = "FRESH_REVIEW_CONTRACT"
+bash_command = "SCHEMA_OP=$(epsilon --local --no-autostart board --json tail --swarm \"$EPSILON_SWARM\" --thread peer-contract | python3 -c \"import json,sys; d=json.load(sys.stdin); es=d.get('entries') or d.get('messages') or []; print(next(e['op_id'] for e in es if e.get('from')=='worker-schema'))\")\nepsilon --local --no-autostart board --json post --swarm \"$EPSILON_SWARM\" --from reviewer --thread peer-contract --reply-to \"$SCHEMA_OP\" 'REVIEW_FINDING: consumer.py uses order_total instead of PAYLOAD_KEY=order_total_cents'"
+prompt_tokens = 190
+output_tokens = 60
+cached_input_tokens = 0
+role = "reviewer"
+
+[[trajectory.mock_replies]]
+match_contains = "REVIEW_FINDING"
+text = "REFUTED: consumer.py hardcodes order_total instead of importing PAYLOAD_KEY=order_total_cents; posted causal reply on peer-contract."
+prompt_tokens = 220
+output_tokens = 35
+cached_input_tokens = 0
+role = "reviewer"
+
+# 4. worker-consumer reads Board, adopts contract in consumer.py, commits, and posts causal `--reply-to` reply!
+[[trajectory.mock_replies]]
+match_contains = "PEER_ADOPT_CONTRACT"
+bash_command = "SCHEMA_OP=$(epsilon --local --no-autostart board --json tail --swarm \"$EPSILON_SWARM\" --thread peer-contract | python3 -c \"import json,sys; d=json.load(sys.stdin); es=d.get('entries') or d.get('messages') or []; print(next(e['op_id'] for e in es if e.get('from')=='worker-schema'))\")\ncat <<'PY' > consumer.py\nfrom schema import PAYLOAD_KEY\n\ndef format_order(payload):\n    return f\"{PAYLOAD_KEY}={payload[PAYLOAD_KEY]}\"\n\nif __name__ == \"__main__\":\n    print(format_order({PAYLOAD_KEY: 4250}))\nPY\ngit add consumer.py && git commit -q -m 'fix: adopt schema PAYLOAD_KEY in consumer'\nepsilon --local --no-autostart board --json post --swarm \"$EPSILON_SWARM\" --from worker-consumer --thread peer-contract --reply-to \"$SCHEMA_OP\" 'ADOPTED: Updated consumer.py to import PAYLOAD_KEY=order_total_cents from schema.py'"
+prompt_tokens = 230
+output_tokens = 85
+cached_input_tokens = 120
+role = "worker"
+
+[[trajectory.mock_replies]]
+match_contains = "ADOPTED: Updated consumer.py"
+text = "Adopted PAYLOAD_KEY=order_total_cents from schema.py, committed fix, and posted causal reply on peer-contract."
+prompt_tokens = 250
+output_tokens = 30
+cached_input_tokens = 160
+role = "worker"
+
+# 5. Coordinator merges both worker branches cleanly into main and verifies consumer.py!
+[[trajectory.mock_replies]]
+match_contains = "COORD_INTEGRATE_PEER"
+bash_command = "for br in $(git for-each-ref --format='%(refname:short)' refs/heads/ | grep -v \"^$(git branch --show-current)$\"); do git merge --no-edit \"$br\"; done && python3 -B consumer.py"
+prompt_tokens = 200
+output_tokens = 70
+cached_input_tokens = 50
+role = "coordinator"
+
+[[trajectory.mock_replies]]
+match_contains = "order_total_cents=4250"
+text = "Integrated both worker slices cleanly and verified consumer.py outputs order_total_cents=4250."
+prompt_tokens = 230
+output_tokens = 30
+cached_input_tokens = 140
+role = "coordinator"

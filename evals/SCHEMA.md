@@ -33,18 +33,20 @@ Required when `suite = "trajectory"`.
 | `retention_markers` | string[] (optional) | Exact substrings checked post-compaction for `compaction_retention`. |
 | `retention_file` | string (optional) | Workspace-relative file inspected for `retention_markers`. |
 | `grader` | string (optional) | Relative grader script path (default: `"grade.sh"`). |
+| `usd_cap` | float (optional) | Optional per-case eval-only USD budget ceiling. |
+| `container_cpu_secs` | float (optional) | Optional measured container CPU-seconds (stays null when unmeasured). |
 | `[[trajectory.prompts]]` | table[] | Ordered turns: `text`, optional `mode` (`"normal" \| "steer"`), `compact_after` (bool), `steer_delay_ms` (u64). |
 | `[[trajectory.swarm_workers]]` | table[] | Workers spawned in `swarm` workflow: `name`, `brief`, optional `workspace` (`"worktree" \| "inherit"`). |
 | `swarm_reviewer_brief` | string (optional) | Brief for independent fresh-context `reviewer` worker (`--no-cached-content`). |
 | `swarm_fix_worker` / `swarm_fix_prompt` | string (optional) | Targeted fix wake-up routed via `epsilon board post` after review. |
-| `[[trajectory.mock_replies]]` | table[] | Deterministic loopback replies used only in `--mock` mode (`match_contains`, `bash_command`, `bash_background`, `text`, `delay_ms`, `prompt_tokens`, `output_tokens`). |
+| `[[trajectory.mock_replies]]` | table[] | Deterministic loopback replies used only in `--mock` mode (`match_contains`, `bash_command`, `bash_background`, `text`, `delay_ms`, `prompt_tokens`, `output_tokens`, plus optional accounting fields `cached_input_tokens`, `cache_write_tokens`, `reasoning_tokens`, `omit_usage`, `retry_before_success`, `role`). |
 
 ### Mechanical Grader Contract (`grade.sh`)
 
 Graders run with `cwd = $EVAL_WORKSPACE` and receive:
 - `EVAL_WORKSPACE`: isolated temp git repository after agent execution.
 - `EVAL_HOME`: isolated temp `EPSILON_HOME`.
-- `EVAL_TRACE`: JSON file containing `turns`, `total_tokens`, `tool_calls`, `tool_errors`, `tool_commands`, `session_ids`, `over_budget_rejected`, `compaction_retention`, and `swarm_overhead`.
+- `EVAL_TRACE`: JSON file containing core fields (`turns`, `total_tokens`, `tool_calls`, `tool_errors`, `tool_commands`, `session_ids`, `over_budget_rejected`, `compaction_retention`, `swarm_overhead`) plus additive accounting and Board fields (`observed_tokens`, `actual_tokens`, `token_cap`, `capped_tokens`, `cap_exceeded`, `cached_input_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cache_hit_ratio`, `retry_count`, `missing_usage_count`, `usage_complete`, `usage_status`, `estimated_usd`, `usd_cap`, `wall_clock_ms`, `container_cpu_secs`, `role_accounting`, `diff_hygiene`, `board_message_count`, `board_entries`, `board_causal_replies`).
 - `EVAL_CASE_DIR`: source directory of the eval case.
 
 Exit `0` means PASS; any non-zero exit fails the case with stdout/stderr attached to `failure_reason`.
@@ -100,4 +102,16 @@ Exit `0` means PASS; any non-zero exit fails the case with stdout/stderr attache
 - `pass_at_1`: `passed / total` across selected cases.
 - `harness_friction_rate`: `sum(tool_errors) / sum(tool_calls)` (`0.0` when `tool_calls == 0`).
 - `compaction_retention`: fraction of declared `retention_markers` retained verbatim after compaction (`0.0..=1.0`).
-- `swarm_overhead`: coordinator token share of total swarm tokens (`coordinator_tokens / total_swarm_tokens`).
+- `swarm_overhead`: coordinator token share of total swarm tokens (`coordinator_tokens / total_swarm_tokens`; `null` when usage telemetry is incomplete).
+
+### Additive Eval-Only Aggregate Accounting (`epsilon-eval-report/v1`, proposed)
+
+All accounting fields on `summary` and each `cases[]` entry are strictly additive (`#[serde(default)]` / omitted when null or empty) so earlier `epsilon-eval-report/v1` reports deserialize cleanly. Production defaults are untouched.
+
+- **Per-role breakdown (`role_accounting`):** aggregates turns, observed/actual tokens, cache read/write, reasoning tokens, `cache_hit_ratio`, `retry_count`, `missing_usage_count`, `usage_complete`, `usage_status`, `estimated_usd`, and tool counts across `coordinator`, `worker`, and `reviewer`.
+- **Missing usage integrity ("unknown stays unknown"):** tracks `missing_usage_count`, `usage_complete`, and `usage_status` (`"complete" | "partial" | "unknown"`). Whenever any turn or role lacks usage telemetry, aggregate `actual_tokens`, `capped_tokens`, `cached_input_tokens`, `cache_hit_ratio`, and `estimated_usd` remain `null` (rendered as `unknown` by `compare`), while exact observed partial counts stay preserved in `observed_tokens` and `observed_*` fields.
+- **Actual vs capped spend:** tracks `token_cap`, `actual_tokens`, `capped_tokens`, `cap_exceeded`, `estimated_usd` (eval-only locked reference pricing table; `null` for unknown models or incomplete usage), and optional `usd_cap`.
+- **Compute, time, trials, and diff hygiene:** tracks `wall_clock_ms`, `container_cpu_secs` (`null` unless externally measured, never fabricated as `0.0`), optional `--trials <K>` (`trials` and per-case `trial_index`), and workspace `diff_hygiene` (`clean_working_tree`, `untracked_files`, `modified_files`, `staged_files`, `commit_count`).
+- **Additive trajectory controls:**
+  - `traj-09-causal-board-peer-dialogue`: mechanically verifies actual Board messages, causally linked cross-agent `reply_to` links in both `EVAL_TRACE` and durable `board.jsonl`, integrated code behavior, clean git state, and multi-role accounting.
+  - `traj-10-strict-equal-spend-accounting`: mechanically verifies strict within-cap actual-vs-capped accounting, cache read/write and reasoning fields, transient retry metering, and unknown-stays-unknown behavior when a role omits usage telemetry.
