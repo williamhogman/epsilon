@@ -73,11 +73,9 @@ epsilon agent spawn \
 
 ## CLI-bridged MCP pool (`epsilon mcp`)
 
-Traditional harnesses inject dozens of MCP JSON tool schemas into every LLM request, bloating prompts, hurting prefix cache hit rates, and confusing tool selection. `epsilon` takes a simpler approach:
+The MCP CLI bridge keeps the core tools limited to `bash` and `view_image` (ADR 0003). The daemon manages persistent connections to configured MCP servers.
 
-- The LLM always sees only **two tools**: `bash` and `view_image`.
-- The persistent `epsilon` daemon keeps configured MCP servers warm and multiplexed in a background pool.
-- Agents discover servers and invoke MCP tools on demand inside `bash` via `epsilon mcp`, paying zero prompt-token overhead when MCP tools are not needed.
+The system prompt lists server names and descriptions even when no MCP tool runs. Inside `bash`, agents inspect schemas with `epsilon mcp tools SERVER --json` and invoke tools on demand with `epsilon mcp call` (ADR 0006).
 
 ### Configuration locations and strict schema
 
@@ -180,26 +178,30 @@ epsilon swarm model researcher --google-search --no-url-context --swarm auth-ref
 
 ### Explicit prefix caching (`epsilon cache`) and Gemini File API (`epsilon file`)
 
-For large static codebases, design specs, or shared swarm instructions, create an explicit Gemini `CachedContent` prefix cache once and attach it across sessions or swarm workers:
+For model IDs matching `gemini-4-*` or `models/gemini-4-*`, including the default `gemini-4-neon`, `epsilon` omits `cachedContent` from generation requests even when you pass `--cached-content`.
+
+If your endpoint supports explicit caching for `gemini-2.5-pro`, you can request a `CachedContent` resource for a local API schema. Set `--file` to the path of your UTF-8 schema. The optional `--system-file` flag adds system instructions from a separate file.
 
 ```bash
-# Create an explicit CachedContent prefix cache with a 1-hour TTL
 epsilon cache create \
-  --model gemini-4-neon \
+  --model gemini-2.5-pro \
   --ttl 3600s \
   --display-name "api-service-spec" \
-  --system-file ./docs/system-prompt.md \
   --file ./docs/api-schema.yaml \
   --json
-
-# Inspect, extend TTL, list, or delete caches
-epsilon cache list
-epsilon cache get cachedContents/example123
-epsilon cache ttl cachedContents/example123 7200s
-epsilon cache delete cachedContents/example123
 ```
 
-Attach a cache with `--cached-content cachedContents/example123` on `tui`, `ssh`, `run`, `session tools`, `swarm create`, `swarm add`, or `swarm model`. To opt a specific worker out of inheriting the swarm's shared cache, pass `--no-cached-content` on `swarm add` (or `--clear-cached-content` on `session tools` / `swarm model`).
+To attach the cache, use the same model and replace `cachedContents/example123` with the full `name` from the JSON response. For `gemini-2.5-pro`, `epsilon` includes that name in the request's `cachedContent` field.
+
+```bash
+epsilon run "Summarize the API endpoints in the schema." \
+  --model gemini-2.5-pro \
+  --cached-content cachedContents/example123
+```
+
+The CLI also accepts `--cached-content` on `tui`, `ssh`, `session tools`, `swarm create`, `swarm add`, and `swarm model`. Use `swarm add --no-cached-content` to skip inheritance for a worker or `--clear-cached-content` on `session tools` or `swarm model` to detach a cache.
+
+Find existing resources with `epsilon cache list`. Use the full resource name in `epsilon cache get NAME` to inspect a cache or `epsilon cache ttl NAME 7200s` to change its lifetime. Once no session or worker needs it, you can remove it with `epsilon cache delete NAME`.
 
 For large multimodal inputs (PDFs, audio, video, or high-resolution screenshots), upload them through Gemini's resumable File API:
 

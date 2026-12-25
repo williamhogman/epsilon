@@ -353,13 +353,14 @@ epsilon session tree <session-id>
 epsilon session compact --session <session-id> --keep-recent 12 --focus "auth bug fix"
 ```
 
-You can also toggle native Gemini server-side tools or an explicit `CachedContent` prefix on a session at any time:
+You can also toggle native Gemini server-side tools on an existing session.
 
 ```bash
 epsilon session tools --session <session-id> --google-search --url-context
 epsilon session tools --session <session-id> --code-execution
-epsilon session tools --session <session-id> --cached-content cachedContents/abc123
 ```
+
+With the default `gemini-4-neon`, `epsilon` omits `cachedContent` from generation requests. For `--cached-content`, see [model selection and explicit prefix caching](skills-mcp-and-reflection.md).
 
 ### Automatic `direnv` environment loading
 
