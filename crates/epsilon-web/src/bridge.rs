@@ -567,11 +567,12 @@ mod tests {
         assert!(daemon_buf.is_empty());
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn ws_bridge_sustained_daemon_streaming_does_not_starve_ping_heartbeat() {
         use futures::{SinkExt, StreamExt};
         use std::time::Duration;
         use tokio::sync::watch;
+        use tokio::time::{Instant, interval_at};
         use tokio_tungstenite::WebSocketStream;
         use tokio_tungstenite::tungstenite::Message;
         use tokio_tungstenite::tungstenite::protocol::Role;
@@ -579,7 +580,15 @@ mod tests {
 
         use super::{WsHeartbeatConfig, bridge_ws_to_daemon_io_with_heartbeat};
 
-        let (client_ws_io, server_ws_io) = tokio::io::duplex(256 * 1024);
+        const FRAMES: usize = 100;
+        const BATCH: usize = 8;
+        fn frame(seq: usize) -> String {
+            format!(r#"{{"seq":{seq},"delta":"token-{seq}"}}"#)
+        }
+
+        // Even the shortest text frame cannot fit on the wire in one write. When the client
+        // stops reading, the bridge blocks on output with complete daemon lines still ready.
+        let (client_ws_io, server_ws_io) = tokio::io::duplex(frame(0).len());
         let (mut daemon_tx, daemon_read) = tokio::io::duplex(256 * 1024);
         let (daemon_write, _daemon_rx) = tokio::io::duplex(64 * 1024);
         let (_shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -599,71 +608,95 @@ mod tests {
             heartbeat,
         ));
 
-        // Continuously flood daemon JSON lines for >3x `pong_timeout` (~180ms) with zero gaps so
-        // `daemon_lines.next_line` stays continuously ready.
-        let writer = tokio::spawn(async move {
-            let start = tokio::time::Instant::now();
-            let mut sent = 0usize;
-            while start.elapsed() < Duration::from_millis(180) || sent < 100 {
-                let line = format!("{{\"seq\":{sent},\"delta\":\"token-{sent}\"}}\n");
-                daemon_tx
-                    .write_all(line.as_bytes())
-                    .await
-                    .expect("bridge must remain open during sustained streaming");
-                sent += 1;
-                if sent.is_multiple_of(8) {
-                    daemon_tx.flush().await.expect("flush");
-                    tokio::task::yield_now().await;
-                }
-            }
-            daemon_tx.flush().await.expect("final flush");
-            daemon_tx.shutdown().await.expect("daemon EOF");
-            sent
-        });
-
         let mut client_ws =
             WebSocketStream::from_raw_socket(client_ws_io, Role::Client, None).await;
-        let mut received_texts = 0usize;
-        let mut received_pings = 0usize;
-        let mut close_reason = None;
-
         tokio::time::timeout(Duration::from_secs(5), async {
-            while let Some(item) = client_ws.next().await {
-                match item.expect("valid ws frame from bridge") {
-                    Message::Text(_) => received_texts += 1,
+            let start = Instant::now();
+            let mut ticks = interval_at(start + heartbeat.ping_interval, heartbeat.ping_interval);
+            let mut deadline = start;
+            let mut ping_due = false;
+            let mut total_sent = 0usize;
+            let mut received_texts = 0usize;
+            let mut received_pings = 0usize;
+
+            while received_texts < FRAMES {
+                // Keep a batch queued even while sending Pongs. A gap here would let a
+                // regressed lower-priority Ping arm win just because the input ran dry.
+                while total_sent < FRAMES && total_sent < received_texts + BATCH {
+                    let line = format!("{}\n", frame(total_sent));
+                    daemon_tx
+                        .write_all(line.as_bytes())
+                        .await
+                        .expect("bridge must remain open during sustained streaming");
+                    total_sent += 1;
+                    if total_sent.is_multiple_of(BATCH) || total_sent == FRAMES {
+                        daemon_tx.flush().await.expect("flush daemon frames");
+                    }
+                }
+
+                let item = client_ws
+                    .next()
+                    .await
+                    .expect("bridge closed early")
+                    .expect("valid ws frame");
+                assert_eq!(Instant::now(), deadline, "stream stalled between barriers");
+                match item {
+                    Message::Text(text) => {
+                        assert_eq!(text.as_str(), frame(received_texts));
+                        received_texts += 1;
+                        if received_texts.is_multiple_of(BATCH) {
+                            assert!(!ping_due, "daemon traffic starved Ping at {deadline:?}");
+                            // The client and wire buffer less than two texts combined.
+                            // Even counting a pending write, input must still be queued.
+                            assert!(total_sent - received_texts > 2, "daemon backlog drained");
+                            // Paused time advances to the next tick only once both sides
+                            // are blocked. Resume reads with Ping and daemon input due.
+                            deadline = ticks.tick().await;
+                            ping_due = true;
+                        }
+                    }
                     Message::Ping(payload) => {
+                        assert!(ping_due, "unexpected Ping");
+                        client_ws
+                            .send(Message::Pong(payload))
+                            .await
+                            .expect("send Pong");
+                        ping_due = false;
                         received_pings += 1;
-                        // Allow write failure when draining buffered Ping frames after the
-                        // bridge has already closed cleanly on daemon EOF. If Pong writes
-                        // actually fail during the 180ms flood (>3x pong_timeout), the bridge
-                        // tears down early with CloseCode::Away and the assertions below fail.
-                        let _ = client_ws.send(Message::Pong(payload)).await;
                     }
-                    Message::Close(frame) => {
-                        close_reason = frame;
-                        break;
-                    }
-                    _ => {}
+                    other => panic!("unexpected frame during sustained streaming: {other:?}"),
                 }
             }
+
+            assert_eq!(received_texts, total_sent);
+            assert_eq!(received_pings, FRAMES / BATCH);
+            assert_eq!(start.elapsed(), Duration::from_millis(180));
+            assert!(start.elapsed() > heartbeat.pong_timeout * 3);
+
+            // With the backlog drained, an expired Pong deadline can no longer hide behind
+            // ready daemon reads. Require a live heartbeat before allowing daemon EOF.
+            let deadline = ticks.tick().await;
+            let payload = match client_ws.next().await {
+                Some(Ok(Message::Ping(payload))) => payload,
+                other => panic!("expected live heartbeat after streaming, got {other:?}"),
+            };
+            assert_eq!(Instant::now(), deadline);
+            client_ws
+                .send(Message::Pong(payload))
+                .await
+                .expect("send final Pong");
+            daemon_tx.shutdown().await.expect("daemon EOF");
+
+            let close = match client_ws.next().await {
+                Some(Ok(Message::Close(Some(close)))) => close,
+                other => panic!("expected normal close frame on daemon EOF, got {other:?}"),
+            };
+            assert_eq!(close.code, CloseCode::Normal);
+            assert_eq!(close.reason.as_str(), "daemon closed stream");
+            bridge.await.expect("bridge join");
         })
         .await
         .expect("client stream must complete cleanly when daemon finishes");
-
-        let total_sent = writer.await.expect("daemon writer join");
-        bridge.await.expect("bridge join");
-
-        assert_eq!(
-            received_texts, total_sent,
-            "all daemon frames must be delivered without premature heartbeat teardown"
-        );
-        assert!(
-            received_pings >= 2,
-            "bridge must emit Ping heartbeats during sustained streaming, got {received_pings}"
-        );
-        let close = close_reason.expect("expected normal close frame on daemon EOF");
-        assert_eq!(close.code, CloseCode::Normal);
-        assert_eq!(close.reason.as_str(), "daemon closed stream");
     }
 
     #[tokio::test]
