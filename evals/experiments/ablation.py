@@ -17,7 +17,7 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -37,7 +37,6 @@ check_paired_trial_integrity = _controls.check_paired_trial_integrity
 check_telemetry_completeness = _controls.check_telemetry_completeness
 is_known_number = _controls.is_known_number
 is_known_non_negative = _controls.is_known_non_negative
-is_known_positive = _controls.is_known_positive
 is_known_positive_int = _controls.is_known_positive_int
 is_strict_bool = _controls.is_strict_bool
 is_unit_interval = _controls.is_unit_interval
@@ -640,6 +639,16 @@ def evaluate_exp3b_board_gist_projection(
 # ---------------------------------------------------------------------------
 
 
+def _lost_edit_vetoes(observations: Iterable[tuple[str, Any, Any]]) -> tuple[str, ...]:
+    """A confirmed positive edit count takes precedence over design errors [D35]."""
+    return tuple(
+        f"[D35] HARD VETO: arm '{arm_id}' trial '{trial_id}' lost "
+        f"{lost} uncommitted dirty/untracked edit(s) (zero tolerance; automatic REJECT)"
+        for arm_id, trial_id, lost in observations
+        if is_known_positive_int(lost)
+    )
+
+
 def evaluate_exp1_renewal(
     spec: ExperimentSpec,
     control: ArmReport,
@@ -655,23 +664,15 @@ def evaluate_exp1_renewal(
     design_errors.extend(check_locked_controls(spec, arms_seq))
     design_errors.extend(check_paired_trial_integrity(spec, arms_map))
     design_errors.extend(_check_single_variable_isolation(spec, control, treatment))
+    vetoes = _lost_edit_vetoes(
+        (arm_id, trial.trial_id, trial.uncommitted_edits_lost)
+        for arm_id, arm in arms_map.items()
+        for trial in arm.trials
+    )
+    if vetoes:
+        return _make_report(spec, Verdict.REJECT, (*vetoes, *design_errors), vetoes, arms_map)
     if design_errors:
         return _make_report(spec, Verdict.INVALID_EXPERIMENT_DESIGN, design_errors, (), arms_map)
-
-    # Hard [D35] Correctness Veto checked BEFORE telemetry/budget shortcuts:
-    # Correctness [D4]/[D35] outranks everything — even 1 lost uncommitted dirty
-    # or untracked edit forces an immediate automatic REJECT.
-    d35_vetoes: list[str] = []
-    for arm in arms_seq:
-        for trial in arm.trials:
-            if is_known_positive(trial.uncommitted_edits_lost):
-                d35_vetoes.append(
-                    f"[D35] HARD VETO: arm '{arm.arm_id}' trial '{trial.trial_id}' lost "
-                    f"{int(trial.uncommitted_edits_lost)} uncommitted dirty/untracked edit(s) "  # type: ignore[arg-type]
-                    "(zero tolerance; automatic REJECT)"
-                )
-    if d35_vetoes:
-        return _make_report(spec, Verdict.REJECT, d35_vetoes, d35_vetoes, arms_map)
 
     budget_errors = check_budget_parity(spec.budget, arms_seq)
     if budget_errors:
@@ -963,46 +964,51 @@ def evaluate_exp2_peer_suggestions(
 # ---------------------------------------------------------------------------
 
 
+def _invalid_arm_report(
+    spec: ExperimentSpec, raw_arms: Mapping[str, Any], reason: str
+) -> DecisionReport:
+    # A missing arm or malformed breakdown can prevent ArmReport construction.
+    # Retain any [D35] evidence from readable trials without scoring the report.
+    observations = []
+    if spec.experiment_id == "EXP-1":
+        for name in ("control", "treatment"):
+            arm = raw_arms.get(name)
+            trials = arm.get("trials") if isinstance(arm, Mapping) else None
+            if isinstance(trials, (list, tuple)):
+                observations.extend(
+                    (name, t.get("trial_id"), t.get("uncommitted_edits_lost"))
+                    for t in trials if isinstance(t, Mapping)
+                )
+    vetoes = _lost_edit_vetoes(observations)
+    verdict = Verdict.REJECT if vetoes else Verdict.INVALID_EXPERIMENT_DESIGN
+    return _make_report(spec, verdict, (*vetoes, reason, *spec.validate()), vetoes, {})
+
+
 def evaluate_paired_experiment(
     spec: ExperimentSpec,
     report_payload: Mapping[str, Any],
 ) -> DecisionReport:
     """Dispatch evaluation from a parsed JSON paired-report payload."""
-    raw_arms = report_payload.get("arms", {})
-    if spec.experiment_id == "EXP-4":
-        for req in ("S1", "S2", "M"):
-            if req not in raw_arms:
-                return DecisionReport(
-                    experiment_id=spec.experiment_id,
-                    verdict=Verdict.INVALID_EXPERIMENT_DESIGN,
-                    reasons=(f"EXP-4 report missing required arm '{req}'",),
-                    vetoes=(),
-                    arm_summaries={},
-                    thresholds=_serialize_thresholds(spec),
-                    calibration_disclaimer=spec.calibration_disclaimer,
-                )
-        return evaluate_exp4_fair_team_controls(
-            spec,
-            ArmReport.from_dict(raw_arms["S1"]),
-            ArmReport.from_dict(raw_arms["S2"]),
-            ArmReport.from_dict(raw_arms["M"]),
+    required = ("S1", "S2", "M") if spec.experiment_id == "EXP-4" else ("control", "treatment")
+    raw_arms = report_payload.get("arms", {}) if isinstance(report_payload, Mapping) else None
+    if not isinstance(raw_arms, Mapping):
+        return _make_report(
+            spec, Verdict.INVALID_EXPERIMENT_DESIGN, ("report arms must be a JSON object",), (), {}
         )
-
-    for req in ("control", "treatment"):
+    for req in required:
         if req not in raw_arms:
-            return DecisionReport(
-                experiment_id=spec.experiment_id,
-                verdict=Verdict.INVALID_EXPERIMENT_DESIGN,
-                reasons=(f"{spec.experiment_id} report missing required arm '{req}'",),
-                vetoes=(),
-                arm_summaries={},
-                thresholds=_serialize_thresholds(spec),
-                calibration_disclaimer=spec.calibration_disclaimer,
+            return _invalid_arm_report(
+                spec, raw_arms, f"{spec.experiment_id} report missing required arm '{req}'"
             )
+    try:
+        arms = {name: ArmReport.from_dict(raw_arms[name]) for name in required}
+    except ValueError as exc:
+        return _invalid_arm_report(spec, raw_arms, str(exc))
 
-    control = ArmReport.from_dict(raw_arms["control"])
-    treatment = ArmReport.from_dict(raw_arms["treatment"])
+    if spec.experiment_id == "EXP-4":
+        return evaluate_exp4_fair_team_controls(spec, arms["S1"], arms["S2"], arms["M"])
 
+    control, treatment = arms["control"], arms["treatment"]
     if spec.experiment_id == "EXP-3a":
         return evaluate_exp3a_board_evidence_gate(spec, control, treatment)
     if spec.experiment_id == "EXP-3b":
@@ -1035,8 +1041,12 @@ def _cmd_validate_manifests(manifests_dir: Path) -> int:
         return 1
     failures = 0
     for path in paths:
-        spec = load_experiment_spec(path)
-        errs = spec.validate()
+        try:
+            spec = load_experiment_spec(path)
+        except (OSError, ValueError) as exc:
+            errs = [str(exc)]
+        else:
+            errs = spec.validate()
         if errs:
             failures += 1
             print(f"FAIL {path.name}:")
@@ -1121,9 +1131,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "validate-manifests":
         return _cmd_validate_manifests(Path(args.manifests_dir))
     if args.command == "evaluate":
-        spec = load_experiment_spec(args.manifest)
-        payload = json.loads(Path(args.report).read_text(encoding="utf-8"))
-        decision = evaluate_paired_experiment(spec, payload)
+        spec = None
+        try:
+            spec = load_experiment_spec(args.manifest)
+            payload = json.loads(Path(args.report).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            decision = DecisionReport(
+                experiment_id=spec.experiment_id if spec else "",
+                verdict=Verdict.INVALID_EXPERIMENT_DESIGN,
+                reasons=(f"invalid {'report' if spec else 'manifest'}: {exc}",),
+                vetoes=(),
+                arm_summaries={},
+                thresholds=_serialize_thresholds(spec) if spec else {},
+                calibration_disclaimer=spec.calibration_disclaimer if spec else CALIBRATION_DISCLAIMER,
+            )
+        else:
+            decision = evaluate_paired_experiment(spec, payload)
         print(decision.to_json() if args.as_json else decision.to_markdown())
         return 0 if decision.verdict == Verdict.ADOPT_CANDIDATE else 2
     if args.command == "selftest":
