@@ -21,9 +21,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
 import json
-import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 from typing import Any
@@ -32,7 +30,14 @@ THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
     sys.path.insert(0, str(THIS_DIR))
 
-from policy import RenewalDecision, RenewalPolicy, evaluate_renewal  # noqa: E402
+from policy import (  # noqa: E402
+    RenewalDecision,
+    RenewalPolicy,
+    _compute_worktree_snapshot_tree,
+    _inspect_real_git_status,
+    _run_git,
+    evaluate_renewal,
+)
 
 GIT_ENV_IDENTITY: dict[str, str] = {
     "GIT_AUTHOR_NAME": "epsilon-eval",
@@ -55,24 +60,8 @@ ALL_SCENARIOS: tuple[str, ...] = (
 )
 
 
-def _git(
-    repo_path: Path,
-    args: list[str],
-    *,
-    extra_env: dict[str, str] | None = None,
-) -> str:
-    env = {**os.environ, **GIT_ENV_IDENTITY}
-    if extra_env is not None:
-        env.update(extra_env)
-    proc = subprocess.run(
-        ["git", "-C", str(repo_path), *args],
-        capture_output=True,
-        text=True,
-        check=True,
-        env=env,
-        timeout=15.0,
-    )
-    return proc.stdout.strip()
+def _git(repo_path: Path, args: list[str]) -> str:
+    return _run_git(str(repo_path), args, extra_env=GIT_ENV_IDENTITY).decode().strip()
 
 
 def init_seed_repo(root: Path) -> tuple[Path, Path, str]:
@@ -86,7 +75,10 @@ def init_seed_repo(root: Path) -> tuple[Path, Path, str]:
     base_sha = _git(origin_repo, ["rev-parse", "HEAD"])
 
     worker_worktree = root / "worktree-maker-1"
-    _git(origin_repo, ["worktree", "add", "-b", "worker/maker-1", str(worker_worktree), "main"])
+    _git(
+        origin_repo,
+        ["worktree", "add", "--quiet", "-b", "worker/maker-1", str(worker_worktree), "main"],
+    )
     return origin_repo, worker_worktree, base_sha
 
 
@@ -98,24 +90,15 @@ def inspect_git_workspace(
     preservation_proof: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized epsilon workspace snapshot from a real git checkout."""
-    status_out = _git(repo_path, ["status", "--porcelain", "--untracked-files=all"])
-    uncommitted_changes = False
-    untracked_files = False
-    for line in status_out.splitlines():
-        if not line:
-            continue
-        if line.startswith("?? "):
-            untracked_files = True
-        else:
-            uncommitted_changes = True
-
-    ahead_count = int(_git(repo_path, ["rev-list", "--count", f"{base_ref}..HEAD"]))
+    inventory = _inspect_real_git_status(str(repo_path))
+    base = _git(repo_path, ["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
+    ahead_count = int(_git(repo_path, ["rev-list", "--count", f"{base}..{inventory.head}"]))
     return {
         "mode": mode,
         "repo_path": str(repo_path),
-        "uncommitted_changes": uncommitted_changes,
-        "untracked_files": untracked_files,
-        "is_dirty": uncommitted_changes or untracked_files,
+        "uncommitted_changes": inventory.uncommitted,
+        "untracked_files": inventory.untracked,
+        "is_dirty": inventory.uncommitted or inventory.untracked,
         "unmerged_commits": ahead_count > 0,
         "preservation_proof": preservation_proof,
     }
@@ -127,17 +110,14 @@ def create_real_salvage_ref(repo_path: Path, ref_name: str) -> dict[str, Any]:
     Uses a temporary GIT_INDEX_FILE so the worker's real index and files are
     never mutated.
     """
-    with tempfile.TemporaryDirectory(prefix="epsilon-salvage-create-") as tmpdir:
-        tmp_index = str(Path(tmpdir) / "index")
-        _git(repo_path, ["add", "-A"], extra_env={"GIT_INDEX_FILE": tmp_index})
-        tree_sha = _git(repo_path, ["write-tree"], extra_env={"GIT_INDEX_FILE": tmp_index})
-
-    parent_sha = _git(repo_path, ["rev-parse", "HEAD"])
+    inventory = _inspect_real_git_status(str(repo_path))
+    tree_sha = _compute_worktree_snapshot_tree(str(repo_path), inventory)
     commit_sha = _git(
         repo_path,
-        ["commit-tree", tree_sha, "-p", parent_sha, "-m", f"salvage snapshot {ref_name}"],
+        ["commit-tree", tree_sha, "-p", inventory.head, "-m", f"salvage snapshot {ref_name}"],
     )
-    _git(repo_path, ["update-ref", ref_name, commit_sha])
+    # Create a new ref without following or overwriting an existing worker ref.
+    _git(repo_path, ["update-ref", "--no-deref", "--", ref_name, commit_sha, ""])
     return {
         "kind": "salvage_ref",
         "ref": ref_name,
@@ -406,7 +386,7 @@ def run_paired_compaction_vs_renewal_trial(
             successor_wt = root / "worktree-maker-2"
             _git(
                 origin_repo,
-                ["worktree", "add", "-b", "worker/maker-2", str(successor_wt), "main"],
+                ["worktree", "add", "--quiet", "-b", "worker/maker-2", str(successor_wt), "main"],
             )
             successor_records = read_jsonl(successor_session_path)
             successor_spawned = successor_wt.is_dir() and len(successor_records) == 1
