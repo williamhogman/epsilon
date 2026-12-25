@@ -1029,10 +1029,14 @@ impl DaemonState {
             ));
         }
         params.card_id = bare_card_id;
-        let (scope_id, explicit_swarm_id) =
+        let (scope_id, explicit_swarm_id, explicit_scope) =
             match merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)? {
-                Some(pair) => pair,
-                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+                Some((sc, sw)) => (sc, sw, true),
+                None => (
+                    self.find_local_scope_for_card(&params.card_id).await?,
+                    None,
+                    false,
+                ),
             };
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
             if !self.swarms_map().lock().await.contains_key(sw) {
@@ -1042,6 +1046,11 @@ impl DaemonState {
                 ));
             }
             format!("swarm '{sw}' not found")
+        } else if explicit_scope {
+            format!(
+                "card '{}' not found in scope '{}'",
+                params.card_id, scope_id
+            )
         } else {
             format!(
                 "card '{}' not found in any local swarm or scope",
@@ -1049,6 +1058,12 @@ impl DaemonState {
             )
         };
         let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        if self
+            .is_unknown_scope_for_agent(&caller_kind, &scope_id, target_project.as_ref(), true)
+            .await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -2076,10 +2091,14 @@ impl DaemonState {
             ));
         }
         params.card_id = bare_card_id;
-        let (scope_id, explicit_swarm_id) =
+        let (scope_id, explicit_swarm_id, explicit_scope) =
             match merge_qualified_scope(params.swarm_id, params.scope_id, inferred_scope)? {
-                Some(pair) => pair,
-                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+                Some((sc, sw)) => (sc, sw, true),
+                None => (
+                    self.find_local_scope_for_card(&params.card_id).await?,
+                    None,
+                    false,
+                ),
             };
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
             if !self.swarms_map().lock().await.contains_key(sw) {
@@ -2089,6 +2108,11 @@ impl DaemonState {
                 ));
             }
             format!("swarm '{sw}' not found")
+        } else if explicit_scope {
+            format!(
+                "card '{}' not found in scope '{}'",
+                params.card_id, scope_id
+            )
         } else {
             format!(
                 "card '{}' not found in any local swarm or scope",
@@ -2096,6 +2120,12 @@ impl DaemonState {
             )
         };
         let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        if self
+            .is_unknown_scope_for_agent(&caller_kind, &scope_id, target_project.as_ref(), true)
+            .await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -2327,10 +2357,14 @@ impl DaemonState {
         }
         params.card_id = bare_card_id;
         let opt_swarm = (!params.swarm_id.as_str().trim().is_empty()).then_some(params.swarm_id);
-        let (scope_id, explicit_swarm_id) =
+        let (scope_id, explicit_swarm_id, explicit_scope) =
             match merge_qualified_scope(opt_swarm, params.scope_id, inferred_scope)? {
-                Some(pair) => pair,
-                None => (self.find_local_scope_for_card(&params.card_id).await?, None),
+                Some((sc, sw)) => (sc, sw, true),
+                None => (
+                    self.find_local_scope_for_card(&params.card_id).await?,
+                    None,
+                    false,
+                ),
             };
         let not_found_msg = if let Some(ref sw) = explicit_swarm_id {
             if !self.swarms_map().lock().await.contains_key(sw) {
@@ -2340,6 +2374,11 @@ impl DaemonState {
                 ));
             }
             format!("swarm '{sw}' not found")
+        } else if explicit_scope {
+            format!(
+                "card '{}' not found in scope '{}'",
+                params.card_id, scope_id
+            )
         } else {
             format!(
                 "card '{}' not found in any local swarm or scope",
@@ -2347,6 +2386,12 @@ impl DaemonState {
             )
         };
         let target_project = self.scope_owning_project_including_cos(&scope_id).await;
+        if self
+            .is_unknown_scope_for_agent(&caller_kind, &scope_id, target_project.as_ref(), true)
+            .await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, not_found_msg));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -3071,6 +3116,17 @@ impl DaemonState {
             "card '{}' not found in source scope '{}'",
             params.card_id, params.source_scope_id
         );
+        if self
+            .is_unknown_scope_for_agent(
+                &caller_kind,
+                &params.source_scope_id,
+                source_project.as_ref(),
+                true,
+            )
+            .await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, source_not_found));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             source_project.as_ref(),
@@ -3080,6 +3136,17 @@ impl DaemonState {
         )
         .await?;
         let target_not_found = format!("scope '{}' not found", params.target_scope_id);
+        if self
+            .is_unknown_scope_for_agent(
+                &caller_kind,
+                &params.target_scope_id,
+                target_project.as_ref(),
+                false,
+            )
+            .await
+        {
+            return Err(RpcError::new(error_codes::NOT_FOUND, target_not_found));
+        }
         self.enforce_single_voice_and_project_boundary(
             &caller_kind,
             target_project.as_ref(),
@@ -3377,6 +3444,40 @@ impl DaemonState {
             .await
             .get_scope(scope_id)
             .is_some()
+    }
+
+    /// Return `true` iff `scope_id` should fail closed with `NOT_FOUND` (`-32004`) BEFORE
+    /// boundary, actor, and parameter checks for an agent caller so nonexistent scopes and
+    /// nonexistent `cos.<slug>` projects are indistinguishable from `Sealed` scopes (`PR-08`).
+    ///
+    /// - `HumanOperator`: always `false` (unrestricted; may create/mutate ad-hoc scopes).
+    /// - `Project CoS` (`cos.<slug>`): rejects nonexistent `Some(slug)` projects and unknown
+    ///   `None` scopes (`!is_known_scope`).
+    /// - Non-Project-CoS `CallerKind::Agent(_)` (`user-agent`, workers): rejects nonexistent
+    ///   `Some(slug)` projects unconditionally; for `None`, rejects `!is_known_scope` unless
+    ///   `allow_existing_adhoc_board` is true and the ad-hoc `board.jsonl` already exists on disk.
+    async fn is_unknown_scope_for_agent(
+        &self,
+        caller: &crate::state::CallerKind,
+        scope_id: &ScopeId,
+        target_project: Option<&ProjectSlug>,
+        allow_existing_adhoc_board: bool,
+    ) -> bool {
+        if !matches!(caller, crate::state::CallerKind::Agent(_)) {
+            return false;
+        }
+        match target_project {
+            Some(slug) => !self.project_exists(slug).await,
+            None => {
+                if self.is_known_scope(scope_id).await {
+                    return false;
+                }
+                if Self::caller_project_cos_slug(caller).is_some() {
+                    return true;
+                }
+                !allow_existing_adhoc_board || !self.scope_board_path(scope_id).exists()
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3930,5 +4031,1461 @@ mod tests {
         let (sc, sw) = resolve_card_scope(Some(SwarmId::from("sw-1")), None).expect("swarm only");
         assert_eq!(sc.as_str(), "sw-1");
         assert_eq!(sw.unwrap().as_str(), "sw-1");
+    }
+
+    async fn test_rpc_ok(state: &Arc<DaemonState>, method: &str, params: Value) -> Value {
+        let resp = state
+            .handle_request(epsilon_proto::RpcRequest::new(
+                epsilon_proto::RpcId::from(1u64),
+                method,
+                params,
+            ))
+            .await;
+        match resp.outcome {
+            epsilon_proto::RpcOutcome::Ok(result) => result,
+            epsilon_proto::RpcOutcome::Err(error) => {
+                panic!(
+                    "RPC '{method}' unexpectedly failed: {} ({})",
+                    error.message, error.code
+                );
+            }
+        }
+    }
+
+    async fn test_rpc_err(state: &Arc<DaemonState>, method: &str, params: Value) -> RpcError {
+        let resp = state
+            .handle_request(epsilon_proto::RpcRequest::new(
+                epsilon_proto::RpcId::from(1u64),
+                method,
+                params,
+            ))
+            .await;
+        match resp.outcome {
+            epsilon_proto::RpcOutcome::Err(error) => error,
+            epsilon_proto::RpcOutcome::Ok(result) => {
+                panic!("RPC '{method}' unexpectedly succeeded: {result}");
+            }
+        }
+    }
+
+    struct FixedTestClock(u64);
+
+    impl epsilon_core::Clock for FixedTestClock {
+        fn now_ms(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[tokio::test]
+    async fn card_mutation_handlers_is_known_scope_anti_oracle_parity_and_valid_scope_regression() {
+        use crate::state::{CallerIdentity, DaemonConfig};
+        use epsilon_core::USER_AGENT_SCOPE_ID;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let home = tmp.path().join("home");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&home).expect("mkdir home");
+        std::fs::create_dir_all(&ws).expect("mkdir ws");
+
+        let (state, _rx) = DaemonState::initialize(
+            DaemonConfig::for_home_dir(&home).with_clock(Arc::new(FixedTestClock(6_000_000))),
+        )
+        .await
+        .expect("DaemonState::initialize");
+
+        // Create Standard projects `alpha` and `beta`, plus Sealed project `sealed-x`.
+        for (slug, boundary, repl) in [
+            ("alpha", "standard", "mesh_wide"),
+            ("beta", "standard", "mesh_wide"),
+            ("sealed-x", "sealed", "owner_devices_only"),
+        ] {
+            test_rpc_ok(
+                &state,
+                "project.create",
+                json!({
+                    "slug": slug,
+                    "title": format!("Project {slug}"),
+                    "repo_path": ws.to_string_lossy(),
+                    "inherit_global_mcp": false,
+                    "cos": {
+                        "enabled": false,
+                        "boundary": boundary,
+                        "replication_scope": repl,
+                    },
+                }),
+            )
+            .await;
+        }
+
+        let cos_alpha_res = test_rpc_ok(&state, "cos.enable", json!({ "project": "alpha" })).await;
+        let cos_alpha_sid = cos_alpha_res["cos"]["session_id"]
+            .as_str()
+            .expect("cos_alpha sid")
+            .to_owned();
+        test_rpc_ok(&state, "cos.enable", json!({ "project": "beta" })).await;
+        test_rpc_ok(&state, "cos.enable", json!({ "project": "sealed-x" })).await;
+        let ua_res = test_rpc_ok(
+            &state,
+            "user_agent.init",
+            json!({ "server_id": "srv-card-scope-parity" }),
+        )
+        .await;
+        let ua_sid = ua_res["user_agent"]["session_id"]
+            .as_str()
+            .expect("ua sid")
+            .to_owned();
+
+        for (sw, proj) in [
+            ("sw-alpha", "alpha"),
+            ("sw-beta", "beta"),
+            ("sw-sealed", "sealed-x"),
+        ] {
+            test_rpc_ok(
+                &state,
+                "swarm.create",
+                json!({
+                    "swarm_id": sw,
+                    "title": format!("Swarm {sw}"),
+                    "project": proj,
+                    "base_repo_path": ws.to_string_lossy(),
+                }),
+            )
+            .await;
+        }
+
+        let handoff = |summary: &str| CardKind::Handoff {
+            summary: summary.to_owned(),
+            branch: None,
+            commit: None,
+            tree: None,
+            checks: Vec::new(),
+        };
+
+        // Seed cards in `sw-alpha`, `sw-sealed`, and `cos.sealed-x`.
+        let alpha_card_1 = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "swarm_id": "sw-alpha",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Alpha card 1",
+                "kind": handoff("Alpha 1"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("alpha card 1 id")
+            .to_owned();
+
+        let alpha_card_2 = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "swarm_id": "sw-alpha",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Alpha card 2",
+                "kind": handoff("Alpha 2"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("alpha card 2 id")
+            .to_owned();
+
+        let sealed_sw_card_id = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "swarm_id": "sw-sealed",
+                "from": "coordinator",
+                "to": ["user"],
+                "title": "Secret swarm card",
+                "kind": handoff("Secret"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("sealed sw card id")
+            .to_owned();
+
+        let sealed_scope_card_id = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "scope_id": "cos.sealed-x",
+                "from": "user",
+                "to": ["user"],
+                "title": "Secret CoS card",
+                "kind": handoff("Secret CoS"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("sealed scope card id")
+            .to_owned();
+
+        let cos_alpha_tok = state.mint_caller_token(CallerIdentity {
+            session_id: SessionId::from(cos_alpha_sid.as_str()),
+            scope_id: ScopeId::from("cos.alpha"),
+            swarm_id: None,
+            member_name: Some("cos/alpha".to_owned()),
+            role_or_skill: "project-cos".to_owned(),
+        });
+        let global_cos_tok = state.mint_caller_token(CallerIdentity {
+            session_id: SessionId::from(ua_sid.as_str()),
+            scope_id: ScopeId::from(USER_AGENT_SCOPE_ID),
+            swarm_id: None,
+            member_name: Some("chief-of-staff".to_owned()),
+            role_or_skill: "chief-of-staff".to_owned(),
+        });
+        let worker_alpha_tok = state.mint_caller_token(CallerIdentity {
+            session_id: SessionId::from("sess-alpha-worker"),
+            scope_id: ScopeId::from("sw-alpha"),
+            swarm_id: Some(SwarmId::from("sw-alpha")),
+            member_name: Some("worker-1".to_owned()),
+            role_or_skill: "worker".to_owned(),
+        });
+
+        // 1. Project CoS (`cos.alpha`) anti-oracle across `scope_id`: nonexistent `scope-ghost`
+        //    vs Sealed `cos.sealed-x` (and Sealed swarm `sw-sealed` passed as `scope_id`) MUST
+        //    return exact `NOT_FOUND` (`-32004`) with byte-identical message template across ALL
+        //    sibling mutation handlers (`card.respond`, `card.triage`, `card.resolve`,
+        //    `card.cancel`, `card.promote` source & target).
+        for (sealed_scope, target_card) in [
+            ("cos.sealed-x", sealed_scope_card_id.as_str()),
+            ("sw-sealed", sealed_sw_card_id.as_str()),
+        ] {
+            for (label, ghost_err, sealed_err) in [
+                (
+                    "card.respond(scope_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.respond",
+                        json!({
+                            "scope_id": "scope-ghost",
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "text": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.respond",
+                        json!({
+                            "scope_id": sealed_scope,
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "text": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.respond(qualified card_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.respond",
+                        json!({
+                            "card_id": format!("card:scope-ghost:{target_card}"),
+                            "from": "cos/alpha",
+                            "text": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.respond",
+                        json!({
+                            "card_id": format!("card:{sealed_scope}:{target_card}"),
+                            "from": "cos/alpha",
+                            "text": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.triage(scope_id, recommendation)",
+                    test_rpc_err(
+                        &state,
+                        "card.triage",
+                        json!({
+                            "scope_id": "scope-ghost",
+                            "card_id": target_card,
+                            "actor": "cos/alpha",
+                            "recommendation": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.triage",
+                        json!({
+                            "scope_id": sealed_scope,
+                            "card_id": target_card,
+                            "actor": "cos/alpha",
+                            "recommendation": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.triage(scope_id, snooze)",
+                    test_rpc_err(
+                        &state,
+                        "card.triage",
+                        json!({
+                            "scope_id": "scope-ghost",
+                            "card_id": target_card,
+                            "actor": "cos/alpha",
+                            "snoozed_until_ms": 9_999_999_999u64,
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.triage",
+                        json!({
+                            "scope_id": sealed_scope,
+                            "card_id": target_card,
+                            "actor": "cos/alpha",
+                            "snoozed_until_ms": 9_999_999_999u64,
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.resolve(scope_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.resolve",
+                        json!({
+                            "scope_id": "scope-ghost",
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "rationale": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.resolve",
+                        json!({
+                            "scope_id": sealed_scope,
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "rationale": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.cancel(scope_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.cancel",
+                        json!({
+                            "scope_id": "scope-ghost",
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "rationale": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.cancel",
+                        json!({
+                            "scope_id": sealed_scope,
+                            "card_id": target_card,
+                            "from": "cos/alpha",
+                            "rationale": "probe",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.promote(source_scope_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": target_card,
+                            "source_scope_id": "scope-ghost",
+                            "target_scope_id": "sw-alpha",
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": target_card,
+                            "source_scope_id": sealed_scope,
+                            "target_scope_id": "sw-alpha",
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.promote(target_scope_id)",
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": alpha_card_1,
+                            "source_scope_id": "sw-alpha",
+                            "target_scope_id": "scope-ghost",
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": alpha_card_1,
+                            "source_scope_id": "sw-alpha",
+                            "target_scope_id": sealed_scope,
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+            ] {
+                assert_eq!(
+                    ghost_err.code,
+                    error_codes::NOT_FOUND,
+                    "{label} ({sealed_scope}) nonexistent scope must return NOT_FOUND: {ghost_err:?}"
+                );
+                assert_eq!(
+                    sealed_err.code,
+                    error_codes::NOT_FOUND,
+                    "{label} ({sealed_scope}) sealed scope must return NOT_FOUND: {sealed_err:?}"
+                );
+                assert_eq!(
+                    ghost_err.message.replace("scope-ghost", "<SC>"),
+                    sealed_err.message.replace(sealed_scope, "<SC>"),
+                    "{label} ({sealed_scope}) nonexistent vs sealed scope messages must match byte-for-byte"
+                );
+            }
+        }
+        assert!(
+            !state
+                .scope_board_path(&ScopeId::from("scope-ghost"))
+                .exists(),
+            "rejected card.promote to unknown target_scope_id must create zero board state"
+        );
+
+        // 2. Project CoS (`cos.alpha`) anti-oracle across `swarm_id`: nonexistent `sw-ghost`
+        //    vs Sealed `sw-sealed`.
+        for (label, ghost_err, sealed_err) in [
+            (
+                "card.respond(swarm_id)",
+                test_rpc_err(
+                    &state,
+                    "card.respond",
+                    json!({
+                        "swarm_id": "sw-ghost",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "text": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+                test_rpc_err(
+                    &state,
+                    "card.respond",
+                    json!({
+                        "swarm_id": "sw-sealed",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "text": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+            ),
+            (
+                "card.triage(swarm_id)",
+                test_rpc_err(
+                    &state,
+                    "card.triage",
+                    json!({
+                        "swarm_id": "sw-ghost",
+                        "card_id": sealed_sw_card_id,
+                        "actor": "cos/alpha",
+                        "recommendation": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+                test_rpc_err(
+                    &state,
+                    "card.triage",
+                    json!({
+                        "swarm_id": "sw-sealed",
+                        "card_id": sealed_sw_card_id,
+                        "actor": "cos/alpha",
+                        "recommendation": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+            ),
+            (
+                "card.resolve(swarm_id)",
+                test_rpc_err(
+                    &state,
+                    "card.resolve",
+                    json!({
+                        "swarm_id": "sw-ghost",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "rationale": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+                test_rpc_err(
+                    &state,
+                    "card.resolve",
+                    json!({
+                        "swarm_id": "sw-sealed",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "rationale": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+            ),
+            (
+                "card.cancel(swarm_id)",
+                test_rpc_err(
+                    &state,
+                    "card.cancel",
+                    json!({
+                        "swarm_id": "sw-ghost",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "rationale": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+                test_rpc_err(
+                    &state,
+                    "card.cancel",
+                    json!({
+                        "swarm_id": "sw-sealed",
+                        "card_id": sealed_sw_card_id,
+                        "from": "cos/alpha",
+                        "rationale": "probe",
+                        "caller_token": cos_alpha_tok,
+                    }),
+                )
+                .await,
+            ),
+        ] {
+            assert_eq!(ghost_err.code, error_codes::NOT_FOUND, "{label} ghost");
+            assert_eq!(sealed_err.code, error_codes::NOT_FOUND, "{label} sealed");
+            assert_eq!(
+                ghost_err.message.replace("sw-ghost", "<SW>"),
+                sealed_err.message.replace("sw-sealed", "<SW>"),
+                "{label} nonexistent vs sealed swarm messages must match byte-for-byte"
+            );
+        }
+
+        // 3. Existing non-Sealed cross-project/global scopes MUST still return `INVALID_STATE`
+        //    (`-32010`) for `cos.alpha` across all sibling mutation handlers.
+        for known_scope in ["mesh", USER_AGENT_SCOPE_ID, "sw-beta", "cos.beta"] {
+            for (label, err) in [
+                (
+                    "card.respond",
+                    test_rpc_err(
+                        &state,
+                        "card.respond",
+                        json!({
+                            "scope_id": known_scope,
+                            "card_id": "crd-any",
+                            "from": "cos/alpha",
+                            "text": "cross",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.triage",
+                    test_rpc_err(
+                        &state,
+                        "card.triage",
+                        json!({
+                            "scope_id": known_scope,
+                            "card_id": "crd-any",
+                            "actor": "cos/alpha",
+                            "recommendation": "cross",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.resolve",
+                    test_rpc_err(
+                        &state,
+                        "card.resolve",
+                        json!({
+                            "scope_id": known_scope,
+                            "card_id": "crd-any",
+                            "from": "cos/alpha",
+                            "rationale": "cross",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.cancel",
+                    test_rpc_err(
+                        &state,
+                        "card.cancel",
+                        json!({
+                            "scope_id": known_scope,
+                            "card_id": "crd-any",
+                            "from": "cos/alpha",
+                            "rationale": "cross",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.promote(source)",
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": "crd-any",
+                            "source_scope_id": known_scope,
+                            "target_scope_id": "sw-alpha",
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+                (
+                    "card.promote(target)",
+                    test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": alpha_card_1,
+                            "source_scope_id": "sw-alpha",
+                            "target_scope_id": known_scope,
+                            "from": "cos/alpha",
+                            "caller_token": cos_alpha_tok,
+                        }),
+                    )
+                    .await,
+                ),
+            ] {
+                assert_eq!(
+                    err.code,
+                    error_codes::INVALID_STATE,
+                    "{label}({known_scope}) by cos.alpha must return INVALID_STATE: {err:?}"
+                );
+            }
+        }
+
+        // 4. Non-Project-CoS agents (`user-agent` and `worker-1`) MUST also get byte-identical
+        //    `NOT_FOUND` across nonexistent (`scope-ghost`, `cos.nonexistent`) and Sealed
+        //    (`cos.sealed-x`) scopes on `card.respond`, `card.triage` (recommend + snooze),
+        //    `card.resolve`, `card.cancel`, and `card.promote(source_scope_id)`.
+        for (actor, tok) in [
+            ("chief-of-staff", &global_cos_tok),
+            ("worker-1", &worker_alpha_tok),
+        ] {
+            for missing_scope in ["scope-ghost", "cos.nonexistent"] {
+                for (label, ghost_err, sealed_err) in [
+                    (
+                        "card.respond",
+                        test_rpc_err(
+                            &state,
+                            "card.respond",
+                            json!({
+                                "scope_id": missing_scope,
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "text": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.respond",
+                            json!({
+                                "scope_id": "cos.sealed-x",
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "text": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                    (
+                        "card.triage(recommend)",
+                        test_rpc_err(
+                            &state,
+                            "card.triage",
+                            json!({
+                                "scope_id": missing_scope,
+                                "card_id": sealed_scope_card_id,
+                                "actor": actor,
+                                "recommendation": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.triage",
+                            json!({
+                                "scope_id": "cos.sealed-x",
+                                "card_id": sealed_scope_card_id,
+                                "actor": actor,
+                                "recommendation": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                    (
+                        "card.triage(snooze)",
+                        test_rpc_err(
+                            &state,
+                            "card.triage",
+                            json!({
+                                "scope_id": missing_scope,
+                                "card_id": sealed_scope_card_id,
+                                "actor": actor,
+                                "snoozed_until_ms": 9_999_999_999u64,
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.triage",
+                            json!({
+                                "scope_id": "cos.sealed-x",
+                                "card_id": sealed_scope_card_id,
+                                "actor": actor,
+                                "snoozed_until_ms": 9_999_999_999u64,
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                    (
+                        "card.resolve",
+                        test_rpc_err(
+                            &state,
+                            "card.resolve",
+                            json!({
+                                "scope_id": missing_scope,
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "rationale": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.resolve",
+                            json!({
+                                "scope_id": "cos.sealed-x",
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "rationale": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                    (
+                        "card.cancel",
+                        test_rpc_err(
+                            &state,
+                            "card.cancel",
+                            json!({
+                                "scope_id": missing_scope,
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "rationale": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.cancel",
+                            json!({
+                                "scope_id": "cos.sealed-x",
+                                "card_id": sealed_scope_card_id,
+                                "from": actor,
+                                "rationale": "probe",
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                    (
+                        "card.promote(source)",
+                        test_rpc_err(
+                            &state,
+                            "card.promote",
+                            json!({
+                                "card_id": sealed_scope_card_id,
+                                "source_scope_id": missing_scope,
+                                "target_scope_id": USER_AGENT_SCOPE_ID,
+                                "from": actor,
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                        test_rpc_err(
+                            &state,
+                            "card.promote",
+                            json!({
+                                "card_id": sealed_scope_card_id,
+                                "source_scope_id": "cos.sealed-x",
+                                "target_scope_id": USER_AGENT_SCOPE_ID,
+                                "from": actor,
+                                "caller_token": tok,
+                            }),
+                        )
+                        .await,
+                    ),
+                ] {
+                    assert_eq!(
+                        ghost_err.code,
+                        error_codes::NOT_FOUND,
+                        "{actor} {label}({missing_scope}) must return NOT_FOUND: {ghost_err:?}"
+                    );
+                    assert_eq!(
+                        sealed_err.code,
+                        error_codes::NOT_FOUND,
+                        "{actor} {label}(cos.sealed-x) must return NOT_FOUND: {sealed_err:?}"
+                    );
+                    assert_eq!(
+                        ghost_err.message.replace(missing_scope, "<SC>"),
+                        sealed_err.message.replace("cos.sealed-x", "<SC>"),
+                        "{actor} {label}({missing_scope}) vs cos.sealed-x messages must match byte-for-byte"
+                    );
+                }
+            }
+        }
+
+        // 4b. `#85` regression coverage for `Global CoS` (`user-agent`) and `Worker` (`worker-1`):
+        //     - `card.promote(target_scope_id)` must reject nonexistent `"scope-ghost"` and
+        //       `"cos.nonexistent"` identically to Sealed scopes (`NOT_FOUND`) with ZERO board
+        //       file creation on disk.
+        //     - `card.promote(source_scope_id)` with `target_scope_id = "sw-beta"` (enabled
+        //       Project CoS) for `Global CoS` must return uniform `NOT_FOUND` (never leaking
+        //       `INVALID_STATE` on nonexistent vs `NOT_FOUND` on Sealed).
+        //     - Mismatched-actor (`from`/`actor: "probe"`) and malformed-param (`commit_sha:
+        //       "bad!"`, blank `recommendation: "   "`) probes on `card.respond`, `card.triage`,
+        //       `card.resolve`, and `card.cancel` must return uniform `NOT_FOUND` across
+        //       nonexistent and Sealed scopes.
+        let ua_card_id = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "scope_id": USER_AGENT_SCOPE_ID,
+                "from": "user",
+                "to": ["user"],
+                "title": "UA seed card",
+                "kind": handoff("UA seed"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("ua card id")
+            .to_owned();
+
+        for (actor, tok, valid_src, src_card) in [
+            (
+                "chief-of-staff",
+                &global_cos_tok,
+                USER_AGENT_SCOPE_ID,
+                ua_card_id.as_str(),
+            ),
+            (
+                "worker-1",
+                &worker_alpha_tok,
+                "sw-alpha",
+                alpha_card_1.as_str(),
+            ),
+        ] {
+            for sealed_scope in ["cos.sealed-x", "sw-sealed", "sealed-x"] {
+                for missing_scope in ["scope-ghost", "cos.nonexistent"] {
+                    let ghost_promote_tgt = test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": src_card,
+                            "source_scope_id": valid_src,
+                            "target_scope_id": missing_scope,
+                            "from": actor,
+                            "caller_token": tok,
+                        }),
+                    )
+                    .await;
+                    let sealed_promote_tgt = test_rpc_err(
+                        &state,
+                        "card.promote",
+                        json!({
+                            "card_id": src_card,
+                            "source_scope_id": valid_src,
+                            "target_scope_id": sealed_scope,
+                            "from": actor,
+                            "caller_token": tok,
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        ghost_promote_tgt.code,
+                        error_codes::NOT_FOUND,
+                        "{actor} card.promote(target={missing_scope}) must return NOT_FOUND: {ghost_promote_tgt:?}"
+                    );
+                    assert_eq!(
+                        sealed_promote_tgt.code,
+                        error_codes::NOT_FOUND,
+                        "{actor} card.promote(target={sealed_scope}) must return NOT_FOUND: {sealed_promote_tgt:?}"
+                    );
+                    assert_eq!(
+                        ghost_promote_tgt.message.replace(missing_scope, "<SC>"),
+                        sealed_promote_tgt.message.replace(sealed_scope, "<SC>"),
+                        "{actor} card.promote(target={missing_scope}) vs {sealed_scope} must match byte-for-byte"
+                    );
+
+                    for (label, ghost_err, sealed_err) in [
+                        (
+                            "card.respond(mismatched actor)",
+                            test_rpc_err(
+                                &state,
+                                "card.respond",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "text": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.respond",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "text": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.respond(malformed commit_sha)",
+                            test_rpc_err(
+                                &state,
+                                "card.respond",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "text": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.respond",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "text": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.triage(mismatched actor)",
+                            test_rpc_err(
+                                &state,
+                                "card.triage",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "actor": "probe",
+                                    "recommendation": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.triage",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "actor": "probe",
+                                    "recommendation": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.triage(blank recommendation)",
+                            test_rpc_err(
+                                &state,
+                                "card.triage",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "actor": actor,
+                                    "recommendation": "   ",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.triage",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "actor": actor,
+                                    "recommendation": "   ",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.resolve(mismatched actor)",
+                            test_rpc_err(
+                                &state,
+                                "card.resolve",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "rationale": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.resolve",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "rationale": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.resolve(malformed commit_sha)",
+                            test_rpc_err(
+                                &state,
+                                "card.resolve",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "rationale": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.resolve",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "rationale": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.cancel(mismatched actor)",
+                            test_rpc_err(
+                                &state,
+                                "card.cancel",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "rationale": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.cancel",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": "probe",
+                                    "rationale": "probe",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                        (
+                            "card.cancel(malformed commit_sha)",
+                            test_rpc_err(
+                                &state,
+                                "card.cancel",
+                                json!({
+                                    "scope_id": missing_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "rationale": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                            test_rpc_err(
+                                &state,
+                                "card.cancel",
+                                json!({
+                                    "scope_id": sealed_scope,
+                                    "card_id": sealed_scope_card_id,
+                                    "from": actor,
+                                    "rationale": "probe",
+                                    "commit_sha": "bad commit!",
+                                    "caller_token": tok,
+                                }),
+                            )
+                            .await,
+                        ),
+                    ] {
+                        assert_eq!(
+                            ghost_err.code,
+                            error_codes::NOT_FOUND,
+                            "{actor} {label}({missing_scope}) must return NOT_FOUND: {ghost_err:?}"
+                        );
+                        assert_eq!(
+                            sealed_err.code,
+                            error_codes::NOT_FOUND,
+                            "{actor} {label}({sealed_scope}) must return NOT_FOUND: {sealed_err:?}"
+                        );
+                        assert_eq!(
+                            ghost_err.message.replace(missing_scope, "<SC>"),
+                            sealed_err.message.replace(sealed_scope, "<SC>"),
+                            "{actor} {label}({missing_scope}) vs {sealed_scope} must match byte-for-byte"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            !state
+                .scope_board_path(&ScopeId::from("scope-ghost"))
+                .exists(),
+            "rejected non-Project-CoS card.promote to scope-ghost must create zero board state"
+        );
+        assert!(
+            !state
+                .scope_board_path(&ScopeId::from("cos.nonexistent"))
+                .exists(),
+            "rejected non-Project-CoS card.promote to cos.nonexistent must create zero board state"
+        );
+
+        // Global CoS `card.promote(source_scope_id)` into cos-enabled `"sw-beta"` must still
+        // fail closed on unknown source scopes with `NOT_FOUND` (matching Sealed source scopes)
+        // instead of leaking `INVALID_STATE` from `sw-beta`.
+        for sealed_scope in ["cos.sealed-x", "sw-sealed", "sealed-x"] {
+            for missing_scope in ["scope-ghost", "cos.nonexistent"] {
+                let ghost_err = test_rpc_err(
+                    &state,
+                    "card.promote",
+                    json!({
+                        "card_id": "crd-any",
+                        "source_scope_id": missing_scope,
+                        "target_scope_id": "sw-beta",
+                        "from": "chief-of-staff",
+                        "caller_token": global_cos_tok,
+                    }),
+                )
+                .await;
+                let sealed_err = test_rpc_err(
+                    &state,
+                    "card.promote",
+                    json!({
+                        "card_id": "crd-any",
+                        "source_scope_id": sealed_scope,
+                        "target_scope_id": "sw-beta",
+                        "from": "chief-of-staff",
+                        "caller_token": global_cos_tok,
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    ghost_err.code,
+                    error_codes::NOT_FOUND,
+                    "Global CoS card.promote({missing_scope} -> sw-beta) must return NOT_FOUND: {ghost_err:?}"
+                );
+                assert_eq!(
+                    sealed_err.code,
+                    error_codes::NOT_FOUND,
+                    "Global CoS card.promote({sealed_scope} -> sw-beta) must return NOT_FOUND: {sealed_err:?}"
+                );
+                assert_eq!(
+                    ghost_err.message.replace(missing_scope, "<SC>"),
+                    sealed_err.message.replace(sealed_scope, "<SC>"),
+                    "Global CoS card.promote({missing_scope} -> sw-beta) vs {sealed_scope} must match byte-for-byte"
+                );
+            }
+        }
+
+        // 5. Valid-scope operations MUST continue working identically for `cos.alpha` (own
+        //    project), `Global CoS` (including existing ad-hoc boards), and `HumanOperator`
+        //    (including creating/promoting ad-hoc non-swarm scopes).
+        let triaged = test_rpc_ok(
+            &state,
+            "card.triage",
+            json!({
+                "scope_id": "sw-alpha",
+                "card_id": alpha_card_1,
+                "actor": "cos/alpha",
+                "recommendation": "Looks ready",
+                "caller_token": cos_alpha_tok,
+            }),
+        )
+        .await;
+        assert_eq!(triaged["op"]["recommendation"], json!("Looks ready"));
+
+        let promoted = test_rpc_ok(
+            &state,
+            "card.promote",
+            json!({
+                "card_id": alpha_card_1,
+                "source_scope_id": "sw-alpha",
+                "target_scope_id": "cos.alpha",
+                "from": "cos/alpha",
+                "caller_token": cos_alpha_tok,
+            }),
+        )
+        .await;
+        let promoted_id = promoted["card_id"]
+            .as_str()
+            .expect("promoted card_id")
+            .to_owned();
+        assert_eq!(promoted["scope_id"], json!("cos.alpha"));
+
+        let responded = test_rpc_ok(
+            &state,
+            "card.respond",
+            json!({
+                "scope_id": "cos.alpha",
+                "card_id": promoted_id,
+                "from": "cos/alpha",
+                "text": "Acknowledged inside alpha",
+                "caller_token": cos_alpha_tok,
+            }),
+        )
+        .await;
+        assert!(responded["card"]["card_id"].is_string());
+
+        let resolved = test_rpc_ok(
+            &state,
+            "card.resolve",
+            json!({
+                "scope_id": "sw-alpha",
+                "card_id": alpha_card_1,
+                "from": "cos/alpha",
+                "rationale": "Done",
+                "caller_token": cos_alpha_tok,
+            }),
+        )
+        .await;
+        assert_eq!(
+            resolved["card"]["state"],
+            json!(CardLifecycleState::Resolved)
+        );
+
+        let cancelled = test_rpc_ok(
+            &state,
+            "card.cancel",
+            json!({
+                "scope_id": "sw-alpha",
+                "card_id": alpha_card_2,
+                "from": "cos/alpha",
+                "rationale": "No longer needed",
+                "caller_token": cos_alpha_tok,
+            }),
+        )
+        .await;
+        assert_eq!(
+            cancelled["card"]["state"],
+            json!(CardLifecycleState::Cancelled)
+        );
+
+        // HumanOperator ad-hoc scope operations remain 100% intact.
+        let adhoc_card = test_rpc_ok(
+            &state,
+            "card.post",
+            json!({
+                "scope_id": "adhoc-notes",
+                "from": "user",
+                "to": ["user"],
+                "title": "Ad-hoc note",
+                "kind": handoff("Note"),
+            }),
+        )
+        .await["card"]["card_id"]
+            .as_str()
+            .expect("adhoc card id")
+            .to_owned();
+
+        let adhoc_snooze = test_rpc_ok(
+            &state,
+            "card.triage",
+            json!({
+                "scope_id": "adhoc-notes",
+                "card_id": adhoc_card,
+                "actor": "user",
+                "snoozed_until_ms": 9_999_999_999u64,
+            }),
+        )
+        .await;
+        assert_eq!(adhoc_snooze["triage"]["is_snoozed"], json!(true));
+
+        // Global CoS can triage, respond, and promote from an existing HumanOperator ad-hoc board.
+        let global_adhoc_triage = test_rpc_ok(
+            &state,
+            "card.triage",
+            json!({
+                "scope_id": "adhoc-notes",
+                "card_id": adhoc_card,
+                "actor": "chief-of-staff",
+                "recommendation": "Global CoS advisory on existing ad-hoc board",
+                "caller_token": global_cos_tok,
+            }),
+        )
+        .await;
+        assert_eq!(
+            global_adhoc_triage["op"]["recommendation"],
+            json!("Global CoS advisory on existing ad-hoc board")
+        );
+
+        let global_adhoc_respond = test_rpc_ok(
+            &state,
+            "card.respond",
+            json!({
+                "scope_id": "adhoc-notes",
+                "card_id": adhoc_card,
+                "from": "chief-of-staff",
+                "text": "Global CoS response on existing ad-hoc board",
+                "caller_token": global_cos_tok,
+            }),
+        )
+        .await;
+        assert!(global_adhoc_respond["card"]["card_id"].is_string());
+
+        let global_adhoc_promote = test_rpc_ok(
+            &state,
+            "card.promote",
+            json!({
+                "card_id": adhoc_card,
+                "source_scope_id": "adhoc-notes",
+                "target_scope_id": USER_AGENT_SCOPE_ID,
+                "from": "chief-of-staff",
+                "caller_token": global_cos_tok,
+            }),
+        )
+        .await;
+        assert_eq!(global_adhoc_promote["scope_id"], json!(USER_AGENT_SCOPE_ID));
+
+        // HumanOperator can still promote into a new ad-hoc target scope and resolve ad-hoc cards.
+        let owner_adhoc_promote = test_rpc_ok(
+            &state,
+            "card.promote",
+            json!({
+                "card_id": adhoc_card,
+                "source_scope_id": "adhoc-notes",
+                "target_scope_id": "adhoc-promoted",
+                "from": "user",
+            }),
+        )
+        .await;
+        assert_eq!(owner_adhoc_promote["scope_id"], json!("adhoc-promoted"));
+
+        let adhoc_resolved = test_rpc_ok(
+            &state,
+            "card.resolve",
+            json!({
+                "scope_id": "adhoc-notes",
+                "card_id": adhoc_card,
+                "from": "user",
+                "rationale": "Closed by owner",
+            }),
+        )
+        .await;
+        assert_eq!(
+            adhoc_resolved["card"]["state"],
+            json!(CardLifecycleState::Resolved)
+        );
     }
 }
