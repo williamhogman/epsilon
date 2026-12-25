@@ -22,13 +22,19 @@ Running `epsilon` (or `epsilon tui`) launches a minimalist `ratatui` terminal cl
 # Attach to the current directory (creates or resumes a session)
 epsilon
 
-# Resume a specific session or choose a model and native Gemini tools
-epsilon tui ~/src/api-service --session sess-a1b2c3d4 --model gemini-4-neon --persistent
+# Resume a saved session by ID
+epsilon tui --session sess-a1b2c3d4
 ```
+
+The Daemon saves each Session tree as append-only JSONL (ADR 0004).
+In the TUI, `--session` resumes a session with its existing model.
+`--model` applies only when creating a session (proposed).
+`--persistent` enables OpenAI Persistent mode for polling and resuming
+background responses by response ID (ADR 0013).
 
 Core interactive TUI workflows:
 
-- **Solo transcript**: Streams assistant output, reasoning blocks, and `bash` / `view_image` tool calls live. While a turn is running, you can queue either an urgent steer message (injected immediately after the active tool finishes) or a follow-up message (run only after the turn finishes cleanly).
+- **Solo transcript**: Streams assistant output, reasoning blocks, and `bash` / `view_image` tool calls live. A steer message takes effect after the active tool finishes and skips the remaining unstarted calls in that batch. A follow-up waits for the turn to finish cleanly (ADR 0004).
 - **Lossless `/tree` branching**: Type `/tree` inside the TUI to navigate the append-only JSONL session tree, jump to any earlier node, and explore an alternative branch without erasing prior history.
 - **Session switching (`/sessions`)**: Type `/sessions` to jump between solo sessions, promoted coordinators, and worker sessions hosted by the daemon.
 - **Live Swarm view**: Inspect worker states, active worktrees, and board messages in real time without leaving the terminal.

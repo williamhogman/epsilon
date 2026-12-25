@@ -147,7 +147,7 @@ epsilon mcp restart postgres --json
 
 | Model ID pattern | Routed provider | Required credentials / environment |
 | --- | --- | --- |
-| `gpt-*`, `o1`, `o1-*`, `o3`, `o3-*`, `o4`, `o4-*`, `chatgpt-*`, or `openai/*` | **OpenAI Responses API** (`POST /v1/responses`) | `OPENAI_API_KEY` (optional `OPENAI_BASE_URL`; supports `--persistent` for stateful response chaining) |
+| `gpt-*`, `o1`, `o1-*`, `o3`, `o3-*`, `o4`, `o4-*`, `chatgpt-*`, or `openai/*` | **OpenAI Responses API** (`POST /v1/responses`). With `--persistent`, `epsilon` polls and resumes background responses by response ID (ADR 0013). | `OPENAI_API_KEY` (optional `OPENAI_BASE_URL`) |
 | All other IDs (default `gemini-4-neon`, `gemini-*`, `models/gemini-*`, Vertex AI `publishers/google/models/...`) | **Native Gemini REST/SSE** | `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) for AI Studio, or Vertex AI ADC (`gcloud auth application-default login` / `GOOGLE_CLOUD_PROJECT`) |
 
 When an explicit `openai/` prefix is supplied (case-insensitive), `epsilon` strips it before calling the OpenAI Responses API. Missing credentials for the selected provider fail closed with an error naming the exact missing environment variables.
