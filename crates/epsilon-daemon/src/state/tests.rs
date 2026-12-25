@@ -2972,19 +2972,14 @@ async fn regression_queue04_queued_steers_preserve_arrival_order_and_follow_targ
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            let is_compaction = req
-                .system_instruction
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("compaction"))
-                || joined
-                    .to_ascii_lowercase()
-                    .contains("compact the following");
-            if is_compaction {
+            // Only AgentLoop::compact clears the core tools. Ordinary turns can
+            // mention compaction in the workspace path and projected summary.
+            if req.tools.is_empty() {
                 self.compact_entered.notify_waiters();
                 self.compact_release.notified().await;
                 return Ok(Box::pin(stream::iter(vec![
                     Ok(ModelStreamEvent::TextDelta {
-                        text: "compacted summary".to_owned(),
+                        text: "Next, compact the following logs.".to_owned(),
                         thought_signature: None,
                     }),
                     Ok(ModelStreamEvent::Done {
@@ -3021,11 +3016,13 @@ async fn regression_queue04_queued_steers_preserve_arrival_order_and_follow_targ
     let (state, _) = DaemonState::initialize(cfg).await.unwrap();
 
     // Part A: Steer submitted between prompt acceptance and turn start follows its target.
+    let workspace = tmp.path().join("compaction");
+    std::fs::create_dir(&workspace).unwrap();
     let created_a = state
         .handle_request(RpcRequest::new(
             RpcId::from(1u64),
             "session.create",
-            json!({ "workspace_path": tmp.path().to_string_lossy() }),
+            json!({ "workspace_path": workspace.to_string_lossy() }),
         ))
         .await;
     let RpcOutcome::Ok(val_a) = created_a.outcome else {
