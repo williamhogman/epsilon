@@ -236,6 +236,60 @@ plus multi-byte UTF-8 regression tests and a fresh ADR 0015 review, or keep
 `9685a6a2` parked or dropped. This entry is an escalation record only; candidate
 `9685a6a2` remains strictly frozen pending explicit owner decision.
 
+### [Q-WEB-PROJECT-01-UI-MODEL-REFUTATION] Web UI Project 01 gateway snapshot overwrite and sidebar workspace inference
+
+**Open** (ADR 0015). Held local candidate on Mac (`eps-agensh-build` `#137`,
+uncommitted, exact held staged tree
+`f657afc46350014f868aba83deb25f665291cdc0`, parent
+`e8cea5449ed581cd864f7657bc31c8e756a6e3b6`, patch SHA-256
+`a6727dd6a7f9b56e657d07736831c13fa7815e0c580d357c89b76b5921e05ed0`) remains
+**HELD** and strictly frozen (zero edits or publication) pending explicit owner
+decision after exhausting its single allowed ADR 0015 fix round (6 initial
+probes fixed, `243` tests passed -> fresh independent reviewer
+`/root/review_web_correction` `REFUTED` with `7` failing counterexamples vs `1`
+passing control on pinned native `WasmHostBridge` tests).
+
+Verified root-cause evidence:
+
+- Stale gateway snapshot overwrite (`ui-model` `state.rs:8752`): an older
+  `mesh.gateway.snapshot` response can overwrite a later refresh, causing
+  reopened `session.create` or `swarm.create` to use an obsolete local
+  `repo_path`.
+- Sidebar workspace inference ignoring `AgentRecord.project` (`ui-model`
+  `model.rs:2494`): groups isolated Chats under the wrong Project when roots
+  overlap or a second registration appears.
+
+Owner decision needed (`@user`): authorize a separate bounded fix plus fresh
+ADR 0015 review `(proposed)`, or park `WEB-PROJECT-01`. This entry is an
+escalation record only; the held staged candidate remains strictly frozen
+pending explicit owner decision.
+
+### [Q-TOOLS-VERIFY-WORKTREE-SWAP-STAMP] Standalone `tools/verify` worktree swap stamp race
+
+**Open** (ADR 0015). Held uncommitted standalone Codex protected-set candidate
+(`eps-agensh-build` `#145`, exact tree
+`ae2840758ac6651a3603b8867c5fa054501c61ba`, base
+`460fa50f22f94d0e472738a45dce231195139411`, sole path `tools/verify`, blob
+`a2b37b7eaf689fffdb09eac508365d9bddf2a815`) remains **HELD** and strictly
+frozen (zero edits or publication) pending explicit owner decision after
+exhausting its single allowed ADR 0015 fix round (first refutation caught
+nested symlink and reused-worktree stale executables -> 1 allowed correction
+fixed those with a fresh build dir -> fresh independent reviewer
+`/root/review_verify_fresh` `REFUTED`).
+
+Verified root-cause evidence:
+
+- `tools/verify:43-66, 152-154` leave the checkout and re-resolve its physical
+  path per gate and for `git write-tree`.
+- On two clean real git worktrees while a FIFO-gated passing test ran in `A`,
+  moving `A -> retired` and `B -> A` caused the new script to exit `0` after
+  testing `A` and stamp `B`, whose own test failed.
+
+Owner decision needed (`@user`): authorize a separate bounded correction plus
+fresh ADR 0015 / ADR 0023 review `(proposed)`, or park this `tools/verify`
+candidate. This entry is an escalation record only; the held `tools/verify`
+candidate remains strictly frozen pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
