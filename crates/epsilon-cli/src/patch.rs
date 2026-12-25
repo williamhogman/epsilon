@@ -238,6 +238,13 @@ const RAW_REPLACE_MARKER: &str = ">>>>>>> REPLACE";
 const HASHLINE_END_MARKER: &str = "END";
 const HASHLINE_ALT_END_MARKER: &str = ">>>>>>> END";
 
+const JSON_STDIN_HINT: &str = r#"JSON stdin accepts one of these forms
+  Single edit        {"file":"a.rs","old":"x\ny","new":"z"}
+  Single-file batch  {"file":"a.rs","edits":[{"old":"x","new":"y"},{"old":"a","new":"b"}]}
+  Flat array         [{"file":"a.rs","old":"x","new":"y"},{"file":"b.rs","old":"a","new":"b"}]
+For multiple files, put `file`, `old` and `new` on each array item. Do not nest `edits` batches.
+Use JSON for literal conflict or patch markers. Escape line breaks as `\n`."#;
+
 const RAW_CONFLICT_MARKER_HINT: &str = "use JSON stdin (`{\"file\":\"<path>\",\"edits\":[{\"old\":\"...\",\"new\":\"...\"}]}`) or `--file <path> --old <old> --new <new>` when editing files containing literal conflict or patch markers (`<<<<<<<`, `=======`, `>>>>>>>`)";
 
 /// Returns `true` for column-0 git merge-conflict opening markers (`<<<<<<<` or
@@ -270,8 +277,17 @@ impl JsonPatchSpec {
 
     fn parse_strict_json(trimmed: &str) -> PatchResult<Vec<FileEdit>> {
         let parsed: Self = serde_json::from_str(trimmed).map_err(|err| {
+            // Serde data errors can quote input or name the internal untagged enum.
+            if err.is_data() {
+                return PatchError::InvalidSpec(format!(
+                    "malformed patch JSON (unsupported edit format)\n{JSON_STDIN_HINT}"
+                ));
+            }
             PatchError::InvalidSpec(format!(
-                "malformed patch JSON: {err} (hint: for multi-line edits without JSON escaping, use raw FILE:/<<<<<<< SEARCH/=======/>>>>>>> REPLACE blocks)"
+                "malformed patch JSON at line {} column {}\n{JSON_STDIN_HINT}\n\
+                 Raw FILE:/<<<<<<< SEARCH/=======/>>>>>>> REPLACE blocks work only without marker lines.",
+                err.line(),
+                err.column()
             ))
         })?;
         let edits = match parsed {
@@ -3797,6 +3813,51 @@ mod tests {
 
         let bad = JsonPatchSpec::parse_json(r#"{"file":"a.rs","old":"a","new":"b","extra":1}"#);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn json_stdin_rejects_nested_batches_and_shows_parseable_examples() {
+        let nested = r#"[{"file":"PRIVATE_PATH","edits":[{"old":"PRIVATE_OLD\n=======\n","new":"PRIVATE_NEW"}]}]"#;
+        let err = parse_stdin_spec(nested).unwrap_err();
+        assert!(matches!(err, PatchError::InvalidSpec(_)));
+        let msg = err.to_string();
+        assert!(!msg.contains("PRIVATE_"));
+        assert!(!msg.contains("untagged enum"));
+        assert!(!msg.contains("<<<<<<< SEARCH"));
+        assert!(msg.contains("Do not nest `edits` batches"));
+        assert!(msg.contains("Use JSON for literal conflict or patch markers"));
+
+        let examples: Vec<JsonPatchSpec> = msg
+            .lines()
+            .filter_map(|line| line.find(['{', '[']).map(|start| &line[start..]))
+            .map(|example| serde_json::from_str(example).expect("valid patch JSON example"))
+            .collect();
+        let [
+            JsonPatchSpec::Single(edit),
+            JsonPatchSpec::SingleFileBatch(batch),
+            JsonPatchSpec::Many(array),
+        ] = examples.as_slice()
+        else {
+            panic!("expected examples of all three JSON forms in {msg}");
+        };
+        assert_eq!(edit.old, "x\ny");
+        assert_eq!(batch.edits.len(), 2);
+        assert_eq!(array.len(), 2);
+        assert_ne!(array[0].file, array[1].file);
+    }
+
+    #[test]
+    fn json_stdin_syntax_error_keeps_location_and_qualifies_raw_guidance() {
+        let bad = "{\n\"file\":\"PRIVATE_PATH\",\"PRIVATE_KEY\":\"PRIVATE_TEXT\",\"new\":\n}";
+        let msg = parse_stdin_spec(bad).unwrap_err().to_string();
+        assert!(
+            msg.contains("malformed patch JSON at line 3 column 1"),
+            "{msg}"
+        );
+        assert!(!msg.contains("PRIVATE_"));
+        assert!(msg.contains(JSON_STDIN_HINT));
+        assert!(msg.contains("<<<<<<< SEARCH"));
+        assert!(msg.contains("only without marker lines"));
     }
 
     #[cfg(unix)]
