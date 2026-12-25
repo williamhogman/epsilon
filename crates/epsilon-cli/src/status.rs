@@ -9,7 +9,7 @@ use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
     CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
     MeshErrorKind, MeshGatewaySnapshot, MeshRelaySummary, NodeHealthState, NodeTrustTier, PeerId,
-    ReflectionPolicy, SessionId, SwarmRoster, SynthesisDigest, TransportPath,
+    ReflectionPolicy, SessionId, SynthesisDigest, TransportPath,
 };
 use epsilon_tui::ConnectionTarget;
 use serde::{Deserialize, Serialize};
@@ -379,6 +379,19 @@ impl AttentionSummary {
     }
 }
 
+/// Active members by roster state (ADR 0007), independent of daemon turn counts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRosterCounts {
+    pub working: usize,
+    pub waiting: usize,
+}
+
+impl ActiveRosterCounts {
+    fn total(self) -> usize {
+        self.working + self.waiting
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusNodeSummary {
     pub peer_id: PeerId,
@@ -407,6 +420,8 @@ pub struct StatusNodeSummary {
     pub projects_count: usize,
     pub swarms_count: usize,
     pub active_agents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_roster: Option<ActiveRosterCounts>,
     pub retired_agents: usize,
     pub sessions_count: usize,
 }
@@ -419,6 +434,8 @@ pub struct StatusSwarmSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
     pub active_agents: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_roster: Option<ActiveRosterCounts>,
     pub retired_agents: usize,
     pub total_members: usize,
 }
@@ -456,6 +473,8 @@ pub struct StatusReport {
     pub projects_total: usize,
     pub swarms_total: usize,
     pub active_agents_total: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_roster: Option<ActiveRosterCounts>,
     pub retired_agents_total: usize,
     pub nodes: Vec<StatusNodeSummary>,
     pub swarms: Vec<StatusSwarmSummary>,
@@ -467,20 +486,13 @@ pub struct StatusReport {
     pub relay: Option<MeshRelaySummary>,
 }
 
-fn count_swarm_agents(
-    roster: &SwarmRoster,
-    authoritative_sessions: &BTreeSet<SessionId>,
-) -> (usize, usize) {
-    let mut active = 0;
+fn count_agents(states: impl Iterator<Item = MemberState>) -> (ActiveRosterCounts, usize) {
+    let mut active = ActiveRosterCounts::default();
     let mut retired = 0;
-    for member in roster.members.values() {
-        // Avoid double-counting a remote proxy when its authoritative host record is present in
-        // the all-node snapshot (`MESH-03`). Proxies whose host is offline/absent are still counted.
-        if member.host_peer.is_some() && authoritative_sessions.contains(&member.session_id) {
-            continue;
-        }
-        match member.state {
-            MemberState::Working | MemberState::Waiting => active += 1,
+    for state in states {
+        match state {
+            MemberState::Working => active.working += 1,
+            MemberState::Waiting => active.waiting += 1,
             MemberState::Stopped | MemberState::Killed => retired += 1,
         }
     }
@@ -510,8 +522,6 @@ pub fn build_status_report(
     let mut projects_total = 0;
     let mut reflection_enabled_projects = 0;
     let mut swarms_total = 0;
-    let mut active_agents_total = 0;
-    let mut retired_agents_total = 0;
 
     // Collect authoritative (locally hosted, `host_peer.is_none()`) sessions across all nodes and
     // deduplicate logical workers by `session_id` (preferring authoritative host state over proxies)
@@ -540,12 +550,8 @@ pub fn build_status_report(
             }
         }
     }
-    for (_, state) in dedup_agents.values() {
-        match state {
-            MemberState::Working | MemberState::Waiting => active_agents_total += 1,
-            MemberState::Stopped | MemberState::Killed => retired_agents_total += 1,
-        }
-    }
+    let (mesh_active, retired_agents_total) =
+        count_agents(dedup_agents.into_values().map(|(_, state)| state));
 
     let mut nodes = Vec::with_capacity(snapshot.nodes.len());
     let mut swarms = Vec::new();
@@ -563,18 +569,29 @@ pub fn build_status_report(
             .filter(|p| p.reflection_policy != ReflectionPolicy::Off)
             .count();
 
-        let mut node_active = 0;
+        let mut node_active = ActiveRosterCounts::default();
         let mut node_retired = 0;
         for roster in &node.swarms {
-            let (active, retired) = count_swarm_agents(roster, &authoritative_sessions);
-            node_active += active;
+            // Count a proxy only when the host record is absent from the snapshot (`MESH-03`).
+            let states = roster
+                .members
+                .values()
+                .filter(|member| {
+                    member.host_peer.is_none()
+                        || !authoritative_sessions.contains(&member.session_id)
+                })
+                .map(|member| member.state);
+            let (active, retired) = count_agents(states);
+            node_active.working += active.working;
+            node_active.waiting += active.waiting;
             node_retired += retired;
             swarms.push(StatusSwarmSummary {
                 swarm_id: roster.swarm_id.0.clone(),
                 title: roster.title.clone(),
                 node_label: node.label.clone(),
                 project: roster.project.as_ref().map(|p| p.as_str().to_owned()),
-                active_agents: active,
+                active_agents: active.total(),
+                active_roster: Some(active),
                 retired_agents: retired,
                 total_members: roster.members.len(),
             });
@@ -615,7 +632,9 @@ pub fn build_status_report(
             last_error: node.last_error.clone(),
             projects_count: node.projects.len(),
             swarms_count: node.swarms.len(),
-            active_agents: node_active,
+            active_agents: node_active.total(),
+            // Legacy snapshots default a missing swarms list to empty.
+            active_roster: (!node.swarms.is_empty()).then_some(node_active),
             retired_agents: node_retired,
             sessions_count: node.sessions.len(),
         });
@@ -661,7 +680,8 @@ pub fn build_status_report(
         nodes_offline,
         projects_total,
         swarms_total,
-        active_agents_total,
+        active_agents_total: mesh_active.total(),
+        active_roster: (swarms_total > 0).then_some(mesh_active),
         retired_agents_total,
         nodes,
         swarms,
@@ -712,6 +732,15 @@ pub fn build_status_report_with_flywheel(
     report
 }
 
+fn format_active_roster(counts: Option<ActiveRosterCounts>) -> String {
+    match counts {
+        Some(ActiveRosterCounts { working, waiting }) => {
+            format!(" | roster working={working} waiting={waiting}")
+        }
+        None => String::new(),
+    }
+}
+
 /// Render a calm, scannable bird's-eye human summary for [`StatusReport`].
 pub fn format_status_report(report: &StatusReport) -> String {
     let mut out = String::new();
@@ -750,13 +779,14 @@ pub fn format_status_report(report: &StatusReport) -> String {
         ));
     }
     out.push_str(&format!(
-        "Mesh: {}/{} nodes online | {} projects | {} swarms | {} active / {} retired agents\n",
+        "Mesh: {}/{} nodes online | {} projects | {} swarms | {} active / {} retired agents{}\n",
         report.nodes_online,
         report.nodes_total,
         report.projects_total,
         report.swarms_total,
         report.active_agents_total,
-        report.retired_agents_total
+        report.retired_agents_total,
+        format_active_roster(report.active_roster)
     ));
     if !report.nodes.is_empty() {
         let rows: Vec<[String; 6]> = report
@@ -792,12 +822,13 @@ pub fn format_status_report(report: &StatusReport) -> String {
                         node.last_error.clone().unwrap_or_default()
                     }
                     _ => format!(
-                        "projects={} swarms={} agents={}/{} sessions={}",
+                        "projects={} swarms={} agents={}/{} sessions={}{}",
                         node.projects_count,
                         node.swarms_count,
                         node.active_agents,
                         node.retired_agents,
-                        node.sessions_count
+                        node.sessions_count,
+                        format_active_roster(node.active_roster)
                     ),
                 };
                 [node_name, tier, status, transport, version, workload]
@@ -853,8 +884,14 @@ pub fn format_status_report(report: &StatusReport) -> String {
         for sw in &report.swarms {
             let proj = sw.project.as_deref().unwrap_or("-");
             out.push_str(&format!(
-                "  - {} ({}) [node={} project={}] agents={} active / {} retired\n",
-                sw.swarm_id, sw.title, sw.node_label, proj, sw.active_agents, sw.retired_agents
+                "  - {} ({}) [node={} project={}] agents={} active / {} retired{}\n",
+                sw.swarm_id,
+                sw.title,
+                sw.node_label,
+                proj,
+                sw.active_agents,
+                sw.retired_agents,
+                format_active_roster(sw.active_roster)
             ));
         }
     }
@@ -1046,7 +1083,7 @@ mod tests {
 
     use epsilon_proto::{
         ModelConfig, NodeCapabilities, ProjectRecord, ProjectSlug, SessionId, SwarmId, SwarmMember,
-        WorkspaceMode,
+        SwarmRoster, WorkspaceMode,
     };
 
     use super::*;
@@ -1393,6 +1430,136 @@ mod tests {
         assert_eq!(json_val["daemon"]["pid"], 4242);
         assert_eq!(json_val["attention"]["total_pending"], 7);
         assert_eq!(json_val["reflection"]["nothing_notable"], 3);
+    }
+
+    #[test]
+    fn status_shows_all_waiting_roster_separately_from_turns() {
+        let mut snap = sample_snapshot();
+        snap.nodes.truncate(1);
+        snap.nodes[0].swarms = vec![sample_roster(
+            "sw",
+            "Swarm",
+            None,
+            &[
+                ("coordinator", MemberState::Waiting),
+                ("worker", MemberState::Waiting),
+            ],
+        )];
+        let report =
+            build_status_report(false, &json!({"active_turns": 1}), &snap, &json!({}), None);
+        let rendered = format_status_report(&report);
+        assert!(rendered.contains("turns=1"));
+        assert!(rendered.contains("2 active / 0 retired agents | roster working=0 waiting=2"));
+        assert!(rendered.contains("agents=2/0 sessions=1 | roster working=0 waiting=2"));
+        assert!(rendered.contains("agents=2 active / 0 retired | roster working=0 waiting=2"));
+    }
+
+    #[test]
+    fn status_splits_mixed_rosters_across_swarms_and_nodes() {
+        let mut snap = sample_snapshot();
+        snap.nodes[0].swarms.push(sample_roster(
+            "extra",
+            "Extra",
+            None,
+            &[("coordinator", MemberState::Working)],
+        ));
+        let report = build_status_report(true, &json!({}), &snap, &json!({}), None);
+        let rendered = format_status_report(&report);
+        assert!(rendered.contains("4 active / 2 retired agents | roster working=3 waiting=1"));
+        assert!(rendered.contains("agents=3/1 sessions=1 | roster working=2 waiting=1"));
+        assert!(rendered.contains("agents=2 active / 1 retired | roster working=1 waiting=1"));
+        assert!(rendered.contains("agents=1 active / 1 retired | roster working=1 waiting=0"));
+
+        let value = serde_json::to_value(&report).unwrap();
+        assert_eq!(value["active_agents_total"], 4);
+        assert_eq!(value["retired_agents_total"], 2);
+        assert_eq!(value["active_roster"], json!({"working": 3, "waiting": 1}));
+        assert_eq!(
+            value["nodes"][0]["active_roster"],
+            json!({"working": 2, "waiting": 1})
+        );
+        assert_eq!(
+            serde_json::from_value::<StatusReport>(value).unwrap(),
+            report
+        );
+    }
+
+    #[test]
+    fn status_prefers_host_roster_state_in_either_node_order() {
+        let mut snap = sample_snapshot();
+        snap.nodes.truncate(2);
+        let host = sample_roster("sw", "Swarm", None, &[("worker", MemberState::Waiting)]);
+        let mut proxy = host.clone();
+        let worker = proxy.members.get_mut("worker").unwrap();
+        worker.host_peer = Some(snap.nodes[1].peer_id.clone());
+        worker.state = MemberState::Working;
+        snap.nodes[0].swarms = vec![proxy];
+        snap.nodes[1].swarms = vec![host];
+
+        for (proxy_index, host_index) in [(0, 1), (1, 0)] {
+            let report = build_status_report(true, &json!({}), &snap, &json!({}), None);
+            let waiting = Some(ActiveRosterCounts {
+                working: 0,
+                waiting: 1,
+            });
+            assert_eq!(report.active_roster, waiting);
+            assert_eq!(report.nodes[host_index].active_roster, waiting);
+            assert_eq!(
+                report.nodes[proxy_index].active_roster,
+                Some(ActiveRosterCounts::default())
+            );
+            for swarm in &report.swarms {
+                let expected = if swarm.node_label == report.local_label {
+                    Some(ActiveRosterCounts::default())
+                } else {
+                    waiting
+                };
+                assert_eq!(swarm.active_roster, expected);
+                assert_eq!(swarm.total_members, 1);
+            }
+            snap.nodes.reverse();
+        }
+
+        snap.nodes.truncate(1);
+        let report = build_status_report(true, &json!({}), &snap, &json!({}), None);
+        let working = Some(ActiveRosterCounts {
+            working: 1,
+            waiting: 0,
+        });
+        assert_eq!(report.active_roster, working);
+        assert_eq!(report.nodes[0].active_roster, working);
+        assert_eq!(report.swarms[0].active_roster, working);
+    }
+
+    #[test]
+    fn status_omits_roster_counts_when_gateway_has_no_rosters() {
+        let mut snap = sample_snapshot();
+        snap.nodes.truncate(1);
+        let mut value = serde_json::to_value(snap).unwrap();
+        value["nodes"][0].as_object_mut().unwrap().remove("swarms");
+        let legacy = serde_json::from_value(value).unwrap();
+        let report = build_status_report(false, &json!({}), &legacy, &json!({}), None);
+        assert_eq!(report.active_roster, None);
+        assert_eq!(report.nodes[0].active_roster, None);
+        assert!(!format_status_report(&report).contains("roster working="));
+    }
+
+    #[test]
+    fn status_omits_unknown_roster_counts_on_legacy_reports() {
+        let report = build_status_report(true, &json!({}), &sample_snapshot(), &json!({}), None);
+        let mut legacy = serde_json::to_value(report).unwrap();
+        legacy.as_object_mut().unwrap().remove("active_roster");
+        for key in ["nodes", "swarms"] {
+            for row in legacy[key].as_array_mut().unwrap() {
+                row.as_object_mut().unwrap().remove("active_roster");
+            }
+        }
+        let restored: StatusReport = serde_json::from_value(legacy.clone()).unwrap();
+        let rendered = format_status_report(&restored);
+        assert!(rendered.contains("3 active / 2 retired agents"));
+        assert!(!rendered.contains("working="));
+        assert!(!rendered.contains("waiting="));
+        assert_eq!(serde_json::to_value(restored).unwrap(), legacy);
     }
 
     #[test]
