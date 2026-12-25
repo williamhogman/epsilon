@@ -1320,23 +1320,17 @@ fn parse_heredoc_delimiter(bytes: &[u8], i: &mut usize) -> Option<Vec<u8>> {
     while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r') {
         *i += 1;
     }
+    if bytes.get(*i) == Some(&b'#') {
+        return None;
+    }
     let mut delim = Vec::new();
+    let mut quoted = false;
     while *i < bytes.len() && !is_shell_word_break(bytes[*i]) {
         match bytes[*i] {
-            b'\'' => {
+            quote @ (b'\'' | b'"') => {
                 *i += 1;
-                while *i < bytes.len() && bytes[*i] != b'\'' {
-                    delim.push(bytes[*i]);
-                    *i += 1;
-                }
-                if *i < bytes.len() {
-                    *i += 1;
-                }
-            }
-            b'"' => {
-                *i += 1;
-                while *i < bytes.len() && bytes[*i] != b'"' {
-                    if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+                while *i < bytes.len() && bytes[*i] != quote {
+                    if quote == b'"' && bytes[*i] == b'\\' && *i + 1 < bytes.len() {
                         delim.push(bytes[*i + 1]);
                         *i += 2;
                     } else {
@@ -1344,9 +1338,11 @@ fn parse_heredoc_delimiter(bytes: &[u8], i: &mut usize) -> Option<Vec<u8>> {
                         *i += 1;
                     }
                 }
-                if *i < bytes.len() {
-                    *i += 1;
+                if *i == bytes.len() {
+                    return None;
                 }
+                *i += 1;
+                quoted = true;
             }
             b'\\' => {
                 if *i + 1 < bytes.len() && bytes[*i + 1] != b'\n' {
@@ -1362,7 +1358,8 @@ fn parse_heredoc_delimiter(bytes: &[u8], i: &mut usize) -> Option<Vec<u8>> {
             }
         }
     }
-    if delim.is_empty() { None } else { Some(delim) }
+    // Both '' and "" supply a delimiter that matches an empty line after quote removal.
+    (quoted || !delim.is_empty()).then_some(delim)
 }
 
 fn skip_heredoc_bodies(bytes: &[u8], i: &mut usize, pending: &mut Vec<(Vec<u8>, bool)>) {
@@ -3463,6 +3460,63 @@ mod tests {
             assert!(
                 !contains_sleep_heuristic(cmd),
                 "expected false for non-command/quoted/heredoc sleep: {cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sleep_metrics_respect_empty_heredoc_delimiters() {
+        let meta = sample_meta("sess-heredoc", false);
+        for (cmd, has_sleep) in [
+            ("read -r payload <<''\nsleep 1\n\n", false),
+            ("read -r payload << \"\"\nsleep 1\n\n", false),
+            ("read -r payload <<-''\n\tsleep 1\n\t\n", false),
+            ("read -r payload <<''\n\t\nsleep 1\n\n", false),
+            ("read -r payload <<-''\n \nsleep 1\n\n", false),
+            ("read -r payload <<''\ndata\n\nsleep 2\n", true),
+            ("read -r payload <<-\"\"\n\tdata\n\t\nsleep 2\n", true),
+            (
+                "read -r payload <<'END' <<''\ndata\nEND\nsleep 1\n\n",
+                false,
+            ),
+            (
+                "read -r payload <<'' <<END\ndata\n\nvalue\nEND\nsleep 2\n",
+                true,
+            ),
+            ("read -r payload <<< 'sleep 1'\n", false),
+            ("read -r payload <<< ''\nsleep 2\n", true),
+        ] {
+            let call = ToolCall {
+                id: "call-1".to_owned(),
+                tool: CoreTool::Bash,
+                arguments: json!({ "command": cmd }),
+                thought_signature: None,
+            };
+            let entries = [entry("ent-0", 110, EntryKind::ToolCall(call))];
+            let metrics = extract_session_metrics(&meta, &entries, 120, 20);
+            assert_eq!(metrics.sleep_calls, u32::from(has_sleep), "{cmd:?}");
+            let decision = should_reflect(&metrics, ReflectionPolicy::OnAnomaly, None);
+            assert_eq!(decision.should_reflect, has_sleep, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn heredoc_delimiter_rejects_missing_or_incomplete_words() {
+        for raw in [
+            "",
+            "  \n",
+            ";",
+            "# comment",
+            "\\\n",
+            "'",
+            "\"",
+            "'incomplete",
+            "\"incomplete",
+        ] {
+            assert_eq!(
+                parse_heredoc_delimiter(raw.as_bytes(), &mut 0),
+                None,
+                "{raw:?}"
             );
         }
     }
