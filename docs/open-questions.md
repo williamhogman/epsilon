@@ -464,6 +464,34 @@ fresh independent ADR 0015 review `(proposed)`, or keep on continued hold. This
 entry is an escalation record only; held candidates remain strictly frozen
 pending explicit owner decision.
 
+### [Q-INBOX-KEYBOARD-TARGET] Attention Inbox keyboard-target `TRIAGE13`/`KEY16` candidate
+
+**Open** (ADR 0015). Strictly separate from `[Q-INBOX-ORDERED-WAKES]`. Origin:
+frozen UI `TRIAGE13`/`KEY16` issue on base
+`76175d89315a50f122049ff8ab9296084ef94a86`; its single allowed ADR 0015
+correction round is used, and both private keyboard-target revisions remain
+**HELD** and strictly frozen pending explicit owner decision.
+
+Candidate provenance: proposed corrected tree
+`1552b4d5d2b2dfca82f781d07e08acb6036b6d94` (3 `epsilon-ui-model` files), diff
+SHA-256 `b0f0ea1f35e2f7ae476c8b6cad4bd9706ef82f8970534b9e45a7c6bcaff5690a`. The
+original browser row refresh test had `68/102` changed targets or peers,
+including `28` while the original highlight remained visible; the candidate
+passed `13` supplied native tests and `102 + 168` synthetic browser cases.
+
+Independent refutation (compiled and confirmed): fresh independent review
+refuted two new direct host signing requests (base emits an unsigned RPC in
+these two cases, not a signing request; zero signatures, zero real approvals,
+zero claims of a live incident):
+
+1. The candidate can request approval for a different operation than displayed.
+2. The candidate can request approval after expiry when host time advances.
+
+Owner decision needed (`@user`): authorize a separately scoped correction with
+fresh independent ADR 0015 review `(proposed)`, or keep on continued hold. This
+entry is an escalation record only; held revisions remain strictly frozen
+pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
