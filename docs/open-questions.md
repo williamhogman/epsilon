@@ -176,6 +176,38 @@ The review did not refute the per-ID credential pool, which remains
 separate for evaluation. Should the owner reopen hedging and image
 validation as separate slices or abandon either change?
 
+### [Q-HARBOR-BRIDGE-ACCEPTANCE] Harbor bridge telemetry collection and acceptance fail-closed recovery
+
+**Open** (ADR 0015). Candidate `26f12f6b` (tree `f2291bd4`, `evals/benchmarks/**`,
+Round 2 fresh-context review `NO REFUTATION`) from `eps-agensh-build` `#62`
+(`op-806cdf3d6046b3fe`) remains **HELD** awaiting explicit owner disposition
+under the ADR 0015 single refutation-fix bound.
+
+Verified root-cause evidence:
+
+- `evals/benchmarks/harbor/epsilon_agent.py:841-853`: `_collect_log_from_env`
+  swallows download errors without clearing a stale `dst_path`, allowing prior
+  run telemetry reuse.
+- `evals/benchmarks/harbor/epsilon_agent.py:1022-1037`: the `accepted is False`
+  check silently returns normally when `accepted=None` due to missing or
+  corrupt `epsilon-run.jsonl` or an omitted `accepted` field on exit `0`
+  (explicitly distinct from legitimate `accepted=true` runs with missing usage
+  or cost; primary-source `crates/epsilon-daemon/src/state/rpc_session.rs:958-971`
+  and `crates/epsilon-cli/src/commands/tui_web.rs:621-635` confirm
+  `epsilon run --json` emits `accepted: true|false` on normal exit).
+- Confirmed real-VM stale-substitution negative control (`eps-agensh-build` `#69`):
+  in a disposable networkless VM (`harbor==0.24.0` wheel `23b7ba616a3a`,
+  installed Linux x86_64 `epsilon` `81563a2bfc97`, DeepSWE `termenv` image
+  `555ed2ef`, local scripted model only), an injected transfer `OSError` with
+  a pre-existing destination log caused the bridge to return normally and
+  substitute the prior run's `77 turns / 92 tokens` for the actual
+  `1 turn / 147 tokens` (`accepted`).
+
+Proposed separate bounded recovery path (proposed): unlink or clear `dst_path`
+before download and require `accepted is True` on normal exit while preserving
+unknown usage as `None`, gated by a fresh ADR 0015 review. Should `26f12f6b`
+stay held, or should the owner authorize this separate recovery slice?
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
