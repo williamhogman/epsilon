@@ -298,13 +298,14 @@ Board v2 causal fields; separate from Board Unicode `#42`, with `#38` landed at
 `22966ce9`; exact held staged tree
 `8079e77bccec13d6c17aa6cc4850fd14837d0dc2`, full-index SHA-256
 `42ff13d5bf7306fdd0bce164048359b04944f9f34e7e399e7383cfbf5ec39b9e`, base
-`88ae97f1618f861af82bcbd7effce12bc2342e42`, where legacy tail projection kept
-exact `reply_to` / `thread_id` / `resolves_op_id`) remains **HELD** and strictly
-frozen (zero edits or CI publication) pending explicit owner decision after
-exhausting its single allowed ADR 0015 fix round (`review_board_causal` refuted
-first tree `081f6f9f0979e530b9a61d5773565a7c8ffe9125` for recording reads before
-known fit -> 1 allowed correction used, with direct NDJSON framing passing ->
-fresh independent reviewer `review_board_frame` returned `REFUTE`).
+`88ae97f1618f861af82bcbd7effce12bc2342e42`) remains **HELD** and strictly frozen
+(zero edits or CI publication) pending explicit owner decision after exhausting
+its single allowed ADR 0015 fix round (`review_board_causal` refuted first tree
+`081f6f9f0979e530b9a61d5773565a7c8ffe9125` for recording reads before known fit
+-> 1 allowed correction used, with direct NDJSON framing passing -> fresh
+independent reviewer `review_board_frame` returned `REFUTE`). The unfiltered
+tail at that base omits the causal links; the held candidate adds exact stored
+`reply_to`, `thread_id`, and `resolves_op_id` when present.
 
 Verified root-cause evidence:
 
