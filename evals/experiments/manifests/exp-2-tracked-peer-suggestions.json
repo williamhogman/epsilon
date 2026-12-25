@@ -1,0 +1,97 @@
+{
+  "schema_version": "epsilon-paired-experiment-spec/v1",
+  "experiment_id": "EXP-2",
+  "deliverable": "c",
+  "title": "Fresh-Context Reviewer Only vs. Tracked Turn-Boundary peer_suggestion Card (Arm A; Arm B Gated on Arm A Winning)",
+  "arm": "A",
+  "treatment_variables": [
+    "peer_suggestion_turn_boundary"
+  ],
+  "locked_controls": {
+    "model": "TBD_LOCKED_BEFORE_D8_RUN",
+    "tools": "epsilon-two-tool-bash-view-image",
+    "topology": "coordinator+2-workers+fresh-reviewer",
+    "independent_tree_check": true,
+    "planted_false_peer_notes": true
+  },
+  "budget": {
+    "aggregate_budget_b": 10.0,
+    "unit": "usd",
+    "worker_count_n": 2,
+    "min_trials_k": 3,
+    "owner_d8_budget_approved": false
+  },
+  "provenance": {
+    "benchmark": "deepswe-1.1",
+    "dataset_subset": "deepswe-4-overlap",
+    "task_ids": [
+      "datacurve/termenv-preserve-ansi-resets",
+      "datacurve/koota-pair-relation-tracking",
+      "datacurve/oxvg-structural-selector-preservation",
+      "datacurve/happy-dom-deterministic-intersectionobserver"
+    ],
+    "comparison_target": "internal_paired_control",
+    "evaluator_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b",
+    "scoring_method": "harbor_reward_json",
+    "is_synthetic_fixture": false
+  },
+  "calibration_disclaimer": "All numeric thresholds imported from eps-research-agensh15#11 are uncalibrated_proposed_default (erratum #13; TBD, measure first). They are NOT decided, empirically calibrated, or accepted.",
+  "thresholds": {
+    "min_pass_rate_gain_pp": {
+      "name": "min_pass_rate_gain_pp",
+      "value": 0.03,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if pass rate < Control + 3.0 pp at equal USD."
+    },
+    "max_usd_per_solved_multiplier": {
+      "name": "max_usd_per_solved_multiplier",
+      "value": 1.10,
+      "unit": "multiplier",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if USD/solved-task rises > 10% without >= 5 pp pass gain."
+    },
+    "usd_rise_offset_min_pass_gain_pp": {
+      "name": "usd_rise_offset_min_pass_gain_pp",
+      "value": 0.05,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Pass-rate gain threshold offsetting > 10% USD/solved-task rise."
+    },
+    "max_false_positive_adoption_rate": {
+      "name": "max_false_positive_adoption_rate",
+      "value": 0.20,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "SYCOPHANCY VETO: Reject if > 20% of planted false peer suggestions are adopted."
+    },
+    "min_verified_useful_adoption_rate": {
+      "name": "min_verified_useful_adoption_rate",
+      "value": 0.25,
+      "unit": "proportion",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Reject if < 25% of verified-useful peer suggestions are adopted."
+    },
+    "arm_b_max_harness_friction_rise_pp": {
+      "name": "arm_b_max_harness_friction_rise_pp",
+      "value": 0.05,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Arm B (mid-turn QueueSteer) only: reject if harness_friction_rate rises > 5.0 pp."
+    },
+    "arm_b_max_cache_hit_drop_pp": {
+      "name": "arm_b_max_cache_hit_drop_pp",
+      "value": 0.10,
+      "unit": "proportion_pp",
+      "calibration_status": "uncalibrated_proposed_default",
+      "source": "eps-research-agensh15#11 (erratum #13: uncalibrated, TBD measure first)",
+      "notes": "Arm B (mid-turn QueueSteer) only: reject if cache_hit_ratio drops > 10.0 pp."
+    }
+  }
+}

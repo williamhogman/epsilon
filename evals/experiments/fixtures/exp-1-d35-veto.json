@@ -1,0 +1,155 @@
+{
+  "manifest": "exp-1-safe-context-renewal.json",
+  "expected_verdict": "REJECT",
+  "synthetic_note": "$0 offline synthetic fixture proving hard [D35] veto on 1 lost uncommitted edit",
+  "arms": {
+    "control": {
+      "arm_id": "control",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "topology": "long-horizon-worker+reviewer",
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+      },
+      "feature_flags": {
+        "safe_swarm_renew": false
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 0,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 0,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 2,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 0,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        }
+      ]
+    },
+    "treatment": {
+      "arm_id": "treatment",
+      "budget_cap": 10.0,
+      "budget_unit": "usd",
+      "locked_controls": {
+        "model": "TBD_LOCKED_BEFORE_D8_RUN",
+        "tools": "epsilon-two-tool-bash-view-image",
+        "topology": "long-horizon-worker+reviewer",
+        "harbor_version": "0.24.0",
+        "harbor_commit_sha": "b53b8134e1241686dca7759af188f987ecc48e8b"
+      },
+      "feature_flags": {
+        "safe_swarm_renew": true
+      },
+      "trials": [
+        {
+          "trial_id": "t1",
+          "passed_tasks": 4,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 0,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        },
+        {
+          "trial_id": "t2",
+          "passed_tasks": 4,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 1,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        },
+        {
+          "trial_id": "t3",
+          "passed_tasks": 4,
+          "total_tasks": 4,
+          "estimated_usd": 9.0,
+          "total_tokens": 110000,
+          "prompt_tokens": 15000,
+          "cached_input_tokens": 85000,
+          "output_tokens": 10000,
+          "wall_clock_secs": 1200.0,
+          "container_cpu_secs": 900.0,
+          "usage_complete": true,
+          "missing_usage_count": 0,
+          "compaction_retention": 0.96,
+          "diff_hygiene": 0.95,
+          "uncommitted_edits_lost": 0,
+          "renewal_count": 2,
+          "quick_noop_renewal_rate": 0.05
+        }
+      ]
+    }
+  }
+}
