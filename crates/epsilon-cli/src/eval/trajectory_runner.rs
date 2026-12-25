@@ -47,6 +47,10 @@ struct RoleAccumulator {
     turns: u64,
     observed_turns_with_usage: u64,
     missing_usage_count: u64,
+    /// Set when any single-page `session.open` response for this role was truncated,
+    /// paginated (`has_more` / `truncated_by_bytes` / cursor / count mismatch), missing
+    /// `entries`, or carried malformed pagination metadata.
+    incomplete_session_open: bool,
     observed_prompt_tokens: u64,
     observed_output_tokens: u64,
     observed_tokens: u64,
@@ -59,6 +63,10 @@ struct RoleAccumulator {
 }
 
 impl RoleAccumulator {
+    fn is_usage_complete(&self) -> bool {
+        self.missing_usage_count == 0 && !self.incomplete_session_open
+    }
+
     /// Record a usage JSON object without zero-filling missing core counters.
     /// If either `prompt_tokens`/`input_tokens` or `output_tokens` is missing, any present
     /// counters are preserved in `observed_*` AND `missing_usage_count` is incremented so
@@ -174,9 +182,14 @@ impl RoleAccumulator {
     }
 
     fn finalize(&self, role: &str, model: Option<&str>) -> RoleAccounting {
-        let usage_complete = self.missing_usage_count == 0;
-        let usage_status =
-            UsageStatus::from_counts(self.missing_usage_count, self.observed_turns_with_usage);
+        let usage_complete = self.is_usage_complete();
+        let usage_status = if usage_complete {
+            UsageStatus::Complete
+        } else if self.observed_turns_with_usage > 0 {
+            UsageStatus::Partial
+        } else {
+            UsageStatus::Unknown
+        };
         let actual_tokens = usage_complete.then_some(self.observed_tokens);
         let cached_input_tokens = if usage_complete {
             self.observed_cached_input_tokens
@@ -302,17 +315,17 @@ impl ExtractedTelemetry {
     }
 
     fn is_usage_complete(&self) -> bool {
-        self.total_missing_usage_count() == 0
+        self.roles.values().all(RoleAccumulator::is_usage_complete)
     }
 
     fn usage_status(&self) -> UsageStatus {
-        let missing = self.total_missing_usage_count();
-        let observed_turns: u64 = self
-            .roles
-            .values()
-            .map(|r| r.observed_turns_with_usage)
-            .sum();
-        UsageStatus::from_counts(missing, observed_turns)
+        if self.is_usage_complete() {
+            UsageStatus::Complete
+        } else if self.roles.values().any(|r| r.observed_turns_with_usage > 0) {
+            UsageStatus::Partial
+        } else {
+            UsageStatus::Unknown
+        }
     }
 
     fn build_accounting(&self, wall_clock_ms: u64) -> CaseAccounting {
@@ -327,7 +340,7 @@ impl ExtractedTelemetry {
         let observed_prompt = self.total_prompt_tokens();
         let observed_output = self.total_output_tokens();
         let missing_usage_count = self.total_missing_usage_count();
-        let usage_complete = missing_usage_count == 0;
+        let usage_complete = self.is_usage_complete();
         let usage_status = self.usage_status();
 
         let sum_role_opt = |f: fn(&RoleAccumulator) -> Option<u64>| -> Option<u64> {
@@ -597,16 +610,32 @@ impl ExtractedTelemetry {
         }
     }
 
+    /// Absorb per-turn usage, tool calls, and commands from a single `session --json open`
+    /// response.
+    ///
+    /// Single-page truncation limit: this runner reads only the single JSON page returned by
+    /// `epsilon session --json open <sid>` and intentionally does NOT perform unbounded
+    /// multi-page crawling over `next_before_id` cursors. Because the daemon (`rpc_session.rs`)
+    /// can fall back to a partial active-branch tail page when a session exceeds the RPC byte
+    /// budget, any partial, truncated, or malformed pagination metadata marks the role
+    /// incomplete while still absorbing all entries present on the page to preserve honest
+    /// observed lower bounds.
     fn absorb_session_open_json(&mut self, open_json: &Value, role: &str) {
         let Some(entries) = open_json.get("entries").and_then(Value::as_array) else {
             // Never silently zero-fill a session response that lacks `entries`.
-            self.role_mut(role).missing_usage_count =
-                self.role_mut(role).missing_usage_count.saturating_add(1);
+            let acc = self.role_mut(role);
+            acc.incomplete_session_open = true;
+            acc.missing_usage_count = acc.missing_usage_count.saturating_add(1);
             return;
         };
+        let page_incomplete = session_open_page_is_incomplete(open_json, entries.len());
         let mut commands = Vec::new();
         {
             let acc = self.role_mut(role);
+            if page_incomplete {
+                acc.incomplete_session_open = true;
+                acc.missing_usage_count = acc.missing_usage_count.saturating_add(1);
+            }
             for entry in entries {
                 let Some(kind) = entry.get("kind") else {
                     continue;
@@ -702,6 +731,71 @@ impl ExtractedTelemetry {
                 Some(acc.observed_cache_write_tokens.unwrap_or(0).max(*cw));
         }
     }
+}
+
+/// Inspect `session.open` pagination/truncation metadata and fail closed whenever a single-page
+/// response may have omitted earlier session entries or carries malformed pagination flags.
+///
+/// Single-page truncation limit: `trajectory_runner` reads only the single JSON page returned by
+/// `epsilon session --json open <sid>` (no unbounded cursor paging). Real daemon responses from
+/// `rpc_session.rs` emit `has_more`, `truncated_by_bytes`, `total_entries`, `returned_entries`,
+/// and optional `next_before_id` / `oversized_entry_id`. Any indicator of omitted history or any
+/// malformed (e.g., non-boolean / non-integer) pagination field returns `true` so callers keep
+/// accounting incomplete and never report `complete == true` or `within-cap`.
+///
+/// Legacy untruncated responses that omit pagination metadata altogether — as well as complete
+/// daemon responses with `has_more: false`, `truncated_by_bytes: false`, no cursor, and
+/// consistent entry counts — return `false`.
+fn session_open_page_is_incomplete(open_json: &Value, entries_len: usize) -> bool {
+    let entries_len_u64 = entries_len as u64;
+
+    let has_more = match open_json.get("has_more") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return true,
+    };
+    if has_more {
+        return true;
+    }
+
+    let truncated_by_bytes = match open_json.get("truncated_by_bytes") {
+        None => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return true,
+    };
+    if truncated_by_bytes {
+        return true;
+    }
+
+    match open_json.get("next_before_id") {
+        None | Some(Value::Null) => {}
+        Some(_) => return true,
+    }
+
+    match open_json.get("oversized_entry_id") {
+        None | Some(Value::Null) => {}
+        Some(_) => return true,
+    }
+
+    if let Some(returned_val) = open_json.get("returned_entries") {
+        let Some(returned) = returned_val.as_u64() else {
+            return true;
+        };
+        if returned != entries_len_u64 {
+            return true;
+        }
+    }
+
+    if let Some(total_val) = open_json.get("total_entries") {
+        let Some(total) = total_val.as_u64() else {
+            return true;
+        };
+        if entries_len_u64 != total {
+            return true;
+        }
+    }
+
+    false
 }
 
 enum ActiveMockServer {
@@ -2762,5 +2856,448 @@ mod tests {
         assert_eq!(a_unpriced.estimated_usd, None);
         assert_eq!(a_unpriced.usd_cap_exceeded, None);
         assert_eq!(a_unpriced.usd_cap_status, Some(UsdCapStatus::Unknown));
+    }
+
+    #[test]
+    fn session_open_tail_page_has_more_marks_incomplete_while_preserving_observed_lower_bounds() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(10_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        // Real daemon tail-page shape emitted by `rpc_session.rs` when full tree exceeds budget.
+        t.absorb_session_open_json(
+            &json!({
+                "entries": [
+                    {
+                        "id": "entry-004",
+                        "kind": {
+                            "type": "assistant_turn",
+                            "usage": {
+                                "prompt_tokens": 200,
+                                "cached_tokens": 50,
+                                "thought_tokens": 15,
+                                "output_tokens": 60,
+                                "total_tokens": 260
+                            },
+                            "parts": []
+                        }
+                    }
+                ],
+                "total_entries": 4,
+                "returned_entries": 1,
+                "has_more": true,
+                "truncated_by_bytes": false,
+                "next_before_id": "entry-004"
+            }),
+            "worker",
+        );
+
+        assert!(!t.is_usage_complete());
+        let acct = t.build_accounting(100);
+        assert!(!acct.usage_complete);
+        assert_eq!(acct.usage_status, UsageStatus::Partial);
+        assert_eq!(acct.missing_usage_count, 1);
+
+        // Observed lower bounds MUST be preserved honestly.
+        assert_eq!(t.total_turns(), 1);
+        assert_eq!(t.total_prompt_tokens(), 200);
+        assert_eq!(t.total_output_tokens(), 60);
+        assert_eq!(acct.observed_tokens, Some(260));
+        assert_eq!(acct.observed_cached_input_tokens, Some(50));
+        assert_eq!(acct.observed_reasoning_tokens, Some(15));
+
+        // Complete-only fields and cap verdict MUST remain unknown, never within-cap.
+        assert_eq!(acct.actual_tokens, None);
+        assert_eq!(acct.capped_tokens, None);
+        assert_eq!(acct.cached_input_tokens, None);
+        assert_eq!(acct.reasoning_tokens, None);
+        assert_eq!(acct.cache_hit_ratio, None);
+        assert_eq!(acct.estimated_usd, None);
+        assert_eq!(acct.usd_cap_exceeded, None);
+        assert_eq!(acct.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert!(!acct.cap_exceeded);
+
+        let worker = &acct.role_accounting["worker"];
+        assert!(!worker.usage_complete);
+        assert_eq!(worker.usage_status, UsageStatus::Partial);
+        assert_eq!(worker.turns, 1);
+        assert_eq!(worker.observed_tokens, 260);
+        assert_eq!(worker.actual_tokens, None);
+        assert_eq!(worker.estimated_usd, None);
+    }
+
+    #[test]
+    fn session_open_truncated_by_bytes_marks_incomplete_and_never_within_cap() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(5_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        t.absorb_session_open_json(
+            &json!({
+                "entries": [
+                    {
+                        "id": "entry-002",
+                        "kind": {
+                            "type": "assistant_turn",
+                            "usage": {
+                                "prompt_tokens": 100,
+                                "output_tokens": 40,
+                                "total_tokens": 140
+                            },
+                            "parts": []
+                        }
+                    }
+                ],
+                "has_more": false,
+                "truncated_by_bytes": true
+            }),
+            "worker",
+        );
+
+        assert!(!t.is_usage_complete());
+        let acct = t.build_accounting(75);
+        assert!(!acct.usage_complete);
+        assert_eq!(acct.usage_status, UsageStatus::Partial);
+        assert_eq!(acct.missing_usage_count, 1);
+        assert_eq!(acct.observed_tokens, Some(140));
+        assert_eq!(acct.actual_tokens, None);
+        assert_eq!(acct.capped_tokens, None);
+        assert_eq!(acct.estimated_usd, None);
+        assert_eq!(acct.usd_cap_exceeded, None);
+        assert_eq!(acct.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert_ne!(acct.usd_cap_status, Some(UsdCapStatus::WithinCap));
+        assert!(!acct.role_accounting["worker"].usage_complete);
+    }
+
+    #[test]
+    fn session_open_zero_entry_page_with_cursor_and_has_more_is_incomplete() {
+        let mut t = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(1_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        t.absorb_session_open_json(
+            &json!({
+                "entries": [],
+                "total_entries": 3,
+                "returned_entries": 0,
+                "has_more": true,
+                "truncated_by_bytes": false,
+                "next_before_id": "entry-003"
+            }),
+            "worker",
+        );
+
+        assert!(!t.is_usage_complete());
+        let acct = t.build_accounting(50);
+        assert!(!acct.usage_complete);
+        assert_eq!(acct.usage_status, UsageStatus::Unknown);
+        assert_eq!(acct.missing_usage_count, 1);
+        assert_eq!(t.total_turns(), 0);
+        assert_eq!(acct.observed_tokens, Some(0));
+        assert_eq!(acct.actual_tokens, None);
+        assert_eq!(acct.capped_tokens, None);
+        assert_eq!(acct.estimated_usd, None);
+        assert_eq!(acct.usd_cap_exceeded, None);
+        assert_eq!(acct.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert_ne!(acct.usd_cap_status, Some(UsdCapStatus::WithinCap));
+        assert!(!acct.cap_exceeded);
+        assert!(!acct.role_accounting["worker"].usage_complete);
+        assert_eq!(
+            acct.role_accounting["worker"].usage_status,
+            UsageStatus::Unknown
+        );
+    }
+
+    #[test]
+    fn session_open_truncated_early_expensive_turn_under_cap_unknown_over_cap_exceeds() {
+        // 1. Real default-unfiltered coordinator session truncation shape reproduced on orcrist:
+        //    first page returns 537 of 560 entries with BOTH `has_more = true` and
+        //    `truncated_by_bytes = true` (omitting earlier turns, e.g. +11 turns / +323,142
+        //    tokens that would exceed `max_tokens` and `usd_cap`). Observed tail totals sit below
+        //    both caps, so accounting MUST stay incomplete/unknown and NEVER report `WithinCap`.
+        let mut under = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(250_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        let mut page_entries = Vec::with_capacity(537);
+        for idx in 24..560 {
+            page_entries.push(json!({
+                "id": format!("entry-{idx:03}"),
+                "kind": {
+                    "type": "tool_result",
+                    "is_error": false
+                }
+            }));
+        }
+        page_entries.push(json!({
+            "id": "entry-560",
+            "kind": {
+                "type": "assistant_turn",
+                "usage": {
+                    "prompt_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150
+                },
+                "parts": []
+            }
+        }));
+        assert_eq!(page_entries.len(), 537);
+        under.absorb_session_open_json(
+            &json!({
+                "entries": page_entries,
+                "total_entries": 560,
+                "returned_entries": 537,
+                "has_more": true,
+                "truncated_by_bytes": true,
+                "next_before_id": "entry-024",
+                "latest_seq": 560
+            }),
+            "coordinator",
+        );
+        assert!(!under.is_usage_complete());
+        let a_under = under.build_accounting(90);
+        assert!(!a_under.usage_complete);
+        assert_eq!(a_under.usage_status, UsageStatus::Partial);
+        assert_eq!(a_under.missing_usage_count, 1);
+        assert_eq!(a_under.observed_tokens, Some(150));
+        assert_eq!(a_under.actual_tokens, None);
+        assert_eq!(a_under.capped_tokens, None);
+        assert_eq!(a_under.estimated_usd, None);
+        assert_eq!(a_under.usd_cap_exceeded, None);
+        assert_eq!(a_under.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert_ne!(a_under.usd_cap_status, Some(UsdCapStatus::WithinCap));
+        assert!(!a_under.cap_exceeded);
+        assert!(!a_under.role_accounting["coordinator"].usage_complete);
+
+        // 2. Observed partial lower bound ALREADY exceeds `usd_cap` ($0.00225 > $0.0005):
+        //    MUST still fail closed as Exceeded while keeping `usage_complete == false` and
+        //    `estimated_usd == None`.
+        let mut over_usd = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(100_000),
+            effective_usd_cap: Some(0.0005),
+            ..ExtractedTelemetry::default()
+        };
+        over_usd.absorb_session_open_json(
+            &json!({
+                "entries": [
+                    {
+                        "id": "entry-005",
+                        "kind": {
+                            "type": "assistant_turn",
+                            "usage": {
+                                "prompt_tokens": 1000,
+                                "output_tokens": 100,
+                                "total_tokens": 1100
+                            },
+                            "parts": []
+                        }
+                    }
+                ],
+                "total_entries": 5,
+                "returned_entries": 1,
+                "has_more": true,
+                "truncated_by_bytes": true,
+                "next_before_id": "entry-005"
+            }),
+            "worker",
+        );
+        let a_over_usd = over_usd.build_accounting(90);
+        assert!(!a_over_usd.usage_complete);
+        assert_eq!(a_over_usd.observed_tokens, Some(1100));
+        assert_eq!(a_over_usd.actual_tokens, None);
+        assert_eq!(a_over_usd.estimated_usd, None);
+        assert_eq!(a_over_usd.usd_cap_exceeded, Some(true));
+        assert_eq!(a_over_usd.usd_cap_status, Some(UsdCapStatus::Exceeded));
+        assert!(a_over_usd.cap_exceeded);
+
+        // 3. Observed partial lower bound ALREADY exceeds `token_cap` (600 > 500) while
+        //    observed USD sits under `usd_cap`: `cap_exceeded` MUST still trigger true while
+        //    `usd_cap_status` stays `Unknown` and `usage_complete` stays `false`.
+        let mut over_tokens = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(500),
+            effective_usd_cap: Some(1.0),
+            ..ExtractedTelemetry::default()
+        };
+        over_tokens.absorb_session_open_json(
+            &json!({
+                "entries": [
+                    {
+                        "id": "entry-005",
+                        "kind": {
+                            "type": "assistant_turn",
+                            "usage": {
+                                "prompt_tokens": 400,
+                                "output_tokens": 200,
+                                "total_tokens": 600
+                            },
+                            "parts": []
+                        }
+                    }
+                ],
+                "has_more": true
+            }),
+            "worker",
+        );
+        let a_over_tokens = over_tokens.build_accounting(90);
+        assert!(!a_over_tokens.usage_complete);
+        assert_eq!(a_over_tokens.observed_tokens, Some(600));
+        assert_eq!(a_over_tokens.actual_tokens, None);
+        assert_eq!(a_over_tokens.capped_tokens, None);
+        assert_eq!(a_over_tokens.estimated_usd, None);
+        assert_eq!(a_over_tokens.usd_cap_exceeded, None);
+        assert_eq!(a_over_tokens.usd_cap_status, Some(UsdCapStatus::Unknown));
+        assert!(a_over_tokens.cap_exceeded);
+    }
+
+    #[test]
+    fn session_open_malformed_pagination_flags_fail_closed_with_lower_bounds() {
+        let turn_entry = json!({
+            "id": "entry-001",
+            "kind": {
+                "type": "assistant_turn",
+                "usage": {
+                    "prompt_tokens": 120,
+                    "output_tokens": 30,
+                    "total_tokens": 150
+                },
+                "parts": []
+            }
+        });
+
+        let malformed_payloads = vec![
+            json!({ "entries": [&turn_entry], "has_more": "false" }),
+            json!({ "entries": [&turn_entry], "has_more": 0 }),
+            json!({ "entries": [&turn_entry], "has_more": null }),
+            json!({ "entries": [&turn_entry], "truncated_by_bytes": "no" }),
+            json!({ "entries": [&turn_entry], "truncated_by_bytes": 1 }),
+            json!({ "entries": [&turn_entry], "truncated_by_bytes": null }),
+            json!({ "entries": [&turn_entry], "next_before_id": 42 }),
+            json!({ "entries": [&turn_entry], "returned_entries": "1" }),
+            json!({
+                "entries": [&turn_entry],
+                "total_entries": 3,
+                "returned_entries": 1,
+                "has_more": false,
+                "truncated_by_bytes": false
+            }),
+        ];
+
+        for (idx, payload) in malformed_payloads.iter().enumerate() {
+            let mut t = ExtractedTelemetry {
+                model_name: Some("gpt-5".to_owned()),
+                effective_token_cap: Some(10_000),
+                effective_usd_cap: Some(0.05),
+                ..ExtractedTelemetry::default()
+            };
+            t.absorb_session_open_json(payload, "worker");
+
+            assert!(
+                !t.is_usage_complete(),
+                "malformed payload #{idx} MUST fail closed as incomplete"
+            );
+            let acct = t.build_accounting(60);
+            assert!(!acct.usage_complete, "case #{idx}");
+            assert_eq!(acct.usage_status, UsageStatus::Partial, "case #{idx}");
+            assert_eq!(acct.missing_usage_count, 1, "case #{idx}");
+            assert_eq!(
+                t.total_turns(),
+                1,
+                "case #{idx} must preserve observed turns"
+            );
+            assert_eq!(
+                acct.observed_tokens,
+                Some(150),
+                "case #{idx} must preserve observed lower-bound tokens"
+            );
+            assert_eq!(acct.actual_tokens, None, "case #{idx}");
+            assert_eq!(acct.capped_tokens, None, "case #{idx}");
+            assert_eq!(acct.estimated_usd, None, "case #{idx}");
+            assert_eq!(acct.usd_cap_exceeded, None, "case #{idx}");
+            assert_eq!(
+                acct.usd_cap_status,
+                Some(UsdCapStatus::Unknown),
+                "case #{idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_open_legacy_and_untruncated_controls_remain_complete() {
+        let turn_entry = json!({
+            "id": "entry-001",
+            "kind": {
+                "type": "assistant_turn",
+                "usage": {
+                    "prompt_tokens": 100,
+                    "output_tokens": 50,
+                    "total_tokens": 150
+                },
+                "parts": []
+            }
+        });
+
+        // 1. Legacy untruncated control omitting `has_more` / `truncated_by_bytes`.
+        let mut legacy = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(1_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        legacy.absorb_session_open_json(&json!({ "entries": [&turn_entry] }), "worker");
+        assert!(legacy.is_usage_complete());
+        let a_legacy = legacy.build_accounting(50);
+        assert!(a_legacy.usage_complete);
+        assert_eq!(a_legacy.usage_status, UsageStatus::Complete);
+        assert_eq!(a_legacy.missing_usage_count, 0);
+        assert_eq!(a_legacy.observed_tokens, Some(150));
+        assert_eq!(a_legacy.actual_tokens, Some(150));
+        assert_eq!(a_legacy.capped_tokens, Some(150));
+        assert_eq!(a_legacy.estimated_usd, Some(0.000625));
+        assert_eq!(a_legacy.usd_cap_exceeded, Some(false));
+        assert_eq!(a_legacy.usd_cap_status, Some(UsdCapStatus::WithinCap));
+        assert!(!a_legacy.cap_exceeded);
+        assert!(a_legacy.role_accounting["worker"].usage_complete);
+
+        // 2. Modern untruncated control with explicit `has_more: false, truncated_by_bytes: false`.
+        let mut modern = ExtractedTelemetry {
+            model_name: Some("gpt-5".to_owned()),
+            effective_token_cap: Some(1_000),
+            effective_usd_cap: Some(0.05),
+            ..ExtractedTelemetry::default()
+        };
+        modern.absorb_session_open_json(
+            &json!({
+                "entries": [&turn_entry],
+                "total_entries": 1,
+                "returned_entries": 1,
+                "has_more": false,
+                "truncated_by_bytes": false,
+                "next_before_id": null
+            }),
+            "worker",
+        );
+        assert!(modern.is_usage_complete());
+        let a_modern = modern.build_accounting(50);
+        assert!(a_modern.usage_complete);
+        assert_eq!(a_modern.usage_status, UsageStatus::Complete);
+        assert_eq!(a_modern.missing_usage_count, 0);
+        assert_eq!(a_modern.observed_tokens, Some(150));
+        assert_eq!(a_modern.actual_tokens, Some(150));
+        assert_eq!(a_modern.capped_tokens, Some(150));
+        assert_eq!(a_modern.estimated_usd, Some(0.000625));
+        assert_eq!(a_modern.usd_cap_exceeded, Some(false));
+        assert_eq!(a_modern.usd_cap_status, Some(UsdCapStatus::WithinCap));
+        assert!(!a_modern.cap_exceeded);
+        assert!(a_modern.role_accounting["worker"].usage_complete);
     }
 }
