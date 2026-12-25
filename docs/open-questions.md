@@ -323,6 +323,35 @@ fresh ADR 0015 review `(proposed)`, or park. This entry is an escalation record
 only; the held staged candidate `8079e77b` remains strictly frozen pending
 explicit owner decision.
 
+### [Q-SYNC-PENDING-RELEASE] Drain carryover `SyncPending` release on remote failure and cancellation
+
+**Open** (ADR 0015). Unpublished drain carryover candidate (`carry_maker`,
+distinct from PR #50) remains **HELD** and strictly frozen with Codex (zero
+edits or publication) pending explicit owner decision after exhausting its
+single allowed ADR 0015 bounded correction (base
+`3dde06cd43be1d56fd0b1332f5cab92a1316f70b`, corrected staged tree
+`9f77cd2207c008ef9c8c8f816f69791145f9ac3a`, patch SHA-256
+`e03977db1640a54e7adeaf9e81ff302bdffff5dd34f25fe76662e5917e31ea0c`; 1 bounded
+correction used, 24 targeted native tests passed). Fresh Correctness Reviewer
+`review_carry_corrected` returned `REFUTE` on in-process public method tests
+versus base.
+
+Verified root-cause evidence:
+
+- `new_failed_remote_then_stale_local`: failed durable remote epoch 2 discard
+  followed by local epoch 1 ran one held entry on cancellation versus zero on
+  base.
+- `extra_disconnect_then_restart_then_retry_remote`: dropped release future can
+  remove the manifest without clearing session and roster `SyncPending`; reboot
+  and retry then discard zero and both remain blocked versus base recovering
+  one.
+- No production caller established.
+
+Owner decision needed (`@user`): authorize a separate narrowly scoped
+correction and fresh ADR 0015 review `(proposed)`, or keep the candidate on
+continued hold. This entry is an escalation record only; the held staged
+candidate `9f77cd22` remains strictly frozen pending explicit owner decision.
+
 ## Open
 
 ### [Q-OWNER-DECISION-OVERRIDE] Whether operational ADR review may override an owner decision
