@@ -195,6 +195,13 @@ Verified root-cause evidence:
   or cost; primary-source `crates/epsilon-daemon/src/state/rpc_session.rs:958-971`
   and `crates/epsilon-cli/src/commands/tui_web.rs:621-635` confirm
   `epsilon run --json` emits `accepted: true|false` on normal exit).
+- Confirmed real-VM stale-substitution negative control (`eps-agensh-build` `#69`):
+  in a disposable networkless VM (`harbor==0.24.0` wheel `23b7ba616a3a`,
+  installed Linux x86_64 `epsilon` `81563a2bfc97`, DeepSWE `termenv` image
+  `555ed2ef`, local scripted model only), an injected transfer `OSError` with
+  a pre-existing destination log caused the bridge to return normally and
+  substitute the prior run's `77 turns / 92 tokens` for the actual
+  `1 turn / 147 tokens` (`accepted`).
 
 Proposed separate bounded recovery path (proposed): unlink or clear `dst_path`
 before download and require `accepted is True` on normal exit while preserving
