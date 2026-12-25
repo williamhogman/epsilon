@@ -3231,3 +3231,161 @@ async fn regression_queue04_queued_steers_preserve_arrival_order_and_follow_targ
 
     state.shutdown().await;
 }
+
+#[tokio::test]
+async fn enqueue_already_tailed_swarm_mention_handles_turn_exit_and_drain_races_cleanly() {
+    struct CountingModel(Arc<AtomicU64>);
+
+    #[async_trait::async_trait]
+    impl ModelClient for CountingModel {
+        async fn stream_turn(
+            &self,
+            _req: epsilon_core::ModelRequest,
+        ) -> CoreResult<epsilon_core::ModelEventStream> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(epsilon_core::ModelStreamEvent::TextDelta {
+                    text: "ok".to_owned(),
+                    thought_signature: None,
+                }),
+                Ok(epsilon_core::ModelStreamEvent::Done {
+                    usage: Some(TokenUsage::default()),
+                    finish_reason: Some("STOP".to_owned()),
+                }),
+            ])))
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let call_count = Arc::new(AtomicU64::new(0));
+
+    let cfg = DaemonConfig::for_home_dir(tmp.path())
+        .with_model(Arc::new(CountingModel(Arc::clone(&call_count))))
+        .with_workspace(Arc::new(StubInheritWorkspace));
+    let (state, _hub) = DaemonState::initialize(cfg).await.unwrap();
+
+    let swarm_val = test_rpc_ok(
+        &state,
+        "swarm.create",
+        json!({
+            "swarm_id": "sw-race",
+            "title": "Turn-Exit & Drain Race",
+            "base_repo_path": ws.to_string_lossy(),
+        }),
+    )
+    .await;
+    let coord_sid = SessionId::from(
+        swarm_val["roster"]["members"]["coordinator"]["session_id"]
+            .as_str()
+            .expect("coord sid"),
+    );
+    let record = state
+        .ensure_session_loaded(&coord_sid)
+        .await
+        .expect("load coord session");
+    let swarm_id = SwarmId::from("sw-race");
+
+    // Record that coordinator already tailed board seq 1 contiguously from seq 0.
+    let returned = BTreeSet::from([1u64]);
+    state
+        .record_board_tail_read(&coord_sid, &swarm_id, Some(0), 1, &returned)
+        .await;
+
+    // Trigger Sequence A (turn-exit race): driver has exited (`!dispatch.running`),
+    // `SwarmManager` left coordinator in `MemberState::Working`, and `board.post` holds
+    // a `WakeupGuard` while arriving late with the already-tailed `SwarmMention(seq = 1)`.
+    {
+        let swarm_arc = state.get_swarm(&swarm_id).await.expect("get swarm");
+        let mut swarm = swarm_arc.lock().await;
+        swarm
+            .set_member_state(epsilon_core::COORDINATOR_NAME, MemberState::Working)
+            .await
+            .expect("set Working");
+    }
+    let wakeup_guard = state.begin_session_wakeup(&coord_sid);
+    let stale_msg = epsilon_proto::BoardMessage {
+        seq: 1,
+        swarm_id: swarm_id.clone(),
+        from: "worker-a".to_owned(),
+        delegated_by: None,
+        mentions: vec![epsilon_core::COORDINATOR_NAME.to_owned()],
+        body: "@coordinator already-tailed-1".to_owned(),
+        ts_ms: 1,
+        op_id: None,
+        origin_peer: None,
+        lamport_ts: None,
+    };
+    state.enqueue_session_work_with_wakeup(
+        Arc::clone(&record),
+        PendingSessionWork::SwarmMention {
+            swarm_id: swarm_id.clone(),
+            from: "worker-a".to_owned(),
+            board_seq: 1,
+            unread_messages: vec![stale_msg.clone()],
+            idempotency_key: None,
+        },
+        false,
+        Some(wakeup_guard),
+    );
+
+    // Zero-turn driver MUST transition coordinator from `Working` -> `Waiting` without
+    // making any LLM call or stranding `MemberState::Working`!
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let st = test_rpc_ok(&state, "swarm.status", json!({ "swarm_id": "sw-race" })).await;
+        let member_st: MemberState =
+            serde_json::from_value(st["roster"]["members"]["coordinator"]["state"].clone())
+                .unwrap();
+        if member_st == MemberState::Waiting && !state.is_session_waking(&coord_sid) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator remained stranded in {member_st:?} (waking={})",
+            state.is_session_waking(&coord_sid)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        call_count.load(Ordering::SeqCst),
+        0,
+        "already-tailed SwarmMention must trigger ZERO LLM calls on turn-exit race"
+    );
+
+    // Trigger Sequence B (drain race): while `draining == true` and `!dispatch.running`,
+    // late `enqueue_session_work_with_wakeup` for already-tailed seq 1 MUST NOT queue it
+    // into `dispatch.inbox` (so `drain_revive.json` never persists stale redelivery).
+    state.draining.store(true, Ordering::SeqCst);
+    let drain_guard = state.begin_session_wakeup(&coord_sid);
+    state.enqueue_session_work_with_wakeup(
+        Arc::clone(&record),
+        PendingSessionWork::SwarmMention {
+            swarm_id: swarm_id.clone(),
+            from: "worker-a".to_owned(),
+            board_seq: 1,
+            unread_messages: vec![stale_msg],
+            idempotency_key: None,
+        },
+        false,
+        Some(drain_guard),
+    );
+    assert!(
+        !state.is_session_waking(&coord_sid),
+        "wakeup_guard must be released cleanly during drain"
+    );
+    let inbox_len = record
+        .dispatch
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .inbox
+        .len();
+    assert_eq!(
+        inbox_len, 0,
+        "already-tailed SwarmMention must NOT be queued into dispatch.inbox during drain"
+    );
+    assert_eq!(call_count.load(Ordering::SeqCst), 0);
+
+    state.shutdown().await;
+}
