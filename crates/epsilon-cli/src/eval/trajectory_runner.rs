@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use epsilon_proto::{ProjectKind, ProjectRecord, TokenBudget};
 use http::header::{CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -26,7 +27,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
 use super::mock_server::LoopbackMockServer;
-use super::sandbox::{EvalSandbox, ProviderEnv};
+use super::sandbox::{CmdResult, EvalSandbox, ProviderEnv};
 use super::schema::{
     CaseAccounting, CaseReport, CaseResult, CaseStatus, DiffHygiene, EvalSuite, LoadedCase,
     MockReplySpec, RoleAccounting, RunMode, TrajectorySpec, UsageStatus, UsdCapStatus,
@@ -267,6 +268,46 @@ impl ExtractedTelemetry {
         self.roles.entry(role.to_owned()).or_default()
     }
 
+    fn mark_missing_usage(&mut self, role: &str) {
+        let acc = self.role_mut(role);
+        acc.missing_usage_count = acc.missing_usage_count.saturating_add(1);
+    }
+
+    fn reconcile_probe_usage(&mut self, budget: &TokenBudget, role: &str) {
+        let prompt = self.total_prompt_tokens();
+        let output = self.total_output_tokens();
+        let total = self.total_observed_tokens();
+        if budget.spent_prompt_tokens == prompt
+            && budget.spent_output_tokens == output
+            && budget.spent_total_tokens == total
+        {
+            return;
+        }
+        // The Project proves at least this much was spent, even when a session
+        // page is unavailable. Never assign a gap to a particular Swarm member.
+        if budget.spent_total_tokens > total
+            || budget.spent_prompt_tokens > prompt
+            || budget.spent_output_tokens > output
+        {
+            let gap = self.role_mut("unknown");
+            gap.observed_tokens += budget.spent_total_tokens.saturating_sub(total);
+            gap.observed_prompt_tokens += budget.spent_prompt_tokens.saturating_sub(prompt);
+            gap.observed_output_tokens += budget.spent_output_tokens.saturating_sub(output);
+            self.mark_missing_usage("unknown");
+        } else if self.is_usage_complete() {
+            self.mark_missing_usage(role);
+        }
+    }
+
+    fn confirm_budget_rejection(&mut self, budget: &TokenBudget, role: &str) -> Result<(), String> {
+        self.reconcile_probe_usage(budget, role);
+        if !self.is_usage_complete() {
+            return Err("budget follow-up usage does not reconcile with the Project".to_owned());
+        }
+        self.over_budget_rejected = true;
+        Ok(())
+    }
+
     fn record_session(&mut self, sid: String, role: &str) {
         if !self.session_ids.iter().any(|s| s == &sid) {
             self.session_ids.push(sid.clone());
@@ -498,7 +539,7 @@ impl ExtractedTelemetry {
                             }
                         }
                     }
-                    "turn_retry_scheduled" | "TurnRetryScheduled" | "turn_error" | "TurnError" => {
+                    "turn_retry_scheduled" | "TurnRetryScheduled" => {
                         ev_retries = ev_retries.saturating_add(1);
                     }
                     "tool_started" | "tool_call_started" | "ToolStarted" | "ToolCallStarted" => {
@@ -696,6 +737,54 @@ impl ExtractedTelemetry {
                 self.tool_commands.push(cmd);
             }
         }
+    }
+
+    // The streamed runs and persisted session overlap. The session also
+    // includes turns started by Board notifications, before or between runs.
+    // Reconcile before adding any other sessions with the same role.
+    fn reconcile_probe_session(&mut self, open: &Value, sid: &str, role: &str) {
+        if open["session"]["session_id"] != sid || open["meta"]["session_id"] != sid {
+            self.mark_missing_usage(role);
+            return;
+        }
+        let streamed = std::mem::take(self.role_mut(role));
+        self.absorb_session_open_json(open, role);
+        let acc = self.role_mut(role);
+        // A truncated session or incomplete run can still provide a lower
+        // bound. Neither source can erase a gap reported by the other.
+        acc.incomplete_session_open |= streamed.incomplete_session_open;
+        acc.missing_usage_count = acc.missing_usage_count.max(streamed.missing_usage_count);
+        if acc.turns < streamed.turns
+            || acc.observed_tokens < streamed.observed_tokens
+            || acc.observed_prompt_tokens < streamed.observed_prompt_tokens
+            || acc.observed_output_tokens < streamed.observed_output_tokens
+        {
+            acc.incomplete_session_open = true;
+            acc.missing_usage_count = acc.missing_usage_count.max(1);
+        }
+        acc.turns = acc.turns.max(streamed.turns);
+        acc.observed_turns_with_usage = acc
+            .observed_turns_with_usage
+            .max(streamed.observed_turns_with_usage);
+        acc.observed_tokens = acc.observed_tokens.max(streamed.observed_tokens);
+        acc.observed_prompt_tokens = acc
+            .observed_prompt_tokens
+            .max(streamed.observed_prompt_tokens);
+        acc.observed_output_tokens = acc
+            .observed_output_tokens
+            .max(streamed.observed_output_tokens);
+        acc.observed_cached_input_tokens = acc
+            .observed_cached_input_tokens
+            .max(streamed.observed_cached_input_tokens);
+        acc.observed_cache_write_tokens = acc
+            .observed_cache_write_tokens
+            .max(streamed.observed_cache_write_tokens);
+        acc.observed_reasoning_tokens = acc
+            .observed_reasoning_tokens
+            .max(streamed.observed_reasoning_tokens);
+        acc.retry_count = streamed.retry_count;
+        acc.tool_calls = acc.tool_calls.max(streamed.tool_calls);
+        acc.tool_errors = acc.tool_errors.max(streamed.tool_errors);
     }
 
     fn absorb_daemon_log_retries(&mut self, daemon_log: &str) {
@@ -926,6 +1015,13 @@ async fn execute_trajectory(
 ) -> Result<(ExtractedTelemetry, Option<f64>, Option<f64>), (ExtractedTelemetry, String)> {
     let mut telemetry = ExtractedTelemetry::default();
 
+    if traj.workflow == "steer" && traj.over_budget_followup_prompt.is_some() {
+        return Err((
+            telemetry,
+            "over_budget_followup_prompt is unsupported in steer workflows".to_owned(),
+        ));
+    }
+
     // 1. Set up mock server (in mock/deterministic mode) or live provider env.
     let (mock_server, provider_env, model_name) = match opts.mode {
         RunMode::Live => {
@@ -1036,61 +1132,36 @@ async fn execute_trajectory(
     }
 
     // 4. Execute the declarative workflow.
-    let mut swarm_overhead = None;
-    match traj.workflow.as_str() {
-        "single" | "compaction" | "background" | "budget" => {
-            if let Err(err) =
-                run_sequential_prompts(&sb, traj, &model_name, opts.usd_cap, &mut telemetry).await
-            {
-                let _ = sb.stop_daemon();
-                if let Some(ms) = mock_server {
-                    ms.shutdown().await;
-                }
-                return Err((telemetry, err));
-            }
-        }
-        "steer" => {
-            if let Err(err) = run_steer_workflow(&sb, traj, &model_name, &mut telemetry).await {
-                let _ = sb.stop_daemon();
-                if let Some(ms) = mock_server {
-                    ms.shutdown().await;
-                }
-                return Err((telemetry, err));
-            }
-        }
-        "swarm" => match run_swarm_workflow(
+    let workflow = match traj.workflow.as_str() {
+        "single" | "compaction" | "background" | "budget" => run_sequential_prompts(
             &sb,
             traj,
             &model_name,
-            effective_cap.map(|_| project_slug.as_str()),
+            opts.usd_cap,
+            &project_slug,
             &mut telemetry,
         )
         .await
-        {
-            Ok(overhead) => swarm_overhead = overhead,
-            Err(err) => {
-                let _ = sb.stop_daemon();
-                if let Some(ms) = mock_server {
-                    ms.shutdown().await;
-                }
-                return Err((telemetry, err));
-            }
-        },
-        other => {
-            let _ = sb.stop_daemon();
-            if let Some(ms) = mock_server {
-                ms.shutdown().await;
-            }
-            return Err((
-                telemetry,
-                format!("unsupported trajectory workflow '{other}'"),
-            ));
+        .map(|()| None),
+        "steer" => run_steer_workflow(&sb, traj, &model_name, &mut telemetry)
+            .await
+            .map(|()| None),
+        "swarm" => {
+            run_swarm_workflow(
+                &sb,
+                traj,
+                &model_name,
+                effective_cap.map(|_| project_slug.as_str()),
+                &mut telemetry,
+            )
+            .await
         }
-    }
+        other => Err(format!("unsupported trajectory workflow '{other}'")),
+    };
 
     // Pull authoritative token/tool telemetry from `session --json open` for all touched sessions
     // when run_jsonl didn't capture full turns (e.g., if events were missed).
-    if telemetry.total_turns() == 0 {
+    if workflow.is_ok() && telemetry.total_turns() == 0 {
         let sroles = telemetry.session_roles.clone();
         for (sid, role) in &sroles {
             if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
@@ -1102,13 +1173,24 @@ async fn execute_trajectory(
         }
     }
 
-    // Capture daemon-logged transient retries and mock wire-level metrics (retries + cache_write).
+    // Failures also incur retries and cache writes. Snapshot both sources before teardown.
     telemetry.absorb_daemon_log_retries(&sb.daemon_log_contents());
     if let Some(ref ms) = mock_server
         && let Some(wire_metrics) = ms.extended_metrics()
     {
         telemetry.absorb_mock_wire_metrics(&wire_metrics);
     }
+
+    let mut swarm_overhead = match workflow {
+        Ok(overhead) => overhead,
+        Err(err) => {
+            let _ = sb.stop_daemon();
+            if let Some(ms) = mock_server {
+                ms.shutdown().await;
+            }
+            return Err((telemetry, err));
+        }
+    };
 
     // Recompute swarm_overhead cleanly if workflow == "swarm" and usage is complete.
     if traj.workflow == "swarm" {
@@ -1289,11 +1371,192 @@ async fn execute_trajectory(
     Ok((telemetry, compaction_retention, swarm_overhead))
 }
 
+fn read_probe_budget(sb: &EvalSandbox, slug: &str, cap: u64) -> Option<TokenBudget> {
+    let path = sb.home_dir.join("projects").join(slug).join("project.json");
+    let project: ProjectRecord = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let budget = project.token_budget?;
+    (project.slug.as_str() == slug
+        && project.kind == ProjectKind::Repo
+        && fs::canonicalize(project.repo_path).ok()? == fs::canonicalize(&sb.workspace_dir).ok()?
+        && budget.max_total_tokens == Some(cap)
+        && budget.max_prompt_tokens.is_none()
+        && budget.max_output_tokens.is_none())
+    .then_some(budget)
+}
+
+fn rejected_for_total_cap(output: &CmdResult, slug: &str, budget: &TokenBudget) -> bool {
+    let Some(reason) = budget.exceeded() else {
+        return false;
+    };
+    // The CLI prints RPC failures on stderr even in JSON mode. Reconstruct
+    // the whole diagnostic from the same types used by the Daemon and CLI.
+    let error = epsilon_core::CoreError::InvalidState(format!("project '{slug}' {reason}"));
+    let rpc = epsilon_daemon::RpcClientError::from(epsilon_daemon::state::map_core_err(error));
+    output.exit_code == 1 && output.stdout.is_empty() && output.stderr == format!("error: {rpc}\n")
+}
+
+fn run_budget_followup(
+    sb: &EvalSandbox,
+    telemetry: &mut ExtractedTelemetry,
+    project_slug: Option<&str>,
+    session_id: Option<&str>,
+    role: &str,
+    prompt: &str,
+) -> Result<TokenBudget, String> {
+    let sid = session_id.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        telemetry.mark_missing_usage(role);
+        format!("over_budget_followup_prompt requires a {role} session")
+    })?;
+    let (Some(slug), Some(cap)) = (project_slug, telemetry.effective_token_cap) else {
+        return Err("over_budget_followup_prompt requires a Project token cap".to_owned());
+    };
+    let before = read_probe_budget(sb, slug, cap)
+        .ok_or_else(|| "cannot verify the configured Project token cap".to_owned())?;
+    let output = sb
+        .run_cli(&["run", "--json", "--session", sid, prompt])
+        .inspect_err(|_| telemetry.mark_missing_usage(role))?;
+    let after = read_probe_budget(sb, slug, cap);
+    if after.as_ref() == Some(&before) && rejected_for_total_cap(&output, slug, &before) {
+        return Ok(before);
+    }
+
+    record_unexpected_followup(telemetry, role, sid, &output, &before, after.as_ref());
+    if output.success() {
+        return Err(
+            "expected over-budget follow-up prompt to fail closed, but it succeeded".to_owned(),
+        );
+    }
+    Err(format!(
+        "follow-up failed without a verified Project total-token rejection (exit={})",
+        output.exit_code
+    ))
+}
+
+fn collect_probe_history(
+    sb: &EvalSandbox,
+    telemetry: &mut ExtractedTelemetry,
+    sid: &str,
+    role: &str,
+) {
+    if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+        && open.success()
+        && let Ok(val) = open.parse_json()
+    {
+        telemetry.reconcile_probe_session(&val, sid, role);
+    } else {
+        telemetry.mark_missing_usage(role);
+    }
+}
+
+fn finish_budget_probe(
+    sb: &EvalSandbox,
+    telemetry: &mut ExtractedTelemetry,
+    project_slug: Option<&str>,
+    role: &str,
+    result: Result<TokenBudget, String>,
+) -> Result<(), String> {
+    // Check cumulative spend after collecting every session, including on
+    // failures. A matching delta alone says nothing about earlier wakes.
+    let budget = project_slug
+        .zip(telemetry.effective_token_cap)
+        .and_then(|(slug, cap)| read_probe_budget(sb, slug, cap));
+    if let Some(current) = budget {
+        if result.as_ref().is_ok_and(|before| *before == current) {
+            return telemetry.confirm_budget_rejection(&current, role);
+        }
+        telemetry.reconcile_probe_usage(&current, role);
+    } else {
+        telemetry.mark_missing_usage(role);
+    }
+    Err(result
+        .err()
+        .unwrap_or_else(|| "Project budget changed or unavailable after follow-up".to_owned()))
+}
+
+// A probe that actually ran consumes budget even though the case fails.
+fn record_unexpected_followup(
+    telemetry: &mut ExtractedTelemetry,
+    role: &str,
+    sid: &str,
+    output: &CmdResult,
+    before: &TokenBudget,
+    after: Option<&TokenBudget>,
+) {
+    let mut frames = output.parse_jsonl();
+    frames.retain(|f| {
+        f.get("session_id").is_none_or(|id| id == sid)
+            && f["event"].get("session_id").is_none_or(|id| id == sid)
+    });
+    let prior = telemetry.role_mut(role).clone();
+    telemetry.absorb_run_jsonl(&frames, role);
+    let acc = telemetry.role_mut(role);
+    let added_turns = acc.turns.saturating_sub(prior.turns);
+    let added_tokens = acc.observed_tokens.saturating_sub(prior.observed_tokens);
+    let prompt = acc
+        .observed_prompt_tokens
+        .saturating_sub(prior.observed_prompt_tokens);
+    let output_tokens = acc
+        .observed_output_tokens
+        .saturating_sub(prior.observed_output_tokens);
+    let complete = output.success()
+        && frames.len() == output.stdout.lines().count()
+        && frames.iter().all(Value::is_object)
+        && added_turns > 0
+        && frames.last().is_some_and(|last| {
+            let usage = &last["summary"]["total_usage"];
+            last["accepted"].as_bool() == Some(true)
+                && last["session_id"] == sid
+                && last["summary"]["model_turns"] == added_turns
+                && usage["total_tokens"] == added_tokens
+                && usage["prompt_tokens"] == prompt
+                && usage["output_tokens"] == output_tokens
+        })
+        && after.is_some_and(|b| {
+            b.spent_total_tokens.checked_sub(before.spent_total_tokens) == Some(added_tokens)
+                && b.spent_prompt_tokens
+                    .checked_sub(before.spent_prompt_tokens)
+                    == Some(prompt)
+                && b.spent_output_tokens
+                    .checked_sub(before.spent_output_tokens)
+                    == Some(output_tokens)
+        });
+    if !complete {
+        // A partial summary may cover more than the received events. Keep its
+        // observed counters as lower bounds without counting the same turn twice.
+        if let Some(last) = frames.last()
+            && last["session_id"] == sid
+            && last["summary"]["total_usage"].is_object()
+        {
+            let mut summary = RoleAccumulator::default();
+            summary.record_usage_obj(&last["summary"]["total_usage"]);
+            acc.observed_prompt_tokens = acc.observed_prompt_tokens.max(
+                prior
+                    .observed_prompt_tokens
+                    .saturating_add(summary.observed_prompt_tokens),
+            );
+            acc.observed_output_tokens = acc.observed_output_tokens.max(
+                prior
+                    .observed_output_tokens
+                    .saturating_add(summary.observed_output_tokens),
+            );
+            acc.observed_tokens = acc.observed_tokens.max(
+                prior
+                    .observed_tokens
+                    .saturating_add(summary.observed_tokens),
+            );
+        }
+        if acc.missing_usage_count == prior.missing_usage_count {
+            telemetry.mark_missing_usage(role);
+        }
+    }
+}
+
 async fn run_sequential_prompts(
     sb: &EvalSandbox,
     traj: &TrajectorySpec,
     model_name: &str,
     cli_usd_cap: Option<f64>,
+    project_slug: &str,
     telemetry: &mut ExtractedTelemetry,
 ) -> Result<(), String> {
     let mut session_id: Option<String> = None;
@@ -1360,16 +1623,18 @@ async fn run_sequential_prompts(
 
     // Optional budget-exhaustion check.
     if let Some(ref followup) = traj.over_budget_followup_prompt {
-        let sid = session_id
-            .as_deref()
-            .ok_or_else(|| "over_budget_followup_prompt requires an active session".to_owned())?;
-        let over = sb.run_cli(&["run", "--json", "--session", sid, followup])?;
-        if over.success() {
-            return Err(
-                "expected over-budget follow-up prompt to fail closed, but it succeeded".to_owned(),
-            );
+        let result = run_budget_followup(
+            sb,
+            telemetry,
+            Some(project_slug),
+            session_id.as_deref(),
+            "worker",
+            followup,
+        );
+        if let Some(sid) = session_id.as_deref() {
+            collect_probe_history(sb, telemetry, sid, "worker");
         }
-        telemetry.over_budget_rejected = true;
+        return finish_budget_probe(sb, telemetry, Some(project_slug), "worker", result);
     }
 
     // Also pull full tool command trace from authoritative session entries.
@@ -1727,30 +1992,47 @@ async fn run_swarm_workflow(
     }
 
     // Run final coordinator integration prompt if configured in `traj.prompts`.
-    if let (Some(csid), Some(coord_prompt)) = (coord_sid.as_deref(), traj.prompts.first()) {
-        let coord_run = sb.run_cli(&["run", "--json", "--session", csid, &coord_prompt.text])?;
-        if !coord_run.success() {
-            return Err(format!(
-                "coordinator integration failed: {}",
-                coord_run.stderr
-            ));
-        }
-        telemetry.absorb_run_jsonl(&coord_run.parse_jsonl(), "coordinator");
-    }
+    let integration =
+        if let (Some(csid), Some(coord_prompt)) = (coord_sid.as_deref(), traj.prompts.first()) {
+            sb.run_cli(&["run", "--json", "--session", csid, &coord_prompt.text])
+                .and_then(|run| {
+                    if run.success() || traj.over_budget_followup_prompt.is_some() {
+                        telemetry.absorb_run_jsonl(&run.parse_jsonl(), "coordinator");
+                    }
+                    if run.success() {
+                        Ok(())
+                    } else {
+                        Err(format!("coordinator integration failed: {}", run.stderr))
+                    }
+                })
+        } else {
+            Ok(())
+        };
 
-    // Optional budget-exhaustion check on coordinator session for swarm budget cases.
-    if let (Some(csid), Some(followup)) = (
-        coord_sid.as_deref(),
-        traj.over_budget_followup_prompt.as_deref(),
-    ) {
-        let over = sb.run_cli(&["run", "--json", "--session", csid, followup])?;
-        if over.success() {
-            return Err(
-                "expected over-budget follow-up prompt to fail closed, but it succeeded".to_owned(),
-            );
+    // Run the probe at the same turn boundary. Defer its verdict until all
+    // worker and reviewer usage is included, even on a failed case.
+    let probe = if let Some(followup) = traj.over_budget_followup_prompt.as_ref() {
+        // A failed integration precludes a probe, but still has incurred spend.
+        let result = integration
+            .inspect_err(|_| telemetry.mark_missing_usage("coordinator"))
+            .and_then(|()| {
+                run_budget_followup(
+                    sb,
+                    telemetry,
+                    project_slug,
+                    coord_sid.as_deref(),
+                    "coordinator",
+                    followup,
+                )
+            });
+        if let Some(sid) = coord_sid.as_deref() {
+            collect_probe_history(sb, telemetry, sid, "coordinator");
         }
-        telemetry.over_budget_rejected = true;
-    }
+        Some(result)
+    } else {
+        integration?;
+        None
+    };
 
     // Cleanly collect worker + reviewer session telemetry from `session open` (preserving exact role)!
     // Never zero-fill missing or unreadable sessions: flag `missing_usage_count` if `session open` fails.
@@ -1776,6 +2058,10 @@ async fn run_swarm_workflow(
                     .saturating_add(1);
             }
         }
+    }
+
+    if let Some(result) = probe {
+        finish_budget_probe(sb, telemetry, project_slug, "coordinator", result)?;
     }
 
     // Capture authoritative Board entries + causal `reply_to` links before teardown!
@@ -2488,6 +2774,316 @@ fn ext_error_response(
         resp.headers_mut().insert(RETRY_AFTER, hv);
     }
     resp
+}
+
+#[cfg(test)]
+mod budget_probe_tests {
+    use super::*;
+
+    fn spent(cap: u64) -> TokenBudget {
+        TokenBudget {
+            max_total_tokens: Some(cap),
+            spent_prompt_tokens: 290,
+            spent_output_tokens: 75,
+            spent_total_tokens: 365,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejection_requires_the_exact_project_total_cap_error() {
+        let mut out = CmdResult {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "error: RPC server returned error -32010: invalid state transition: project 'eval' total token budget exceeded (365 >= 350)\n".into(),
+        };
+        assert!(rejected_for_total_cap(&out, "eval", &spent(350)));
+        assert!(!rejected_for_total_cap(&out, "other", &spent(350)));
+        assert!(!rejected_for_total_cap(&out, "eval", &spent(365)));
+        assert!(!rejected_for_total_cap(&out, "eval", &spent(400)));
+        for error in [
+            "error: prompt must not be empty\n".to_owned(),
+            out.stderr.replace("-32010", "-32004"),
+            out.stderr.replace("365", "364"),
+            out.stderr.replace("total token", "prompt token"),
+            out.stderr.repeat(2),
+        ] {
+            assert!(!rejected_for_total_cap(
+                &CmdResult {
+                    stderr: error,
+                    ..out.clone()
+                },
+                "eval",
+                &spent(350)
+            ));
+        }
+        out.stderr = out.stderr.replace("350", "365");
+        assert!(rejected_for_total_cap(&out, "eval", &spent(365)));
+        out.exit_code = 2;
+        assert!(!rejected_for_total_cap(&out, "eval", &spent(365)));
+        out.exit_code = 1;
+        out.stdout = r#"{"accepted":true}"#.into();
+        assert!(!rejected_for_total_cap(&out, "eval", &spent(365)));
+    }
+
+    #[test]
+    fn probe_requires_an_active_session_and_the_configured_project() {
+        let sb = EvalSandbox::new(
+            "unused".into(),
+            ProviderEnv::mock_openai(String::new()),
+            false,
+        )
+        .unwrap();
+        let mut t = ExtractedTelemetry {
+            effective_token_cap: Some(350),
+            ..Default::default()
+        };
+        let err = run_budget_followup(&sb, &mut t, Some("eval"), None, "coordinator", "probe")
+            .unwrap_err();
+        assert!(err.contains("coordinator session"));
+        let dir = sb.home_dir.join("projects/eval");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.json");
+        let mut project = json!({
+            "slug":"eval", "title":"Test", "repo_path":sb.workspace_dir,
+            "created_at_ms":0,"updated_at_ms":0,"token_budget":spent(350)
+        });
+        fs::write(&path, project.to_string()).unwrap();
+        assert_eq!(read_probe_budget(&sb, "eval", 350), Some(spent(350)));
+        assert!(read_probe_budget(&sb, "eval", 365).is_none());
+        project["slug"] = json!("foreign");
+        fs::write(&path, project.to_string()).unwrap();
+        assert!(read_probe_budget(&sb, "eval", 350).is_none());
+        fs::write(&path, "{").unwrap();
+        assert!(read_probe_budget(&sb, "eval", 350).is_none());
+    }
+
+    #[test]
+    fn rejection_requires_reconciled_usage_across_roles() {
+        let measured = || {
+            let mut t = ExtractedTelemetry::default();
+            for (role, p, o) in [("worker", 150, 45), ("coordinator", 140, 30)] {
+                t.role_mut(role)
+                    .record_usage_obj(&json!({"prompt_tokens":p,"output_tokens":o}));
+            }
+            t
+        };
+        let mut complete = measured();
+        complete
+            .confirm_budget_rejection(&spent(350), "coordinator")
+            .unwrap();
+        assert!(complete.over_budget_rejected);
+        let mut t = measured();
+        let mut wrong = spent(350);
+        wrong.spent_total_tokens += 1;
+        assert!(t.confirm_budget_rejection(&wrong, "coordinator").is_err());
+        assert!(!t.over_budget_rejected);
+        assert!(!t.is_usage_complete());
+        assert!(
+            t.confirm_budget_rejection(&spent(350), "coordinator")
+                .is_err()
+        );
+        assert!(!t.over_budget_rejected);
+    }
+
+    #[test]
+    fn successful_probe_charges_the_requesting_role_once() {
+        for role in ["worker", "coordinator"] {
+            let mut t = ExtractedTelemetry {
+                effective_token_cap: Some(400),
+                ..Default::default()
+            };
+            t.absorb_run_jsonl(
+                &[json!({"summary":{
+                    "model_turns":2,
+                    "total_usage":{"prompt_tokens":290,"output_tokens":75,"total_tokens":365}
+                }})],
+                role,
+            );
+            let usage = json!({"prompt_tokens":60,"output_tokens":20,"total_tokens":80});
+            let event = json!({"event":{"type":"turn_completed","session_id":"s","usage":usage}});
+            let terminal = json!({
+                "session_id":"s","accepted":true,
+                "summary":{"model_turns":1,"total_usage":usage}
+            });
+            let out = CmdResult {
+                exit_code: 0,
+                stdout: format!("{event}\n{terminal}\n"),
+                stderr: String::new(),
+            };
+            let after = TokenBudget {
+                spent_prompt_tokens: 350,
+                spent_output_tokens: 95,
+                spent_total_tokens: 445,
+                ..spent(400)
+            };
+            record_unexpected_followup(&mut t, role, "s", &out, &spent(400), Some(&after));
+            let a = t.build_accounting(0);
+            assert!(a.usage_complete && a.cap_exceeded);
+            assert_eq!(a.actual_tokens, Some(445));
+            assert_eq!(t.roles[role].turns, 3);
+            assert_eq!(t.roles[role].observed_tokens, 445);
+            assert!(!t.over_budget_rejected);
+        }
+    }
+
+    #[test]
+    fn incomplete_probe_preserves_observations_without_claiming_complete_usage() {
+        let mut t = ExtractedTelemetry::default();
+        let terminal = json!({
+            "session_id":"s","accepted":true,
+            "summary":{"model_turns":1,"total_usage":{"total_tokens":80}}
+        });
+        let out = CmdResult {
+            exit_code: 0,
+            stdout: format!("{{\n{terminal}\n"),
+            stderr: String::new(),
+        };
+        record_unexpected_followup(&mut t, "worker", "s", &out, &spent(400), None);
+        assert_eq!(t.total_turns(), 1);
+        assert_eq!(t.total_observed_tokens(), 80);
+        assert_eq!(t.build_accounting(0).actual_tokens, None);
+        assert!(!t.over_budget_rejected);
+    }
+
+    fn history(turns: &[(u64, u64)]) -> Value {
+        let entries: Vec<_> = turns.iter().map(|(p, o)| json!({
+            "kind":{"type":"assistant_turn","usage":{"prompt_tokens":p,"output_tokens":o,"total_tokens":p+o}}
+        })).collect();
+        json!({
+            "session":{"session_id":"s"}, "meta":{"session_id":"s"},
+            "entries":entries, "has_more":false, "truncated_by_bytes":false,
+            "total_entries":turns.len(), "returned_entries":turns.len()
+        })
+    }
+
+    #[test]
+    fn coordinator_wake_counts_on_rejection_and_success_without_replaying_the_probe() {
+        let before = TokenBudget {
+            spent_prompt_tokens: 350,
+            spent_output_tokens: 95,
+            spent_total_tokens: 445,
+            ..spent(445)
+        };
+        let mut denied = ExtractedTelemetry::default();
+        denied.reconcile_probe_session(&history(&[(140, 30)]), "s", "coordinator");
+        denied.absorb_session_open_json(&history(&[(150, 45), (60, 20)]), "worker");
+        denied
+            .confirm_budget_rejection(&before, "coordinator")
+            .unwrap();
+        assert!(denied.over_budget_rejected);
+        assert_eq!(denied.total_turns(), 3);
+        assert_eq!(denied.build_accounting(0).actual_tokens, Some(445));
+
+        let mut admitted = ExtractedTelemetry {
+            effective_token_cap: Some(500),
+            ..Default::default()
+        };
+        let after = TokenBudget {
+            spent_prompt_tokens: 410,
+            spent_output_tokens: 115,
+            spent_total_tokens: 525,
+            ..spent(500)
+        };
+        let out = CmdResult {
+            exit_code: 0,
+            stderr: String::new(),
+            stdout: json!({"accepted":true,"session_id":"s","summary":{"model_turns":1,
+                "total_usage":{"prompt_tokens":60,"output_tokens":20,"total_tokens":80}}})
+            .to_string(),
+        };
+        let before = TokenBudget {
+            max_total_tokens: Some(500),
+            ..before
+        };
+        record_unexpected_followup(
+            &mut admitted,
+            "coordinator",
+            "s",
+            &out,
+            &before,
+            Some(&after),
+        );
+        admitted.reconcile_probe_session(&history(&[(140, 30), (60, 20)]), "s", "coordinator");
+        admitted.absorb_session_open_json(&history(&[(150, 45), (60, 20)]), "worker");
+        admitted.reconcile_probe_usage(&after, "coordinator");
+        let a = admitted.build_accounting(0);
+        assert_eq!(admitted.total_turns(), 4);
+        assert_eq!(a.role_accounting["coordinator"].actual_tokens, Some(250));
+        assert_eq!(a.role_accounting["worker"].actual_tokens, Some(275));
+        assert_eq!(a.actual_tokens, Some(525));
+        assert!(a.cap_exceeded && !admitted.over_budget_rejected);
+    }
+
+    #[test]
+    fn incomplete_history_keeps_project_lower_bound_without_assigning_the_gap() {
+        let mut t = ExtractedTelemetry {
+            effective_token_cap: Some(350),
+            ..Default::default()
+        };
+        let mut page = history(&[(150, 45)]);
+        page["has_more"] = json!(true);
+        t.reconcile_probe_session(&page, "s", "coordinator");
+        assert!(
+            t.confirm_budget_rejection(&spent(350), "coordinator")
+                .is_err()
+        );
+        let a = t.build_accounting(0);
+        assert_eq!(a.observed_tokens, Some(365));
+        assert!(a.cap_exceeded && !t.over_budget_rejected);
+        assert_eq!(a.actual_tokens, None);
+        assert_eq!(a.role_accounting["coordinator"].observed_tokens, 195);
+        assert_eq!(a.role_accounting["coordinator"].actual_tokens, None);
+        assert_eq!(a.role_accounting["unknown"].observed_tokens, 170);
+        assert_eq!(a.role_accounting["unknown"].turns, 0);
+    }
+
+    #[test]
+    fn incomplete_or_foreign_session_cannot_erase_streamed_observations() {
+        for sid in ["s", "other"] {
+            let mut t = ExtractedTelemetry::default();
+            t.absorb_run_jsonl(
+                &[json!({"summary":{"model_turns":2,
+                "total_usage":{"prompt_tokens":290,"output_tokens":75,"total_tokens":365}}})],
+                "worker",
+            );
+            let mut page = history(&[(140, 30)]);
+            page["truncated_by_bytes"] = json!(true);
+            t.reconcile_probe_session(&page, sid, "worker");
+            assert!(t.confirm_budget_rejection(&spent(350), "worker").is_err());
+            assert_eq!(t.total_turns(), 2);
+            assert_eq!(t.total_observed_tokens(), 365);
+            assert_eq!(t.build_accounting(0).actual_tokens, None);
+        }
+    }
+
+    #[test]
+    fn terminal_error_is_not_a_retry_and_wire_metrics_count_once_on_failed_probes() {
+        let mut t = ExtractedTelemetry::default();
+        let out = CmdResult {
+            exit_code: 1,
+            stdout: json!({"event":{"type":"turn_error","session_id":"s"}}).to_string(),
+            stderr: String::new(),
+        };
+        record_unexpected_followup(&mut t, "coordinator", "s", &out, &spent(350), None);
+        t.reconcile_probe_session(&history(&[(150, 45), (140, 30)]), "s", "coordinator");
+        assert_eq!(t.total_retry_count(), 0);
+        t.absorb_run_jsonl(
+            &[json!({"event":{"type":"turn_retry_scheduled"}})],
+            "worker",
+        );
+        t.absorb_mock_wire_metrics(&ExtendedMockMetrics {
+            retries_by_role: BTreeMap::from([("worker".to_owned(), 1)]),
+            cache_write_by_role: BTreeMap::from([("worker".to_owned(), 20)]),
+        });
+        let a = t.build_accounting(0);
+        assert_eq!(a.role_accounting["coordinator"].retry_count, 0);
+        assert_eq!(a.role_accounting["worker"].retry_count, 1);
+        assert_eq!(a.retry_count, 1);
+        assert_eq!(a.observed_cache_write_tokens, Some(20));
+        assert_eq!(a.cache_write_tokens, None);
+        assert!(!a.usage_complete);
+    }
 }
 
 #[cfg(test)]
