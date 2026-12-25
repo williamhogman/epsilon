@@ -889,6 +889,165 @@ fn make_pending_approval(
 }
 
 #[tokio::test]
+async fn approval_card_rejects_invalid_payloads_before_deciding_or_acknowledging() {
+    use epsilon_daemon::RpcClientError;
+    use epsilon_proto::{MAX_CARD_BODY_BYTES, MAX_CARD_CHOICES, RpcError};
+
+    let clock = Arc::new(ManualClock::new(50_000));
+    let node = TestNode::start(clock.clone()).await;
+    let client = node.client().await;
+    let swarm_id = "sw-appr-validation";
+    create_swarm(&client, swarm_id, &node.workspace_dir).await;
+    let init = client
+        .call("mesh.init", json!({ "label": "owner-node" }))
+        .await
+        .expect("mesh.init");
+    let local_peer = PeerId::from(init["peer_id"].as_str().unwrap());
+    let mesh_dir = node.home_dir.join("mesh");
+    let owner_key = Ed25519KeyPair::load_from_file(&mesh_dir.join("ca.key")).unwrap();
+    let mut record = make_pending_approval(
+        "appr-validation",
+        "disp-validation",
+        swarm_id,
+        &"cd".repeat(32),
+        clock.now_ms(),
+        70_000,
+    );
+    record.request.target_peer = local_peer.clone();
+    write_approval_store_record(&node.home_dir, &record).await;
+    let posted = client
+        .call(
+            "card.post",
+            json!({
+                "swarm_id": swarm_id,
+                "from": "coordinator",
+                "kind": CardKind::Approval {
+                    approval_id: record.approval_id.clone(),
+                    dispatch_id: record.dispatch_id.clone(),
+                    payload_sha256: record.payload_sha256_hex.clone(),
+                    target_peer_id: Some(local_peer.clone()),
+                    expires_at_ms: record.expires_at_ms,
+                    summary: "Approve build".to_owned(),
+                },
+            }),
+        )
+        .await
+        .expect("post backed approval");
+    let card_id = posted["card_id"].as_str().unwrap();
+    let detached = sign_approval_card_response(
+        &record.swarm_id,
+        card_id,
+        &record.approval_id,
+        &record.dispatch_id,
+        &record.payload_sha256_hex,
+        "deny",
+        Some(&local_peer),
+        &owner_key,
+    );
+    let signed = sign_mobile_approval_decision(
+        SignedMobileApprovalDecision {
+            approval_id: record.approval_id.clone(),
+            dispatch_id: record.dispatch_id.clone(),
+            payload_sha256_hex: record.payload_sha256_hex.clone(),
+            target_peer_id: local_peer,
+            decision: ApprovalDecisionKind::Deny,
+            reason: None,
+            issued_at_ms: clock.now_ms(),
+            expires_at_ms: record.expires_at_ms,
+            owner_public_key_hex: owner_key.public_key_hex(),
+            signature_hex: String::new(),
+        },
+        &owner_key,
+    )
+    .expect("sign mobile denial");
+
+    let approvals = mesh_dir.join("approvals.jsonl");
+    let dedup = mesh_dir.join("dispatch_dedup.jsonl");
+    let board = node
+        .home_dir
+        .join("swarms")
+        .join(swarm_id)
+        .join("board.jsonl");
+    let pending = fs::read(&approvals).unwrap();
+    let open = fs::read(&board).unwrap();
+    let invalid_fields = [
+        ("text", json!("x".repeat(MAX_CARD_BODY_BYTES + 1))),
+        (
+            "data_json",
+            json!({"blob": "x".repeat(MAX_CARD_DATA_JSON_BYTES)}),
+        ),
+        (
+            "selected_choices",
+            json!(
+                (0..=MAX_CARD_CHOICES)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+            ),
+        ),
+    ];
+    for mut decision in [
+        json!({"action": "deny"}),
+        json!({"action": "approve_once"}),
+        json!({"action": "approve_swarm"}),
+        json!({
+            "action": "deny",
+            "owner_pubkey_hex": owner_key.public_key_hex(),
+            "owner_signature_hex": detached,
+        }),
+        json!({"signed_decision": signed}),
+    ] {
+        decision["card_id"] = json!(card_id);
+        decision["swarm_id"] = json!(swarm_id);
+        decision["from"] = json!("user");
+        for &(field, ref invalid) in &invalid_fields {
+            let mut params = decision.clone();
+            params[field] = invalid.clone();
+            let err = client.call("card.respond", params).await.unwrap_err();
+            assert!(
+                matches!(&err, RpcClientError::Rpc { code: RpcError::INVALID_PARAMS, message, .. }
+                    if message.contains(field)),
+                "unexpected {field} error: {err}"
+            );
+            assert!(
+                fs::read(&approvals).unwrap() == pending,
+                "approval log changed"
+            );
+            assert!(!dedup.try_exists().unwrap(), "dispatch acknowledged");
+            assert!(fs::read(&board).unwrap() == open, "Board changed");
+        }
+    }
+
+    // Retry the same Card. Validate after deduplication and the Approval lifecycle override.
+    let decided = client
+        .call(
+            "card.respond",
+            json!({
+                "swarm_id": swarm_id,
+                "card_id": card_id,
+                "from": "user",
+                "action": "deny",
+                "next_state": "open",
+                "selected_choices": vec!["same"; MAX_CARD_CHOICES + 1],
+            }),
+        )
+        .await
+        .expect("valid response after rejected attempts");
+    assert_eq!(decided["card"]["state"], "resolved");
+    assert_eq!(decided["card"]["responses"].as_array().unwrap().len(), 1);
+    assert_eq!(decided["response"]["action"], "deny");
+    assert_eq!(decided["response"]["selected_choices"], json!(["same"]));
+    let store = ApprovalQueueStore::load(&OsWorkspaceFs::new(), approvals.to_str().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get(&record.approval_id).unwrap().status,
+        ApprovalStatus::Denied
+    );
+    assert!(dedup.try_exists().unwrap());
+    node.shutdown().await;
+}
+
+#[tokio::test]
 async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isolation() {
     let clock = Arc::new(ManualClock::new(50_000));
     let node = TestNode::start(clock.clone()).await;
