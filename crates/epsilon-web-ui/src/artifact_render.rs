@@ -389,4 +389,28 @@ mod tests {
         assert!(bin.contains(r#"<div class="eps-artifact-binary">"#));
         assert!(bin.contains("archive&lt;1&gt;.tar.gz"));
     }
+
+    #[test]
+    fn bidi_badges_distinguish_controls_from_literal_markers_in_previews() {
+        for (mime, file) in [
+            ("text/markdown", "notes.md"),
+            ("text/x-rust", "lib.rs"),
+            ("text/x-diff", "fix.diff"),
+        ] {
+            let html = render_artifact_preview_html(
+                mime,
+                file,
+                "// ab\u{202E}cd and ab[U+202E]cd\n",
+                None,
+            );
+            assert!(!html.contains('\u{202E}'));
+            assert!(!html.contains("tabindex"));
+            let label = r#"role="img" aria-label="Unicode BiDi control neutralized: [U+202E]""#;
+            assert_eq!(html.matches(label).count(), 1, "{file}");
+            assert!(
+                html.contains(">[U+202E]</span></span>cd and ab[U+202E]cd"),
+                "{file}"
+            );
+        }
+    }
 }
