@@ -26,6 +26,7 @@ const HERMETIC_STRIP_ENV_VARS: &[&str] = &[
     "EPSILON_MODEL",
     "EPSILON_SSH_BIN",
     "EPSILON_CALLER_TOKEN",
+    "EPSILON_NODE",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GEMINI_API_BASE_URL",
@@ -473,6 +474,7 @@ async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
         .arg(&sock)
         .env_remove("EPSILON_SOCK")
         .env_remove("EPSILON_HOME")
+        .env_remove("EPSILON_NODE")
         .stdin(Stdio::null())
         .output()
         .await
@@ -516,6 +518,7 @@ async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
 
     // 3. `epsilon init` scaffolds valid `epsilon.toml` with NO starter budget.
     let init_out = TokioCommand::new(epsilon_bin())
+        .env_remove("EPSILON_NODE")
         .args(["init", repo.to_str().unwrap(), "--json"])
         .output()
         .await

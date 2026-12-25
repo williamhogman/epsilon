@@ -87,6 +87,7 @@ fn run_cli(
         "EPSILON_SESSION",
         "EPSILON_SCOPE",
         "EPSILON_CALLER_TOKEN",
+        "EPSILON_NODE",
         "EPSILON_MODEL",
         "EPSILON_SSH_BIN",
     ] {
