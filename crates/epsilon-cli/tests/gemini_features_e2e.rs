@@ -48,6 +48,17 @@ fn epsilon_bin() -> &'static str {
     env!("CARGO_BIN_EXE_epsilon")
 }
 
+fn socket_tempdir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A long TMPDIR can exceed the Unix socket path limit. Keep the repo under
+    // the caller's TMPDIR so its ancestor AGENTS.md discovery stays unchanged.
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("create private socket directory")
+}
+
 fn hermetic_tokio_cmd() -> TokioCommand {
     let mut cmd = TokioCommand::new(epsilon_bin());
     for var in HERMETIC_STRIP_ENV_VARS {
@@ -422,7 +433,8 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
     let mock = LoopbackGeminiMock::start().await;
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
-    let sock = home.join("daemon.sock");
+    let socket_dir = socket_tempdir();
+    let sock = socket_dir.path().join("daemon.sock");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).expect("mkdir repo");
     init_git_repo(&repo);
@@ -766,7 +778,8 @@ async fn cli_cache_create_rejects_empty_directory_fifo_and_oversized_inputs_fail
     let mock = LoopbackGeminiMock::start().await;
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home-cache-bounds");
-    let sock = home.join("daemon.sock");
+    let socket_dir = socket_tempdir();
+    let sock = socket_dir.path().join("daemon.sock");
 
     let mut daemon_child = hermetic_tokio_cmd()
         .env("EPSILON_HOME", &home)
