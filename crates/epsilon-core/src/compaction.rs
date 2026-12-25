@@ -303,7 +303,9 @@ fn split_focus_segments(text: &str) -> Vec<String> {
                 && idx + 1 < bytes.len()
                 && bytes[idx + 1] == b' '
             {
-                Some((idx - 1, idx + 2))
+                // A preceding boundary may have consumed the space before this pipe.
+                // End at the pipe and let normalize_whitespace trim any remaining space.
+                Some((idx, idx + 2))
             } else {
                 None
             };
@@ -714,6 +716,39 @@ mod tests {
             kind,
             idempotency_key: None,
         }
+    }
+
+    #[test]
+    fn compact04_focus_segments_skip_adjacent_separators() {
+        assert_eq!(split_focus_segments("a. | b"), ["a.", "b"]);
+        assert_eq!(split_focus_segments("a | | b"), ["a", "b"]);
+        assert_eq!(
+            split_focus_segments("å; | β! | | 中? | 🦀 | x|y"),
+            ["å;", "β!", "中?", "🦀", "x|y"]
+        );
+    }
+
+    #[test]
+    fn compact04_summary_selects_focus_after_adjacent_separators() {
+        // The first pipe is at byte 256, immediately after the sentence boundary.
+        let entry = make_entry(
+            "ent-user",
+            EntryKind::UserMessage {
+                text: format!("{}. | | auto-compaction ✓ | unrelated", "é".repeat(127)),
+                mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
+            },
+        );
+        let summary = synthesize_lossless_compaction_summary(
+            &[&entry],
+            &entry.id,
+            Some("in-turn auto-compaction"),
+        );
+        let (_, excerpt) = summary.rsplit_once("- [user] ").unwrap();
+        assert!(excerpt.starts_with('é'));
+        assert!(excerpt.ends_with(" ... auto-compaction ✓"));
+        assert!(excerpt.len() <= 240);
     }
 
     #[test]
