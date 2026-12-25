@@ -3,6 +3,7 @@
 //! Owned by `prim-board-v2` during Phase 2.
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use epsilon_core::{CanonicalBoardKind, canonical_board_kind};
 use epsilon_daemon::RpcClient;
@@ -254,6 +255,23 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 print_json(&val)?;
             }
         }
+        BoardCommands::Get { swarm, seq } => {
+            let swarm_id = resolve_swarm_id(swarm)?;
+            let response = client
+                .call(
+                    "board.list",
+                    json!({
+                        "swarm_id": swarm_id,
+                        "since_seq": seq.get() - 1,
+                        "include_resolutions": true,
+                    }),
+                )
+                .await?;
+            match board_get_output(&response, &swarm_id, seq, json_out)? {
+                BoardGetOutput::Json(value) => print_json(&value)?,
+                BoardGetOutput::Human(line) => println!("{line}"),
+            }
+        }
         BoardCommands::Tail {
             swarm,
             since,
@@ -472,7 +490,7 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                     obj.insert("since_seq".to_owned(), json!(since_seq));
                 }
                 let val1 = client.call("board.list", thread_params).await?;
-                let (val1, resolved_thread_entries) = parse_board_list_response(val1)?;
+                let (resolved_thread_entries, _) = parse_board_list_response(&val1)?;
                 let thread_entries: Vec<BoardEntry> = resolved_thread_entries
                     .into_iter()
                     .map(|r| r.entry)
@@ -510,7 +528,7 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                         "since_seq": min_target_seq.saturating_sub(1),
                     });
                     let val2 = client.call("board.list", full_params).await?;
-                    let (val2, resolved_full) = parse_board_list_response(val2)?;
+                    let (resolved_full, _) = parse_board_list_response(&val2)?;
                     let full_entries: Vec<BoardEntry> =
                         resolved_full.into_iter().map(|r| r.entry).collect();
                     let last_seq_2 = val2
@@ -539,7 +557,7 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                     obj.insert("since_seq".to_owned(), json!(since_seq));
                 }
                 let val = client.call("board.list", params).await?;
-                let (val, resolved_entries) = parse_board_list_response(val)?;
+                let (resolved_entries, _) = parse_board_list_response(&val)?;
                 let all_entries: Vec<BoardEntry> =
                     resolved_entries.into_iter().map(|r| r.entry).collect();
                 let last_seq = val
@@ -569,7 +587,77 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
     Ok(())
 }
 
-fn parse_board_list_response(val: Value) -> CliResult<(Value, Vec<ResolvedBoardEntry>)> {
+#[derive(Debug)]
+enum BoardGetOutput {
+    Json(Value),
+    Human(String),
+}
+
+fn board_get_output(
+    response: &Value,
+    swarm_id: &SwarmId,
+    seq: NonZeroU64,
+    json_out: bool,
+) -> CliResult<BoardGetOutput> {
+    let (entries, messages) = parse_board_list_response(response)?;
+    let target = seq.get();
+    if response["swarm_id"].as_str() != Some(swarm_id.as_str()) {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: missing or mismatched swarm_id".to_owned(),
+        ));
+    }
+    let last_seq = response["last_seq"].as_u64().ok_or_else(|| {
+        CliError::Usage(
+            "invalid `board.list` daemon response: missing or invalid last_seq".to_owned(),
+        )
+    })?;
+    validate_unique_board_seqs(entries.iter().map(|r| &r.entry))?;
+    if entries
+        .iter()
+        .any(|r| &r.entry.swarm_id != swarm_id || !(target..=last_seq).contains(&r.entry.seq))
+    {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: entry outside requested swarm or sequence range"
+                .to_owned(),
+        ));
+    }
+    if entries.iter().any(|r| {
+        r.is_resolved != r.effective_resolution.is_some()
+            || r.entry
+                .payload
+                .as_ref()
+                .is_some_and(|p| p.kind() != r.entry.kind)
+    }) {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: inconsistent resolution or payload kind"
+                .to_owned(),
+        ));
+    }
+    if let Some(messages) = messages
+        && !messages.iter().eq(entries.iter().map(|r| &r.entry))
+    {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: messages disagree with entries".to_owned(),
+        ));
+    }
+    let (index, entry) = entries
+        .into_iter()
+        .enumerate()
+        .find(|(_, r)| r.entry.seq == target)
+        .ok_or_else(|| CliError::Usage(format!("board entry #{target} not found")))?;
+    if json_out {
+        // Preserve additive fields on the requested entry only.
+        Ok(BoardGetOutput::Json(
+            json!({ "entry": response["entries"][index] }),
+        ))
+    } else {
+        Ok(BoardGetOutput::Human(format_board_entry(&entry, true)))
+    }
+}
+
+fn parse_board_list_response(
+    val: &Value,
+) -> CliResult<(Vec<ResolvedBoardEntry>, Option<Vec<BoardEntry>>)> {
     if !val.is_object() {
         return Err(CliError::Usage(
             "invalid `board.list` daemon response: expected JSON object".to_owned(),
@@ -589,22 +677,26 @@ fn parse_board_list_response(val: Value) -> CliResult<(Value, Vec<ResolvedBoardE
                 "invalid `board.list` daemon response: invalid `entries` field: {err}"
             ))
         })?;
-    if let Some(messages_val) = val.get("messages") {
+    let messages = if let Some(messages_val) = val.get("messages") {
         if !messages_val.is_array() {
             return Err(CliError::Usage(
                 "invalid `board.list` daemon response: `messages` must be an array".to_owned(),
             ));
         }
-        let _: Vec<BoardEntry> = serde_json::from_value(messages_val.clone()).map_err(|err| {
+        Some(serde_json::from_value(messages_val.clone()).map_err(|err| {
             CliError::Usage(format!(
                 "invalid `board.list` daemon response: invalid `messages` field: {err}"
             ))
-        })?;
-    }
-    Ok((val, entries))
+        })?)
+    } else {
+        None
+    };
+    Ok((entries, messages))
 }
 
-fn validate_unique_board_seqs(entries: &[BoardEntry]) -> CliResult<BTreeSet<u64>> {
+fn validate_unique_board_seqs<'a>(
+    entries: impl IntoIterator<Item = &'a BoardEntry>,
+) -> CliResult<BTreeSet<u64>> {
     let mut seen = BTreeSet::new();
     for entry in entries {
         if !seen.insert(entry.seq) {
@@ -736,6 +828,10 @@ fn format_posted_entry_line(entry: &BoardEntry) -> String {
 }
 
 fn format_resolved_entry_line(resolved: &ResolvedBoardEntry) -> String {
+    format_board_entry(resolved, false)
+}
+
+fn format_board_entry(resolved: &ResolvedBoardEntry, show_causal_links: bool) -> String {
     let entry = &resolved.entry;
     let mut badges = Vec::new();
     if entry.is_resolution_op() {
@@ -752,6 +848,27 @@ fn format_resolved_entry_line(resolved: &ResolvedBoardEntry) -> String {
     }
     if let Some(ref oid) = entry.op_id {
         badges.push(format!("op:{oid}"));
+    }
+    if show_causal_links {
+        if let Some(ref peer) = entry.origin_peer {
+            badges.push(format!("origin_peer:{peer}"));
+        }
+        if let Some(ts) = entry.lamport_ts {
+            badges.push(format!("lamport_ts:{ts}"));
+        }
+        if let Some(ref parent) = entry.reply_to {
+            badges.push(format!("reply_to:{parent}"));
+        }
+        if let Some(ref target) = entry.resolves_op_id {
+            badges.push(format!("resolves_op_id:{target}"));
+        }
+        if let Some(resolver) = resolved
+            .effective_resolution
+            .as_ref()
+            .and_then(|r| r.resolver_op_id.as_deref())
+        {
+            badges.push(format!("resolver_op_id:{resolver}"));
+        }
     }
     if resolved.is_resolved {
         if let Some(ref res) = resolved.effective_resolution {
@@ -816,6 +933,9 @@ fn format_thread_summary_line(thread: &BoardThreadSummary) -> String {
         thread.root_body_preview
     )
 }
+
+#[cfg(test)]
+mod get_tests;
 
 #[cfg(test)]
 mod tests {

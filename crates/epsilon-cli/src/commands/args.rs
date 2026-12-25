@@ -654,7 +654,7 @@ pub enum Commands {
     Project(ProjectArgs),
     /// Create, inspect, and manage multi-agent swarms.
     Swarm(SwarmArgs),
-    /// Post to or tail a swarm's durable message board.
+    /// Post to or inspect a swarm's durable message board.
     Board(BoardArgs),
     /// Submit, respond to, list, show, or await causal Board Cards.
     Card(crate::card::CardArgs),
@@ -1942,6 +1942,14 @@ pub enum BoardCommands {
         file: Option<String>,
         /// Inline message body.
         message: Vec<String>,
+    },
+    /// Read one complete board entry by exact sequence number without advancing a cursor.
+    Get {
+        /// Positive sequence number on this node's swarm board.
+        seq: std::num::NonZeroU64,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
     },
     /// Tail or filter messages from a swarm's durable board.
     #[command(alias = "read", alias = "list")]

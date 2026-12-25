@@ -2148,7 +2148,8 @@ pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs
                 }
             }
         }
-        BoardCommands::Resolve { .. }
+        BoardCommands::Get { .. }
+        | BoardCommands::Resolve { .. }
         | BoardCommands::Threads { .. }
         | BoardCommands::Open { .. }
         | BoardCommands::Routing { .. } => {
