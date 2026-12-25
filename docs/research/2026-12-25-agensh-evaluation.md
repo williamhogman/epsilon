@@ -133,16 +133,22 @@ datacurve/happy-dom-deterministic-intersectionobserver
 at `0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea` specifies
 `datacurve-pier==0.3.1`. The 20 selected task specifications allow
 10,800 s per Agent and disable networking. The pilot ran the upstream
-collector and verifier directly in separate, disposable Linux guests
-with loopback only and AMD64 emulation. Results show existing and new
-test IDs passed, then the binary reward.
+collector and verifier directly with loopback only. Patch collection
+used disposable Linux guests under AMD64 emulation, as did verification
+for Happy DOM, Koota and Termenv. Both Oxvg results below came from
+native Linux/AMD64 runs.
+
+On all four shared tasks, the empty patch earned reward 0 and the
+published solution earned 1. These controls cover four of the paper's
+20 tasks. They provide no Epsilon Agent score. Each cell shows existing
+and new test IDs passed, then the binary reward.
 
 | Shared task | Unchanged base | Published solution |
 | --- | --- | --- |
 | Happy DOM | 9/9 and 0/14, reward 0 | 9/9 and 14/14, reward 1 |
 | Koota pair tracking | 172/172 and 0/38, reward 0 | 172/172 and 38/38, reward 1 |
-| Termenv | 87/87 and 0/35, reward 0 | 87/87 and 35/35, reward 1 |
-| Oxvg | 62/62 and 0/6, reward 0 | Unscored, host timeout |
+| Termenv | 87/87 and 0/35 recorded, reward 0 | 87/87 and 35/35, reward 1 |
+| Oxvg | 62/62 and 0/6, reward 0 | 62/62 and 6/6, reward 1 |
 
 Each task's `tests/config.json` pins the base commit. For Termenv, the
 collected reference patch against `368a3572b8146cc038b3f240da6792003d7e42c5`
@@ -157,11 +163,25 @@ Termenv    sha256:555ed2efa5299b9e67a3d2ab0e443f6569dde695bffaac8a7f514b7de471e3
 Oxvg       sha256:fd0f7e9445802ca530dc3584278203424f7f0956626a653b70a7cb51082e47f9
 ```
 
-**Limits of the controls.** Only three pairs completed. The Oxvg
-verifier received the reference patch, then the host reached its 1,800 s
-wall limit including guest startup. The log lacks a final status or reward
-and cannot identify the command active at timeout. Byte equivalence with
-the Harbor package and timing on native AMD64 remain unverified.
+**Native Oxvg pair.** Two fresh containers used the Oxvg image above,
+clean base `1fd7fab851ecc975e008be0e3e279568ce4e2b51` and Rust 1.92.0.
+Only `model.patch` differed among the verifier inputs. The reference
+patch had SHA-256 `90cb591ba627b357411b384fad244d9994994ade202f5ca8dd0af09f89bbde47`.
+In each run, JUnit XML, raw CTRF and the combined CTRF report agreed on
+the status of all 68 unique IDs in `tests/config.json`. Only the six new
+IDs changed from failed to passed.
+
+Elapsed time for `tests/test.sh` alone was 125.819 s with the empty patch
+and 266.604 s with the reference patch, both within the 1,800 s limit.
+The host limited each container to two CPUs and 8 GiB of memory. The task
+specified `storage_mb = 20480`, but the host enforced no disk quota. Both
+final root filesystems were smaller than 4 GB. Peak disk use is unknown.
+
+**Limits of the controls.** The earlier emulated Oxvg reference run
+remains unscored. The verifier received the patch, then the host reached
+its 1,800 s wall limit including guest startup. The log lacks a final
+status or reward and cannot identify the command active at timeout.
+Byte equivalence with the Harbor package remains unverified.
 
 - **Setup failures can yield a false zero.** Seven discarded runs,
   including three reference solutions, exited successfully with reward 0.
