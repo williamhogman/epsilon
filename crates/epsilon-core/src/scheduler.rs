@@ -726,8 +726,8 @@ impl Scheduler {
         }
     }
 
-    /// Notify the scheduler that a message from `sender` arrived for `session_id`, cancelling any
-    /// matching `Once` timers with `cancel_on = "any"` or `cancel_on = sender`.
+    /// Cancel matching `Once` timers (`cancel_on = "any"` or `cancel_on = sender`) only if the
+    /// scheduler receives this notification before their deadline.
     pub fn notify_message(&mut self, session_id: &SessionId, sender: &str) -> Vec<ScheduleId> {
         self.cancel_matching_once(session_id, |cond| cond == "any" || cond == sender)
     }
@@ -735,9 +735,10 @@ impl Scheduler {
     /// Notify the scheduler that a canonical [`BoardEntry`] (including `Card`, `CardResponse`,
     /// `Resolve`, or typed `BoardEventKind` Event) arrived for `session_id` (`OPP-13`, ADR 0021).
     ///
-    /// Internal `CardTriage` snooze/unsnooze ops never cancel worker timers. Typed Board Events
-    /// match `cancel_on = "event:<event_kind>"`, `cancel_on = "<event_kind>"`, `cancel_on = "any"`,
-    /// or `cancel_on = entry.from`.
+    /// Only notifications received before the deadline can cancel a timer, regardless of the
+    /// entry timestamp. Internal `CardTriage` snooze/unsnooze ops never cancel worker timers.
+    /// Typed Board Events match `cancel_on = "event:<event_kind>"`, `cancel_on = "<event_kind>"`,
+    /// `cancel_on = "any"`, or `cancel_on = entry.from`.
     pub fn notify_board_entry(
         &mut self,
         session_id: &SessionId,
@@ -770,15 +771,17 @@ impl Scheduler {
     where
         F: Fn(&str) -> bool,
     {
+        let now_ms = self.clock.now_ms();
         let mut cancelled = Vec::new();
         for (id, entry) in &mut self.schedules {
             if !entry.info.active || &entry.info.session_id != session_id {
                 continue;
             }
             if let ScheduleKind::Once {
+                fire_at_ms,
                 cancel_on: Some(cond),
-                ..
             } = &entry.info.kind
+                && now_ms < *fire_at_ms
                 && predicate(cond)
             {
                 entry.info.active = false;
@@ -1250,6 +1253,128 @@ mod tests {
         };
         let c3 = sched.notify_board_entry(&sid, &msg_entry);
         assert_eq!(c3, vec![s_sender.id]);
+    }
+
+    fn assert_cancel_window(
+        condition: &str,
+        notify: impl FnOnce(&mut Scheduler, &SessionId) -> Vec<ScheduleId>,
+    ) {
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let rng = Arc::new(TestRng(AtomicU64::new(1)));
+        let mut sched = Scheduler::new(clock.clone(), rng);
+        let sid = SessionId::from("sess-coord");
+        let [future, due, overdue] = [101, 100, 99].map(|duration| {
+            sched
+                .schedule_once(sid.clone(), duration, "check", Some(condition.to_owned()))
+                .unwrap()
+        });
+
+        clock.0.store(1_100, Ordering::SeqCst);
+        assert_eq!(notify(&mut sched, &sid), vec![future.id], "{condition}");
+        assert_eq!(sched.get(&due.id), Some(&due));
+        assert_eq!(sched.get(&overdue.id), Some(&overdue));
+
+        // Delay the tick until all three deadlines have passed.
+        clock.0.store(1_102, Ordering::SeqCst);
+        assert_eq!(
+            sched.tick(),
+            [overdue, due].map(|info| SchedulerTrigger::ScheduleFired {
+                schedule_id: info.id,
+                session_id: info.session_id,
+                prompt: info.prompt,
+                fired_at_ms: 1_102,
+            })
+        );
+        assert!(sched.tick().is_empty());
+    }
+
+    #[test]
+    fn sched_07_matching_messages_cancel_only_before_the_deadline() {
+        for condition in ["user", "any"] {
+            assert_cancel_window(condition, |sched, sid| sched.notify_message(sid, "user"));
+        }
+    }
+
+    #[test]
+    fn sched_07_board_replies_and_typed_events_use_notification_time() {
+        let reply = BoardEntry {
+            seq: 1,
+            swarm_id: SwarmId::from("sw-1"),
+            from: "worker".to_owned(),
+            delegated_by: None,
+            mentions: vec!["coordinator".to_owned()],
+            body: "done".to_owned(),
+            ts_ms: 1_000,
+            op_id: None,
+            origin_peer: None,
+            lamport_ts: None,
+            kind: BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+        assert_cancel_window("worker", |sched, sid| sched.notify_board_entry(sid, &reply));
+
+        let payload = BoardEventPayload {
+            event_kind: BoardEventKind::ScheduleFired,
+            summary: "fired".to_owned(),
+            details: BTreeMap::new(),
+        };
+        let event = BoardEntry {
+            from: "system".to_owned(),
+            body: "[event:schedule_fired] fired".to_owned(),
+            kind: BoardEntryKind::Card,
+            payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                title: None,
+                parent_card_id: None,
+                to: vec![],
+                expires_at_ms: None,
+                dedup_key: None,
+                reply_to_member: None,
+                kind: CardKind::Custom {
+                    type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
+                    schema_version: 1,
+                    body_md: payload.summary.clone(),
+                    actions: vec![],
+                    data_json: Some(serde_json::to_value(payload).unwrap()),
+                },
+            }))),
+            ..reply
+        };
+        for condition in ["event:schedule_fired", "schedule_fired", "any", "system"] {
+            assert_cancel_window(condition, |sched, sid| {
+                sched.notify_board_entry(sid, &event)
+            });
+        }
+    }
+
+    #[test]
+    fn sched_07_zero_duration_is_due_and_explicit_cancel_still_works() {
+        let clock = Arc::new(TestClock(AtomicU64::new(1_000)));
+        let rng = Arc::new(TestRng(AtomicU64::new(1)));
+        let mut sched = Scheduler::new(clock.clone(), rng);
+        let sid = SessionId::from("sess-coord");
+        let immediate = sched
+            .schedule_once(sid.clone(), 0, "now", Some("any".to_owned()))
+            .unwrap();
+        let manual = sched
+            .schedule_once(sid.clone(), 100, "later", Some("user".to_owned()))
+            .unwrap();
+
+        // The first timer is already due and the second expects a different sender.
+        assert!(sched.notify_message(&sid, "worker").is_empty());
+        assert_eq!(sched.get(&manual.id), Some(&manual));
+        clock.0.store(1_101, Ordering::SeqCst);
+        let (cancelled, was_active) = sched.cancel_with_status(&manual.id).unwrap();
+        assert!(was_active);
+        assert!(!cancelled.active);
+        assert!(matches!(
+            sched.tick().as_slice(),
+            [SchedulerTrigger::ScheduleFired { schedule_id, .. }] if schedule_id == &immediate.id
+        ));
+        assert!(sched.tick().is_empty());
     }
 
     #[test]
