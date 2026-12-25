@@ -811,5 +811,290 @@ class SyntheticMutationRegressionTests(unittest.TestCase):
         self.assertEqual(res_inv.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
 
 
+class Probe214NumericAndConsistencyRegressionTests(unittest.TestCase):
+    """Negative regression tests for all 7 #214 probes + positive controls.
+
+    Every negative probe mutates an otherwise-ADOPT_CANDIDATE report and MUST
+    fail closed (NEVER return ADOPT_CANDIDATE). Positive controls verify valid
+    0.99 swarm_overhead with Pareto win and provider-agnostic cached-token
+    accounting remain accepted.
+    """
+
+    def setUp(self) -> None:
+        self.exp4_spec = load_experiment_spec(MANIFESTS_DIR / "exp-4-fair-team-controls.json")
+        self.exp4_ok = json.loads(
+            (FIXTURES_DIR / "exp-4-adopt-candidate.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            evaluate_paired_experiment(self.exp4_spec, self.exp4_ok).verdict,
+            Verdict.ADOPT_CANDIDATE,
+        )
+
+    def test_probe_1_float_total_tokens_rejected(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        payload["arms"]["M"]["trials"][0]["total_tokens"] = 0.001
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(any("total_tokens must be a non-negative integer" in r for r in res.reasons))
+
+    def test_probe_2_zero_total_tokens_below_output_or_role_tokens_rejected(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        payload["arms"]["M"]["trials"][0]["total_tokens"] = 0
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(any("exceeds" in r and "total_tokens=0" in r for r in res.reasons))
+
+    def test_probe_3_swarm_overhead_outside_unit_interval_rejected(self) -> None:
+        for bad_overhead in (1.01, 900, -0.01):
+            payload = copy.deepcopy(self.exp4_ok)
+            payload["arms"]["M"]["trials"][0]["swarm_overhead"] = bad_overhead
+            res = evaluate_paired_experiment(self.exp4_spec, payload)
+            self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+            self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+            self.assertTrue(any("swarm_overhead" in r and "[0.0, 1.0]" in r for r in res.reasons))
+
+    def test_positive_control_valid_0_99_swarm_overhead_with_pareto_win_stays_accepted(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        for t in payload["arms"]["M"]["trials"]:
+            t["swarm_overhead"] = 0.99
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+
+    def test_probe_4_output_tokens_exceeding_trial_total_tokens_rejected(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        payload["arms"]["M"]["trials"][0]["output_tokens"] = 9999999
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(any("output_tokens=9999999 exceeds total_tokens" in r for r in res.reasons))
+
+    def test_probe_5_single_m_role_tokens_exceeding_trial_total_tokens_rejected(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        payload["arms"]["M"]["trials"][0]["role_spends"][0]["total_tokens"] = 9999999
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(
+            any("role_spends[0]" in r and "exceeds trial total_tokens" in r for r in res.reasons)
+        )
+
+    def test_probe_6_single_s2_candidate_tokens_exceeding_trial_total_tokens_rejected(self) -> None:
+        payload = copy.deepcopy(self.exp4_ok)
+        payload["arms"]["S2"]["trials"][0]["s2_candidates"][0]["total_tokens"] = 9999999
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(
+            any("s2_candidates[0]" in r and "exceeds trial total_tokens" in r for r in res.reasons)
+        )
+
+    def test_probe_7_diff_hygiene_1e308_and_unbounded_float_overflow_rejected(self) -> None:
+        # Exact probe #7: every M diff_hygiene = 1e308 (outside [0, 1] AND sum overflows to inf)
+        payload = copy.deepcopy(self.exp4_ok)
+        for t in payload["arms"]["M"]["trials"]:
+            t["diff_hygiene"] = 1e308
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+        self.assertTrue(any("diff_hygiene" in r and "[0.0, 1.0]" in r for r in res.reasons))
+
+        # Unbounded metric overflow (wall_clock_secs = 1e308 across all 3 trials -> sum=inf)
+        p_wc = copy.deepcopy(self.exp4_ok)
+        for t in p_wc["arms"]["M"]["trials"]:
+            t["wall_clock_secs"] = 1e308
+        res_wc = evaluate_paired_experiment(self.exp4_spec, p_wc)
+        self.assertNotEqual(res_wc.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res_wc.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+        self.assertTrue(any("overflowed to non-finite" in r for r in res_wc.reasons))
+
+    def test_positive_control_provider_inclusive_cached_tokens_not_double_counted(self) -> None:
+        # OpenAI/Gemini style where cached_input_tokens is a subset of prompt_tokens:
+        # prompt=100000, cached=80000, output=10000, total=110000 (prompt+cached=180000 > total)
+        payload = copy.deepcopy(self.exp4_ok)
+        t0 = payload["arms"]["M"]["trials"][0]
+        t0["prompt_tokens"] = 100000
+        t0["cached_input_tokens"] = 80000
+        t0["output_tokens"] = 10000
+        t0["total_tokens"] = 122000  # role_spends sum is 122000
+        res = evaluate_paired_experiment(self.exp4_spec, payload)
+        self.assertEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+
+
+class ReviewerR1RefutationRegressionTests(unittest.TestCase):
+    """Negative regression tests covering all 4 reviewer-exp-controls-r1 findings (#221/#222)."""
+
+    def setUp(self) -> None:
+        self.exp4_spec = load_experiment_spec(MANIFESTS_DIR / "exp-4-fair-team-controls.json")
+        self.exp4_ok = json.loads(
+            (FIXTURES_DIR / "exp-4-adopt-candidate.json").read_text(encoding="utf-8")
+        )
+        self.token_spec = replace(
+            self.exp4_spec,
+            budget=replace(self.exp4_spec.budget, aggregate_budget_b=200000.0, unit="tokens"),
+        )
+        self.token_ok = copy.deepcopy(self.exp4_ok)
+        for arm in self.token_ok["arms"].values():
+            arm["budget_cap"] = 200000.0
+            arm["budget_unit"] = "tokens"
+        self.assertEqual(
+            evaluate_paired_experiment(self.token_spec, self.token_ok).verdict,
+            Verdict.ADOPT_CANDIDATE,
+        )
+
+    def test_r1_finding_1_huge_json_integers_fail_closed_without_overflow_error(self) -> None:
+        # Probe 1a: total_tokens=10**400 and prompt_tokens=10**400 (previously uncaught OverflowError)
+        p1a = copy.deepcopy(self.exp4_ok)
+        p1a["arms"]["M"]["trials"][0]["total_tokens"] = 10**400
+        p1a["arms"]["M"]["trials"][0]["prompt_tokens"] = 10**400
+        res1a = evaluate_paired_experiment(self.exp4_spec, p1a)
+        self.assertNotEqual(res1a.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res1a.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # Probe 1b: token budget (B=200000) with M.trials[0].total_tokens=10**400
+        p1b = copy.deepcopy(self.token_ok)
+        p1b["arms"]["M"]["trials"][0]["total_tokens"] = 10**400
+        res1b = evaluate_paired_experiment(self.token_spec, p1b)
+        self.assertNotEqual(res1b.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res1b.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # Probe 1c: USD budget with M.trials[0].total_tokens=10**400
+        p1c = copy.deepcopy(self.exp4_ok)
+        p1c["arms"]["M"]["trials"][0]["total_tokens"] = 10**400
+        res1c = evaluate_paired_experiment(self.exp4_spec, p1c)
+        self.assertNotEqual(res1c.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res1c.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+    def test_r1_finding_2_non_required_arm_s1_role_spends_validated(self) -> None:
+        # Negative, NaN, Inf, bool estimated_usd on S1 role_spends -> INVALID_EXPERIMENT_DESIGN
+        for bad_usd in (-5.0, float("nan"), float("inf"), True):
+            p = copy.deepcopy(self.exp4_ok)
+            p["arms"]["S1"]["trials"][0]["role_spends"][0]["estimated_usd"] = bad_usd
+            res = evaluate_paired_experiment(self.exp4_spec, p)
+            self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+            self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # S1 role_spends usage_complete=False -> INCONCLUSIVE_MISSING_TELEMETRY
+        p_inc = copy.deepcopy(self.exp4_ok)
+        p_inc["arms"]["S1"]["trials"][0]["role_spends"][0]["usage_complete"] = False
+        res_inc = evaluate_paired_experiment(self.exp4_spec, p_inc)
+        self.assertNotEqual(res_inc.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res_inc.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+
+        # Partial None + 999999.0 USD on S1 role_spends -> INVALID_UNMATCHED_BUDGET
+        p_part = copy.deepcopy(self.exp4_ok)
+        p_part["arms"]["S1"]["trials"][0]["role_spends"][0]["estimated_usd"] = None
+        p_part["arms"]["S1"]["trials"][0]["role_spends"][1]["estimated_usd"] = 999999.0
+        res_part = evaluate_paired_experiment(self.exp4_spec, p_part)
+        self.assertNotEqual(res_part.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res_part.verdict, Verdict.INVALID_UNMATCHED_BUDGET)
+
+    def test_r1_finding_3_partial_none_sums_component_bounds_and_s2_token_completeness(self) -> None:
+        # Probe 3a: S1 role_spends total_tokens [80000, 80000, None] > trial total_tokens (120000)
+        p3a = copy.deepcopy(self.exp4_ok)
+        p3a["arms"]["S1"]["trials"][0]["role_spends"] = [
+            {"role": "agent", "member_id": "solo-1", "estimated_usd": 4.0, "total_tokens": 80000, "usage_complete": True},
+            {"role": "agent", "member_id": "solo-2", "estimated_usd": 4.0, "total_tokens": 80000, "usage_complete": True},
+            {"role": "reviewer", "member_id": "solo-rev", "estimated_usd": 1.0, "total_tokens": None, "usage_complete": True},
+        ]
+        res3a = evaluate_paired_experiment(self.exp4_spec, p3a)
+        self.assertNotEqual(res3a.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res3a.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # Probe 3b: S2 (N=3) s2_candidates total_tokens [90000, 90000, None] > trial total_tokens (115000)
+        spec_n3 = replace(self.exp4_spec, budget=replace(self.exp4_spec.budget, worker_count_n=3))
+        p3b = copy.deepcopy(self.exp4_ok)
+        for t in p3b["arms"]["M"]["trials"]:
+            t["role_spends"].append(
+                {"role": "worker", "member_id": "w3", "estimated_usd": 0.1, "total_tokens": 1000, "usage_complete": True}
+            )
+            t["estimated_usd"] = round(t["estimated_usd"] + 0.1, 4)
+            t["total_tokens"] += 1000
+        for t in p3b["arms"]["S2"]["trials"]:
+            t["s2_candidates"] = [
+                {"candidate_id": "c1", "tests_passed": 8, "tests_failed": 2, "task_passed": False, "estimated_usd": 3.0, "total_tokens": 90000, "diff_hygiene": 0.9, "usage_complete": True},
+                {"candidate_id": "c2", "tests_passed": 10, "tests_failed": 0, "task_passed": True, "estimated_usd": 3.0, "total_tokens": 90000, "diff_hygiene": 0.9, "usage_complete": True},
+                {"candidate_id": "c3", "tests_passed": 7, "tests_failed": 3, "task_passed": False, "estimated_usd": 3.0, "total_tokens": None, "diff_hygiene": 0.9, "usage_complete": True},
+            ]
+        res3b = evaluate_paired_experiment(spec_n3, p3b)
+        self.assertNotEqual(res3b.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res3b.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # Probe 3c: S1 role_spends[0] with total_tokens=None and output_tokens=9999999 (> trial 120000)
+        p3c = copy.deepcopy(self.exp4_ok)
+        p3c["arms"]["S1"]["trials"][0]["role_spends"][0]["total_tokens"] = None
+        p3c["arms"]["S1"]["trials"][0]["role_spends"][0]["output_tokens"] = 9999999
+        res3c = evaluate_paired_experiment(self.exp4_spec, p3c)
+        self.assertNotEqual(res3c.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res3c.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+
+        # Probe 3d: token budget with S2 candidates total_tokens=None -> INCONCLUSIVE_MISSING_TELEMETRY
+        p3d = copy.deepcopy(self.token_ok)
+        for cand in p3d["arms"]["S2"]["trials"][0]["s2_candidates"]:
+            cand["total_tokens"] = None
+        res3d = evaluate_paired_experiment(self.token_spec, p3d)
+        self.assertNotEqual(res3d.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res3d.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+
+    def test_r1_finding_4_s2_and_cross_unit_usd_underreporting_rejected(self) -> None:
+        # Probe 4a: USD budget, S2 trial estimated_usd=0.0 while candidates sum to 9.3
+        p4a = copy.deepcopy(self.exp4_ok)
+        p4a["arms"]["S2"]["trials"][0]["estimated_usd"] = 0.0
+        res4a = evaluate_paired_experiment(self.exp4_spec, p4a)
+        self.assertNotEqual(res4a.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res4a.verdict, Verdict.INVALID_UNMATCHED_BUDGET)
+
+        # Probe 4b (M role): token budget, M role estimated_usd=999999.0 > trial estimated_usd
+        p4b_m = copy.deepcopy(self.token_ok)
+        p4b_m["arms"]["M"]["trials"][0]["role_spends"][0]["estimated_usd"] = 999999.0
+        res4b_m = evaluate_paired_experiment(self.token_spec, p4b_m)
+        self.assertNotEqual(res4b_m.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res4b_m.verdict, Verdict.INVALID_UNMATCHED_BUDGET)
+
+        # Probe 4b (S2 candidate): token budget, S2 candidate estimated_usd=999999.0 > trial estimated_usd
+        p4b_s2 = copy.deepcopy(self.token_ok)
+        p4b_s2["arms"]["S2"]["trials"][0]["s2_candidates"][0]["estimated_usd"] = 999999.0
+        res4b_s2 = evaluate_paired_experiment(self.token_spec, p4b_s2)
+        self.assertNotEqual(res4b_s2.verdict, Verdict.ADOPT_CANDIDATE)
+        self.assertEqual(res4b_s2.verdict, Verdict.INVALID_UNMATCHED_BUDGET)
+
+    def test_r1_clarification_224_unconditional_role_and_s2_field_removals_fail_closed(self) -> None:
+        # Removing S1.trials[0].role_spends[0].total_tokens OR estimated_usd OR
+        # S2.trials[0].s2_candidates[0].total_tokens must each fail closed under BOTH usd and tokens.
+        for spec, base in ((self.exp4_spec, self.exp4_ok), (self.token_spec, self.token_ok)):
+            p_s1_tok = copy.deepcopy(base)
+            del p_s1_tok["arms"]["S1"]["trials"][0]["role_spends"][0]["total_tokens"]
+            res_s1_tok = evaluate_paired_experiment(spec, p_s1_tok)
+            self.assertNotEqual(res_s1_tok.verdict, Verdict.ADOPT_CANDIDATE)
+            self.assertEqual(res_s1_tok.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+
+            p_s1_usd = copy.deepcopy(base)
+            del p_s1_usd["arms"]["S1"]["trials"][0]["role_spends"][0]["estimated_usd"]
+            res_s1_usd = evaluate_paired_experiment(spec, p_s1_usd)
+            self.assertNotEqual(res_s1_usd.verdict, Verdict.ADOPT_CANDIDATE)
+            self.assertEqual(res_s1_usd.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+
+            p_s2_tok = copy.deepcopy(base)
+            del p_s2_tok["arms"]["S2"]["trials"][0]["s2_candidates"][0]["total_tokens"]
+            res_s2_tok = evaluate_paired_experiment(spec, p_s2_tok)
+            self.assertNotEqual(res_s2_tok.verdict, Verdict.ADOPT_CANDIDATE)
+            self.assertEqual(res_s2_tok.verdict, Verdict.INCONCLUSIVE_MISSING_TELEMETRY)
+
+    def test_r1_clarification_224_huge_10_pow_365_across_every_arm_fails_closed(self) -> None:
+        # 10**365 in prompt_tokens or cached_input_tokens across S1, S2, M must fail closed cleanly
+        # without OverflowError or lossy float overflow, and to_json must emit strict JSON (allow_nan=False).
+        for arm_id in ("S1", "S2", "M"):
+            for field_name in ("prompt_tokens", "cached_input_tokens"):
+                p = copy.deepcopy(self.exp4_ok)
+                p["arms"][arm_id]["trials"][0][field_name] = 10**365
+                res = evaluate_paired_experiment(self.exp4_spec, p)
+                self.assertNotEqual(res.verdict, Verdict.ADOPT_CANDIDATE)
+                self.assertEqual(res.verdict, Verdict.INVALID_EXPERIMENT_DESIGN)
+                # Verify strict JSON serialization succeeds with zero NaN/Inf leakage
+                parsed = json.loads(res.to_json())
+                self.assertEqual(parsed["verdict"], Verdict.INVALID_EXPERIMENT_DESIGN.value)
+
+
 if __name__ == "__main__":
     unittest.main()

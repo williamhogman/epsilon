@@ -99,7 +99,10 @@ def is_known_number(value: Any) -> bool:
     """Return True iff value is a finite int/float (excluding bool)."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
-    return math.isfinite(float(value))
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
 
 
 def is_known_non_negative(value: Any) -> bool:
@@ -113,13 +116,28 @@ def is_known_positive(value: Any) -> bool:
 
 
 def is_known_non_negative_int(value: Any) -> bool:
-    """Return True iff value is a non-negative integer (strict int, excluding bool/float)."""
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    """Return True iff value is a float-finite non-negative integer (strict int, excluding bool/float)."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value >= 0
+        and is_known_number(value)
+    )
 
 
 def is_known_positive_int(value: Any) -> bool:
-    """Return True iff value is a strictly positive integer (strict int, excluding bool/float)."""
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+    """Return True iff value is a float-finite strictly positive integer (strict int, excluding bool/float)."""
+    return (
+        isinstance(value, int)
+        and not isinstance(value, bool)
+        and value > 0
+        and is_known_number(value)
+    )
+
+
+def is_unit_interval(value: Any) -> bool:
+    """Return True iff value is a finite number in [0.0, 1.0] (excluding bool)."""
+    return is_known_number(value) and 0.0 <= float(value) <= 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +230,11 @@ class BudgetSpec:
                 f"owner_d8_budget_approved must be a strict JSON boolean "
                 f"(got {self.owner_d8_budget_approved!r})"
             )
+        if is_known_positive(self.aggregate_budget_b) and is_known_positive_int(
+            self.worker_count_n
+        ):
+            if not math.isfinite(self.per_agent_s2_cap):
+                errors.append("per_agent_s2_cap (B / N) must be finite")
         return errors
 
     @property
@@ -498,9 +521,15 @@ def select_best_of_k_deterministic(
             raise ValueError(
                 f"S2 candidate '{c.candidate_id}' missing estimated_usd (unknown stays unknown)"
             )
-        if not is_known_non_negative(c.diff_hygiene):
+        if c.total_tokens is not None and not is_known_non_negative_int(c.total_tokens):
             raise ValueError(
-                f"S2 candidate '{c.candidate_id}' missing diff_hygiene (unknown stays unknown)"
+                f"S2 candidate '{c.candidate_id}' total_tokens must be a float-finite "
+                f"non-negative integer (got {c.total_tokens!r})"
+            )
+        if not is_unit_interval(c.diff_hygiene):
+            raise ValueError(
+                f"S2 candidate '{c.candidate_id}' diff_hygiene must be finite in [0.0, 1.0] "
+                f"(got {c.diff_hygiene!r})"
             )
 
     return min(
@@ -775,6 +804,89 @@ def check_locked_controls(
 
 _VALID_ROLES = ("agent", "coordinator", "worker", "reviewer")
 
+_TRIAL_INTEGER_FIELDS: tuple[str, ...] = (
+    "total_tokens",
+    "prompt_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "board_prompt_tokens",
+    "missing_usage_count",
+    "uncommitted_edits_lost",
+    "renewal_count",
+    "planted_false_notes_count",
+)
+
+_TRIAL_TOKEN_COMPONENTS: tuple[str, ...] = (
+    "prompt_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+    "board_prompt_tokens",
+)
+
+_ROLE_TOKEN_COMPONENTS: tuple[str, ...] = (
+    "prompt_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "output_tokens",
+)
+
+_TRIAL_UNIT_INTERVAL_FIELDS: tuple[str, ...] = (
+    "swarm_overhead",
+    "diff_hygiene",
+    "cache_hit_ratio",
+    "harness_friction_rate",
+    "compaction_retention",
+    "duplicate_failed_hypothesis_rate",
+    "extra_unfold_turn_rate",
+    "quick_noop_renewal_rate",
+    "false_positive_adoption_rate",
+    "verified_useful_adoption_rate",
+    "causal_link_rate",
+)
+
+
+def _check_provider_agnostic_token_bounds(
+    label: str,
+    total_tokens: int,
+    components: Mapping[str, Any],
+) -> list[str]:
+    """Check provider-agnostic token bounds without double-counting cached tokens.
+
+    Does NOT assume whether cached_input_tokens is included in or disjoint from
+    prompt_tokens (varies by provider), and does NOT assume total == prompt + output
+    (reasoning/thought or cache-write tokens may contribute to total_tokens).
+    """
+    errs: list[str] = []
+    for cname, cval in components.items():
+        if is_known_non_negative_int(cval) and cval > total_tokens:
+            errs.append(
+                f"{label}: {cname}={cval} exceeds total_tokens={total_tokens}"
+            )
+    prompt = components.get("prompt_tokens")
+    cached = components.get("cached_input_tokens")
+    output = components.get("output_tokens")
+    if (
+        is_known_non_negative_int(prompt)
+        and is_known_non_negative_int(output)
+        and (prompt + output) > total_tokens
+    ):
+        errs.append(
+            f"{label}: prompt_tokens ({prompt}) + output_tokens ({output}) = "
+            f"{prompt + output} exceeds total_tokens={total_tokens}"
+        )
+    if (
+        is_known_non_negative_int(cached)
+        and is_known_non_negative_int(output)
+        and (cached + output) > total_tokens
+    ):
+        errs.append(
+            f"{label}: cached_input_tokens ({cached}) + output_tokens ({output}) = "
+            f"{cached + output} exceeds total_tokens={total_tokens}"
+        )
+    return errs
+
 
 def check_paired_trial_integrity(
     spec: ExperimentSpec,
@@ -865,9 +977,41 @@ def check_paired_trial_integrity(
                     f"(got {trial.passed_tasks!r})"
                 )
 
-            # Distinct valid member_id & strict booleans in role_spends
+            # Strict non-negative integer enforcement for all token/count fields
+            for int_field in _TRIAL_INTEGER_FIELDS:
+                val = getattr(trial, int_field, None)
+                if val is not None and not is_known_non_negative_int(val):
+                    errors.append(
+                        f"{label}: {int_field} must be a non-negative integer (got {val!r})"
+                    )
+
+            # Strict [0.0, 1.0] bounds on all proportion/ratio/rate/score fields
+            for unit_field in _TRIAL_UNIT_INTERVAL_FIELDS:
+                val = getattr(trial, unit_field, None)
+                if val is not None and not is_unit_interval(val):
+                    errors.append(
+                        f"{label}: {unit_field} must be a finite number in [0.0, 1.0] "
+                        f"(got {val!r})"
+                    )
+
+            # Provider-agnostic trial token consistency (never double-counts cached tokens)
+            trial_total_tok = (
+                trial.total_tokens if is_known_non_negative_int(trial.total_tokens) else None
+            )
+            if trial_total_tok is not None:
+                errors.extend(
+                    _check_provider_agnostic_token_bounds(
+                        label,
+                        trial_total_tok,
+                        {c: getattr(trial, c, None) for c in _TRIAL_TOKEN_COMPONENTS},
+                    )
+                )
+
+            # Distinct valid member_id, strict booleans, and token consistency in role_spends
             seen_members: set[str] = set()
+            role_token_values: list[int | None] = []
             for r_idx, rs in enumerate(trial.role_spends):
+                r_label = f"{label}: role_spends[{r_idx}] ({rs.member_id!r})"
                 if rs.role not in _VALID_ROLES:
                     errors.append(
                         f"{label}: role_spends[{r_idx}] has invalid role {rs.role!r} "
@@ -886,13 +1030,62 @@ def check_paired_trial_integrity(
                     seen_members.add(rs.member_id)
                 if not is_strict_bool(rs.usage_complete):
                     errors.append(
-                        f"{label}: role_spends[{r_idx}] ({rs.member_id!r}) usage_complete "
-                        f"must be a strict JSON boolean (got {rs.usage_complete!r})"
+                        f"{r_label} usage_complete must be a strict JSON boolean "
+                        f"(got {rs.usage_complete!r})"
+                    )
+                if rs.estimated_usd is not None and not is_known_non_negative(rs.estimated_usd):
+                    errors.append(
+                        f"{r_label}: estimated_usd must be a non-negative finite number "
+                        f"(got {rs.estimated_usd!r})"
+                    )
+                for tok_f in ("total_tokens", *_ROLE_TOKEN_COMPONENTS):
+                    rv = getattr(rs, tok_f, None)
+                    if rv is not None and not is_known_non_negative_int(rv):
+                        errors.append(
+                            f"{r_label}: {tok_f} must be a float-finite non-negative integer "
+                            f"(got {rv!r})"
+                        )
+                role_components = {c: getattr(rs, c, None) for c in _ROLE_TOKEN_COMPONENTS}
+                if is_known_non_negative_int(rs.total_tokens):
+                    role_token_values.append(rs.total_tokens)
+                    errors.extend(
+                        _check_provider_agnostic_token_bounds(
+                            r_label,
+                            rs.total_tokens,
+                            role_components,
+                        )
+                    )
+                    if trial_total_tok is not None and rs.total_tokens > trial_total_tok:
+                        errors.append(
+                            f"{r_label}: total_tokens={rs.total_tokens} exceeds trial "
+                            f"total_tokens={trial_total_tok}"
+                        )
+                else:
+                    role_token_values.append(None)
+                # Always bound role token components against trial total_tokens even if rs.total_tokens is None
+                if trial_total_tok is not None:
+                    errors.extend(
+                        _check_provider_agnostic_token_bounds(
+                            f"{r_label} (vs trial)",
+                            trial_total_tok,
+                            role_components,
+                        )
                     )
 
-            # Distinct valid candidate_id & strict booleans in s2_candidates
+            known_role_toks = [v for v in role_token_values if v is not None]
+            if trial_total_tok is not None and known_role_toks:
+                role_tok_sum = sum(known_role_toks)
+                if role_tok_sum > trial_total_tok:
+                    errors.append(
+                        f"{label}: sum of known role_spends total_tokens ({role_tok_sum}) exceeds "
+                        f"trial total_tokens={trial_total_tok}"
+                    )
+
+            # Distinct valid candidate_id, strict booleans, bounds, & token consistency in s2_candidates
             seen_cands: set[str] = set()
+            cand_token_values: list[int | None] = []
             for c_idx, cand in enumerate(trial.s2_candidates):
+                c_label = f"{label}: s2_candidates[{c_idx}] ({cand.candidate_id!r})"
                 if not is_nonempty_id(cand.candidate_id):
                     errors.append(
                         f"{label}: s2_candidates[{c_idx}] has empty/invalid candidate_id "
@@ -906,13 +1099,48 @@ def check_paired_trial_integrity(
                     seen_cands.add(cand.candidate_id)
                 if not is_strict_bool(cand.usage_complete):
                     errors.append(
-                        f"{label}: s2_candidates[{c_idx}] ({cand.candidate_id!r}) usage_complete "
-                        f"must be a strict JSON boolean (got {cand.usage_complete!r})"
+                        f"{c_label} usage_complete must be a strict JSON boolean "
+                        f"(got {cand.usage_complete!r})"
                     )
                 if not is_strict_bool(cand.task_passed):
                     errors.append(
-                        f"{label}: s2_candidates[{c_idx}] ({cand.candidate_id!r}) task_passed "
-                        f"must be a strict JSON boolean (got {cand.task_passed!r})"
+                        f"{c_label} task_passed must be a strict JSON boolean "
+                        f"(got {cand.task_passed!r})"
+                    )
+                if cand.estimated_usd is not None and not is_known_non_negative(cand.estimated_usd):
+                    errors.append(
+                        f"{c_label}: estimated_usd must be a non-negative finite number "
+                        f"(got {cand.estimated_usd!r})"
+                    )
+                if cand.diff_hygiene is not None and not is_unit_interval(cand.diff_hygiene):
+                    errors.append(
+                        f"{c_label}: diff_hygiene must be a finite number in [0.0, 1.0] "
+                        f"(got {cand.diff_hygiene!r})"
+                    )
+                for int_cf in ("total_tokens", "tests_passed", "tests_failed"):
+                    cv = getattr(cand, int_cf, None)
+                    if cv is not None and not is_known_non_negative_int(cv):
+                        errors.append(
+                            f"{c_label}: {int_cf} must be a float-finite non-negative integer "
+                            f"(got {cv!r})"
+                        )
+                if is_known_non_negative_int(cand.total_tokens):
+                    cand_token_values.append(cand.total_tokens)
+                    if trial_total_tok is not None and cand.total_tokens > trial_total_tok:
+                        errors.append(
+                            f"{c_label}: total_tokens={cand.total_tokens} exceeds trial "
+                            f"total_tokens={trial_total_tok}"
+                        )
+                else:
+                    cand_token_values.append(None)
+
+            known_cand_toks = [v for v in cand_token_values if v is not None]
+            if trial_total_tok is not None and known_cand_toks:
+                cand_tok_sum = sum(known_cand_toks)
+                if cand_tok_sum > trial_total_tok:
+                    errors.append(
+                        f"{label}: sum of known s2_candidates total_tokens ({cand_tok_sum}) exceeds "
+                        f"trial total_tokens={trial_total_tok}"
                     )
 
         arm_trial_id_sets[expected_arm_id] = seen_trial_ids
@@ -991,10 +1219,15 @@ def check_telemetry_completeness(
                 )
             for fname in all_required:
                 val = getattr(trial, fname, None)
-                if fname in ("passed_tasks", "total_tasks", "uncommitted_edits_lost"):
+                if fname in ("passed_tasks", "total_tasks", *_TRIAL_INTEGER_FIELDS):
                     if not is_known_non_negative_int(val):
                         errors.append(
                             f"{prefix}: required integer metric '{fname}' is missing or invalid ({val!r})"
+                        )
+                elif fname in _TRIAL_UNIT_INTERVAL_FIELDS:
+                    if not is_unit_interval(val):
+                        errors.append(
+                            f"{prefix}: required unit-interval metric '{fname}' is missing or outside [0.0, 1.0] ({val!r})"
                         )
                 elif not is_known_non_negative(val):
                     errors.append(
@@ -1009,49 +1242,63 @@ def check_telemetry_completeness(
             ):
                 errors.append(f"{prefix}: passed_tasks exceeds total_tasks")
 
-            # Role-level spend completeness (prevents silent reviewer exclusion)
-            if arm.arm_id in require_role_spends_for:
-                if not trial.role_spends:
+            # Role-level spend completeness (enforced on ANY present role_spends, plus required arms)
+            if arm.arm_id in require_role_spends_for and not trial.role_spends:
+                errors.append(
+                    f"{prefix}: missing role_spends breakdown for multi-role arm '{arm.arm_id}'"
+                )
+            for rs in trial.role_spends:
+                if not is_strict_bool(rs.usage_complete) or rs.usage_complete is not True:
                     errors.append(
-                        f"{prefix}: missing role_spends breakdown for multi-role arm '{arm.arm_id}'"
+                        f"{prefix}: role '{rs.role}' ({rs.member_id}) usage_complete is not strict True"
                     )
-                for rs in trial.role_spends:
-                    if not is_strict_bool(rs.usage_complete) or rs.usage_complete is not True:
-                        errors.append(
-                            f"{prefix}: role '{rs.role}' ({rs.member_id}) usage_complete is not strict True"
-                        )
-                    if not is_known_non_negative(rs.estimated_usd):
-                        errors.append(
-                            f"{prefix}: role '{rs.role}' ({rs.member_id}) missing estimated_usd"
-                        )
-                    if not is_known_non_negative(rs.total_tokens):
-                        errors.append(
-                            f"{prefix}: role '{rs.role}' ({rs.member_id}) missing total_tokens"
-                        )
+                if not is_known_non_negative(rs.estimated_usd):
+                    errors.append(
+                        f"{prefix}: role '{rs.role}' ({rs.member_id}) missing estimated_usd"
+                    )
+                if not is_known_non_negative_int(rs.total_tokens):
+                    errors.append(
+                        f"{prefix}: role '{rs.role}' ({rs.member_id}) missing integer total_tokens"
+                    )
 
-            # S2 candidate completeness
-            if arm.arm_id == "S2":
-                if not trial.s2_candidates:
-                    errors.append(f"{prefix}: S2 trial missing s2_candidates breakdown")
-                for cand in trial.s2_candidates:
-                    if not is_strict_bool(cand.usage_complete) or cand.usage_complete is not True:
-                        errors.append(
-                            f"{prefix}: S2 candidate '{cand.candidate_id}' usage_complete is not strict True"
-                        )
-                    if not is_known_non_negative(cand.estimated_usd):
-                        errors.append(
-                            f"{prefix}: S2 candidate '{cand.candidate_id}' missing estimated_usd"
-                        )
-                    if not is_known_non_negative_int(
-                        cand.tests_passed
-                    ) or not is_known_non_negative_int(cand.tests_failed):
-                        errors.append(
-                            f"{prefix}: S2 candidate '{cand.candidate_id}' missing integer test counts"
-                        )
-                    if not is_known_non_negative(cand.diff_hygiene):
-                        errors.append(
-                            f"{prefix}: S2 candidate '{cand.candidate_id}' missing diff_hygiene"
-                        )
+            # S2 candidate completeness (enforced on ANY present s2_candidates, plus required on S2)
+            if arm.arm_id == "S2" and not trial.s2_candidates:
+                errors.append(f"{prefix}: S2 trial missing s2_candidates breakdown")
+            for cand in trial.s2_candidates:
+                if not is_strict_bool(cand.usage_complete) or cand.usage_complete is not True:
+                    errors.append(
+                        f"{prefix}: S2 candidate '{cand.candidate_id}' usage_complete is not strict True"
+                    )
+                if not is_known_non_negative(cand.estimated_usd):
+                    errors.append(
+                        f"{prefix}: S2 candidate '{cand.candidate_id}' missing estimated_usd"
+                    )
+                if not is_known_non_negative_int(cand.total_tokens):
+                    errors.append(
+                        f"{prefix}: S2 candidate '{cand.candidate_id}' missing integer total_tokens"
+                    )
+                if not is_known_non_negative_int(
+                    cand.tests_passed
+                ) or not is_known_non_negative_int(cand.tests_failed):
+                    errors.append(
+                        f"{prefix}: S2 candidate '{cand.candidate_id}' missing integer test counts"
+                    )
+                if not is_unit_interval(cand.diff_hygiene):
+                    errors.append(
+                        f"{prefix}: S2 candidate '{cand.candidate_id}' diff_hygiene missing or outside [0.0, 1.0]"
+                    )
+        # Ensure arm-level float aggregations remain finite (fail closed on any non-finite or overflow)
+        if arm.trials:
+            for fname in all_required:
+                vals = [getattr(t, fname, None) for t in arm.trials]
+                if not all(is_known_number(v) for v in vals):
+                    errors.append(
+                        f"arm '{arm.arm_id}': required metric '{fname}' contains missing or non-finite values"
+                    )
+                elif _mean_or_none(vals) is None:
+                    errors.append(
+                        f"arm '{arm.arm_id}': aggregate mean of '{fname}' overflowed to non-finite value"
+                    )
     return errors
 
 
@@ -1129,24 +1376,50 @@ def check_budget_parity(
 
             if trial.role_spends:
                 known_role_spends = [
-                    _role_budget_spend(rs, unit) for rs in trial.role_spends
+                    v for v in (_role_budget_spend(rs, unit) for rs in trial.role_spends)
+                    if v is not None
                 ]
-                if all(v is not None for v in known_role_spends):
-                    role_total = sum(v for v in known_role_spends if v is not None)
-                    if (
-                        arm.arm_id not in allow_speed_mode_overrun_for
-                        and role_total > cap_b + BUDGET_EPSILON
-                    ):
+                if known_role_spends:
+                    role_total = sum(known_role_spends)
+                    if not math.isfinite(role_total):
                         errors.append(
-                            f"{prefix}: sum across all roles ({role_total:.6f} {unit}) "
-                            f"exceeds matched budget B={cap_b:.6f} {unit}"
+                            f"{prefix}: sum across known role_spends overflowed to non-finite value"
                         )
-                    if spend is not None and spend + BUDGET_EPSILON < role_total:
-                        errors.append(
-                            f"{prefix}: reported trial spend ({spend:.6f} {unit}) is less "
-                            f"than sum of role_spends ({role_total:.6f} {unit}); "
-                            "all roles including reviewer must be counted inside B"
-                        )
+                    else:
+                        if (
+                            arm.arm_id not in allow_speed_mode_overrun_for
+                            and role_total > cap_b + BUDGET_EPSILON
+                        ):
+                            errors.append(
+                                f"{prefix}: sum across known roles ({role_total:.6f} {unit}) "
+                                f"exceeds matched budget B={cap_b:.6f} {unit}"
+                            )
+                        if spend is not None and spend + BUDGET_EPSILON < role_total:
+                            errors.append(
+                                f"{prefix}: reported trial spend ({spend:.6f} {unit}) is less "
+                                f"than sum of role_spends ({role_total:.6f} {unit}); "
+                                "all roles including reviewer must be counted inside B"
+                            )
+
+                # Always enforce role USD <= trial estimated_usd regardless of budget unit
+                if unit != "usd" and is_known_non_negative(trial.estimated_usd):
+                    trial_usd = float(trial.estimated_usd)  # type: ignore[arg-type]
+                    known_role_usds = [
+                        float(rs.estimated_usd)  # type: ignore[arg-type]
+                        for rs in trial.role_spends
+                        if is_known_non_negative(rs.estimated_usd)
+                    ]
+                    if known_role_usds:
+                        role_usd_total = sum(known_role_usds)
+                        if not math.isfinite(role_usd_total):
+                            errors.append(
+                                f"{prefix}: sum of role_spends estimated_usd overflowed to non-finite value"
+                            )
+                        elif trial_usd + BUDGET_EPSILON < role_usd_total:
+                            errors.append(
+                                f"{prefix}: reported trial estimated_usd ({trial_usd:.6f} usd) "
+                                f"is less than sum of role_spends ({role_usd_total:.6f} usd)"
+                            )
 
             if arm.arm_id == "S2" and trial.s2_candidates:
                 if len(trial.s2_candidates) != budget.worker_count_n:
@@ -1156,23 +1429,54 @@ def check_budget_parity(
                     )
                 per_cap = budget.per_agent_s2_cap
                 cand_total = 0.0
-                all_cands_known = True
+                known_cand_count = 0
                 for cand in trial.s2_candidates:
                     cspend = _candidate_budget_spend(cand, unit)
                     if cspend is None:
-                        all_cands_known = False
                         continue
+                    known_cand_count += 1
                     cand_total += cspend
                     if cspend > per_cap + BUDGET_EPSILON:
                         errors.append(
                             f"{prefix}: S2 candidate '{cand.candidate_id}' spend "
                             f"{cspend:.6f} {unit} exceeds per-agent cap B/N={per_cap:.6f} {unit}"
                         )
-                if all_cands_known and cand_total > cap_b + BUDGET_EPSILON:
-                    errors.append(
-                        f"{prefix}: S2 aggregate candidate spend {cand_total:.6f} {unit} "
-                        f"exceeds matched budget B={cap_b:.6f} {unit}"
-                    )
+                if known_cand_count > 0:
+                    if not math.isfinite(cand_total):
+                        errors.append(
+                            f"{prefix}: S2 aggregate candidate spend overflowed to non-finite value"
+                        )
+                    else:
+                        if cand_total > cap_b + BUDGET_EPSILON:
+                            errors.append(
+                                f"{prefix}: S2 aggregate candidate spend {cand_total:.6f} {unit} "
+                                f"exceeds matched budget B={cap_b:.6f} {unit}"
+                            )
+                        if spend is not None and spend + BUDGET_EPSILON < cand_total:
+                            errors.append(
+                                f"{prefix}: reported trial spend ({spend:.6f} {unit}) is less "
+                                f"than sum of s2_candidates ({cand_total:.6f} {unit})"
+                            )
+
+                # Always enforce candidate USD <= trial estimated_usd regardless of budget unit
+                if unit != "usd" and is_known_non_negative(trial.estimated_usd):
+                    trial_usd = float(trial.estimated_usd)  # type: ignore[arg-type]
+                    known_cand_usds = [
+                        float(c.estimated_usd)  # type: ignore[arg-type]
+                        for c in trial.s2_candidates
+                        if is_known_non_negative(c.estimated_usd)
+                    ]
+                    if known_cand_usds:
+                        cand_usd_total = sum(known_cand_usds)
+                        if not math.isfinite(cand_usd_total):
+                            errors.append(
+                                f"{prefix}: sum of s2_candidates estimated_usd overflowed to non-finite value"
+                            )
+                        elif trial_usd + BUDGET_EPSILON < cand_usd_total:
+                            errors.append(
+                                f"{prefix}: reported trial estimated_usd ({trial_usd:.6f} usd) "
+                                f"is less than sum of s2_candidates ({cand_usd_total:.6f} usd)"
+                            )
     return errors
 
 
@@ -1184,19 +1488,26 @@ def check_budget_parity(
 def _mean_or_none(values: Sequence[float | int | None]) -> float | None:
     if not values or any(not is_known_number(v) for v in values):
         return None
-    return sum(float(v) for v in values) / float(len(values))  # type: ignore[arg-type]
+    total = sum(float(v) for v in values)  # type: ignore[arg-type]
+    if not math.isfinite(total):
+        return None
+    mean = total / float(len(values))
+    return mean if math.isfinite(mean) else None
 
 
 def _trial_cache_hit_ratio(trial: TrialTelemetry) -> float | None:
-    if is_known_non_negative(trial.cache_hit_ratio):
-        return float(trial.cache_hit_ratio)  # type: ignore[arg-type]
-    if is_known_non_negative(trial.prompt_tokens) and is_known_non_negative(
+    if trial.cache_hit_ratio is not None:
+        return float(trial.cache_hit_ratio) if is_unit_interval(trial.cache_hit_ratio) else None
+    if is_known_non_negative_int(trial.prompt_tokens) and is_known_non_negative_int(
         trial.cached_input_tokens
     ):
         denom = float(trial.prompt_tokens) + float(trial.cached_input_tokens)  # type: ignore[arg-type]
+        if not math.isfinite(denom):
+            return None
         if denom <= 0.0:
             return 0.0
-        return float(trial.cached_input_tokens) / denom  # type: ignore[arg-type]
+        ratio = float(trial.cached_input_tokens) / denom  # type: ignore[arg-type]
+        return ratio if math.isfinite(ratio) else None
     return None
 
 
@@ -1232,9 +1543,14 @@ def aggregate_arm_metrics(arm: ArmReport) -> dict[str, float | int | None]:
         else:
             usd_complete = False
 
+    if not math.isfinite(total_usd):
+        usd_complete = False
+
     usd_per_solved: float | None = None
     if usd_complete and solved_complete and total_solved > 0:
-        usd_per_solved = total_usd / float(total_solved)
+        candidate_ups = total_usd / float(total_solved)
+        if math.isfinite(candidate_ups):
+            usd_per_solved = candidate_ups
 
     uncommitted_lost_vals = [t.uncommitted_edits_lost for t in trials]
     total_uncommitted_lost: int | None

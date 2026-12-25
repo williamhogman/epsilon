@@ -35,10 +35,12 @@ check_budget_parity = _controls.check_budget_parity
 check_locked_controls = _controls.check_locked_controls
 check_paired_trial_integrity = _controls.check_paired_trial_integrity
 check_telemetry_completeness = _controls.check_telemetry_completeness
+is_known_number = _controls.is_known_number
 is_known_non_negative = _controls.is_known_non_negative
 is_known_positive = _controls.is_known_positive
 is_known_positive_int = _controls.is_known_positive_int
 is_strict_bool = _controls.is_strict_bool
+is_unit_interval = _controls.is_unit_interval
 load_experiment_spec = _controls.load_experiment_spec
 select_best_of_k_deterministic = _controls.select_best_of_k_deterministic
 
@@ -68,7 +70,7 @@ class DecisionReport:
         }
 
     def to_json(self, indent: int = 2) -> str:
-        return json.dumps(self.to_dict(), indent=indent, sort_keys=True)
+        return json.dumps(self.to_dict(), indent=indent, sort_keys=True, allow_nan=False)
 
     def to_markdown(self) -> str:
         lines = [
@@ -199,6 +201,23 @@ def _check_single_variable_isolation(
     return errors
 
 
+def _check_finite_aggregates(
+    arm_summaries: Mapping[str, Mapping[str, float | int | None]],
+    required_by_arm: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """Fail closed if any aggregated decision metric is None or non-finite (inf/NaN)."""
+    errors: list[str] = []
+    for arm_id, keys in required_by_arm.items():
+        summary = arm_summaries.get(arm_id, {})
+        for key in keys:
+            val = summary.get(key)
+            if not is_known_number(val):
+                errors.append(
+                    f"arm '{arm_id}': aggregated metric '{key}' is missing or non-finite ({val!r})"
+                )
+    return errors
+
+
 def _make_report(
     spec: ExperimentSpec,
     verdict: Verdict,
@@ -297,8 +316,10 @@ def evaluate_exp4_fair_team_controls(
     # Require explicit swarm_overhead on M and explicit role coverage (coordinator, worker, reviewer)
     for trial in team_m.trials:
         prefix = f"arm 'M' trial '{trial.trial_id}'"
-        if not is_known_non_negative(trial.swarm_overhead):
-            telemetry_errors.append(f"{prefix}: missing required metric 'swarm_overhead'")
+        if not is_unit_interval(trial.swarm_overhead):
+            telemetry_errors.append(
+                f"{prefix}: required metric 'swarm_overhead' missing or outside [0.0, 1.0]"
+            )
         roles = {rs.role for rs in trial.role_spends}
         for required_role in ("coordinator", "worker", "reviewer"):
             if required_role not in roles:
@@ -330,6 +351,22 @@ def evaluate_exp4_fair_team_controls(
     s1_m = aggregate_arm_metrics(s1)
     s2_m = aggregate_arm_metrics(s2)
     m_m = aggregate_arm_metrics(team_m)
+    agg_errors = _check_finite_aggregates(
+        {"S1": s1_m, "S2": s2_m, "M": m_m},
+        {
+            "S1": ("pass_rate", "mean_diff_hygiene", "mean_estimated_usd", "mean_wall_clock_secs"),
+            "S2": ("pass_rate", "mean_diff_hygiene"),
+            "M": (
+                "pass_rate",
+                "mean_diff_hygiene",
+                "mean_swarm_overhead",
+                "mean_estimated_usd",
+                "mean_wall_clock_secs",
+            ),
+        },
+    )
+    if agg_errors:
+        return _make_report(spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, agg_errors, (), arms_map)
 
     s1_pass = float(s1_m["pass_rate"])  # type: ignore[arg-type]
     s2_pass = float(s2_m["pass_rate"])  # type: ignore[arg-type]
@@ -451,6 +488,15 @@ def evaluate_exp3a_board_evidence_gate(
 
     c_m = aggregate_arm_metrics(control)
     t_m = aggregate_arm_metrics(treatment)
+    agg_errors = _check_finite_aggregates(
+        {"control": c_m, "treatment": t_m},
+        {
+            "control": ("mean_harness_friction_rate", "mean_duplicate_failed_hypothesis_rate"),
+            "treatment": ("mean_harness_friction_rate", "mean_duplicate_failed_hypothesis_rate"),
+        },
+    )
+    if agg_errors:
+        return _make_report(spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, agg_errors, (), arms_map)
 
     c_fric = float(c_m["mean_harness_friction_rate"])  # type: ignore[arg-type]
     t_fric = float(t_m["mean_harness_friction_rate"])  # type: ignore[arg-type]
@@ -535,6 +581,15 @@ def evaluate_exp3b_board_gist_projection(
 
     c_m = aggregate_arm_metrics(control)
     t_m = aggregate_arm_metrics(treatment)
+    agg_errors = _check_finite_aggregates(
+        {"control": c_m, "treatment": t_m},
+        {
+            "control": ("pass_rate", "mean_board_prompt_tokens"),
+            "treatment": ("pass_rate", "mean_board_prompt_tokens", "mean_extra_unfold_turn_rate"),
+        },
+    )
+    if agg_errors:
+        return _make_report(spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, agg_errors, (), arms_map)
 
     c_pass = float(c_m["pass_rate"])  # type: ignore[arg-type]
     t_pass = float(t_m["pass_rate"])  # type: ignore[arg-type]
@@ -642,6 +697,20 @@ def evaluate_exp1_renewal(
 
     c_m = aggregate_arm_metrics(control)
     t_m = aggregate_arm_metrics(treatment)
+    agg_errors = _check_finite_aggregates(
+        {"control": c_m, "treatment": t_m},
+        {
+            "control": ("pass_rate", "mean_compaction_retention", "mean_cache_hit_ratio"),
+            "treatment": (
+                "pass_rate",
+                "mean_compaction_retention",
+                "mean_cache_hit_ratio",
+                "mean_quick_noop_renewal_rate",
+            ),
+        },
+    )
+    if agg_errors:
+        return _make_report(spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, agg_errors, (), arms_map)
 
     c_pass = float(c_m["pass_rate"])  # type: ignore[arg-type]
     t_pass = float(t_m["pass_rate"])  # type: ignore[arg-type]
@@ -785,6 +854,22 @@ def evaluate_exp2_peer_suggestions(
 
     c_m = aggregate_arm_metrics(control)
     t_m = aggregate_arm_metrics(treatment)
+    exp2_req_ctrl = ["pass_rate"]
+    exp2_req_treat = [
+        "pass_rate",
+        "mean_false_positive_adoption_rate",
+        "mean_verified_useful_adoption_rate",
+        "mean_causal_link_rate",
+    ]
+    if spec.arm == "B":
+        exp2_req_ctrl.extend(["mean_harness_friction_rate", "mean_cache_hit_ratio"])
+        exp2_req_treat.extend(["mean_harness_friction_rate", "mean_cache_hit_ratio"])
+    agg_errors = _check_finite_aggregates(
+        {"control": c_m, "treatment": t_m},
+        {"control": exp2_req_ctrl, "treatment": exp2_req_treat},
+    )
+    if agg_errors:
+        return _make_report(spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, agg_errors, (), arms_map)
 
     c_pass = float(c_m["pass_rate"])  # type: ignore[arg-type]
     t_pass = float(t_m["pass_rate"])  # type: ignore[arg-type]
