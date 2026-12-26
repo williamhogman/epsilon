@@ -837,7 +837,7 @@ pub fn render_compare_markdown(diff: &CompareReport) -> String {
         && diff.removed.is_empty()
     {
         out.push_str(&format!(
-            "No status changes across {} shared case(s).\n",
+            "Both reports agree on which of the {} shared case(s) passed.\n",
             diff.unchanged_count
         ));
     } else {
@@ -1415,6 +1415,22 @@ mod tests {
         assert!(md.contains("IMPROVEMENT"));
         assert!(md.contains("Equal-Budget & Fair Accounting"));
         assert!(md.contains("| Container CPU (s) | unknown | unknown | unknown |"));
+    }
+
+    #[test]
+    fn compare_markdown_reports_same_passing_cases_when_fail_and_error_swap() {
+        use CaseStatus::{Error, Fail, Pass};
+
+        let base = trial_report(&[(Some(1), Fail), (Some(2), Error), (Some(3), Pass)]);
+        let cand = trial_report(&[(Some(1), Error), (Some(2), Fail), (Some(3), Pass)]);
+        let diff = try_compare_reports(&base, &cand).expect("valid trials");
+        assert_eq!(diff.unchanged_count, 3);
+        assert!(diff.regressions.is_empty());
+        assert!(diff.improvements.is_empty());
+
+        let md = render_compare_markdown(&diff);
+        assert!(md.contains("Both reports agree on which of the 3 shared case(s) passed."));
+        assert!(!md.contains("No status changes"));
     }
 
     #[test]
