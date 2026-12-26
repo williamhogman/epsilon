@@ -101,7 +101,95 @@ fn case_key(case: &CaseReport) -> (&str, Option<usize>) {
     (&case.id, case.accounting.trial_index)
 }
 
-/// Reject ambiguous scorecards before a later row can hide an earlier regression.
+// Recount only outcomes. Recomputing the full summary would also sum untrusted
+// accounting fields that may be absent from older v1 reports.
+#[derive(Default)]
+struct OutcomeCounts {
+    passed: usize,
+    failed: usize,
+    errored: usize,
+}
+
+impl OutcomeCounts {
+    fn record(&mut self, status: CaseStatus) {
+        match status {
+            CaseStatus::Pass => self.passed += 1,
+            CaseStatus::Fail => self.failed += 1,
+            CaseStatus::Error => self.errored += 1,
+        }
+    }
+
+    fn mismatch(
+        &self,
+        total: usize,
+        passed: usize,
+        failed: usize,
+        errored: usize,
+        pass_at_1: f64,
+    ) -> Option<&'static str> {
+        let rows = self.passed + self.failed + self.errored;
+        for (field, reported, actual) in [
+            ("total", total, rows),
+            ("passed", passed, self.passed),
+            ("failed", failed, self.failed),
+            ("errored", errored, self.errored),
+        ] {
+            if reported != actual {
+                return Some(field);
+            }
+        }
+        let rate = if rows == 0 {
+            0.0
+        } else {
+            round4(self.passed as f64 / rows as f64)
+        };
+        (pass_at_1 != rate).then_some("pass_at_1")
+    }
+}
+
+fn validate_outcomes(side: &str, report: &EvalReport) -> Result<(), String> {
+    let mut all = OutcomeCounts::default();
+    let mut by_suite = BTreeMap::<_, OutcomeCounts>::new();
+    for case in &report.cases {
+        all.record(case.status);
+        by_suite
+            .entry(case.suite.as_str())
+            .or_default()
+            .record(case.status);
+    }
+    let s = &report.summary;
+    if let Some(field) = all.mismatch(s.total, s.passed, s.failed, s.errored, s.pass_at_1) {
+        return Err(format!(
+            "invalid {side} report: summary.{field} disagrees with cases"
+        ));
+    }
+    for (name, counts) in &by_suite {
+        let Some(suite) = s.by_suite.get(*name) else {
+            return Err(format!(
+                "invalid {side} report: missing summary.by_suite.{name}"
+            ));
+        };
+        if let Some(field) = counts.mismatch(
+            suite.total,
+            suite.passed,
+            suite.failed,
+            suite.errored,
+            suite.pass_at_1,
+        ) {
+            return Err(format!(
+                "invalid {side} report: summary.by_suite.{name}.{field} disagrees with cases"
+            ));
+        }
+    }
+    if by_suite.len() != s.by_suite.len() {
+        return Err(format!(
+            "invalid {side} report: summary.by_suite includes a suite without cases"
+        ));
+    }
+    Ok(())
+}
+
+/// Reject duplicate case keys and inconsistent outcome summaries before grading.
 pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<CompareReport, String> {
     for (side, report) in [("baseline", base), ("candidate", cand)] {
         let mut seen = BTreeSet::new();
@@ -114,11 +202,13 @@ pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<Compa
             }
         }
     }
+    validate_outcomes("baseline", base)?;
+    validate_outcomes("candidate", cand)?;
     Ok(compare_reports(base, cand))
 }
 
-/// Each report must have unique `(id, trial_index)` pairs. Use [`try_compare_reports`]
-/// for unvalidated scorecards, since duplicate keys overwrite earlier rows here.
+/// Compare reports with unique `(id, trial_index)` pairs and consistent outcome
+/// summaries. Use [`try_compare_reports`] for unvalidated scorecards.
 pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
     let base_map: BTreeMap<_, _> = base.cases.iter().map(|c| (case_key(c), c)).collect();
     let cand_map: BTreeMap<_, _> = cand.cases.iter().map(|c| (case_key(c), c)).collect();
@@ -844,6 +934,81 @@ mod tests {
         assert_eq!(diff.added.len(), 2);
         assert_eq!(diff.removed.len(), 1);
         assert_eq!(diff.removed[0].trial_index, None);
+    }
+
+    #[test]
+    fn compare_rejects_incorrect_outcome_fields_on_either_side() {
+        use CaseStatus::{Error, Fail, Pass};
+
+        let valid = trial_report(&[(Some(3), Pass), (Some(1), Fail), (Some(2), Error)]);
+        for scope in ["/summary", "/summary/by_suite/trajectory"] {
+            for field in ["total", "passed", "failed", "errored", "pass_at_1"] {
+                let mut json = serde_json::to_value(&valid).unwrap();
+                json.pointer_mut(scope).unwrap()[field] = serde_json::json!(0);
+                let invalid = serde_json::from_value(json).unwrap();
+                for (side, base, cand) in [
+                    ("baseline", &invalid, &valid),
+                    ("candidate", &valid, &invalid),
+                ] {
+                    let err = try_compare_reports(base, cand).expect_err("stale outcome");
+                    assert!(err.contains(side) && err.contains(field), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_requires_exact_suite_keys() {
+        let valid = trial_report(&[(None, CaseStatus::Pass)]);
+        let mut bad = valid.clone();
+        let suite = bad.summary.by_suite.remove("trajectory").unwrap();
+        for keys in [
+            vec![],
+            vec!["other\nsuite"],
+            vec!["trajectory", "other\nsuite"],
+        ] {
+            bad.summary.by_suite.clear();
+            for key in keys {
+                bad.summary.by_suite.insert(key.to_owned(), suite.clone());
+            }
+            let err = try_compare_reports(&valid, &bad).expect_err("wrong suite keys");
+            assert!(
+                err.contains("candidate") && err.contains("by_suite"),
+                "{err}"
+            );
+            assert!(!err.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn compare_accepts_rounded_outcomes_across_suites_and_subsets() {
+        let mut visual = sample_case("visual", CaseStatus::Error, 0, 0);
+        visual.suite = EvalSuite::Visual;
+        let cases = vec![
+            sample_case("a", CaseStatus::Pass, 0, 0),
+            visual,
+            sample_case("b", CaseStatus::Pass, 0, 0),
+        ];
+        let mut valid =
+            EvalReport::from_cases(1, "aaa".to_owned(), RunMode::Mock, None, None, cases);
+        // Summing unrelated telemetry here would overflow.
+        valid.cases[0].tool_calls = u64::MAX;
+        let diff = try_compare_reports(&valid, &trial_report(&[])).expect("valid outcomes");
+        assert_eq!(diff.pass_at_1.baseline, 0.6667);
+        assert_eq!(diff.pass_at_1.candidate, 0.0);
+        assert_eq!(diff.removed.len(), 3);
+    }
+
+    #[test]
+    fn compare_checks_both_reports_for_duplicates_before_outcomes() {
+        let mut base = trial_report(&[(None, CaseStatus::Pass)]);
+        base.summary.passed = usize::MAX;
+        let cand = trial_report(&[(None, CaseStatus::Fail), (None, CaseStatus::Pass)]);
+        let err = try_compare_reports(&base, &cand).expect_err("duplicate key");
+        assert!(
+            err.contains("candidate") && err.contains("duplicate"),
+            "{err}"
+        );
     }
 
     #[test]
