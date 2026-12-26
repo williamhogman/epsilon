@@ -1077,7 +1077,7 @@ impl DaemonState {
         )?;
 
         let Some(parsed_method) = DaemonRpcMethod::from_method_name(&req.method) else {
-            let resp = self.build_signed_rpc_proxy_response(
+            let (resp, wire) = Self::build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 false,
@@ -1088,13 +1088,13 @@ impl DaemonState {
                 )),
                 now_ms,
             )?;
-            self.send_rpc_proxy_response_best_effort(from_peer, &resp)
+            self.send_rpc_proxy_response_best_effort(from_peer, &wire)
                 .await;
             return Ok(resp);
         };
 
         if parsed_method.access_class() == RpcAccessClass::LocalOnly {
-            let resp = self.build_signed_rpc_proxy_response(
+            let (resp, wire) = Self::build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 false,
@@ -1105,7 +1105,7 @@ impl DaemonState {
                 )),
                 now_ms,
             )?;
-            self.send_rpc_proxy_response_best_effort(from_peer, &resp)
+            self.send_rpc_proxy_response_best_effort(from_peer, &wire)
                 .await;
             return Ok(resp);
         }
@@ -1120,7 +1120,7 @@ impl DaemonState {
                 req.expires_at_ms,
             ) {
                 drop(replay);
-                let resp = self.build_signed_rpc_proxy_response(
+                let (resp, wire) = Self::build_signed_rpc_proxy_response(
                     &local_key,
                     &req.request_id,
                     false,
@@ -1128,7 +1128,7 @@ impl DaemonState {
                     Some(format!("replay rejected: {reason}")),
                     now_ms,
                 )?;
-                self.send_rpc_proxy_response_best_effort(from_peer, &resp)
+                self.send_rpc_proxy_response_best_effort(from_peer, &wire)
                     .await;
                 return Ok(resp);
             }
@@ -1139,8 +1139,8 @@ impl DaemonState {
             .authorize_and_dispatch_rpc(&caller, &req.method, req.params)
             .await;
 
-        let resp = match rpc_outcome {
-            Ok(value) => self.build_signed_rpc_proxy_response(
+        let (resp, wire) = match rpc_outcome {
+            Ok(value) => Self::build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 true,
@@ -1148,7 +1148,7 @@ impl DaemonState {
                 None,
                 now_ms,
             )?,
-            Err(rpc_err) => self.build_signed_rpc_proxy_response(
+            Err(rpc_err) => Self::build_signed_rpc_proxy_response(
                 &local_key,
                 &req.request_id,
                 false,
@@ -1158,7 +1158,7 @@ impl DaemonState {
             )?,
         };
 
-        self.send_rpc_proxy_response_best_effort(from_peer, &resp)
+        self.send_rpc_proxy_response_best_effort(from_peer, &wire)
             .await;
         Ok(resp)
     }
@@ -1798,37 +1798,58 @@ impl DaemonState {
     }
 
     fn build_signed_rpc_proxy_response(
-        &self,
         local_key: &Ed25519KeyPair,
         request_id: &str,
         ok: bool,
         result: Option<Value>,
         error: Option<String>,
         handled_at_ms: u64,
-    ) -> CoreResult<RpcProxyResponse> {
-        sign_rpc_proxy_response(
-            RpcProxyResponse {
-                request_id: request_id.to_owned(),
-                responder_peer: local_key.peer_id(),
-                ok,
-                result,
-                error,
-                handled_at_ms,
-                signature_hex: String::new(),
-            },
-            local_key,
-        )
+    ) -> CoreResult<(RpcProxyResponse, Vec<u8>)> {
+        let encode = |ok, result, error| -> CoreResult<_> {
+            let resp = sign_rpc_proxy_response(
+                RpcProxyResponse {
+                    request_id: request_id.to_owned(),
+                    responder_peer: local_key.peer_id(),
+                    ok,
+                    result,
+                    error,
+                    handled_at_ms,
+                    signature_hex: String::new(),
+                },
+                local_key,
+            )?;
+            let wire =
+                serde_json::to_vec(&RpcProxyWireFrame::Response(resp.clone())).map_err(|err| {
+                    CoreError::InvalidState(format!("encode rpc proxy response: {err}"))
+                })?;
+            // Check the same bytes as the peer, including the frame tag and JSON escapes.
+            Ok((wire.len() <= MAX_RPC_PROXY_FRAME_BYTES).then_some((resp, wire)))
+        };
+
+        if let Some(reply) = encode(ok, result, error)? {
+            return Ok(reply);
+        }
+
+        // Dispatch may have changed state. Replace only the reply, without repeating the call.
+        encode(
+            false,
+            None,
+            Some(
+                "RPC proxy response too large. The operation may already have taken effect."
+                    .to_owned(),
+            ),
+        )?
+        .ok_or_else(|| {
+            CoreError::InvalidState("rpc proxy error response exceeds the frame limit".to_owned())
+        })
     }
 
-    async fn send_rpc_proxy_response_best_effort(&self, to_peer: &PeerId, resp: &RpcProxyResponse) {
+    async fn send_rpc_proxy_response_best_effort(&self, to_peer: &PeerId, wire: &[u8]) {
         let Some(transport) = self.iroh_transport().await else {
             return;
         };
-        let Ok(wire) = serde_json::to_vec(&RpcProxyWireFrame::Response(resp.clone())) else {
-            return;
-        };
         let _ = transport
-            .send_scoped_frame(to_peer, ALPN_RPC_PROXY, StreamScope::MeshControl, &wire)
+            .send_scoped_frame(to_peer, ALPN_RPC_PROXY, StreamScope::MeshControl, wire)
             .await;
     }
 }
@@ -1949,6 +1970,89 @@ mod tests {
                 .expect("spawn git");
             assert!(status.success(), "git {args:?} failed");
         }
+    }
+
+    fn check_signed_proxy_response_boundary(ok: bool) {
+        use super::{
+            Ed25519KeyPair, Ed25519Verifier, MAX_RPC_PROXY_FRAME_BYTES, RpcProxyWireFrame,
+            verify_rpc_proxy_response,
+        };
+
+        let key = Ed25519KeyPair::from_secret_bytes(&[1; 32]);
+        let request_id = "\"".repeat(epsilon_core::MAX_RPC_PROXY_REQUEST_ID_LEN);
+        let encode = |body: String| {
+            let (result, error) = if ok {
+                (Some(Value::String(body)), None)
+            } else {
+                (None, Some(body))
+            };
+            let (response, wire) = DaemonState::build_signed_rpc_proxy_response(
+                &key,
+                &request_id,
+                ok,
+                result,
+                error,
+                u64::MAX,
+            )
+            .expect("signed response");
+            let RpcProxyWireFrame::Response(decoded) =
+                serde_json::from_slice(&wire).expect("complete frame")
+            else {
+                panic!("expected response");
+            };
+            assert!(decoded == response);
+            assert_eq!(decoded.handled_at_ms, u64::MAX);
+            verify_rpc_proxy_response(&decoded, &key.peer_id(), &request_id, &Ed25519Verifier)
+                .expect("signed for the original request and responder");
+            (response, wire)
+        };
+
+        // Size the padding from the actual signed frame, including escaping and UTF-8 bytes.
+        let mut body = "private payload\n\"\\é".to_owned();
+        let (_, short_wire) = encode(body.clone());
+        body.push_str(&"x".repeat(MAX_RPC_PROXY_FRAME_BYTES - short_wire.len()));
+        let (exact, wire) = encode(body.clone());
+        assert_eq!(wire.len(), MAX_RPC_PROXY_FRAME_BYTES);
+        assert_eq!(exact.ok, ok);
+        if ok {
+            assert_eq!(
+                exact.result.as_ref().and_then(Value::as_str),
+                Some(body.as_str())
+            );
+            assert!(exact.error.is_none());
+        } else {
+            assert!(exact.result.is_none());
+            assert_eq!(exact.error.as_deref(), Some(body.as_str()));
+        }
+
+        // The payload still fits by itself. Only the complete frame is one byte over.
+        body.push('x');
+        assert!(serde_json::to_vec(&body).unwrap().len() < MAX_RPC_PROXY_FRAME_BYTES);
+        let (fallback, wire) = encode(body);
+        assert!(wire.len() < MAX_RPC_PROXY_FRAME_BYTES);
+        assert!(!fallback.ok);
+        assert!(fallback.result.is_none());
+        assert_eq!(
+            fallback.error.as_deref(),
+            Some("RPC proxy response too large. The operation may already have taken effect.")
+        );
+        let raw: Value = serde_json::from_slice(&wire).unwrap();
+        assert!(raw.get("result").is_none());
+        assert!(
+            !std::str::from_utf8(&wire)
+                .unwrap()
+                .contains("private payload")
+        );
+    }
+
+    #[test]
+    fn signed_proxy_result_preserves_exact_fit_and_replaces_overflow() {
+        check_signed_proxy_response_boundary(true);
+    }
+
+    #[test]
+    fn signed_proxy_error_preserves_exact_fit_and_replaces_overflow() {
+        check_signed_proxy_response_boundary(false);
     }
 
     #[tokio::test]
