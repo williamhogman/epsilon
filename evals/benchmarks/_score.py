@@ -28,6 +28,7 @@ def _reports(result):
     """Select one successful receipt per branch. Upstream replay keeps the last."""
     reports = {}
     pending = None
+    executable_hash = getattr(result, "executable_hash", None)
     for entry in result.log:
         step, code, output = entry.get("step"), entry.get("returncode"), entry.get("output")
         if entry.keys() - _FIELDS or type(code) is not int or not isinstance(output, str):
@@ -46,6 +47,13 @@ def _reports(result):
             pending = code
         elif step not in _OPTIONAL and (step not in _SETUP or code):
             raise ValueError("unknown or failed evaluation step")
+        elif step in ("hash_executable", "verify_executable_hash"):
+            # A resumed batch keeps both logs but only the latest executable_hash.
+            # Both pins read the first token of sha256sum, before the path and stderr.
+            fields = output.split(maxsplit=1)
+            if not fields or (executable_hash is not None and fields[0] != executable_hash):
+                raise ValueError("missing or inconsistent executable hash")
+            executable_hash = fields[0]
     if pending is not None or set(reports) != set(result.test_branches):
         raise ValueError("missing results_read")
     return reports
