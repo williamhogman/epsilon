@@ -578,6 +578,15 @@ pub(crate) fn format_board_routing_report(report: &BoardRoutingReport) -> String
         ));
     }
     lines.push(delivery_line);
+    if report.kind == BoardEntryKind::Message
+        && report.op_id.is_none()
+        && !report.delivery.unconfirmed.is_empty()
+    {
+        lines.push(
+            "  note: This message has no operation ID, so Epsilon cannot match direct replies or resolutions to it."
+                .to_owned(),
+        );
+    }
 
     lines.join("\n")
 }
@@ -1223,6 +1232,41 @@ mod tests {
             report_json["delivery"]["later_unlinked_posts"],
             json!([{ "member": "worker-3", "seq": 9 }])
         );
+    }
+
+    #[test]
+    fn unconfirmed_message_without_operation_id_explains_response_matching() {
+        let mut message = synth_entry(1, "coordinator", &["worker-1"], "@worker-1 please check");
+        message.op_id = None;
+        message.thread_id = Some("thr-a".to_owned());
+        let mut update = synth_entry(2, "worker-1", &[], "General update");
+        update.thread_id = message.thread_id.clone();
+        let entries = [message, update];
+
+        for history in [&entries[..1], &entries[..]] {
+            let report = analyze_board_entry_routing_report(history, 0);
+            let text = format_board_routing_report(&report);
+            assert!(text.contains("explicit-responses=[none] | unconfirmed=[@worker-1]"));
+            assert!(text.ends_with(
+                "\n  note: This message has no operation ID, so Epsilon cannot match direct replies or resolutions to it."
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_operation_id_note_excludes_identified_messages_cards_and_broadcast_only() {
+        let identified = synth_entry(1, "coordinator", &["worker-1"], "Please check");
+        let mut card = identified.clone();
+        card.kind = BoardEntryKind::Card;
+        card.op_id = None;
+        let mut broadcast = synth_entry(2, "coordinator", &["all"], "Update for @all");
+        broadcast.op_id = None;
+
+        for entry in [identified, card, broadcast] {
+            let report = analyze_board_entry_routing_report(&[entry], 0);
+            let text = format_board_routing_report(&report);
+            assert!(!text.contains("  note:"), "{text}");
+        }
     }
 
     #[test]
