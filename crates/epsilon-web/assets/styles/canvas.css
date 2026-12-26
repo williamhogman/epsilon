@@ -576,6 +576,12 @@
   contain-intrinsic-size: auto 240px;
 }
 
+/* During explicit trace navigation, estimated heights above the response would
+   move it after scrolling. Keep later rows lazy until the next mode switch. */
+.eps-transcript > .eps-item:not(.eps-user):is(.is-activity-anchor, :has(~ .is-activity-anchor)) {
+  content-visibility: visible;
+}
+
 .eps-load-older-bar {
   display: flex;
   justify-content: center;

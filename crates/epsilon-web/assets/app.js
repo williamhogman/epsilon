@@ -211,6 +211,7 @@
   let pendingOlderAnchor = null;
   let pendingBoardLoadMoreAnchor = null;
   let pendingTraceAnchor = null;
+  let traceReturnAnchor = null;
   let pendingFocusEntryId = null;
   let appliedFocusKey = "";
   let focusHighlightTimer = null;
@@ -797,9 +798,60 @@
     }
   }
 
-  function captureTraceViewportAnchor() {
+  // The compact transcript already defines the boundaries of folded activity.
+  // Use those neighbors even when the expanded rows have no item ID of their own.
+  function traceActivityStart(response, previousId) {
+    let first = response;
+    while (first.previousElementSibling) {
+      if (first.previousElementSibling.dataset.itemId === previousId) return first;
+      first = first.previousElementSibling;
+    }
+    return previousId === null ? first : response;
+  }
+
+  function traceResponse(scroller, itemId) {
+    return scroller.querySelector(
+      `article.eps-assistant[data-item-id="${CSS.escape(itemId)}"]`
+    );
+  }
+
+  function markTraceResponse(scroller, itemId) {
+    const response = traceResponse(scroller, itemId);
+    if (response) response.classList.add("is-activity-anchor");
+    else traceReturnAnchor = null;
+    return response;
+  }
+
+  function captureTraceViewportAnchor(button) {
     const scroller = root.querySelector('[data-scroll-key="transcript"]');
     if (!scroller) return null;
+    const response = button.closest("article.eps-assistant[data-item-id]:not(.is-streaming)");
+    if (!currentShowTrace && response?.dataset.itemId) {
+      let previous = response.previousElementSibling;
+      if (previous?.classList.contains("eps-delegation-strip")) {
+        previous = previous.previousElementSibling;
+      }
+      return {
+        activity: true,
+        itemId: response.dataset.itemId,
+        previousId: previous ? previous.dataset.itemId : null,
+        offsetFromTop: response.getBoundingClientRect().top - scroller.getBoundingClientRect().top,
+        fallbackScrollTop: scroller.scrollTop,
+        hadFocus: document.activeElement === button,
+      };
+    }
+    if (currentShowTrace && traceReturnAnchor) {
+      const { itemId, previousId } = traceReturnAnchor;
+      const reply = traceResponse(scroller, itemId);
+      // Scrolling away from the inspected turn restores normal viewport anchoring.
+      const viewport = scroller.getBoundingClientRect();
+      if (
+        reply && reply.getBoundingClientRect().bottom > viewport.top &&
+        traceActivityStart(reply, previousId).getBoundingClientRect().top < viewport.bottom
+      ) {
+        return { ...traceReturnAnchor, hadFocus: document.activeElement === button };
+      }
+    }
     const distFromBottom =
       scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
     const hasOverflow = scroller.scrollHeight > scroller.clientHeight + 4;
@@ -844,7 +896,9 @@
     }
 
     let match = null;
-    if (anchor.itemId) {
+    if (anchor.activity) {
+      match = markTraceResponse(scroller, anchor.itemId);
+    } else if (anchor.itemId) {
       match = scroller.querySelector(
         `[data-item-id="${CSS.escape(anchor.itemId)}"]`
       );
@@ -872,12 +926,34 @@
     }
 
     if (match) {
+      let offset = anchor.offsetFromTop;
+      if (anchor.activity) {
+        const response = match;
+        if (currentShowTrace) {
+          traceReturnAnchor = anchor;
+          const first = traceActivityStart(response, anchor.previousId);
+          const height = response.getBoundingClientRect().bottom - first.getBoundingClientRect().top;
+          if (height <= scroller.clientHeight) {
+            match = first;
+            offset = Math.max(0, Math.min(offset, (scroller.clientHeight - height) / 2));
+          } else {
+            // Keep the response and its nearest steps together for oversized turns.
+            offset = scroller.clientHeight / 2;
+          }
+        }
+        if (anchor.hadFocus) {
+          const control = currentShowTrace
+            ? root.querySelector(".eps-trace-toggle")
+            : response.querySelector(".eps-activity-pill");
+          control?.focus({ preventScroll: true });
+        }
+      }
       const scrollerRect = scroller.getBoundingClientRect();
       const matchRect = match.getBoundingClientRect();
       const currentOffset = matchRect.top - scrollerRect.top;
       scroller.scrollTop = Math.max(
         0,
-        scroller.scrollTop + (currentOffset - anchor.offsetFromTop)
+        scroller.scrollTop + (currentOffset - offset)
       );
       const dist =
         scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
@@ -1850,6 +1926,33 @@
     let mask = wasm.take_dirty_mask();
     if (mask === 0) return;
 
+    function patchTranscriptSibling(slot, replaceContents) {
+      const scroller = root.querySelector('[data-scroll-key="transcript"]');
+      if (!scroller) return replaceContents();
+
+      const viewport = scroller.clientHeight;
+      const atEnd = stickToBottom && !lastShellMeta?.is_empty &&
+        scroller.scrollTop + viewport >= scroller.scrollHeight;
+      const height = slot.offsetHeight;
+      const minHeight = slot.style.minHeight;
+      const priority = slot.style.getPropertyPriority?.("min-height");
+      try {
+        if (height) {
+          // WebKit can clamp the transcript's scrollTop while its sibling is
+          // empty. Flush the minimum height before detaching the old contents.
+          slot.style.minHeight = `${height}px`;
+          void slot.offsetHeight;
+        }
+        replaceContents();
+      } finally {
+        if (priority) slot.style.setProperty("min-height", minHeight, priority);
+        else slot.style.minHeight = minHeight;
+      }
+
+      // A taller replacement can genuinely shrink the viewport.
+      if (atEnd && scroller.clientHeight < viewport) scroller.scrollTop = scroller.scrollHeight;
+    }
+
     function patchComposerRegion(syncTextareaFromWasm) {
       const composerSlot = root.querySelector('[data-region="composer"]');
       if (!composerSlot) return;
@@ -1858,6 +1961,12 @@
         return;
       }
 
+      patchTranscriptSibling(composerSlot, () =>
+        replaceComposerContents(composerSlot, nextHtml, syncTextareaFromWasm)
+      );
+    }
+
+    function replaceComposerContents(composerSlot, nextHtml, syncTextareaFromWasm) {
       const prevTa = composerSlot.querySelector('textarea[name="prompt"]');
       const hadFocus = Boolean(prevTa && document.activeElement === prevTa);
       const prevVal = prevTa ? prevTa.value : null;
@@ -1921,7 +2030,7 @@
           if (hdr) {
             const nextHdrHtml = renderRegionStr(REGION_HEADER);
             if (lastRegionHtml.get(REGION_HEADER) !== nextHdrHtml) {
-              hdr.innerHTML = nextHdrHtml;
+              patchTranscriptSibling(hdr, () => { hdr.innerHTML = nextHdrHtml; });
               lastRegionHtml.set(REGION_HEADER, nextHdrHtml);
             }
           }
@@ -2018,6 +2127,10 @@
     const nextComposerTextVersion = meta.composer_text_version || 0;
     const sessionChanged = prevSessionId !== nextSessionId;
     const viewChanged = prevView !== nextView;
+    if (sessionChanged || viewChanged || !nextShowTrace) traceReturnAnchor = null;
+    if (sessionChanged || viewChanged || prevShowTrace === nextShowTrace || eventType !== "toggle_trace") {
+      pendingTraceAnchor = null;
+    }
     const composerChanged = nextComposerTextVersion !== prevComposerTextVersion;
     const setupChanged = lastShellMeta?.onboarding_stage !== meta.onboarding_stage ||
       lastShellMeta?.onboarding_visible !== meta.onboarding_visible;
@@ -2038,6 +2151,7 @@
         const prevTxSlot = root.querySelector('[data-region="transcript"]');
         const prevSection = prevTxSlot ? prevTxSlot.firstElementChild : null;
         if (prevSection && !prevSection.querySelector(".eps-transcript-loading")) {
+          prevSection.querySelector(".is-activity-anchor")?.classList.remove("is-activity-anchor");
           putTranscriptDomCache(prevSessionId, {
             node: prevSection,
             version: prevVersion,
@@ -2116,6 +2230,12 @@
     }
 
     const txSlot = root.querySelector('[data-region="transcript"]');
+    // Patching a command or receiving a stream update replaces the rows. Keep
+    // their sizing within the same view and trace mode, without repeating a jump.
+    const keepActivityId = !sessionChanged && !viewChanged && prevShowTrace === nextShowTrace &&
+      (mask & (DIRTY_TRANSCRIPT | DIRTY_WORKSPACE))
+      ? txSlot?.querySelector(".is-activity-anchor")?.dataset.itemId
+      : null;
     const hdrSlot = root.querySelector('[data-region="header"]');
     const artifactDrawerNeedsWorkspacePatch =
       artifactDrawerChanged || (nextArtifactDrawerOpen && Boolean(mask & DIRTY_WORKSPACE));
@@ -2214,6 +2334,7 @@
           // Restore Transcript if now in transcript view
           const nextTxScroller = wsSlot.querySelector('[data-scroll-key="transcript"]');
           if (nextTxScroller) {
+            if (keepActivityId) markTraceResponse(nextTxScroller, keepActivityId);
             bindTranscriptScroller(nextTxScroller);
             restoreBashOutputScrolls(wsSlot, prevBashScrolls);
             if (meta.is_empty) {
@@ -2347,7 +2468,7 @@
         const nextHdrHtml = renderRegionStr(REGION_HEADER);
         if (lastRegionHtml.get(REGION_HEADER) !== nextHdrHtml) {
           const savedHdrFocus = captureFocusDescriptor(hdrSlot);
-          hdrSlot.innerHTML = nextHdrHtml;
+          patchTranscriptSibling(hdrSlot, () => { hdrSlot.innerHTML = nextHdrHtml; });
           lastRegionHtml.set(REGION_HEADER, nextHdrHtml);
           if (savedHdrFocus) restoreFocusDescriptor(hdrSlot, savedHdrFocus);
         }
@@ -2385,6 +2506,7 @@
               ? captureFocusDescriptor(txSlot)
               : null;
             txSlot.innerHTML = nextTxHtml;
+            if (keepActivityId) markTraceResponse(txSlot, keepActivityId);
             lastRegionHtml.set(REGION_TRANSCRIPT, nextTxHtml);
             lastRegionHtml.delete(REGION_STREAM_TAIL);
             if (savedBashScrolls) restoreBashOutputScrolls(txSlot, savedBashScrolls);
@@ -3819,7 +3941,7 @@
     } else if (action === "clear-blind-relay-config") {
       clearBlindRelayConfig();
     } else if (action === "toggle-trace") {
-      pendingTraceAnchor = captureTraceViewportAnchor();
+      pendingTraceAnchor = captureTraceViewportAnchor(btn);
       dispatchUiEvent({ type: "toggle_trace" }, true);
     } else if (action === "respond-card") {
       dispatchUiEvent(
