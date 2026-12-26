@@ -115,7 +115,8 @@ pub struct RunArgs {
     #[arg(long, value_name = "USD")]
     pub max_usd: Option<f64>,
 
-    /// Number of independent trials to run per selected case (default: 1).
+    /// Run each selected case K times. A single trial omits trial_index.
+    /// Repeated trials use indices 1 through K. Use the same K for both reports.
     #[arg(long, default_value_t = 1, value_name = "K")]
     pub trials: usize,
 
@@ -140,7 +141,8 @@ pub struct CompareArgs {
     #[arg(long)]
     pub json: bool,
 
-    /// Exit non-zero if any passing baseline case regressed in candidate.
+    /// Exit 1 if a baseline pass becomes a failure or error for the same case ID
+    /// and optional trial_index. Unmatched baseline passes trigger a warning only.
     #[arg(long)]
     pub fail_on_regression: bool,
 }
@@ -289,6 +291,15 @@ async fn cmd_run(
         return Err("no eval cases matched the requested filter".to_owned());
     }
 
+    let result_count = selected
+        .len()
+        .checked_mul(args.trials)
+        .ok_or("--trials is too large for the number of selected cases")?;
+    let mut results: Vec<CaseReport> = Vec::new();
+    results
+        .try_reserve_exact(result_count)
+        .map_err(|e| format!("cannot reserve {result_count} results ({e}). Reduce --trials"))?;
+
     let run_mode = if args.live {
         RunMode::Live
     } else if args.mock
@@ -324,7 +335,6 @@ async fn cmd_run(
         );
     }
 
-    let mut results: Vec<CaseReport> = Vec::with_capacity(selected.len() * args.trials);
     for trial in 1..=args.trials {
         for case in &selected {
             let mut res = match case.spec.suite {
@@ -433,11 +443,31 @@ fn cmd_compare(args: CompareArgs) -> Result<ExitCode, String> {
         print!("{}", render_compare_markdown(&diff));
     }
 
-    if args.fail_on_regression && !diff.regressions.is_empty() {
-        Ok(ExitCode::from(1))
-    } else {
-        Ok(ExitCode::SUCCESS)
+    if args.fail_on_regression {
+        let unpaired_passes = diff
+            .removed
+            .iter()
+            .filter(|row| row.baseline_status == Some(CaseStatus::Pass))
+            .count();
+        if unpaired_passes > 0 {
+            let passed = base.summary.passed;
+            let checked = passed - unpaired_passes;
+            let total = base.summary.total;
+            let paired = total - diff.removed.len();
+            // A closed stderr pipe must not change the comparison's exit status.
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "warning: --fail-on-regression checked {checked} of {passed} passing baseline rows. \
+                 Paired {paired} of {total} baseline rows by case ID and trial_index. \
+                 Use the same case selection and --trials value in both runs."
+            );
+        }
+        if !diff.regressions.is_empty() {
+            return Ok(ExitCode::from(1));
+        }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn select_cases<'a>(

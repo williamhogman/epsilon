@@ -27,6 +27,20 @@ harness evals with a single command (`./tools/eval`).
 Reports default to `.epsilon-evals/eval-report-<epoch_ms>.json` (git-ignored) or
 any explicit `--out <path>`.
 
+## Comparing repeated trials (proposed)
+
+Run the same selection with the same `--trials <K>` on each revision and save
+the reports to separate paths. Each selected case produces one row per trial.
+The default run and `--trials 1` omit `trial_index`. Repeated trials use
+`trial_index` values from 1 through K.
+
+`compare` pairs rows by case ID and optional `trial_index`. A single unindexed
+run shares no pairs with a repeated run, even for the same cases. Those rows
+appear as removed and added. For valid reports, `--fail-on-regression` exits 1
+only when a paired baseline pass becomes a failure or error. If any baseline
+pass lacks a match, stderr shows how many passes the check covered. Exit 0
+can mean no rows were paired.
+
 ## Opt-In Live Model Runs (Trajectory Suite)
 
 Live API calls NEVER run by default or in CI. To evaluate a real model on the
