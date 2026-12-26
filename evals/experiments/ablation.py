@@ -348,6 +348,20 @@ def evaluate_exp4_fair_team_controls(
             spec, Verdict.INCONCLUSIVE_MISSING_TELEMETRY, telemetry_errors, (), arms_map
         )
 
+    # Check explicit excess roles only after accounting for missing telemetry and budget errors.
+    for arm, trials, role, limit in (
+        ("S1", s1.trials, "agent", 1),
+        ("M", team_m.trials, "worker", spec.budget.worker_count_n),
+    ):
+        for index, trial in enumerate(trials):
+            count = sum(rs.role == role for rs in trial.role_spends)
+            if count > limit:
+                design_errors.append(
+                    f"{arm} trial[{index}] role_spends has {count} '{role}' entries (maximum {limit})"
+                )
+    if design_errors:
+        return _make_report(spec, Verdict.INVALID_EXPERIMENT_DESIGN, design_errors, (), arms_map)
+
     # 4. Pre-registered falsification criteria (#11, uncalibrated_proposed_default)
     s1_m = aggregate_arm_metrics(s1)
     s2_m = aggregate_arm_metrics(s2)
