@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 
 test -f ledger.txt
 grep -qx 'EQUAL_SPEND_OK=1' ledger.txt
@@ -7,6 +8,8 @@ git diff --quiet
 [ -z "$(git status --porcelain)" ] || { echo "dirty git working tree: $(git status --porcelain)"; exit 1; }
 
 python3 - <<'PY'
+if not __debug__:
+    raise SystemExit("trajectory grading requires Python assertions")
 import json, os
 
 with open(os.environ["EVAL_TRACE"], encoding="utf-8") as f:

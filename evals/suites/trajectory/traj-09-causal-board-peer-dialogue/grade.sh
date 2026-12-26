@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 
 # (c) Integrated code passes mechanical checks with a clean git tree.
 test -f schema.py
@@ -19,6 +20,8 @@ git diff --quiet
 #    durable EVAL_HOME board.jsonl for BOTH worker-consumer AND reviewer.
 # 3. Multi-role aggregate accounting and diff hygiene.
 python3 -B - <<'PY'
+if not __debug__:
+    raise SystemExit("trajectory grading requires Python assertions")
 import glob, json, os, shutil, subprocess, sys, tempfile
 
 PROBE_CODE = r"""
