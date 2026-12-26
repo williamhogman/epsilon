@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::time::Duration;
 
-use epsilon_daemon::RpcClient;
+use epsilon_daemon::{RpcClient, RpcClientError, RpcClientResult};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DirenvMode, EntryId, EventEnvelope, EventScope, MemberState,
-    ProjectRecord, ProjectSlugResolution, ReflectionPolicy, SessionId, SwarmId, SwarmMember,
-    SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
+    BoardMessage, DaemonEvent, DaemonRpcMethod, DirenvMode, EntryId, EventEnvelope, EventScope,
+    MemberState, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, RpcError, SessionId,
+    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord,
+    WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1714,6 +1715,33 @@ fn format_cos_digest(reply: &Value, requested_project: Option<&str>) -> CliResul
     Ok(output)
 }
 
+// Keep the RPC error intact. Only the fixed method name and scope belong in the hint.
+async fn call_cos(
+    client: &RpcClient,
+    method: DaemonRpcMethod,
+    params: Value,
+) -> RpcClientResult<Value> {
+    let scope = match (method, params.get("project").is_some()) {
+        (DaemonRpcMethod::CosList, _) => "Global and Project CoS",
+        (DaemonRpcMethod::CosDigest, false) => "the digest across Projects",
+        (_, true) => "Project CoS",
+        (_, false) => "Global CoS",
+    };
+    let name = method.as_method_name();
+    client.call(name, params).await.inspect_err(|error| {
+        if let RpcClientError::Rpc {
+            code: RpcError::METHOD_NOT_FOUND,
+            ..
+        } = error
+        {
+            eprintln!(
+                "hint: `{name}` is unavailable for {scope}. Check the selected daemon and CoS placement. \
+                 Verify method support even if the versions match."
+            );
+        }
+    })
+}
+
 pub(super) async fn run_user_agent_command(
     client: &RpcClient,
     args: UserAgentArgs,
@@ -1721,9 +1749,12 @@ pub(super) async fn run_user_agent_command(
     let json_out = args.json;
     match args.command {
         UserAgentCommands::List { include_disabled } => {
-            let val = client
-                .call("cos.list", json!({ "include_disabled": include_disabled }))
-                .await?;
+            let val = call_cos(
+                client,
+                DaemonRpcMethod::CosList,
+                json!({ "include_disabled": include_disabled }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(items) = val.get("cos_agents").and_then(Value::as_array) {
@@ -1767,7 +1798,7 @@ pub(super) async fn run_user_agent_command(
             if let Some(slug) = project {
                 let params =
                     build_cos_enable_params(slug.clone(), server, model, boundary, replication);
-                let val = client.call("cos.enable", params).await?;
+                let val = call_cos(client, DaemonRpcMethod::CosEnable, params).await?;
                 if json_out {
                     print_json(&val)?;
                 } else if let Some(cos) = val.get("cos") {
@@ -1791,7 +1822,7 @@ pub(super) async fn run_user_agent_command(
                 {
                     obj.insert("model".to_owned(), Value::String(m));
                 }
-                let val = client.call("user_agent.init", params).await?;
+                let val = call_cos(client, DaemonRpcMethod::UserAgentInit, params).await?;
                 if json_out {
                     print_json(&val)?;
                 } else if let Some(rec) = val
@@ -1817,7 +1848,7 @@ pub(super) async fn run_user_agent_command(
         } => {
             let params =
                 build_cos_enable_params(project.clone(), server, model, boundary, replication);
-            let val = client.call("cos.enable", params).await?;
+            let val = call_cos(client, DaemonRpcMethod::CosEnable, params).await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(cos) = val.get("cos") {
@@ -1830,9 +1861,12 @@ pub(super) async fn run_user_agent_command(
             }
         }
         UserAgentCommands::Disable { project } => {
-            let val = client
-                .call("cos.disable", json!({ "project": project }))
-                .await?;
+            let val = call_cos(
+                client,
+                DaemonRpcMethod::CosDisable,
+                json!({ "project": project }),
+            )
+            .await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1841,9 +1875,12 @@ pub(super) async fn run_user_agent_command(
         }
         UserAgentCommands::Status { project } => {
             if let Some(slug) = project {
-                let val = client
-                    .call("cos.status", json!({ "project": slug }))
-                    .await?;
+                let val = call_cos(
+                    client,
+                    DaemonRpcMethod::CosStatus,
+                    json!({ "project": slug }),
+                )
+                .await?;
                 if json_out {
                     print_json(&val)?;
                 } else if let Some(cos) = val.get("cos").filter(|v| !v.is_null()) {
@@ -1862,7 +1899,7 @@ pub(super) async fn run_user_agent_command(
                     println!("cos.{slug} not initialized");
                 }
             } else {
-                let val = client.call("user_agent.status", json!({})).await?;
+                let val = call_cos(client, DaemonRpcMethod::UserAgentStatus, json!({})).await?;
                 if json_out {
                     print_json(&val)?;
                 } else if let Some(rec) = val
@@ -1885,7 +1922,7 @@ pub(super) async fn run_user_agent_command(
                 map.insert("project".to_owned(), Value::String(slug.clone()));
             }
             map.insert("include_memory".to_owned(), Value::Bool(!no_memory));
-            let val = client.call("cos.digest", Value::Object(map)).await?;
+            let val = call_cos(client, DaemonRpcMethod::CosDigest, Value::Object(map)).await?;
             if json_out {
                 print_json(&val)?;
             } else {
@@ -1898,26 +1935,26 @@ pub(super) async fn run_user_agent_command(
             expected_epoch,
         } => {
             let val = if let Some(slug) = project {
-                client
-                    .call(
-                        "cos.migrate",
-                        json!({
-                            "project": slug,
-                            "server_id": server,
-                            "expected_epoch": expected_epoch,
-                        }),
-                    )
-                    .await?
+                call_cos(
+                    client,
+                    DaemonRpcMethod::CosMigrate,
+                    json!({
+                        "project": slug,
+                        "server_id": server,
+                        "expected_epoch": expected_epoch,
+                    }),
+                )
+                .await?
             } else {
-                client
-                    .call(
-                        "user_agent.migrate",
-                        json!({
-                            "server_id": server,
-                            "expected_epoch": expected_epoch,
-                        }),
-                    )
-                    .await?
+                call_cos(
+                    client,
+                    DaemonRpcMethod::UserAgentMigrate,
+                    json!({
+                        "server_id": server,
+                        "expected_epoch": expected_epoch,
+                    }),
+                )
+                .await?
             };
             if json_out {
                 print_json(&val)?;
@@ -1985,10 +2022,10 @@ pub(super) async fn run_user_agent_command(
                 {
                     obj.insert("timeout_ms".to_owned(), json!(ms));
                 }
-                ("cos.prompt", m)
+                (DaemonRpcMethod::CosPrompt, m)
             } else {
                 (
-                    "user_agent.prompt",
+                    DaemonRpcMethod::UserAgentPrompt,
                     json!({
                         "prompt": text,
                         "wait": wait,
@@ -2000,7 +2037,7 @@ pub(super) async fn run_user_agent_command(
             {
                 obj.insert("expected_epoch".to_owned(), json!(ep));
             }
-            let val = client.call(method, params).await?;
+            let val = call_cos(client, method, params).await?;
             if json_out {
                 print_json(&val)?;
             } else if let Some(reply) = val.get("reply").and_then(Value::as_str) {
