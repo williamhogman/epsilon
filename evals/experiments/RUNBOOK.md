@@ -132,6 +132,31 @@ Manifest: [manifests/exp-3a-board-evidence-fail-invalidation.json](manifests/exp
   `harness_friction_rate` rises `> 3.0 pp` OR duplicate failed hypotheses show
   zero reduction.
 
+#### Offline claim preflight (proposed)
+
+Suppose separate Board messages predict that `test_decimal` and
+`test_exponent` each pass on Git tree A. Compare these example results
+for `python3 -m unittest -v`.
+
+| Git tree | Exit | `test_decimal` | `test_exponent` |
+| --- | --- | --- | --- |
+| A | 1 | FAIL | PASS |
+| B | 1 | PASS | FAIL |
+
+Match each reply's `reply_to` to the original `op_id` within the Swarm.
+Compare the expected outcome with the named check from a trusted run
+of the exact command on the cited tree. On A, dispute only the decimal
+pass claim. Preserve both claims and assess B separately. Leave the
+comparison unknown if the link is missing or ambiguous or the check
+has missing, duplicate or conflicting results within the run.
+
+Trace each post to the attempt that produced its result. A post can reuse
+an old result even after a fresh run. Identical runs can serve different
+purposes. Use the assignment made before execution to distinguish an
+independent recheck from repeating a rejected hypothesis. Leave
+`duplicate_failed_hypothesis_rate` unknown if the source, purpose or
+denominator is unclear.
+
 ### EXP-3b (Deliverable d, Part 2, Strictly Separate from 3a): Gist Projection
 
 Manifest: [manifests/exp-3b-board-gist-projection.json](manifests/exp-3b-board-gist-projection.json)
