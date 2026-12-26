@@ -38,8 +38,36 @@ execution. A compromised guest could forge both. Only a complete, explicitly
 accepted [CLI stream](../../crates/epsilon-cli/src/commands/tui_web.rs)
 with matching session, turns and tool results supplies telemetry. Retries,
 steering and other event sequences outside this probe are unsupported.
-Missing usage stays unknown and cost stays unset. This does no patch
-collection or task grading.
+Missing usage stays unknown and cost stays unset. The [adapter](epsilon_agent.py)
+records Agent telemetry. It does not commit edits, collect patches or
+grade tasks.
+
+### DeepSWE 1.1 patch collection (proposed)
+
+For the [20 selected tasks](../../docs/research/2026-12-25-agensh-evaluation.md),
+each pinned `task.toml` lists the patch in `artifacts`. The `command` in
+`[[verifier.collect]]` runs this diff in `/app`, where `<base>` stands for
+the literal commit matching `metadata.base_commit_hash`.
+
+```text
+git diff --binary <base> HEAD > /logs/artifacts/model.patch
+```
+
+Git compares the committed trees. If `HEAD` has the base tree, collection
+can succeed with an empty patch even when files are staged, modified or
+untracked. After a commit, later uncommitted edits stay out of the patch.
+
+Run this opt-in check only in disposable offline guests. Preserve the
+worktree without automatically committing or discarding changes.
+
+1. **Agent output.** Keep the accepted CLI log and telemetry for the attempt.
+2. **Collection.** Record the task ID, base, `HEAD`, Git status and
+   collector exit status. Require successful collection and a fresh
+   artifact. Compare its SHA-256 with the digest at the verifier input.
+3. **Outcome.** In a separate verifier, check the completed test reports
+   against the expected IDs and `reward.json`. Keep verified test failures
+   in the results. Leave collection errors, transfer failures, digest
+   mismatches and incomplete verification ungraded.
 
 ## ProgramBench (proposed)
 
