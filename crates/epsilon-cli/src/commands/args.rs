@@ -1157,7 +1157,9 @@ pub struct RunArgs {
     /// Target an existing session ID (defaults to `$EPSILON_SESSION` or creates a fresh session).
     #[arg(long, value_name = "ID")]
     pub session: Option<String>,
-    /// Boot a fresh session with a skill (`builtin:`, `global:`, or `repo:`). Repeat for each skill.
+    /// Boot a fresh session with `builtin:<name>` or `global:<name>`. Repeat for each Skill.
+    /// Omit `--session` and unset `EPSILON_SESSION`. Mesh scope forbids `repo:` Skills even
+    /// with `--cwd`.
     #[arg(long = "skill", value_name = "NS:NAME", value_parser = crate::agent::parse_boot_skill)]
     pub skills: Vec<String>,
     /// Workspace working directory used when creating a new session (defaults to cwd).
@@ -2622,4 +2624,23 @@ pub enum ReleaseCommands {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn run_help_explains_fresh_session_skill_scope() {
+        let err = super::parse_cli_from(["epsilon", "run", "--help"]).expect_err("run help");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for hint in [
+            "fresh session with `builtin:<name>` or `global:<name>`",
+            "Repeat for each Skill",
+            "Omit `--session` and unset `EPSILON_SESSION`",
+            "Mesh scope forbids `repo:` Skills even with `--cwd`",
+        ] {
+            assert!(help.contains(hint), "missing {hint} in {help}");
+        }
+    }
 }
