@@ -1,0 +1,93 @@
+# Offline benchmark evidence
+
+**Status (proposed).** These opt-in checks implement the
+[offline acceptance experiments](../../docs/research/2026-12-25-agensh-evaluation.md).
+A rejected run has no score. External spend and real credentials remain
+owner-only `[D8]`. From the repository root, the standard-library tests run with
+
+```sh
+python3 -B -m unittest discover -s evals/benchmarks -v
+```
+
+## Harbor (proposed)
+
+Use Harbor 0.24.0 with a trusted, disposable Linux environment. Provide Bash,
+coreutils, `/opt/epsilon/bin/epsilon`, a clean `/app` and a scripted Responses
+server on guest loopback. Keep external networking, credentials, graders,
+solutions, host sockets and other trials outside the guest. The few path
+checks cannot enforce that isolation.
+
+```python
+from harbor.models.agent.context import AgentContext
+from evals.benchmarks.epsilon_agent import EpsilonAgent
+
+agent = EpsilonAgent(
+    logs_dir=logs, model_name="gpt-5", mock_port=port, max_tokens=cap, agent_timeout_sec=timeout
+)
+context = AgentContext()
+await agent.setup(environment)
+await agent.run(instruction, environment, context)
+telemetry = context.metadata["epsilon_telemetry"]
+log_path = logs / telemetry["log"]
+```
+
+This fixture uses a fresh Daemon home and Project and a single normal prompt.
+It compares the downloaded bytes with a digest of the attempt ID and CLI
+stdout from the same command. This detects a stale transfer under trusted
+execution. A compromised guest could forge both. Only a complete, explicitly
+accepted [CLI stream](../../crates/epsilon-cli/src/commands/tui_web.rs)
+with matching session, turns and tool results supplies telemetry. Retries,
+steering and other event sequences outside this probe are unsupported.
+Missing usage stays unknown and cost stays unset. This does no patch
+collection or task grading.
+
+## ProgramBench (proposed)
+
+Use a trusted local Git checkout at the selected [pin](../experiments/controls.py)
+and an interpreter with ProgramBench dependencies and package metadata.
+`prospective` selects `895f6591` and `replication` selects `27f02157`. Both
+report version 1.2.5. Select IDs independently of the result manifest.
+
+```python
+from pathlib import Path
+from evals.benchmarks.programbench import score_run
+
+scores = score_run(
+    Path("run/manifest.json"),
+    checkout=checkout,
+    mode="prospective",
+    instances=["universal-ctags__ctags.243595e"],
+)
+```
+
+The JSON manifest has exactly `evaluator_commit` (full pin) and `instances`
+(an array). Each entry has these fields.
+
+| Field | Required value (proposed) |
+| --- | --- |
+| `instance_id` | Selected task directory name |
+| `instance` | Object with the same `instance_id` and exact `branches` from `src/programbench/data/tasks/<id>/tests.json` |
+| `active_branches` | Unique array of all non-ignored branch names |
+| `eval_sha256` | Lowercase SHA-256 of `<id>/<id>.eval.json` beside the manifest |
+
+Every active branch needs listed results. Every non-ignored listed test
+needs one pass or failure. Only ignored tests may be skipped. Duplicate
+identities, branch errors and incomplete results invalidate the run.
+At both pins the FFmpeg task's `tests.json` lists no tests on active
+branches `ac2ea32e87c1` and `41cceff0142d`, so this check leaves it unscored.
+
+Supply an unsplit `EvaluationResult` with exactly one successful
+`results_read` log entry per active branch. Each needs its `branch`,
+integer `returncode` of zero and pytest JUnit XML in `output`. Split log
+sidecars, ambiguous retries, worker crashes and malformed reports invalidate
+the run. When present, `run_tests` immediately precedes its report and may
+exit with one for a recorded failure. The pinned parser must reproduce every
+row, including ignored and unlisted tests and their `extra` fields, in any
+order. `validate_eval` alone checks row coverage and cannot admit a score.
+
+The returned fractions come from unchanged upstream `score_instance` on
+private copies of the admitted files. Git supplies scorer source and task
+metadata directly from the selected commit. The scorer retains its own
+ignored and unlisted test rules. This checks file consistency, without
+establishing which images, archives or evaluator produced the files, or
+authenticating a mutually consistent pair of forged rows and logs.
