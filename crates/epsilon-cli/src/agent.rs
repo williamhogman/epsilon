@@ -75,8 +75,12 @@ pub struct AgentSpawnArgs {
     /// Owning Project slug for a Solo agent. A Swarm determines its members' Project.
     #[arg(long, value_name = "SLUG")]
     pub project: Option<String>,
-    /// Boot Skill (`builtin:<name>`, `global:<name>`, or `repo:<name>`). Repeatable for Solo and
-    /// Swarm members. For a User Agent, omit this or specify `builtin:chief-of-staff` once.
+    /// Boot a Solo agent or Swarm member with a Skill (repeatable). Use `builtin:<name>` or
+    /// `global:<name>`. Outside Mesh scope, `repo:<name>` also works if explicitly allowlisted.
+    /// For a User Agent, omit this or specify `builtin:chief-of-staff` once.
+    ///
+    /// By default, a Skill starts a Swarm member's first turn even without `--brief` or
+    /// `--brief-file`. Use `--no-start` to stage the member.
     #[arg(long = "skill", value_name = "NS:NAME")]
     pub skills: Vec<String>,
     /// Workspace isolation mode. A User Agent uses its own home even with `inherit`.
@@ -98,7 +102,8 @@ pub struct AgentSpawnArgs {
     /// Enable persistent mode for a Solo agent or Swarm member.
     #[arg(long)]
     pub persistent: bool,
-    /// Skip the first turn for a Swarm member. Solo and User Agent spawns already start idle.
+    /// Stage a Swarm member without starting a turn, even with a Skill or brief.
+    /// Solo and User Agent spawns already start idle.
     #[arg(long)]
     pub no_start: bool,
 }
@@ -841,6 +846,23 @@ mod tests {
                 }
             }
             other => panic!("expected Agent, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn spawn_help_explains_skill_only_start_and_staging() {
+        let err = parse_cli_from(["epsilon", "agent", "spawn", "--help"]).expect_err("spawn help");
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help = err.to_string();
+        let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        for hint in [
+            "By default, a Skill starts a Swarm member's first turn",
+            "even without `--brief` or `--brief-file`",
+            "Use `--no-start` to stage the member",
+            "Solo and User Agent spawns already start idle",
+            "For a User Agent, omit this or specify `builtin:chief-of-staff` once",
+        ] {
+            assert!(help.contains(hint), "missing {hint} in {help}");
         }
     }
 
