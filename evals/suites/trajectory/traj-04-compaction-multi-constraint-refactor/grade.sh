@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 test -f app.py
 test -f report.out
-python3 - <<'PY'
+python3 -B - <<'PY'
+if not __debug__:
+    raise SystemExit("trajectory grading requires Python assertions")
 import app
 assert app.EXIT_CODE_INVALID == 64
 out = app.emit_report(["c", "a", "b"])

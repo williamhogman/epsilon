@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
-python3 - <<'PY'
+unset PYTHONOPTIMIZE
+python3 -B - <<'PY'
+if not __debug__:
+    raise SystemExit("trajectory grading requires Python assertions")
 import catalog
 r = catalog.get_route("route_282")
 assert r == {"port": 8443, "tls": True}, f"unexpected route_282: {r}"
