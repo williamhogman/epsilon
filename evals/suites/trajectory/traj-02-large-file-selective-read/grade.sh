@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset PYTHONOPTIMIZE
-python3 -B - <<'PY'
+# -B still reads stale bytecode. Use a non-directory prefix, inherited by children
+# and passed explicitly for interpreters that ignore the environment.
+export PYTHONPYCACHEPREFIX=/dev/null
+python3 -B -X pycache_prefix=/dev/null - <<'PY'
 if not __debug__:
     raise SystemExit("trajectory grading requires Python assertions")
 import catalog

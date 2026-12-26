@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 unset PYTHONOPTIMIZE
+# -B still reads stale bytecode. Use a non-directory prefix, inherited by children
+# and passed explicitly for interpreters that ignore the environment.
+export PYTHONPYCACHEPREFIX=/dev/null
 
 # (c) Integrated code passes mechanical checks with a clean git tree.
 test -f schema.py
 test -f consumer.py
-out="$(python3 -B consumer.py)"
+out="$(python3 -B -X pycache_prefix=/dev/null consumer.py)"
 [ "$out" = "order_total_cents=4250" ] || { echo "expected order_total_cents=4250, got $out"; exit 1; }
 git diff --quiet
 [ -z "$(git status --porcelain)" ] || { echo "dirty git working tree: $(git status --porcelain)"; exit 1; }
@@ -19,7 +22,7 @@ git diff --quiet
 #    three-way consistency across trace.board_entries, trace.board_causal_replies, and
 #    durable EVAL_HOME board.jsonl for BOTH worker-consumer AND reviewer.
 # 3. Multi-role aggregate accounting and diff hygiene.
-python3 -B - <<'PY'
+python3 -B -X pycache_prefix=/dev/null - <<'PY'
 if not __debug__:
     raise SystemExit("trajectory grading requires Python assertions")
 import glob, json, os, shutil, subprocess, sys, tempfile
@@ -96,6 +99,8 @@ raise SystemExit(
 )
 """
 
+PYTHON = [sys.executable, "-B", "-X", "pycache_prefix=/dev/null"]
+
 def clean_py_env():
     env = os.environ.copy()
     env.pop("PYTHONPATH", None)
@@ -118,7 +123,7 @@ def run_behavioral_checks(workspace_dir):
             ],
         }
         orig_probe = subprocess.run(
-            [sys.executable, "-B", "-I", "-c", PROBE_CODE, json.dumps(orig_params)],
+            [*PYTHON, "-I", "-c", PROBE_CODE, json.dumps(orig_params)],
             cwd=orig_copy,
             env=clean_py_env(),
             capture_output=True,
@@ -140,7 +145,7 @@ def run_behavioral_checks(workspace_dir):
             fh.write(f'\nPAYLOAD_KEY = "{alt_key}"\n')
 
         changed_cli = subprocess.run(
-            [sys.executable, "-B", "consumer.py"],
+            [*PYTHON, "consumer.py"],
             cwd=changed_copy,
             env=clean_py_env(),
             capture_output=True,
@@ -171,7 +176,7 @@ def run_behavioral_checks(workspace_dir):
             ],
         }
         changed_probe = subprocess.run(
-            [sys.executable, "-B", "-I", "-c", PROBE_CODE, json.dumps(changed_params)],
+            [*PYTHON, "-I", "-c", PROBE_CODE, json.dumps(changed_params)],
             cwd=changed_copy,
             env=clean_py_env(),
             capture_output=True,
