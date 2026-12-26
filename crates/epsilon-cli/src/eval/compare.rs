@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::schema::{CaseReport, CaseStatus, EvalReport, UsageStatus, round4, round6};
+use super::schema::{
+    self, AggregateSummary, CaseReport, CaseStatus, EvalReport, UsageStatus, round4, round6,
+};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct MetricDelta {
@@ -147,6 +149,111 @@ impl OutcomeCounts {
     }
 }
 
+// Older v1 reports default an omitted status to Complete. Honor any explicit
+// incomplete status, otherwise use the writer's rule for missing telemetry.
+fn usage_status(status: UsageStatus, complete: bool, missing: u64, observed: u64) -> UsageStatus {
+    if status != UsageStatus::Complete || (complete && missing == 0) {
+        status
+    } else if observed > 0 {
+        UsageStatus::Partial
+    } else {
+        UsageStatus::Unknown
+    }
+}
+
+fn summary_usage(s: &AggregateSummary) -> (u64, UsageStatus) {
+    let observed = if s.observed_tokens > 0 {
+        s.observed_tokens
+    } else {
+        s.total_tokens
+    };
+    let status = usage_status(
+        s.usage_status,
+        s.usage_complete,
+        s.missing_usage_count,
+        observed,
+    );
+    (observed, status)
+}
+
+fn role_usage_status(r: &schema::RoleAccounting) -> UsageStatus {
+    usage_status(
+        r.usage_status,
+        r.usage_complete,
+        r.missing_usage_count,
+        r.observed_tokens,
+    )
+}
+
+fn case_actual_tokens(case: &CaseReport) -> Option<u64> {
+    case.effective_actual_tokens()
+        .filter(|_| case.accounting.usage_status == UsageStatus::Complete)
+}
+
+fn validate_usage(side: &str, report: &EvalReport) -> Result<(), String> {
+    let invalid = |scope: &str| {
+        format!("invalid {side} report: known totals conflict with incomplete usage in {scope}")
+    };
+    let s = &report.summary;
+    let summary_complete = summary_usage(s).1 == UsageStatus::Complete;
+    if !summary_complete
+        && (s.actual_tokens.is_some()
+            || s.capped_tokens.is_some()
+            || s.estimated_usd.is_some()
+            || s.cached_input_tokens.is_some()
+            || s.cache_write_tokens.is_some()
+            || s.reasoning_tokens.is_some()
+            || s.cache_hit_ratio.is_some())
+    {
+        return Err(invalid("summary"));
+    }
+
+    // Missing usage propagates to the enclosing aggregate and the matching
+    // role across cases. Other roles can still have complete telemetry.
+    let invalid_role = |r: &schema::RoleAccounting, aggregate_complete: bool| {
+        role_usage_status(r) != UsageStatus::Complete
+            && (aggregate_complete
+                || r.actual_tokens.is_some()
+                || r.estimated_usd.is_some()
+                || r.cached_input_tokens.is_some()
+                || r.cache_write_tokens.is_some()
+                || r.reasoning_tokens.is_some()
+                || r.cache_hit_ratio.is_some())
+    };
+    if s.role_accounting
+        .values()
+        .any(|r| invalid_role(r, summary_complete))
+    {
+        return Err(invalid("summary.role_accounting"));
+    }
+    for case in &report.cases {
+        let a = &case.accounting;
+        let case_complete = case_actual_tokens(case).is_some();
+        if !case_complete
+            && (summary_complete
+                || a.actual_tokens.is_some()
+                || a.capped_tokens.is_some()
+                || a.estimated_usd.is_some()
+                || a.cached_input_tokens.is_some()
+                || a.cache_write_tokens.is_some()
+                || a.reasoning_tokens.is_some()
+                || a.cache_hit_ratio.is_some())
+        {
+            return Err(invalid("case"));
+        }
+        for (name, role) in &a.role_accounting {
+            let role_complete = s
+                .role_accounting
+                .get(name)
+                .is_some_and(|r| role_usage_status(r) == UsageStatus::Complete);
+            if invalid_role(role, case_complete || role_complete) {
+                return Err(invalid("case.role_accounting"));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_outcomes(side: &str, report: &EvalReport) -> Result<(), String> {
     let mut all = OutcomeCounts::default();
     let mut by_suite = BTreeMap::<_, OutcomeCounts>::new();
@@ -250,6 +357,8 @@ pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<Compa
     validate_outcomes("baseline", base)?;
     validate_outcomes("candidate", cand)?;
     trial_check?;
+    validate_usage("baseline", base)?;
+    validate_usage("candidate", cand)?;
     Ok(compare_reports(base, cand))
 }
 
@@ -266,15 +375,16 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
     let mut unchanged_count = 0usize;
 
     for (&(id, trial_idx), b) in &base_map {
+        let b_actual = case_actual_tokens(b);
         match cand_map.get(&(id, trial_idx)) {
             Some(c) => {
+                let c_actual = case_actual_tokens(c);
                 let token_delta =
                     (c.effective_observed_tokens() as i64) - (b.effective_observed_tokens() as i64);
-                let actual_token_delta =
-                    match (b.effective_actual_tokens(), c.effective_actual_tokens()) {
-                        (Some(ba), Some(ca)) => Some((ca as i64) - (ba as i64)),
-                        _ => None,
-                    };
+                let actual_token_delta = match (b_actual, c_actual) {
+                    (Some(ba), Some(ca)) => Some((ca as i64) - (ba as i64)),
+                    _ => None,
+                };
                 let dur_delta =
                     (c.effective_wall_clock_ms() as i64) - (b.effective_wall_clock_ms() as i64);
                 if b.status == CaseStatus::Pass && c.status != CaseStatus::Pass {
@@ -287,8 +397,8 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
                         token_delta,
                         actual_token_delta,
                         duration_ms_delta: dur_delta,
-                        baseline_usage_complete: Some(b.is_usage_complete()),
-                        candidate_usage_complete: Some(c.is_usage_complete()),
+                        baseline_usage_complete: Some(b_actual.is_some()),
+                        candidate_usage_complete: Some(c_actual.is_some()),
                         classification: "regression".to_owned(),
                     });
                 } else if b.status != CaseStatus::Pass && c.status == CaseStatus::Pass {
@@ -301,8 +411,8 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
                         token_delta,
                         actual_token_delta,
                         duration_ms_delta: dur_delta,
-                        baseline_usage_complete: Some(b.is_usage_complete()),
-                        candidate_usage_complete: Some(c.is_usage_complete()),
+                        baseline_usage_complete: Some(b_actual.is_some()),
+                        candidate_usage_complete: Some(c_actual.is_some()),
                         classification: "improvement".to_owned(),
                     });
                 } else {
@@ -317,9 +427,9 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
                     baseline_status: Some(b.status),
                     candidate_status: None,
                     token_delta: -(b.effective_observed_tokens() as i64),
-                    actual_token_delta: b.effective_actual_tokens().map(|v| -(v as i64)),
+                    actual_token_delta: b_actual.map(|v| -(v as i64)),
                     duration_ms_delta: -(b.effective_wall_clock_ms() as i64),
-                    baseline_usage_complete: Some(b.is_usage_complete()),
+                    baseline_usage_complete: Some(b_actual.is_some()),
                     candidate_usage_complete: None,
                     classification: "removed".to_owned(),
                 });
@@ -329,6 +439,7 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
 
     for (&(id, trial_idx), c) in &cand_map {
         if !base_map.contains_key(&(id, trial_idx)) {
+            let c_actual = case_actual_tokens(c);
             added.push(CaseDiff {
                 id: id.to_owned(),
                 trial_index: trial_idx,
@@ -336,27 +447,19 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
                 baseline_status: None,
                 candidate_status: Some(c.status),
                 token_delta: c.effective_observed_tokens() as i64,
-                actual_token_delta: c.effective_actual_tokens().map(|v| v as i64),
+                actual_token_delta: c_actual.map(|v| v as i64),
                 duration_ms_delta: c.effective_wall_clock_ms() as i64,
                 baseline_usage_complete: None,
-                candidate_usage_complete: Some(c.is_usage_complete()),
+                candidate_usage_complete: Some(c_actual.is_some()),
                 classification: "added".to_owned(),
             });
         }
     }
 
-    let base_complete = base.summary.usage_complete && base.summary.missing_usage_count == 0;
-    let cand_complete = cand.summary.usage_complete && cand.summary.missing_usage_count == 0;
-    let base_observed = if base.summary.observed_tokens > 0 || base.summary.total_tokens == 0 {
-        base.summary.observed_tokens
-    } else {
-        base.summary.total_tokens
-    };
-    let cand_observed = if cand.summary.observed_tokens > 0 || cand.summary.total_tokens == 0 {
-        cand.summary.observed_tokens
-    } else {
-        cand.summary.total_tokens
-    };
+    let (base_observed, base_status) = summary_usage(&base.summary);
+    let (cand_observed, cand_status) = summary_usage(&cand.summary);
+    let base_complete = base_status == UsageStatus::Complete;
+    let cand_complete = cand_status == UsageStatus::Complete;
     let base_actual = if base_complete {
         Some(
             base.summary
@@ -453,8 +556,8 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
                     br.map_or(0.0, |r| r.missing_usage_count as f64),
                     cr.map_or(0.0, |r| r.missing_usage_count as f64),
                 ),
-                baseline_usage_status: br.map(|r| r.usage_status),
-                candidate_usage_status: cr.map(|r| r.usage_status),
+                baseline_usage_status: br.map(role_usage_status),
+                candidate_usage_status: cr.map(role_usage_status),
                 estimated_usd: opt_delta_usd(
                     br.and_then(|r| r.estimated_usd),
                     cr.and_then(|r| r.estimated_usd),
@@ -485,8 +588,8 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
         swarm_overhead: opt_delta(base.summary.swarm_overhead, cand.summary.swarm_overhead),
         baseline_usage_complete: base_complete,
         candidate_usage_complete: cand_complete,
-        baseline_usage_status: base.summary.usage_status,
-        candidate_usage_status: cand.summary.usage_status,
+        baseline_usage_status: base_status,
+        candidate_usage_status: cand_status,
         missing_usage_count: delta(
             base.summary.missing_usage_count as f64,
             cand.summary.missing_usage_count as f64,
@@ -1349,5 +1452,142 @@ mod tests {
         assert!(md.contains("eval-side accounting/post-turn ceiling"));
         assert!(md.contains("| USD Cap Exceeded Cases | 1 | 0 | -1 |"));
         assert!(md.contains("| USD Cap Unknown Cases | 0 | 1 | +1 |"));
+    }
+
+    fn mixed_usage_report() -> EvalReport {
+        let mut case = sample_case("case\n1", CaseStatus::Fail, 370, 100);
+        case.swarm_overhead = None;
+        let mut worker = RoleAccounting::new("worker");
+        worker.turns = 1;
+        worker.observed_prompt_tokens = case.prompt_tokens;
+        worker.observed_output_tokens = case.output_tokens;
+        worker.observed_tokens = case.total_tokens;
+        worker.actual_tokens = Some(worker.observed_tokens);
+        worker.estimated_usd = Some(0.000983);
+
+        let mut reviewer = RoleAccounting::new("reviewer");
+        reviewer.turns = 1;
+        reviewer.actual_tokens = None;
+        reviewer.missing_usage_count = 1;
+        reviewer.usage_complete = false;
+        reviewer.usage_status = UsageStatus::Unknown;
+        let a = &mut case.accounting;
+        a.role_accounting.insert(worker.role.clone(), worker);
+        a.role_accounting.insert(reviewer.role.clone(), reviewer);
+        a.actual_tokens = None;
+        a.capped_tokens = None;
+        a.missing_usage_count = 1;
+        a.usage_complete = false;
+        a.usage_status = UsageStatus::Partial;
+        EvalReport::from_cases(1, "aaa".to_owned(), RunMode::Mock, None, None, vec![case])
+    }
+
+    fn assert_invalid_usage(bad: &EvalReport) {
+        let valid = trial_report(&[(None, CaseStatus::Pass)]);
+        for (side, base, cand) in [("baseline", bad, &valid), ("candidate", &valid, bad)] {
+            let err = try_compare_reports(base, cand).expect_err("contradictory usage");
+            assert!(err.contains(side) && err.contains("usage"), "{err}");
+            assert!(!err.contains('\n'));
+        }
+    }
+
+    const INCOMPLETE_SCOPES: [&str; 4] = [
+        "/summary",
+        "/cases/0",
+        "/summary/role_accounting/reviewer",
+        "/cases/0/role_accounting/reviewer",
+    ];
+
+    #[test]
+    fn compare_rejects_known_totals_for_incomplete_usage() {
+        let partial = serde_json::to_value(mixed_usage_report()).unwrap();
+        for path in INCOMPLETE_SCOPES {
+            for field in [
+                "actual_tokens",
+                "capped_tokens",
+                "estimated_usd",
+                "cached_input_tokens",
+                "cache_write_tokens",
+                "reasoning_tokens",
+                "cache_hit_ratio",
+            ] {
+                if field == "capped_tokens" && path.contains("role_accounting") {
+                    continue;
+                }
+                let mut bad = partial.clone();
+                bad.pointer_mut(path).unwrap()[field] = serde_json::json!(0);
+                assert_invalid_usage(&serde_json::from_value(bad).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn compare_rejects_complete_aggregates_over_incomplete_usage() {
+        let mut stale_summary = mixed_usage_report();
+        stale_summary.summary = trial_report(&[(None, CaseStatus::Fail)]).summary;
+        assert_invalid_usage(&stale_summary);
+
+        let mut stale_role = mixed_usage_report();
+        stale_role
+            .summary
+            .role_accounting
+            .insert("reviewer".to_owned(), RoleAccounting::new("reviewer"));
+        assert_invalid_usage(&stale_role);
+
+        let mut stale_case = mixed_usage_report();
+        let a = &mut stale_case.cases[0].accounting;
+        a.missing_usage_count = 0;
+        a.usage_complete = true;
+        a.usage_status = UsageStatus::Complete;
+        assert_invalid_usage(&stale_case);
+    }
+
+    #[test]
+    fn compare_preserves_legacy_and_mixed_roles_with_partial_usage_evidence() {
+        let mut legacy = serde_json::to_value(trial_report(&[(None, CaseStatus::Pass)])).unwrap();
+        for path in ["/summary", "/cases/0"] {
+            let row = legacy.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            for field in [
+                "usage_complete",
+                "usage_status",
+                "actual_tokens",
+                "capped_tokens",
+                "observed_tokens",
+                "wall_clock_ms",
+            ] {
+                row.remove(field);
+            }
+        }
+        let base = serde_json::from_value(legacy).unwrap();
+        let fields = ["usage_complete", "missing_usage_count", "usage_status"];
+        for retained in fields.into_iter().map(Some).chain([None]) {
+            let mut json = serde_json::to_value(mixed_usage_report()).unwrap();
+            for path in INCOMPLETE_SCOPES {
+                let row = json.pointer_mut(path).unwrap().as_object_mut().unwrap();
+                for field in fields {
+                    if retained.is_some_and(|keep| keep != field) {
+                        row.remove(field);
+                    }
+                }
+            }
+            let mut cand: EvalReport = serde_json::from_value(json).unwrap();
+            let diff = try_compare_reports(&base, &cand).expect("additive v1 usage");
+            assert_eq!(diff.actual_tokens.baseline, Some(200.0));
+            assert_eq!(diff.estimated_usd.baseline, None);
+            assert_eq!(diff.candidate_usage_status, UsageStatus::Partial);
+            assert_eq!(diff.observed_tokens.candidate, 370.0);
+            assert_eq!(diff.actual_tokens.candidate, None);
+            assert_eq!(diff.regressions[0].actual_token_delta, None);
+            assert_eq!(diff.regressions[0].candidate_usage_complete, Some(false));
+            let reviewer = &diff.role_deltas["reviewer"];
+            assert_eq!(reviewer.candidate_usage_status, Some(UsageStatus::Unknown));
+            assert_eq!(reviewer.actual_tokens.candidate, None);
+            let worker = &diff.role_deltas["worker"];
+            assert_eq!(worker.actual_tokens.candidate, Some(370.0));
+            assert_eq!(worker.estimated_usd.candidate, Some(0.000983));
+
+            cand.summary.estimated_usd = Some(0.0);
+            assert_invalid_usage(&cand);
+        }
     }
 }
