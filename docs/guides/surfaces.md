@@ -194,6 +194,55 @@ Two strict invariants govern Chief of Staff across every surface:
 1. **Never edits project repositories directly**: Chief of Staff operates in an isolated workspace (`~/.epsilon/scopes/<scope_id>/workspace`) and coordinates project work by posting on swarm boards or dispatching project-scoped workers.
 2. **Never impersonates `@user`**: Every message or Card delegated by the owner through Chief of Staff carries explicit non-impersonating provenance: `--from chief-of-staff --delegated-by user`.
 
+### Recover Project Chief of Staff follow-ups (proposed)
+
+A Project Chief of Staff (`cos/<slug>`) has its own isolated home. The
+[Daemon](../../crates/epsilon-daemon/src/state/driver.rs) refreshes memory
+at turn start. Compaction can omit a later handoff from the active context
+in that same turn. Even a current `## Status` digest can omit open work.
+
+Confirm that the host and physical working directory match the pinned
+node and isolated CoS home in trusted Project placement. Cross-check
+`cos.home_dir` for the Project slug with
+`epsilon cos status --project "${slug:?}" --json`. These steps assume
+exclusive owner access throughout. They cannot protect against concurrent
+changes, including those by another process running as the same user.
+
+Use a trusted local reader in a private `bash` call.
+
+1. Walk from a trusted root through the isolated home to the `memory`
+   directory using `openat` with `O_DIRECTORY` and `O_NOFOLLOW` for each
+   component. Match the home handle to the physical working directory.
+   Reject untrusted ownership or permissions anywhere along the path.
+2. Reject links and nonregular files. Open `MEMORY.md` once relative to
+   the held directory with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`. Confirm
+   with `fstat` that this is the same private regular file with one link.
+   Buffer the entire file from that handle within a safe bound. Reject NUL
+   or invalid UTF-8 anywhere. Before emitting any output, recheck all held
+   handles and their directory entries for changes in identity or metadata.
+3. Inspect `## Follow-ups` in bounded pieces from the validated buffer.
+   Never reopen the pathname to count or filter bytes. Repeat validation
+   for each new read. The [prompt](../../crates/epsilon-core/src/discovery.rs)
+   includes up to 32 KiB of memory. A [Bash result](../../crates/epsilon-core/src/agent_loop.rs)
+   can clip earlier, at 16 KiB by default.
+
+If checks are unavailable, the path is unsafe or changing, or the read is
+missing or incomplete, leave the path untouched. Skip updates and digest.
+Use independent Project records to check the source, assignee and holds.
+Defer affected actions. Reading a file grants no authority.
+
+Only while safe, exclusive access continues, check `## Status` separately
+with `epsilon cos digest --project "${slug:?}" --json`. This reads the path
+again. Compare `memory_summary` with the full body and check `memory_stale`.
+The [CoS store](../../crates/epsilon-core/src/user_agent.rs) caps each
+Project summary at 512 bytes and snapshots `memory/MEMORY.md` for backup.
+Keep open work and relevant owner preferences there, ahead of completed
+history. Separate notes may be unavailable after migration.
+
+The [Project CoS skill](../../skills/project-cos/SKILL.md) guides these
+checks after resumption, compaction and handoff writes. The Daemon does
+not enforce them.
+
 ## Zero-downtime daemon operations and self-upgrades
 
 ### Foreground, status, and graceful drain
