@@ -15,7 +15,24 @@ runtime behavior.
   exercising real git repositories, real git worktrees, real salvage refs, and
   JSONL `Session` tree preservation without daemons or credentials.
 
-## Fail-Closed Contract (`[D35]`)
+## Compaction control (proposed)
+
+`project_compacted_context` follows
+[`SessionTree::project_context`](../../../crates/epsilon-core/src/session_tree.rs)
+(ADR 0004). Each append selects its entry as the head. A `branch_head` record
+can select an earlier entry. The fixture checks IDs, parents and references
+in append order, including on inactive branches. An invalid reference raises
+`ValueError`. IDs must contain a character outside Unicode `White_Space`
+and are compared verbatim. The fixture uses abbreviated entries and checks tree structure
+only. It does not parse the full Rust payload schema.
+
+Without a Compaction node the projection is the full active branch. Otherwise
+it starts with the latest active Compaction node, then includes every other
+active entry after its `replaces_through_id` in order. The seed projects
+`ev-3` followed by `ev-2`. The metadata and replaced turn stay in the log
+(`[D16]`).
+
+## Fail-Closed Contract (proposed, `[D35]`)
 
 `evaluate_renewal(state, policy)` enforces existing swarm (`MemberState`),
 workspace (`WorkspaceBackend` modes `inherit`, `worktree`, `fork`), `Handoff`,
@@ -46,15 +63,36 @@ holds:
   arithmetic (no lossy `float` casts and no uncaught `OverflowError`):
   `seconds_since_last_renewal` must be `None` or `>= policy.cooldown_secs`, and
   `remaining` must be strictly above `policy.final_budget_ratio * total`.
-- Every supported state, worker, workspace (`mode`, `repo_path`,
+- The required state, worker, workspace (`mode`, `repo_path`,
   `uncommitted_changes`, `untracked_files`, `is_dirty`, `unmerged_commits`,
   `preservation_proof`), preservation proof, handoff, cooldown, and budget
-  field must be explicitly present. Omitting any supported field fails closed
+  fields must be explicitly present. Omitting a required field fails closed
   with `MALFORMED_STATE`, and `bool` passed as an integer or float fails closed
   with `INVALID_NUMERIC_TYPE`.
 
 All decisions return `preserve_session_tree=True` and `preserve_worktree=True`
 so evaluation trials never destroy uncommitted worker state (`[D35]`).
+
+### Git history in workspace snapshots (proposed)
+
+`inspect_git_workspace` records the absolute, resolved checkout path in
+`repo_path` and resolves `base_ref` once to the full `base_commit` ID.
+Evaluation rejects a missing or noncanonical checkout path for snapshots
+with a base. It checks the current `HEAD` against that commit, even if the
+named ref has moved. Git reads commit parents without replacement refs,
+grafts or the commit-graph cache for both the count and the ancestry proof.
+Either a true `unmerged_commits`
+flag or commits in `base_commit..HEAD` require proof covering the current
+`HEAD`. A present base without a repository, an invalid commit ID or a failed
+history check yields `MALFORMED_STATE`.
+
+Legacy and synthetic snapshots can omit `base_commit`. They still rely on
+`unmerged_commits` alone for history, so a clean commit after capture can go
+undetected. Legacy relative paths depend on the caller's working directory.
+Recapture a legacy snapshot against the intended checkout and base before
+relying on it. The comparison assumes a trusted base and a quiescent checkout.
+It cannot establish what previously occupied a moved branch or protect against
+concurrent writes.
 
 ## Policy Defaults and Caller-Supplied Thresholds
 
