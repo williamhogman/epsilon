@@ -78,10 +78,43 @@ worktree without automatically committing or discarding changes.
 
 ## ProgramBench (proposed)
 
-Use a trusted local Git checkout at the selected [pin](../experiments/controls.py)
-and an interpreter with ProgramBench dependencies and package metadata.
+Use a trusted local Git checkout at the selected [pin](../experiments/controls.py).
 `prospective` selects `895f6591` and `replication` selects `27f02157`. Both
 report version 1.2.5. Select IDs independently of the result manifest.
+
+### Inspect a selection offline (proposed)
+
+From the Epsilon root, list the catalog, then supply the chosen IDs in order.
+Set `checkout` to the checkout path and `first` and `second` to catalog IDs.
+
+```sh
+python3 -B -m evals.benchmarks.programbench_catalog \
+  --checkout "$checkout" --mode prospective --list
+python3 -B -m evals.benchmarks.programbench_catalog \
+  --checkout "$checkout" --mode prospective --instances "$first" "$second"
+```
+
+[Inspection](programbench_catalog.py) uses the Python standard library and
+Git with `--no-lazy-fetch` support. It checks `HEAD` and reads committed
+data with replacement objects and lazy fetching disabled. The catalog
+includes direct task directories with `task.yaml` and excludes `testorg__`
+fixtures. Inspection runs no checkout code, tasks or graders.
+
+For each selected ID, JSON shows any issues and, when available, the SHA-256
+of `tests.json` and counts per active branch. Each branch needs a listed
+result. An empty list blocks the task. An `only_ignored` branch still needs
+a result for a listed test, which may be skipped. At least one branch per
+task must have a non-ignored listed test.
+
+Any blocked task, unknown ID, fixture or duplicate makes
+`selection_metadata_complete` false and the command exits 1. Keep the
+original selection when reporting gaps. Exit 0 means the catalog was listed
+or the selected metadata met these checks. Neither outcome establishes
+coverage in a run or yields a score. Invocation and checkout errors exit 2.
+
+### Score a run (proposed)
+
+Use an interpreter with ProgramBench dependencies and package metadata.
 
 ```python
 from pathlib import Path
