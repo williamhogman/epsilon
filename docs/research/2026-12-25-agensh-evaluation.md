@@ -86,9 +86,11 @@ Epsilon revision `26f12f6b072f08b6ffd94e7562894f5f62d9b42d`.
 
 ### DeepSWE 1.1
 
-The reproduction guide specifies Harbor 0.24.0, `datacurve/deep-swe-1-1` at
-`sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5`
-and a 5,400 s Agent limit. These are the paper's 20 task IDs in guide order.
+The reproduction guide pins Harbor 0.24.0 and `datacurve/deep-swe-1-1` at
+`sha256:5affcd534fd90ac85d202d4c63f8b35ddc942140afdd5d60014a21365440a2f5`.
+For `team-sizes-20`, the guide sets `deadline_seconds=5400` per task
+attempt. All workers share this deadline. The clock runs while workers
+wake in stages. These are the paper's 20 task IDs in guide order.
 
 ```text
 datacurve/vulture-persistent-analysis-cache
@@ -129,14 +131,28 @@ datacurve/termenv-preserve-ansi-resets
 datacurve/happy-dom-deterministic-intersectionobserver
 ```
 
-**Observed controls.** The GitHub repository `datacurve-ai/deep-swe`
-at `0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea` specifies
-`datacurve-pier==0.3.1`. The 20 selected task specifications allow
-10,800 s per Agent and disable networking. The pilot ran the upstream
-collector and verifier directly with loopback only. Patch collection
-used disposable Linux guests under AMD64 emulation, as did verification
-for Happy DOM, Koota and Termenv. Both Oxvg results below came from
-native Linux/AMD64 runs.
+**Package comparison on 2026-12-26 UTC.** The GitHub codeload archive of
+`datacurve-ai/deep-swe` at `0b9fabbb63b9104d678fe965e1632f2dd9eaa2ea`
+and the pinned Harbor dataset listed the same 113 task names. For the
+paper's 20 tasks only, matching files by task-relative path yielded 200
+pairs. All 180 pairs other than `task.toml` matched in byte length and
+SHA-256, including the reference patches and tests.
+
+In all 20 `task.toml` pairs, only `agent.timeout_sec` differed (10,800 s
+on GitHub and 5,400 s on Harbor). Every selected specification set
+`verifier.timeout_sec` to 1,800 s and disabled networking.
+
+All 20 `tests/test.sh` files had execute permission in the GitHub archive
+and lacked it in the Harbor packages. The Harbor 0.24.0 verifier requests
+`chmod +x` before running `.sh` tests (`harbor/verifier/verifier.py` and
+`harbor/utils/scripts.py`). This comparison ran no tasks.
+
+**Observed controls.** The GitHub repository specifies
+`datacurve-pier==0.3.1`. The pilot ran the upstream collector and
+verifier directly with loopback only. Patch collection used disposable
+Linux guests under AMD64 emulation, as did verification for Happy DOM,
+Koota and Termenv. Both Oxvg results below came from native Linux/AMD64
+runs.
 
 On all four shared tasks, the empty patch earned reward 0 and the
 published solution earned 1. These controls cover four of the paper's
@@ -181,7 +197,6 @@ final root filesystems were smaller than 4 GB. Peak disk use is unknown.
 remains unscored. The verifier received the patch, then the host reached
 its 1,800 s wall limit including guest startup. The log lacks a final
 status or reward and cannot identify the command active at timeout.
-Byte equivalence with the Harbor package remains unverified.
 
 - **Setup failures can yield a false zero.** Seven discarded runs,
   including three reference solutions, exited successfully with reward 0.
