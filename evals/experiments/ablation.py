@@ -641,10 +641,17 @@ def evaluate_exp3b_board_gist_projection(
 # ---------------------------------------------------------------------------
 
 
+def _report_label(value: Any) -> str:
+    """Only interpolate plain identifiers into diagnostics, never format arbitrary objects."""
+    if type(value) is str and value and all(c.isalnum() or c in " ._-/:" for c in value):
+        return f"'{value}'"
+    return "(unavailable)"
+
+
 def _lost_edit_vetoes(observations: Iterable[tuple[str, Any, Any]]) -> tuple[str, ...]:
     """A confirmed positive edit count takes precedence over design errors [D35]."""
     return tuple(
-        f"[D35] HARD VETO: arm '{arm_id}' trial '{trial_id}' lost "
+        f"[D35] HARD VETO: arm {_report_label(arm_id)} trial {_report_label(trial_id)} lost "
         f"{lost} uncommitted dirty/untracked edit(s) (zero tolerance; automatic REJECT)"
         for arm_id, trial_id, lost in observations
         if is_known_positive_int(lost)
@@ -966,6 +973,15 @@ def evaluate_exp2_peer_suggestions(
 # ---------------------------------------------------------------------------
 
 
+def _supplied_arms(raw_arms: Any) -> Iterable[tuple[str, Any]]:
+    """Keep every arm occurrence for [D35], including repeated JSON keys."""
+    if isinstance(raw_arms, _controls._AmbiguousObject):
+        return raw_arms.pairs
+    if isinstance(raw_arms, Mapping):
+        return raw_arms.items()
+    return ()
+
+
 def _invalid_arm_report(
     spec: ExperimentSpec, raw_arms: Mapping[str, Any], reason: str
 ) -> DecisionReport:
@@ -973,8 +989,7 @@ def _invalid_arm_report(
     # Retain any [D35] evidence from readable trials without scoring the report.
     observations = []
     if spec.experiment_id == "EXP-1":
-        for name in ("control", "treatment"):
-            arm = raw_arms.get(name)
+        for name, arm in _supplied_arms(raw_arms):
             trials = arm.get("trials") if isinstance(arm, Mapping) else None
             if isinstance(trials, (list, tuple)):
                 observations.extend(
@@ -1001,6 +1016,11 @@ def evaluate_paired_experiment(
         if req not in raw_arms:
             return _invalid_arm_report(
                 spec, raw_arms, f"{spec.experiment_id} report missing required arm '{req}'"
+            )
+    for name in raw_arms:
+        if name not in required:
+            return _invalid_arm_report(
+                spec, raw_arms, f"{spec.experiment_id} report has unexpected arm {_report_label(name)}"
             )
     try:
         arms = {name: ArmReport.from_dict(raw_arms[name]) for name in required}
@@ -1041,8 +1061,7 @@ def _ambiguous_loss_vetoes(payload: Any) -> tuple[str, ...]:
     members = (
         (name, arm)
         for arms in json_field_values(payload, "arms")
-        for name in ("control", "treatment")
-        for arm in json_field_values(arms, name)
+        for name, arm in _supplied_arms(arms)
     )
     for name, arm in members:
         for trials in json_field_values(arm, "trials"):
@@ -1054,7 +1073,7 @@ def _ambiguous_loss_vetoes(payload: Any) -> tuple[str, ...]:
                 # reading is positive, the fact of loss is sufficient [D35].
                 if counts and all(is_known_positive_int(count) for count in counts):
                     return (
-                        f"[D35] HARD VETO: arm '{name}' reported lost uncommitted "
+                        f"[D35] HARD VETO: arm {_report_label(name)} reported lost uncommitted "
                         "dirty/untracked edits (zero tolerance; automatic REJECT)",
                     )
     return ()
