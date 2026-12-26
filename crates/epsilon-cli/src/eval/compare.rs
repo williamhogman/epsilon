@@ -339,6 +339,7 @@ fn validate_declared_trials(
 }
 
 /// Reject duplicate keys, inconsistent outcomes and invalid declared trials before grading.
+/// Returns an error if an emitted case delta is outside the range of `i64`.
 pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<CompareReport, String> {
     let mut trial_check = Ok(());
     for (side, report) in [("baseline", base), ("candidate", cand)] {
@@ -359,12 +360,67 @@ pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<Compa
     trial_check?;
     validate_usage("baseline", base)?;
     validate_usage("candidate", cand)?;
-    Ok(compare_reports(base, cand))
+    build_comparison(base, cand)
 }
 
 /// Compare reports with unique `(id, trial_index)` pairs and consistent outcome
 /// summaries. Use [`try_compare_reports`] for unvalidated scorecards.
+///
+/// # Panics
+///
+/// Panics if an emitted case delta does not fit in `i64`.
 pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
+    build_comparison(base, cand).expect("case deltas must fit in i64")
+}
+
+fn case_diff(
+    base: Option<&CaseReport>,
+    cand: Option<&CaseReport>,
+    classification: &str,
+) -> Result<CaseDiff, String> {
+    let case = cand
+        .or(base)
+        .ok_or("case diff requires at least one case")?;
+    let (id, trial_index) = case_key(case);
+    let checked_delta = |field: &str, from: u64, to: u64| {
+        i64::try_from(i128::from(to) - i128::from(from)).map_err(|_| {
+            let index = trial_index.map_or_else(|| "none".to_owned(), |i| i.to_string());
+            format!(
+                "cannot compare case {id:?} (trial_index={index}): {field} is outside the i64 range"
+            )
+        })
+    };
+
+    // An absent case contributes zero. Missing usage on a present case stays unknown.
+    let b_actual = base.map_or(Some(0), case_actual_tokens);
+    let c_actual = cand.map_or(Some(0), case_actual_tokens);
+    Ok(CaseDiff {
+        id: id.to_owned(),
+        trial_index,
+        suite: case.suite.as_str().to_owned(),
+        baseline_status: base.map(|c| c.status),
+        candidate_status: cand.map(|c| c.status),
+        token_delta: checked_delta(
+            "token_delta",
+            base.map_or(0, CaseReport::effective_observed_tokens),
+            cand.map_or(0, CaseReport::effective_observed_tokens),
+        )?,
+        actual_token_delta: match (b_actual, c_actual) {
+            (Some(b), Some(c)) => Some(checked_delta("actual_token_delta", b, c)?),
+            _ => None,
+        },
+        duration_ms_delta: checked_delta(
+            "duration_ms_delta",
+            base.map_or(0, CaseReport::effective_wall_clock_ms),
+            cand.map_or(0, CaseReport::effective_wall_clock_ms),
+        )?,
+        baseline_usage_complete: base.map(|_| b_actual.is_some()),
+        candidate_usage_complete: cand.map(|_| c_actual.is_some()),
+        classification: classification.to_owned(),
+    })
+}
+
+fn build_comparison(base: &EvalReport, cand: &EvalReport) -> Result<CompareReport, String> {
     let base_map: BTreeMap<_, _> = base.cases.iter().map(|c| (case_key(c), c)).collect();
     let cand_map: BTreeMap<_, _> = cand.cases.iter().map(|c| (case_key(c), c)).collect();
 
@@ -374,85 +430,22 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
     let mut removed = Vec::new();
     let mut unchanged_count = 0usize;
 
-    for (&(id, trial_idx), b) in &base_map {
-        let b_actual = case_actual_tokens(b);
-        match cand_map.get(&(id, trial_idx)) {
-            Some(c) => {
-                let c_actual = case_actual_tokens(c);
-                let token_delta =
-                    (c.effective_observed_tokens() as i64) - (b.effective_observed_tokens() as i64);
-                let actual_token_delta = match (b_actual, c_actual) {
-                    (Some(ba), Some(ca)) => Some((ca as i64) - (ba as i64)),
-                    _ => None,
-                };
-                let dur_delta =
-                    (c.effective_wall_clock_ms() as i64) - (b.effective_wall_clock_ms() as i64);
-                if b.status == CaseStatus::Pass && c.status != CaseStatus::Pass {
-                    regressions.push(CaseDiff {
-                        id: id.to_owned(),
-                        trial_index: trial_idx,
-                        suite: c.suite.as_str().to_owned(),
-                        baseline_status: Some(b.status),
-                        candidate_status: Some(c.status),
-                        token_delta,
-                        actual_token_delta,
-                        duration_ms_delta: dur_delta,
-                        baseline_usage_complete: Some(b_actual.is_some()),
-                        candidate_usage_complete: Some(c_actual.is_some()),
-                        classification: "regression".to_owned(),
-                    });
-                } else if b.status != CaseStatus::Pass && c.status == CaseStatus::Pass {
-                    improvements.push(CaseDiff {
-                        id: id.to_owned(),
-                        trial_index: trial_idx,
-                        suite: c.suite.as_str().to_owned(),
-                        baseline_status: Some(b.status),
-                        candidate_status: Some(c.status),
-                        token_delta,
-                        actual_token_delta,
-                        duration_ms_delta: dur_delta,
-                        baseline_usage_complete: Some(b_actual.is_some()),
-                        candidate_usage_complete: Some(c_actual.is_some()),
-                        classification: "improvement".to_owned(),
-                    });
-                } else {
-                    unchanged_count += 1;
-                }
+    for (key, &b) in &base_map {
+        match cand_map.get(key).copied() {
+            Some(c) if b.status == CaseStatus::Pass && c.status != CaseStatus::Pass => {
+                regressions.push(case_diff(Some(b), Some(c), "regression")?);
             }
-            None => {
-                removed.push(CaseDiff {
-                    id: id.to_owned(),
-                    trial_index: trial_idx,
-                    suite: b.suite.as_str().to_owned(),
-                    baseline_status: Some(b.status),
-                    candidate_status: None,
-                    token_delta: -(b.effective_observed_tokens() as i64),
-                    actual_token_delta: b_actual.map(|v| -(v as i64)),
-                    duration_ms_delta: -(b.effective_wall_clock_ms() as i64),
-                    baseline_usage_complete: Some(b_actual.is_some()),
-                    candidate_usage_complete: None,
-                    classification: "removed".to_owned(),
-                });
+            Some(c) if b.status != CaseStatus::Pass && c.status == CaseStatus::Pass => {
+                improvements.push(case_diff(Some(b), Some(c), "improvement")?);
             }
+            Some(_) => unchanged_count += 1,
+            None => removed.push(case_diff(Some(b), None, "removed")?),
         }
     }
 
-    for (&(id, trial_idx), c) in &cand_map {
-        if !base_map.contains_key(&(id, trial_idx)) {
-            let c_actual = case_actual_tokens(c);
-            added.push(CaseDiff {
-                id: id.to_owned(),
-                trial_index: trial_idx,
-                suite: c.suite.as_str().to_owned(),
-                baseline_status: None,
-                candidate_status: Some(c.status),
-                token_delta: c.effective_observed_tokens() as i64,
-                actual_token_delta: c_actual.map(|v| v as i64),
-                duration_ms_delta: c.effective_wall_clock_ms() as i64,
-                baseline_usage_complete: None,
-                candidate_usage_complete: Some(c_actual.is_some()),
-                classification: "added".to_owned(),
-            });
+    for (key, &c) in &cand_map {
+        if !base_map.contains_key(key) {
+            added.push(case_diff(None, Some(c), "added")?);
         }
     }
 
@@ -566,7 +559,7 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
         );
     }
 
-    CompareReport {
+    Ok(CompareReport {
         baseline_commit: base.git_commit.clone(),
         candidate_commit: cand.git_commit.clone(),
         pass_at_1: delta(base.summary.pass_at_1, cand.summary.pass_at_1),
@@ -638,7 +631,7 @@ pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
         added,
         removed,
         unchanged_count,
-    }
+    })
 }
 
 pub fn render_compare_markdown(diff: &CompareReport) -> String {
@@ -1263,6 +1256,127 @@ mod tests {
         let err = try_compare_reports(&base, &cand).expect_err("duplicate key");
         assert!(
             err.contains("candidate") && err.contains("duplicate"),
+            "{err}"
+        );
+    }
+
+    fn counter_report(case: CaseReport) -> EvalReport {
+        EvalReport::from_cases(1, "aaa".to_owned(), RunMode::Mock, None, None, vec![case])
+    }
+
+    #[test]
+    fn compare_subtracts_before_narrowing_case_deltas() {
+        let high = i64::MIN.unsigned_abs();
+        let low = high - 1;
+        let pass = counter_report(sample_case("edge", CaseStatus::Pass, low, high));
+        let fail = counter_report(sample_case("edge", CaseStatus::Fail, high, low));
+        let forward = try_compare_reports(&pass, &fail).unwrap();
+        let reverse = try_compare_reports(&fail, &pass).unwrap();
+        for (row, sign) in [(&forward.regressions[0], 1), (&reverse.improvements[0], -1)] {
+            assert_eq!(row.token_delta, sign);
+            assert_eq!(row.actual_token_delta, Some(sign));
+            assert_eq!(row.duration_ms_delta, -sign);
+        }
+    }
+
+    #[test]
+    fn compare_accepts_both_signed_limits_for_case_deltas() {
+        let high = i64::MIN.unsigned_abs();
+        let empty = trial_report(&[]);
+        let added = counter_report(sample_case("edge", CaseStatus::Pass, high - 1, high - 1));
+        let removed = counter_report(sample_case("edge", CaseStatus::Pass, high, high));
+        let gain = try_compare_reports(&empty, &added).unwrap();
+        let loss = try_compare_reports(&removed, &empty).unwrap();
+        for (row, expected) in [(&gain.added[0], i64::MAX), (&loss.removed[0], i64::MIN)] {
+            assert_eq!(row.token_delta, expected);
+            assert_eq!(row.actual_token_delta, Some(expected));
+            assert_eq!(row.duration_ms_delta, expected);
+        }
+        assert!(try_compare_reports(&empty, &removed).is_err());
+    }
+
+    #[test]
+    fn compare_rejects_out_of_range_case_deltas_in_both_directions() {
+        let id = "edge\n\x1b[2J";
+        let empty = trial_report(&[]);
+        let zero = counter_report(sample_case(id, CaseStatus::Pass, 0, 0));
+        let mut actual = sample_case(id, CaseStatus::Fail, 0, 0);
+        actual.accounting.actual_tokens = Some(i64::MIN.unsigned_abs() + 1);
+        for (field, case) in [
+            (
+                "token_delta",
+                sample_case(id, CaseStatus::Fail, u64::MAX, 0),
+            ),
+            ("actual_token_delta", actual),
+            (
+                "duration_ms_delta",
+                sample_case(id, CaseStatus::Fail, 0, u64::MAX),
+            ),
+        ] {
+            let large = counter_report(case);
+            for (base, cand) in [
+                (&empty, &large),
+                (&large, &empty),
+                (&zero, &large),
+                (&large, &zero),
+            ] {
+                let err = try_compare_reports(base, cand).expect_err("unrepresentable case delta");
+                assert!(
+                    err.contains(&format!(": {field} ")) && err.contains("i64"),
+                    "{err}"
+                );
+                assert!(!err.chars().any(char::is_control), "{err:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn compare_keeps_unknown_actual_tokens_across_the_signed_boundary() {
+        let high = i64::MIN.unsigned_abs();
+        let known = counter_report(sample_case("edge", CaseStatus::Pass, high + 1, 0));
+        let mut case = sample_case("edge", CaseStatus::Fail, high - 1, 0);
+        case.accounting.usage_complete = false;
+        case.accounting.usage_status = UsageStatus::Partial;
+        case.accounting.missing_usage_count = 1;
+        case.accounting.actual_tokens = None;
+        case.accounting.capped_tokens = None;
+        let partial = counter_report(case);
+        let empty = trial_report(&[]);
+        let forward = try_compare_reports(&known, &partial).unwrap();
+        let reverse = try_compare_reports(&partial, &known).unwrap();
+        let gain = try_compare_reports(&empty, &partial).unwrap();
+        let loss = try_compare_reports(&partial, &empty).unwrap();
+        for (row, observed) in [
+            (&forward.regressions[0], -2),
+            (&reverse.improvements[0], 2),
+            (&gain.added[0], i64::MAX),
+            (&loss.removed[0], -i64::MAX),
+        ] {
+            assert_eq!(row.token_delta, observed);
+            assert_eq!(row.actual_token_delta, None);
+        }
+    }
+
+    #[test]
+    fn compare_skips_deltas_when_no_case_row_is_emitted() {
+        use CaseStatus::{Error, Fail, Pass};
+
+        for (before, after) in [(Pass, Pass), (Fail, Error), (Error, Fail)] {
+            let base = counter_report(sample_case("edge", before, 0, 0));
+            let cand = counter_report(sample_case("edge", after, u64::MAX, u64::MAX));
+            let diff = try_compare_reports(&base, &cand).unwrap();
+            assert_eq!(diff.unchanged_count, 1);
+            assert!(diff.regressions.is_empty() && diff.improvements.is_empty());
+        }
+    }
+
+    #[test]
+    fn compare_checks_outcomes_before_case_delta_range() {
+        let mut cand = counter_report(sample_case("edge", CaseStatus::Pass, u64::MAX, 0));
+        cand.summary.passed = 0;
+        let err = try_compare_reports(&trial_report(&[]), &cand).expect_err("stale outcome");
+        assert!(
+            err.contains("candidate") && err.contains("summary.passed"),
             "{err}"
         );
     }
