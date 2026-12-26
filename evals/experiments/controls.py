@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -501,12 +502,17 @@ class _AmbiguousObject:
     pairs: list[tuple[str, Any]]
 
 
-class DuplicateJsonFields(ValueError):
-    """Keep ambiguous evidence available only for checking the [D35] veto."""
+class InvalidExperimentJson(ValueError):
+    """Keep decoded evidence available only for checking the [D35] veto."""
 
-    def __init__(self, document: Any) -> None:
-        super().__init__("duplicate JSON field name")
+    def __init__(self, reason: str, document: Any) -> None:
+        super().__init__(reason)
         self.document = document
+
+
+class DuplicateJsonFields(InvalidExperimentJson):
+    def __init__(self, document: Any) -> None:
+        super().__init__("duplicate JSON field name", document)
 
 
 def json_field_values(obj: Any, name: str) -> tuple[Any, ...]:
@@ -518,8 +524,31 @@ def json_field_values(obj: Any, name: str) -> tuple[Any, ...]:
     return ()
 
 
+def _mask_underflows(text: str) -> str | None:
+    """Mask lost numbers only in the invalid document retained for [D35]."""
+    # A Python parse_float callback consumes stack at the deepest array level.
+    # Scan validated scalars at constant depth instead. raw_decode skips whole
+    # quoted strings (including escapes) and supplies exact number boundaries.
+    scalar = re.compile(r'"|-?[0-9]')
+    decoder = json.JSONDecoder()
+    parts: list[str] = []
+    pos = kept = 0
+    while match := scalar.search(text, pos):
+        start = match.start()
+        value, pos = decoder.raw_decode(text, start)
+        if isinstance(value, float) and value == 0.0:
+            significand = text[start:pos].lower().partition("e")[0]
+            if any(digit in "123456789" for digit in significand):
+                parts.extend((text[kept:start], "null"))
+                kept = pos
+    if not parts:
+        return None
+    parts.append(text[kept:])
+    return "".join(parts)
+
+
 def load_experiment_json(path: str | Path) -> Any:
-    """Reject duplicates after decoding so unrelated [D35] evidence survives."""
+    """Reject lossy input after decoding so unrelated [D35] evidence survives."""
     ambiguous = False
 
     def decode_object(pairs: list[tuple[str, Any]]) -> dict[str, Any] | _AmbiguousObject:
@@ -530,12 +559,16 @@ def load_experiment_json(path: str | Path) -> Any:
             return _AmbiguousObject(pairs)
         return fields
 
+    text = Path(path).read_text(encoding="utf-8")
     try:
-        document = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=decode_object)
+        document = json.loads(text, object_pairs_hook=decode_object)
+        if ambiguous:
+            raise DuplicateJsonFields(document)
+        masked = _mask_underflows(text)
+        if masked is not None:
+            raise InvalidExperimentJson("nonzero JSON number rounded to zero", json.loads(masked))
     except RecursionError as exc:
         raise ValueError("JSON nesting too deep") from exc
-    if ambiguous:
-        raise DuplicateJsonFields(document)
     return document
 
 
