@@ -189,8 +189,51 @@ fn validate_outcomes(side: &str, report: &EvalReport) -> Result<(), String> {
     Ok(())
 }
 
-/// Reject duplicate case keys and inconsistent outcome summaries before grading.
+fn validate_declared_trials(
+    side: &str,
+    report: &EvalReport,
+    keys: &BTreeSet<(&str, Option<usize>)>,
+) -> Result<(), String> {
+    let Some(trials) = report.trials.or(report.summary.trials) else {
+        return Ok(()); // Legacy v1 keys need not form a complete series.
+    };
+    if trials == 0 {
+        return Err(format!("invalid {side} report: trials must be positive"));
+    }
+    if report.summary.trials.is_some_and(|n| n != trials) {
+        return Err(format!(
+            "invalid {side} report: trials and summary.trials disagree"
+        ));
+    }
+
+    // Unique keys are grouped by id. Count only supplied rows, even for usize::MAX.
+    let mut keys = keys.iter().copied().peekable();
+    while let Some(&(id, _)) = keys.peek() {
+        let mut rows = 0;
+        while let Some((_, index)) = keys.next_if(|&(next, _)| next == id) {
+            rows += 1;
+            let valid = match index {
+                Some(i) => (1..=trials).contains(&i),
+                None => trials == 1,
+            };
+            if !valid {
+                return Err(format!(
+                    "invalid {side} report: missing or out-of-range trial_index for trials={trials}"
+                ));
+            }
+        }
+        if rows != trials {
+            return Err(format!(
+                "invalid {side} report: per-case row count {rows} disagrees with trials={trials}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reject duplicate keys, inconsistent outcomes and invalid declared trials before grading.
 pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<CompareReport, String> {
+    let mut trial_check = Ok(());
     for (side, report) in [("baseline", base), ("candidate", cand)] {
         let mut seen = BTreeSet::new();
         for (id, trial) in report.cases.iter().map(case_key) {
@@ -201,9 +244,12 @@ pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<Compa
                 ));
             }
         }
+        // Reuse each key set but preserve duplicate and outcome error precedence.
+        trial_check = trial_check.and_then(|()| validate_declared_trials(side, report, &seen));
     }
     validate_outcomes("baseline", base)?;
     validate_outcomes("candidate", cand)?;
+    trial_check?;
     Ok(compare_reports(base, cand))
 }
 
@@ -934,6 +980,113 @@ mod tests {
         assert_eq!(diff.added.len(), 2);
         assert_eq!(diff.removed.len(), 1);
         assert_eq!(diff.removed[0].trial_index, None);
+    }
+
+    #[test]
+    fn compare_rejects_inconsistent_declared_trials_on_either_side() {
+        use CaseStatus::Pass;
+
+        let valid = trial_report(&[(None, Pass)]);
+        let first = trial_report(&[(Some(1), Pass)]);
+        let mixed = trial_report(&[(None, Pass), (Some(1), Pass)]);
+        let mut split = trial_report(&[(Some(1), Pass), (Some(2), Pass)]);
+        split.cases[1].id = "other".to_owned();
+        for (top, summary, mut bad) in [
+            (Some(0), None, trial_report(&[])),
+            (None, Some(0), trial_report(&[])),
+            (Some(1), Some(2), first.clone()),
+            (Some(2), Some(1), first.clone()),
+            (Some(2), None, first.clone()),
+            (None, Some(2), first.clone()),
+            (Some(usize::MAX), None, first),
+            (Some(2), Some(2), split),
+            (Some(1), None, mixed.clone()),
+            (None, Some(2), mixed),
+            (Some(1), None, trial_report(&[(Some(0), Pass)])),
+            (Some(1), None, trial_report(&[(Some(2), Pass)])),
+            (
+                Some(2),
+                None,
+                trial_report(&[(Some(1), Pass), (Some(3), Pass)]),
+            ),
+            (
+                None,
+                Some(2),
+                trial_report(&[(Some(1), Pass), (Some(usize::MAX), Pass)]),
+            ),
+        ] {
+            bad.trials = top;
+            bad.summary.trials = summary;
+            for (side, base, cand) in [("baseline", &bad, &valid), ("candidate", &valid, &bad)] {
+                let err = try_compare_reports(base, cand).expect_err("invalid trials");
+                assert!(err.contains(side) && err.contains("trials"), "{err}");
+                assert!(!err.contains('\n'));
+            }
+        }
+    }
+
+    #[test]
+    fn compare_preserves_duplicate_precedence_over_declared_trials() {
+        let mut base = trial_report(&[]);
+        base.trials = Some(0);
+        let cand = trial_report(&[(None, CaseStatus::Pass), (None, CaseStatus::Fail)]);
+        let err = try_compare_reports(&base, &cand).expect_err("duplicate key");
+        assert!(
+            err.contains("candidate") && err.contains("duplicate"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn compare_validates_declared_trials_independently_per_report() {
+        use CaseStatus::{Fail, Pass};
+
+        let mut base = trial_report(&[(Some(3), Pass), (Some(1), Pass), (Some(2), Pass)]);
+        base.trials = Some(3);
+        let mut cand = trial_report(&[
+            (Some(2), Fail),
+            (Some(1), Pass),
+            (Some(1), Pass),
+            (Some(2), Pass),
+        ]);
+        cand.cases[1].id = "other".to_owned();
+        cand.cases[3].id = "other".to_owned();
+        cand.summary.trials = Some(2);
+        let diff = try_compare_reports(&base, &cand).expect("complete reordered trials");
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.regressions.len(), 1);
+        assert_eq!(diff.regressions[0].trial_index, Some(2));
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].trial_index, Some(3));
+        assert_eq!(diff.added.len(), 2);
+
+        let mut empty = trial_report(&[]);
+        empty.trials = Some(2);
+        empty.summary.trials = Some(2);
+        let diff = try_compare_reports(&cand, &empty).expect("whole cases removed");
+        assert_eq!(diff.removed.len(), 4);
+    }
+
+    #[test]
+    fn compare_preserves_single_trial_and_undeclared_keys() {
+        use CaseStatus::Pass;
+
+        let mut base = trial_report(&[(None, Pass)]);
+        base.trials = Some(1);
+        let mut cand = trial_report(&[(Some(1), Pass)]);
+        cand.summary.trials = Some(1);
+        let diff = try_compare_reports(&base, &cand).expect("distinct keys");
+        assert_eq!(diff.removed[0].trial_index, None);
+        assert_eq!(diff.added[0].trial_index, Some(1));
+
+        let legacy = trial_report(&[(None, Pass), (Some(0), Pass), (Some(usize::MAX), Pass)]);
+        let mut json = serde_json::to_value(&legacy).unwrap();
+        json["trials"] = serde_json::Value::Null;
+        json["summary"]["trials"] = serde_json::Value::Null;
+        json["cases"][0]["trial_index"] = serde_json::Value::Null;
+        let nulls = serde_json::from_value(json).unwrap();
+        let diff = try_compare_reports(&legacy, &nulls).expect("no declared trials");
+        assert_eq!(diff.unchanged_count, 3);
     }
 
     #[test]
