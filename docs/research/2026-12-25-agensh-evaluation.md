@@ -280,6 +280,45 @@ Agensh calls this `CANONICAL-KEPT` in
 `tasks/programbench/scripts/pbench_score_report.py`. The raw CLI summary
 can count duplicate rows.
 
+#### Universal Ctags cleanroom calibration
+
+**Observed on 2026-12-26 UTC.** The offline check used the Linux/AMD64
+image `programbench/universal-ctags_1776_ctags.243595e:task_cleanroom_v6`
+at `sha256:a301e5f64fc31570a7c51c4fd62bd781fad3c6cdaf523b72a490ab112eadd27d`.
+Both branch archives matched the SHA-256 values at the test snapshot
+above. The image lacked `pytest-timeout`. With `PIP_NO_INDEX=1`, the
+runner set `PIP_FIND_LINKS` to a directory containing the
+`pytest-timeout` 2.4.0 wheel with SHA-256
+`c42667e5cdadb151aeb5b26d114aff6bdf5a907f176a007a30b940d3d865b5c2`.
+
+Each fresh guest checked the bundled executable with `--version`, saved
+it, extracted one branch and installed either the saved executable or the
+image's `/bin/false` as a stand-in. The runner requested one xdist worker
+and replaced `--timeout-method=thread` with `--timeout-method=signal` in
+`eval/run.sh` as both upstream revisions do. Testing the binaries directly
+bypassed the submission build and container scheduler. No Epsilon Agent
+ran and no solution was submitted.
+
+Each pair of branches reported all 2,579 listed tests exactly once.
+The table shows passes over active tests. The denominator includes
+active skips and excludes the 321 tests marked ignored upstream.
+
+| Branch | Ignored | Reference, full x86 guest | Reference, x86 user mode on ARM64 | Stand-in, either environment |
+| --- | ---: | ---: | ---: | ---: |
+| `0368ca6ed669` | 266 | 2,029/2,031 | 2,025/2,031 | 3/2,031 |
+| `c0523186ac1e` | 55 | 227/227 | 227/227 | 0/227 |
+
+Both evaluator revisions scored the original JUnit reports from a repeat
+full-system x86 reference run at 2,256/2,258. Under user-mode emulation
+the same binary passed 2,252/2,258. Four outcomes differed, all failures
+in user mode and passes in the full x86 guest. Neither setup skipped an
+active reference test. The kernel and emulation mode changed together,
+so the comparison cannot isolate their effects.
+
+The stand-in had 2,164 active failures and 91 active skips in each
+environment. The larger branch exited zero despite 1,937 failures and
+all 91 skips. Checking exit status alone would miss those outcomes.
+
 ### Harbor log transfer
 
 **Observed adapter behavior.** A probe with Harbor 0.24.0, the Epsilon
