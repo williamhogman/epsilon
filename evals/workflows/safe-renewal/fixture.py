@@ -17,6 +17,7 @@ Scenarios follow docs/research/2026-12-25-agensh-evaluation.md:
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 import hashlib
@@ -34,7 +35,10 @@ from policy import (  # noqa: E402
     RenewalDecision,
     RenewalPolicy,
     _compute_worktree_snapshot_tree,
+    _has_unmerged_commits,
     _inspect_real_git_status,
+    _is_safe_git_ref,
+    _resolve_worktree_path,
     _run_git,
     evaluate_renewal,
 )
@@ -90,16 +94,19 @@ def inspect_git_workspace(
     preservation_proof: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a normalized epsilon workspace snapshot from a real git checkout."""
+    if not _is_safe_git_ref(base_ref):
+        raise ValueError("expected a Git base ref")
+    repo_path = _resolve_worktree_path(repo_path)
     inventory = _inspect_real_git_status(str(repo_path))
     base = _git(repo_path, ["rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"])
-    ahead_count = int(_git(repo_path, ["rev-list", "--count", f"{base}..{inventory.head}"]))
     return {
         "mode": mode,
         "repo_path": str(repo_path),
+        "base_commit": base,
         "uncommitted_changes": inventory.uncommitted,
         "untracked_files": inventory.untracked,
         "is_dirty": inventory.uncommitted or inventory.untracked,
-        "unmerged_commits": ahead_count > 0,
+        "unmerged_commits": _has_unmerged_commits(str(repo_path), base, inventory.head),
         "preservation_proof": preservation_proof,
     }
 
@@ -143,28 +150,69 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     ]
 
 
+def _active_branch(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Replay the fixture's abbreviated records with SessionTree append semantics."""
+    by_id: dict[str, dict[str, Any]] = {}
+    head = None
+
+    def ancestors(cursor: str | None) -> Iterator[str]:
+        # Parents must already exist at append time, so cycles are impossible.
+        while cursor is not None:
+            yield cursor
+            cursor = by_id[cursor].get("parent_id")
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("expected a Session tree record")
+        if entry.get("type") == "branch_head":
+            head = entry.get("head_id")
+            if entry.keys() != {"type", "head_id"} or not isinstance(head, str) or head not in by_id:
+                raise ValueError("invalid branch head")
+            continue
+
+        entry_id = entry.get("id")
+        # Rust str::trim uses Unicode White_Space. Python also strips four C0 separators.
+        if (
+            not isinstance(entry_id, str)
+            or all(ch.isspace() and ch not in "\x1c\x1d\x1e\x1f" for ch in entry_id)
+            or entry_id in by_id
+        ):
+            raise ValueError("invalid or duplicate entry id")
+        parent = entry.get("parent_id")
+        if parent is None:
+            if by_id:
+                raise ValueError("non-root entry missing parent_id")
+        elif not isinstance(parent, str) or parent not in by_id:
+            raise ValueError("unknown parent_id")
+
+        # Validate even records that a later append or branch switch will hide.
+        kind = entry.get("kind")
+        if kind == "compaction":
+            if entry.get("replaces_through_id") not in ancestors(parent):
+                raise ValueError("replaces_through_id must identify an ancestor")
+        elif kind == "branch_summary":
+            abandoned = entry.get("abandoned_head_id")
+            if not isinstance(abandoned, str) or abandoned not in by_id:
+                raise ValueError("unknown abandoned_head_id")
+        elif kind not in ("session_meta", "turn"):
+            raise ValueError("unsupported fixture entry kind")
+        by_id[entry_id] = entry
+        head = entry_id
+
+    branch = [by_id[key] for key in ancestors(head)]
+    branch.reverse()
+    return branch
+
+
 def project_compacted_context(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Project active context for an append-only ADR 0004 compaction SessionTree."""
-    meta = [e for e in entries if e.get("kind") == "session_meta"]
-    last_comp_idx = -1
-    for idx, entry in enumerate(entries):
-        if entry.get("kind") == "compaction":
-            last_comp_idx = idx
-    if last_comp_idx < 0:
-        return list(entries)
-    comp = entries[last_comp_idx]
-    replaces_through = comp.get("replaces_through_id")
-    cut_idx = -1
-    for idx, entry in enumerate(entries):
-        if entry.get("id") == replaces_through:
-            cut_idx = idx
-            break
-    tail = [
-        e
-        for idx, e in enumerate(entries)
-        if idx > cut_idx and idx != last_comp_idx and e.get("kind") != "session_meta"
-    ]
-    return meta + [comp] + tail
+    """Match SessionTree::project_context on the active branch (ADR 0004)."""
+    branch = _active_branch(entries)
+    for compaction in reversed(branch):
+        if compaction["kind"] == "compaction":
+            cut = compaction["replaces_through_id"]
+            boundary = next(i for i, entry in enumerate(branch) if entry["id"] == cut)
+            return [compaction] + [e for e in branch[boundary + 1:] if e is not compaction]
+    return branch
 
 
 @dataclass(frozen=True)

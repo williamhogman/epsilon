@@ -180,6 +180,14 @@ def _is_safe_git_ref(ref: str) -> bool:
     return not any(ch.isspace() or ord(ch) < 32 for ch in ref)
 
 
+def _resolve_worktree_path(repo_path: Path | str) -> Path:
+    """Resolve the checkout once at capture and reject redirected paths at evaluation."""
+    try:
+        return Path(repo_path).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:  # Older Python raises RuntimeError for symlink loops.
+        raise ValueError("cannot resolve worker checkout") from exc
+
+
 def _run_git(
     repo_path: str,
     args: list[str],
@@ -195,6 +203,7 @@ def _run_git(
         GIT_ATTR_NOSYSTEM="1",
         GIT_OPTIONAL_LOCKS="0",  # status must not refresh the worker's index on disk
         GIT_NO_REPLACE_OBJECTS="1",
+        GIT_GRAFT_FILE="",  # An empty path overrides the shared info/grafts file.
         GIT_NO_LAZY_FETCH="1",
         GIT_ALLOW_PROTOCOL="",
     )
@@ -204,6 +213,7 @@ def _run_git(
         proc = subprocess.run(
             [
                 "git", "-C", repo_path,
+                "-c", "core.commitGraph=false",  # Use actual commit parents for both history checks.
                 "-c", "core.fsmonitor=false",
                 "-c", "core.untrackedCache=false",
                 "-c", "core.splitIndex=false",
@@ -351,6 +361,23 @@ def _inspect_real_git_status(repo_path: str) -> _GitInventory:
         uncommitted=changed or any(record and not record.startswith(b"?? ") for record in records),
         untracked=bool(untracked),
     )
+
+
+def _has_unmerged_commits(repo_path: str, base_commit: Any, head: str) -> bool:
+    """Compare the inspected HEAD with a pinned commit, never a moving ref."""
+    if (
+        not isinstance(base_commit, str)
+        or len(base_commit) != len(head)
+        or re.fullmatch(r"[0-9a-f]+", base_commit) is None
+        or _run_git(repo_path, ["cat-file", "-t", base_commit]) != b"commit\n"
+    ):
+        raise ValueError("expected a full base commit ID in this repository")
+    count = _run_git(repo_path, ["rev-list", "--count", f"{base_commit}..{head}", "--"])
+    if not re.fullmatch(rb"(0|[1-9][0-9]*)\n", count):
+        raise ValueError("invalid Git revision count")
+    if _run_git(repo_path, ["rev-parse", "--verify", "HEAD^{commit}"]) != f"{head}\n".encode():
+        raise ValueError("HEAD changed during Git inspection")
+    return count != b"0\n"
 
 
 def _compute_worktree_snapshot_tree(repo_path: str, inventory: _GitInventory) -> str:
@@ -551,9 +578,18 @@ def _check_workspace(workspace: Any, reasons: list[ReasonCode]) -> None:
     effective_uncommitted = uncommitted
     effective_untracked = untracked
     inventory = None
+    if "base_commit" in workspace and repo_path is None:
+        _add_reason(reasons, ReasonCode.MALFORMED_STATE)
+        return
     if repo_path is not None:
         try:
+            if "base_commit" in workspace and str(_resolve_worktree_path(repo_path)) != repo_path:
+                raise ValueError("expected the canonical path recorded at capture")
             inventory = _inspect_real_git_status(repo_path)
+            if "base_commit" in workspace:
+                # Legacy snapshots carry only the flag. Never clear a reported risk.
+                ahead = _has_unmerged_commits(repo_path, workspace["base_commit"], inventory.head)
+                unmerged_commits = unmerged_commits or ahead
         except (OSError, ValueError):
             _add_reason(reasons, ReasonCode.MALFORMED_STATE)
             return
@@ -731,13 +767,14 @@ def evaluate_renewal(
     ----------
     state:
         Snapshot mapping containing existing epsilon swarm, workspace, Handoff,
-        claim, cooldown, and budget fields. Every supported field listed below
-        must be explicitly present (omitting any field fails closed with
-        MALFORMED_STATE):
+        claim, cooldown, and budget fields. Only workspace.base_commit may be
+        omitted for legacy and synthetic snapshots. Other missing fields fail
+        closed with MALFORMED_STATE:
           - worker: {"name": str, "state": "working"|"waiting"|"stopped"|"killed"}
           - workspace: {
                 "mode": "inherit"|"worktree"|"fork",
                 "repo_path": str | None,
+                "base_commit": str,  # full Git commit ID, requires repo_path
                 "uncommitted_changes": bool,
                 "untracked_files": bool,
                 "is_dirty": bool,

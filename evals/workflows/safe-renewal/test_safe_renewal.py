@@ -504,7 +504,7 @@ class SafeRenewalOfflineFixtureTest(unittest.TestCase):
                 )
                 self.assertEqual(result.compaction_session_lines, 4)
                 self.assertTrue(result.compaction_prefix_preserved)
-                self.assertEqual(result.compaction_projected_entries, 3)
+                self.assertEqual(result.compaction_projected_entries, 2)
                 self.assertTrue(result.roster_and_board_recorded)
                 self.assertTrue(result.renewal_decision.allow)
                 self.assertEqual(result.renewal_decision.reasons, ())
@@ -543,7 +543,7 @@ class SafeRenewalOfflineFixtureTest(unittest.TestCase):
                 )
                 self.assertEqual(result.compaction_session_lines, 4)
                 self.assertTrue(result.compaction_prefix_preserved)
-                self.assertEqual(result.compaction_projected_entries, 3)
+                self.assertEqual(result.compaction_projected_entries, 2)
                 self.assertTrue(result.roster_and_board_recorded)
                 self.assertFalse(result.renewal_decision.allow)
                 for code in required_codes:
