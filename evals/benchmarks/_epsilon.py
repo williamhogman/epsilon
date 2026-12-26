@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections import deque
 
 from ._json import decode, require
@@ -9,6 +10,17 @@ from ._json import decode, require
 
 def _counter(value):
     return type(value) is int and 0 <= value < 2**64
+
+
+def _exit_code(value):
+    return value is None or (type(value) is int and -(2**31) <= value < 2**31)
+
+
+def _matches_record(stored, tag, event):
+    # Only the stored record is tagged. Sorted JSON distinguishes false, 0
+    # and 0.0 even in nested values while ignoring object field order.
+    payload = {key: value for key, value in stored.items() if key != tag}
+    return json.dumps(payload, sort_keys=True) == json.dumps(event, sort_keys=True)
 
 
 def _usage(value):
@@ -142,7 +154,7 @@ def read_run(raw: bytes, instruction: str) -> dict:
                 and isinstance(call, dict)
                 and call.get("tool") in ("bash", "view_image")
                 and isinstance(call.get("arguments"), dict)
-                and {"kind": "tool_call", **call} == part,
+                and _matches_record(part, "kind", call),
                 "inconsistent tool call",
             )
             calls.add(key)
@@ -163,9 +175,8 @@ def read_run(raw: bytes, instruction: str) -> dict:
                 and result.get("skipped") is False
                 and isinstance(result.get("is_error"), bool)
                 and isinstance(result.get("output"), str)
-                and stored.get("skipped") is False
-                and stored.get("is_error") is result["is_error"]
-                and {"type": "tool_result", **result} == stored,
+                and _exit_code(result.get("exit_code"))
+                and _matches_record(stored, "type", result),
                 "inconsistent tool result",
             )
 
