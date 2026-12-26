@@ -36,8 +36,15 @@ It compares the downloaded bytes with a digest of the attempt ID and CLI
 stdout from the same command. This detects a stale transfer under trusted
 execution. A compromised guest could forge both. Only a complete, explicitly
 accepted [CLI stream](../../crates/epsilon-cli/src/commands/tui_web.rs)
-with matching session, turns and tool results supplies telemetry. Retries,
-steering and other event sequences outside this probe are unsupported.
+with matching session, turns and tool results supplies telemetry.
+
+Within each turn, text and thought deltas must reproduce the
+[stored parts](../../crates/epsilon-core/src/agent_loop.rs) in order.
+Adjacent fragments can combine within an unsigned part. A
+[signed thought](../../crates/epsilon-openai/src/wire.rs) matches one
+whole delta, even when empty. This checks consistency within the CLI log.
+It cannot verify opaque signatures or the provider's final payload.
+Retries, steering and other event sequences outside this probe are unsupported.
 Missing usage stays unknown and cost stays unset. The [adapter](epsilon_agent.py)
 records Agent telemetry. It does not commit edits, collect patches or
 grade tasks.

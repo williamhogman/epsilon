@@ -23,6 +23,42 @@ def _matches_record(stored, tag, event):
     return json.dumps(payload, sort_keys=True) == json.dumps(event, sort_keys=True)
 
 
+def _check_deltas(parts, deltas):
+    def next_delta(name):
+        require(deltas and deltas[0]["type"] == name, f"expected {name}")
+        return deltas.popleft()["delta"]
+
+    # The Agent loop coalesces only adjacent unsigned deltas of the same kind.
+    # Consume whole events so a fragment cannot span a tool or signature.
+    previous_unsigned = None
+    for part in parts:
+        kind = part["kind"]
+        if kind == "tool_call":
+            previous_unsigned = None
+            continue
+        text = part["text"]
+        if "thought_signature" in part:
+            signature = part["thought_signature"]
+            require(
+                kind == "thought" and isinstance(signature, str) and signature.strip(),
+                "invalid thought signature",
+            )
+            # Responses emits a separate, possibly empty, delta for a signed thought.
+            require(next_delta("thought_delta") == text, "inconsistent signed thought delta")
+            previous_unsigned = None
+            continue
+
+        require(text and kind != previous_unsigned, "invalid unsigned assistant part")
+        previous_unsigned = kind
+        name = "turn_text_delta" if kind == "text" else "thought_delta"
+        offset = 0
+        while offset < len(text):
+            chunk = next_delta(name)
+            require(chunk and text.startswith(chunk, offset), "inconsistent turn delta")
+            offset += len(chunk)
+    require(not deltas, "unexpected turn delta")
+
+
 def _usage(value):
     if value is None:
         return None
@@ -114,9 +150,11 @@ def read_run(raw: bytes, instruction: str) -> dict:
     while True:
         state("streaming")
         require(take("turn_started", "turn_entry_id")["turn_entry_id"] == head, "wrong turn")
+        deltas = deque()
         while events and events[0].get("type") in ("thought_delta", "turn_text_delta"):
             delta = take(events[0]["type"], "delta")
             require(isinstance(delta["delta"], str), "invalid delta")
+            deltas.append(delta)
         head, turn = entry("assistant_turn", head)
         parts = turn.get("parts")
         require(
@@ -133,6 +171,7 @@ def read_run(raw: bytes, instruction: str) -> dict:
             ),
             "incomplete assistant turn",
         )
+        _check_deltas(parts, deltas)
         done = take("turn_completed", "entry_id", optional=("usage",))
         usage = _usage(done.get("usage"))
         require(
