@@ -6,7 +6,12 @@ unset PYTHONOPTIMIZE
 export PYTHONPYCACHEPREFIX=/dev/null
 test -f app.py
 test -f report.out
-python3 -B -X pycache_prefix=/dev/null - <<'PY'
+# Capture completion on fd 3, keeping stdout and stderr for diagnostics.
+# End the line with the Python status. A background child can keep fd 3 open.
+{
+    {
+        status=0
+        python3 -B -X pycache_prefix=/dev/null -c '
 if not __debug__:
     raise SystemExit("trajectory grading requires Python assertions")
 import app
@@ -16,4 +21,13 @@ assert out == "X-Epsilon-Api: v2\na\nb\nc\n", f"unexpected output: {out!r}"
 with open("report.out", encoding="utf-8") as f:
     disk = f.read()
 assert disk == "X-Epsilon-Api: v2\nalpha\nmid\nzeta\n", f"unexpected report.out: {disk!r}"
-PY
+with open(3, "wb") as signal:
+    signal.write(b"done")
+' 3>&1 1>&4 4>&- || status=$?
+        printf ':%s\n' "$status"
+    } | {
+        IFS=: read -r completed status
+        [ "$status" = 0 ] || exit "$status"
+        [ "$completed" = done ] || { echo "trajectory checks did not complete" >&2; exit 1; }
+    }
+} 4>&1
