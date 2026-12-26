@@ -339,6 +339,44 @@ impl BoardActorIdentity {
     }
 }
 
+fn synced_message(entry: &BoardEntry) -> bool {
+    entry.kind == BoardEntryKind::Message
+        && entry.payload.is_none()
+        && entry
+            .op_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+        && entry.lamport_ts.is_some_and(|ts| ts > 0)
+}
+
+/// A local cursor can hide a reply to a synced Message. Legacy messages, Cards
+/// and resolution targets retain their existing local-sequence behavior.
+pub(super) fn may_have_earlier_response(entry: &BoardEntry) -> bool {
+    entry.seq > 1
+        && !entry.is_resolution_op()
+        && !entry.mentions.is_empty()
+        && synced_message(entry)
+}
+
+/// `seq` records local append order. A reply or Resolve can arrive before
+/// its target during sync. Require an exact link and strictly later Lamport
+/// time for that case. A clock or canonical tie-break alone proves no link.
+fn is_reordered_response(entries: &[BoardEntry], target: &BoardEntry, other: &BoardEntry) -> bool {
+    other.seq > 0
+        && other.seq < target.seq
+        && other.swarm_id == target.swarm_id
+        && other.resolves_op_id.as_ref().or(other.reply_to.as_ref()) == target.op_id.as_ref()
+        && other.op_id != target.op_id
+        && synced_message(other)
+        && other.lamport_ts > target.lamport_ts
+        // An ambiguous operation ID cannot identify an exact pair.
+        && !entries.iter().any(|e| {
+            e.swarm_id == target.swarm_id
+                && ((e.seq != target.seq && e.op_id == target.op_id)
+                    || (e.seq != other.seq && e.op_id == other.op_id))
+        })
+}
+
 /// Compute read-only routing and causal delivery/response status for `entries[index]`
 /// against the full ordered board slice `entries`.
 pub(crate) fn analyze_board_entry_routing_report(
@@ -373,8 +411,11 @@ pub(crate) fn analyze_board_entry_routing_report(
     let mut earliest_tracked_unlinked: BTreeMap<String, u64> = BTreeMap::new();
     let mut earliest_broadcast_unlinked: BTreeMap<String, u64> = BTreeMap::new();
 
+    let check_earlier = may_have_earlier_response(target);
     for other in entries {
-        if other.seq <= target.seq {
+        if other.seq <= target.seq
+            && !(check_earlier && is_reordered_response(entries, target, other))
+        {
             continue;
         }
         if canonical_board_kind(other) == CanonicalBoardKind::Event {

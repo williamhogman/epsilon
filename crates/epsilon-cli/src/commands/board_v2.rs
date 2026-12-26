@@ -2,7 +2,7 @@
 //!
 //! Owned by `prim-board-v2` during Phase 2.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 
 use epsilon_core::{CanonicalBoardKind, canonical_board_kind};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use super::board_routing::{
     BoardRoutingReport, analyze_board_entry_routing_report, analyze_post_routing,
     extract_woken_members_from_post_response, format_board_routing_report,
-    format_post_routing_lines,
+    format_post_routing_lines, may_have_earlier_response,
 };
 use super::swarm::run_board_command_legacy;
 use super::{
@@ -477,99 +477,66 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
             let swarm_id = resolve_swarm_id(swarm)?;
             let thread_id = validate_cli_optional_id("--thread", thread)?;
 
+            // The daemon selects targets, including implicit thread membership.
             let effective_since = seq.map(|s| s.saturating_sub(1)).or(since);
-
-            let (last_seq, reports) = if let Some(tid) = thread_id {
-                // Pass 1: let the daemon resolve authoritative thread membership
-                // (including implicit thread-root grouping).
-                let mut thread_params = json!({
+            let mut params = json!({
+                "swarm_id": swarm_id,
+                "include_resolutions": true,
+            });
+            if let Some(tid) = &thread_id {
+                params["thread_id"] = json!(tid);
+            }
+            if let Some(cursor) = effective_since {
+                params["since_seq"] = json!(cursor);
+            }
+            let since = effective_since.unwrap_or(0);
+            let thread = thread_id.as_deref();
+            let (entries, last_seq) = routing_window(
+                client.call("board.list", params).await?,
+                &swarm_id,
+                since,
+                thread,
+            )?;
+            let reports = if let Some((cursor, targets)) =
+                routing_history_request(&entries, seq, since, thread.is_some())?
+            {
+                // Include cross-thread responses and, when needed, earlier local appends.
+                let history_params = json!({
                     "swarm_id": swarm_id,
                     "include_resolutions": true,
-                    "thread_id": tid,
+                    "since_seq": cursor,
                 });
-                if let Some(since_seq) = effective_since
-                    && let Some(obj) = thread_params.as_object_mut()
-                {
-                    obj.insert("since_seq".to_owned(), json!(since_seq));
+                let (mut history, history_last_seq) = routing_window(
+                    client.call("board.list", history_params).await?,
+                    &swarm_id,
+                    cursor,
+                    None,
+                )?;
+                if history_last_seq < last_seq || !history.iter().any(|e| e.seq == last_seq) {
+                    return Err(CliError::Usage(
+                        "invalid `board.list` daemon response: history lost the original cursor"
+                            .to_owned(),
+                    ));
                 }
-                let val1 = client.call("board.list", thread_params).await?;
-                let (resolved_thread_entries, _) = parse_board_list_response(&val1)?;
-                let thread_entries: Vec<BoardEntry> = resolved_thread_entries
-                    .into_iter()
-                    .map(|r| r.entry)
-                    .collect();
-                let seen_thread_seqs = validate_unique_board_seqs(&thread_entries)?;
-                let last_seq_1 = val1
-                    .get("last_seq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| thread_entries.iter().map(|e| e.seq).max().unwrap_or(0));
-
-                let target_seqs: BTreeSet<u64> = if let Some(target_seq) = seq {
-                    if !seen_thread_seqs.contains(&target_seq) {
-                        return Err(CliError::Usage(format!(
-                            "board entry #{target_seq} not found"
-                        )));
-                    }
-                    BTreeSet::from([target_seq])
-                } else {
-                    thread_entries
-                        .iter()
-                        .filter(|entry| {
-                            !entry.is_resolution_op()
-                                && canonical_board_kind(entry) != CanonicalBoardKind::Event
-                        })
-                        .map(|entry| entry.seq)
-                        .collect()
-                };
-
-                if let Some(&min_target_seq) = target_seqs.iter().next() {
-                    // Pass 2: fetch full subsequent history without `thread_id` so cross-thread
-                    // `reply_to` / `resolves_op_id` responses and unlinked activity are visible.
-                    let full_params = json!({
-                        "swarm_id": swarm_id,
-                        "include_resolutions": true,
-                        "since_seq": min_target_seq.saturating_sub(1),
-                    });
-                    let val2 = client.call("board.list", full_params).await?;
-                    let (resolved_full, _) = parse_board_list_response(&val2)?;
-                    let full_entries: Vec<BoardEntry> =
-                        resolved_full.into_iter().map(|r| r.entry).collect();
-                    let last_seq_2 = val2
-                        .get("last_seq")
-                        .and_then(Value::as_u64)
-                        .unwrap_or_else(|| full_entries.iter().map(|e| e.seq).max().unwrap_or(0));
-                    let reports = select_board_routing_reports(
-                        &full_entries,
-                        Some(&target_seqs),
-                        seq,
-                        pending_only,
-                        limit,
-                    )?;
-                    (last_seq_2, reports)
-                } else {
-                    (last_seq_1, Vec::new())
+                let extra = check_routing_history(&entries, &history, cursor)?;
+                // A thread filter can hide cross-thread rows. Only the daemon
+                // can determine membership for rows without an explicit thread.
+                if extra.values().any(|e| {
+                    e.seq > since
+                        && e.seq <= last_seq
+                        && thread.is_none_or(|tid| e.thread_id.as_deref() == Some(tid))
+                }) {
+                    return Err(CliError::Usage(
+                        "invalid `board.list` daemon response: new row in previously read range"
+                            .to_owned(),
+                    ));
                 }
+                // Report at the first read's cursor. A concurrent append must
+                // remain visible when the caller resumes after last_seq.
+                history.retain(|e| e.seq <= last_seq);
+                select_board_routing_reports(&history, Some(&targets), seq, pending_only, limit)?
             } else {
-                let mut params = json!({
-                    "swarm_id": swarm_id,
-                    "include_resolutions": true,
-                });
-                if let Some(since_seq) = effective_since
-                    && let Some(obj) = params.as_object_mut()
-                {
-                    obj.insert("since_seq".to_owned(), json!(since_seq));
-                }
-                let val = client.call("board.list", params).await?;
-                let (resolved_entries, _) = parse_board_list_response(&val)?;
-                let all_entries: Vec<BoardEntry> =
-                    resolved_entries.into_iter().map(|r| r.entry).collect();
-                let last_seq = val
-                    .get("last_seq")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| all_entries.iter().map(|e| e.seq).max().unwrap_or(0));
-                let reports =
-                    select_board_routing_reports(&all_entries, None, seq, pending_only, limit)?;
-                (last_seq, reports)
+                select_board_routing_reports(&entries, None, seq, pending_only, limit)?
             };
 
             if json_out {
@@ -710,6 +677,121 @@ fn validate_unique_board_seqs<'a>(
         }
     }
     Ok(seen)
+}
+
+fn routing_entries(value: Value, swarm: &SwarmId) -> CliResult<(Vec<BoardEntry>, u64)> {
+    let (resolved, messages) = parse_board_list_response(&value)?;
+    let entries: Vec<_> = resolved.into_iter().map(|r| r.entry).collect();
+    if messages.as_ref().is_some_and(|rows| rows != &entries) {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: `messages` and `entries` disagree".to_owned(),
+        ));
+    }
+    let last_seq = match value.get("last_seq") {
+        Some(cursor) => cursor.as_u64().ok_or_else(|| {
+            CliError::Usage("invalid `board.list` daemon response: invalid `last_seq`".to_owned())
+        })?,
+        None => entries.iter().map(|e| e.seq).max().unwrap_or(0),
+    };
+    if value
+        .get("swarm_id")
+        .is_some_and(|id| id.as_str() != Some(swarm.as_str()))
+        || entries
+            .iter()
+            .any(|e| &e.swarm_id != swarm || e.seq > last_seq)
+    {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: inconsistent swarm or sequence range".to_owned(),
+        ));
+    }
+    Ok((entries, last_seq))
+}
+
+fn routing_window(
+    value: Value,
+    swarm: &SwarmId,
+    since: u64,
+    thread: Option<&str>,
+) -> CliResult<(Vec<BoardEntry>, u64)> {
+    let (entries, last_seq) = routing_entries(value, swarm)?;
+    // last_seq is global. With resolutions included, only a thread filter
+    // can hide the last row of a nonempty suffix.
+    if entries.iter().any(|e| {
+        e.seq <= since
+            || thread
+                .zip(e.thread_id.as_deref())
+                .is_some_and(|(requested, actual)| requested != actual)
+    }) || (thread.is_none() && last_seq > since && !entries.iter().any(|e| e.seq == last_seq))
+    {
+        return Err(CliError::Usage(
+            "invalid `board.list` daemon response: inconsistent filter or cursor".to_owned(),
+        ));
+    }
+    Ok((entries, last_seq))
+}
+
+/// Only fetch a second list if a filter might have hidden a response.
+/// Its extra rows provide context, never additional report targets.
+fn routing_history_request(
+    entries: &[BoardEntry],
+    seq: Option<u64>,
+    since: u64,
+    thread: bool,
+) -> CliResult<Option<(u64, BTreeSet<u64>)>> {
+    if !thread && since == 0 {
+        return Ok(None);
+    }
+    let seen = validate_unique_board_seqs(entries)?;
+    let targets = if let Some(seq) = seq {
+        if !seen.contains(&seq) {
+            return Err(CliError::Usage(format!("board entry #{seq} not found")));
+        }
+        BTreeSet::from([seq])
+    } else {
+        entries
+            .iter()
+            .filter(|e| {
+                !e.is_resolution_op() && canonical_board_kind(e) != CanonicalBoardKind::Event
+            })
+            .map(|e| e.seq)
+            .collect()
+    };
+    let Some(&first) = targets.first() else {
+        return Ok(None);
+    };
+    if entries
+        .iter()
+        .any(|e| targets.contains(&e.seq) && may_have_earlier_response(e))
+    {
+        return Ok(Some((0, targets)));
+    }
+    Ok(thread.then_some((first.saturating_sub(1), targets)))
+}
+
+/// Board entries are append-only. A new read cannot replace a selected
+/// target or discard an already visible response. Return the additional
+/// history rows so the caller can check what the first filter could hide.
+fn check_routing_history<'a>(
+    initial: &[BoardEntry],
+    history: &'a [BoardEntry],
+    cursor: u64,
+) -> CliResult<BTreeMap<u64, &'a BoardEntry>> {
+    let mut by_seq: BTreeMap<_, _> = history.iter().map(|e| (e.seq, e)).collect();
+    if by_seq.len() != history.len() {
+        validate_unique_board_seqs(history)?;
+    }
+    for entry in initial.iter().filter(|e| e.seq > cursor) {
+        let seq = entry.seq;
+        let Some(current) = by_seq.remove(&seq) else {
+            return Err(CliError::Usage(format!("board entry #{seq} not found")));
+        };
+        if current != entry {
+            return Err(CliError::Usage(format!(
+                "invalid `board.list` daemon response: board entry #{seq} changed between reads"
+            )));
+        }
+    }
+    Ok(by_seq)
 }
 
 pub(super) fn select_board_routing_reports(
@@ -948,6 +1030,8 @@ fn format_thread_summary_line(thread: &BoardThreadSummary) -> String {
 
 #[cfg(test)]
 mod get_tests;
+#[cfg(test)]
+mod routing_tests;
 
 #[cfg(test)]
 mod tests {
