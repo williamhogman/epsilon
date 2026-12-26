@@ -55,8 +55,17 @@ jobs:
           import unittest
           from pathlib import Path
 
-          # Discovery from evals/ misses the benchmark tests.
-          for directory, minimum in (("evals/benchmarks", 17), ("evals/experiments/tests", 92)):
+          # Parent discovery misses non-package suites. Keep trajectory seeds out of this check.
+          for directory, minimum in (
+              ("evals/benchmarks", 17),
+              ("evals/experiments/tests", 92),
+              ("evals/workflows/safe-renewal", 49),
+              ("evals/workflows/handoff-reminders", 9),
+              ("evals/workflows/peer-findings", 9),
+              ("evals/workflows/board-evidence", 7),
+              ("evals/workflows/board-reading", 6),
+              ("evals/suites/trajectory/traj-09-causal-board-peer-dialogue", 21),
+          ):
               suite = unittest.TestLoader().discover(directory)
               count = suite.countTestCases()
               result = unittest.TextTestRunner(verbosity=2).run(suite)
