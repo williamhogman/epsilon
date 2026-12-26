@@ -1124,7 +1124,7 @@ def _evaluate_files(manifest: str, report: str) -> DecisionReport:
     try:
         spec = load_experiment_spec(manifest)
         experiment_id = spec.experiment_id
-    except _controls.DuplicateJsonFields as exc:
+    except _controls.InvalidExperimentJson as exc:
         errors.append(f"invalid manifest: {exc}")
         ids = json_field_values(exc.document, "experiment_id")
         if ids and all(value == "EXP-1" for value in ids):
@@ -1135,7 +1135,7 @@ def _evaluate_files(manifest: str, report: str) -> DecisionReport:
     if spec is not None or experiment_id == "EXP-1":
         try:
             payload = load_experiment_json(report)
-        except _controls.DuplicateJsonFields as exc:
+        except _controls.InvalidExperimentJson as exc:
             errors.append(f"invalid report: {exc}")
             payload = exc.document
         except (OSError, ValueError) as exc:
