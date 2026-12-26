@@ -190,6 +190,31 @@ def _task_ids(value: Any) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 
 
+# The v1 manifests fix the unit of each named comparison. Values remain configurable.
+_THRESHOLD_UNITS = {
+    "max_uncommitted_edits_lost": "count",
+    "max_usd_per_solved_multiplier": "multiplier",
+    "speed_mode_max_usd_multiplier": "multiplier",
+    "speed_mode_max_wall_clock_multiplier": "multiplier",
+    "max_extra_unfold_turn_rate": "proportion",
+    "max_false_positive_adoption_rate": "proportion",
+    "max_quick_noop_renewal_rate": "proportion",
+    "max_swarm_overhead_share": "proportion",
+    "min_board_prompt_token_shrink_ratio": "proportion",
+    "min_verified_useful_adoption_rate": "proportion",
+    "arm_b_max_cache_hit_drop_pp": "proportion_pp",
+    "arm_b_max_harness_friction_rise_pp": "proportion_pp",
+    "cache_drop_offset_min_pass_gain_pp": "proportion_pp",
+    "max_cache_hit_drop_pp": "proportion_pp",
+    "max_compaction_retention_drop_pp": "proportion_pp",
+    "max_harness_friction_rise_pp": "proportion_pp",
+    "max_pass_rate_drop_pp": "proportion_pp",
+    "min_pass_rate_gain_over_best_single_pp": "proportion_pp",
+    "min_pass_rate_gain_pp": "proportion_pp",
+    "usd_rise_offset_min_pass_gain_pp": "proportion_pp",
+}
+
+
 @dataclass(frozen=True)
 class ThresholdSpec:
     """Explicitly status-tagged numeric threshold.
@@ -209,6 +234,9 @@ class ThresholdSpec:
         errors: list[str] = []
         if not self.name:
             errors.append("threshold missing name")
+        expected_unit = _THRESHOLD_UNITS.get(self.name) if isinstance(self.name, str) else None
+        if expected_unit is not None and (not isinstance(self.unit, str) or self.unit != expected_unit):
+            errors.append(f"threshold '{self.name}' requires unit '{expected_unit}'")
         if not is_known_number(self.value):
             errors.append(f"threshold '{self.name}' has non-finite or missing value")
         allowed = {CALIBRATION_STATUS_UNCALIBRATED, CALIBRATION_STATUS_DECIDED_D35}
@@ -232,7 +260,7 @@ class ThresholdSpec:
         return {
             "name": self.name,
             "value": self.value if is_known_number(self.value) else None,
-            "unit": self.unit,
+            "unit": self.unit if isinstance(self.unit, str) else None,
             "calibration_status": self.calibration_status,
             "source": self.source,
             "notes": self.notes,
@@ -240,10 +268,11 @@ class ThresholdSpec:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "ThresholdSpec":
+        unit = data.get("unit")
         return cls(
             name=str(data.get("name", "")),
             value=float(data["value"]) if is_known_number(data.get("value")) else float("nan"),
-            unit=str(data.get("unit", "")),
+            unit=unit if isinstance(unit, str) else "",
             calibration_status=str(data.get("calibration_status", "")),
             source=str(data.get("source", "")),
             notes=str(data.get("notes", "")),
@@ -753,6 +782,8 @@ class TrialTelemetry:
     # Role & S2 breakdowns
     role_spends: tuple[RoleSpend, ...] = ()
     s2_candidates: tuple[BestOfKCandidate, ...] = ()
+    # Append the EXP-2 denominator to preserve existing positional arguments.
+    verified_useful_suggestions_count: int | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "TrialTelemetry":
@@ -785,6 +816,7 @@ class TrialTelemetry:
             quick_noop_renewal_rate=data.get("quick_noop_renewal_rate"),
             false_positive_adoption_rate=data.get("false_positive_adoption_rate"),
             verified_useful_adoption_rate=data.get("verified_useful_adoption_rate"),
+            verified_useful_suggestions_count=data.get("verified_useful_suggestions_count"),
             planted_false_notes_count=data.get("planted_false_notes_count"),
             causal_link_rate=data.get("causal_link_rate"),
             independent_tree_check_verified=data.get("independent_tree_check_verified"),
@@ -1057,6 +1089,7 @@ _TRIAL_INTEGER_FIELDS: tuple[str, ...] = (
     "uncommitted_edits_lost",
     "renewal_count",
     "planted_false_notes_count",
+    "verified_useful_suggestions_count",
 )
 
 _TRIAL_TOKEN_COMPONENTS: tuple[str, ...] = (
