@@ -319,6 +319,17 @@ The stand-in had 2,164 active failures and 91 active skips in each
 environment. The larger branch exited zero despite 1,937 failures and
 all 91 skips. Checking exit status alone would miss those outcomes.
 
+**Nested metadata control.** A repeat in full-system x86 guests used the
+same staged reference binary and added `src/pyproject.toml`. Its only lines
+were `[project]`, `name = "ctags-tools"` and `version = "1.0"`. Across both
+branches, all 2,579 listed test names and outcomes matched the reference
+run. Both scorer revisions again reported 2,256/2,258 active tests passed.
+
+**Ctags pilot layout (proposed).** Before either arm starts, choose the
+same layout for source files and project metadata in both arms. Keep
+`./compile.sh` and its output `./executable` at the workspace root. Leave
+frozen submissions, the verifier and grading unchanged.
+
 ### Harbor log transfer
 
 **Observed adapter behavior.** A probe with Harbor 0.24.0, the Epsilon
