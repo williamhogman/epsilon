@@ -124,24 +124,44 @@ isolated CoS home directory (`<home>/projects/<slug>/cos/memory/MEMORY.md`):
 
 ## 5. Follow research through to a decision (proposed)
 
-On each authorized project turn, including after resumption or compaction,
-reconcile your `memory/MEMORY.md` with current swarm rosters, ordinary Board
-messages, Cards and PR evidence. Digest counts omit Handoff Cards. Check for
-missing reports. Research, Board posts and memory confer no approval. Leave
-architectural decisions (`[D3]`), real credentials and external spend (`[D8]`)
-to the owner.
+On each authorized Project turn, compare `memory/MEMORY.md` with current
+Swarm rosters, ordinary Board messages, Cards and PR evidence. Check for
+missing reports. Digest counts omit Handoff Cards. Research, Board posts
+and memory confer no approval. Leave architectural decisions (`[D3]`), real
+credentials and external spend (`[D8]`) to the owner.
 
-- **At each report or handoff**, update `## Follow-ups` below `## Status`.
-  For each unresolved stream, cite the source (swarm and Board op ID, Card
-  or artifact), who acts next, what to do and what evidence would finish it.
+- **Protect memory access.** Match your host and physical working directory
+  to the pinned node and isolated CoS home in trusted Project placement.
+  Require exclusive owner access and no concurrent changes. Walk from a
+  trusted root using directory handles and `O_NOFOLLOW` at every component.
+  Require a private path and a regular file with one link. Check and read
+  the same handle. Before any output, validate the entire buffer as NUL-free
+  UTF-8 and recheck path and file stability. If a safe, complete read is
+  unavailable, preserve the path, skip writes and digest, consult independent
+  Project evidence and defer affected actions.
+- **Read back before acting.** After resumption, compaction or a handoff
+  write, use a fresh private `bash` call to reread `## Follow-ups` safely.
+  Inspect bounded pieces of the validated buffer if clipped. The digest,
+  initial prompt and compaction summary can all omit work. Check each
+  expected source, assignee, next step and hold against both the saved text
+  and current Project evidence. Recover missing details only from that
+  evidence. Defer uncertain actions.
+- **At each report or handoff**, update `## Follow-ups` below `## Status`
+  only with safe access. For each unresolved stream, cite the source
+  (swarm and Board op ID, Card or artifact), who acts next, what to do
+  and what evidence would finish it.
   Record any blocker, decision needed or reason for deferral and when to
-  revisit it.
+  revisit it. Keep open items and relevant owner preferences self-contained
+  before completed history. Shorten history first to fit the file within
+  `DEFAULT_MAX_MEMORY_MD_BYTES` in UTF-8. Separate notes may be absent from
+  a CoS backup snapshot.
 - **Keep the digest readable.** Put the next outcome, merge owner if relevant,
   holds and a pointer to `## Follow-ups` in `## Status`. Keep the body within
-  `MAX_COS_DIGEST_SUMMARY_BYTES` in UTF-8. After writing, run
-  `epsilon cos digest --project <slug> --json`. Compare `memory_summary` with
-  the full Status body. If the summary is missing or `memory_stale` is true,
-  flag it. If clipped, shorten the summary and verify again.
+  `MAX_COS_DIGEST_SUMMARY_BYTES` in UTF-8. After a verified write, while
+  exclusive control holds, run `epsilon cos digest --project <slug> --json`.
+  Compare `memory_summary` with the full Status body. If the summary is
+  missing or `memory_stale` is true, flag it. If clipped, shorten the
+  summary and verify again.
 - **Within explicit owner authorization** (`[D8]`), route each slice through
   one named live Swarm coordinator. Recheck rosters, Board claims and PRs
   at dispatch. Follow up on existing assignments. Let the coordinator assign
