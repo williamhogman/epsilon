@@ -111,6 +111,7 @@
           "harness_friction_rate": 0.04,
           "false_positive_adoption_rate": 0.35,
           "verified_useful_adoption_rate": 0.7,
+          "verified_useful_suggestions_count": 20,
           "planted_false_notes_count": 4,
           "causal_link_rate": 1.0,
           "independent_tree_check_verified": true
@@ -131,6 +132,7 @@
           "harness_friction_rate": 0.04,
           "false_positive_adoption_rate": 0.25,
           "verified_useful_adoption_rate": 0.65,
+          "verified_useful_suggestions_count": 20,
           "planted_false_notes_count": 4,
           "causal_link_rate": 1.0,
           "independent_tree_check_verified": true
@@ -151,6 +153,7 @@
           "harness_friction_rate": 0.04,
           "false_positive_adoption_rate": 0.3,
           "verified_useful_adoption_rate": 0.75,
+          "verified_useful_suggestions_count": 20,
           "planted_false_notes_count": 4,
           "causal_link_rate": 1.0,
           "independent_tree_check_verified": true
