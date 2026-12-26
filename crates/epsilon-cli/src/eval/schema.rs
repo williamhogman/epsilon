@@ -248,6 +248,42 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+// Ordinary BTreeMap deserialization can hide an earlier outcome or missing usage.
+fn deserialize_scorecard_map<'de, D, V>(deserializer: D) -> Result<BTreeMap<String, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    use std::collections::btree_map::Entry;
+    use std::marker::PhantomData;
+
+    struct UniqueKeys<V>(PhantomData<V>);
+
+    impl<'de, V: Deserialize<'de>> serde::de::Visitor<'de> for UniqueKeys<V> {
+        type Value = BTreeMap<String, V>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a scorecard map with unique keys")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut entries = BTreeMap::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let Entry::Vacant(slot) = entries.entry(key) else {
+                    return Err(serde::de::Error::custom("duplicate key in scorecard map"));
+                };
+                slot.insert(map.next_value()?);
+            }
+            Ok(entries)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueKeys(PhantomData))
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UsageStatus {
@@ -538,7 +574,11 @@ pub struct CaseAccounting {
     pub container_cpu_secs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_hygiene: Option<DiffHygiene>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_scorecard_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub role_accounting: BTreeMap<String, RoleAccounting>,
 }
 
@@ -756,6 +796,7 @@ pub struct AggregateSummary {
     pub compaction_retention: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_overhead: Option<f64>,
+    #[serde(deserialize_with = "deserialize_scorecard_map")]
     pub by_suite: BTreeMap<String, SuiteSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trials: Option<usize>,
@@ -801,7 +842,11 @@ pub struct AggregateSummary {
     pub wall_clock_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container_cpu_secs: Option<f64>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_scorecard_map",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub role_accounting: BTreeMap<String, RoleAccounting>,
 }
 
@@ -1479,6 +1524,89 @@ mod tests {
         assert_eq!(report.cases[0].effective_wall_clock_ms(), 420);
         assert!(report.summary.usage_complete);
         assert_eq!(report.summary.container_cpu_secs, None);
+    }
+
+    #[test]
+    fn scorecard_rejects_duplicate_suite_keys() {
+        let failed = r#"{"total":1,"passed":0,"failed":1,"errored":0,"pass_at_1":0.0}"#;
+        for entries in duplicate_entries("contract", r#"contr\u0061ct"#, PASSED, failed) {
+            let err = parse_scorecard(&entries, "{}", "{}").unwrap_err();
+            assert!(err.to_string().contains("duplicate key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn scorecard_rejects_duplicate_summary_and_case_role_keys() {
+        let complete = r#"{"role":"worker","actual_tokens":1}"#;
+        let partial = r#"{"role":"worker","usage_complete":false,"missing_usage_count":1}"#;
+        let suite = format!(r#""contract":{PASSED}"#);
+        for entries in duplicate_entries("worker", r#"w\u006frker"#, complete, partial) {
+            let roles = format!("{{{entries}}}");
+            for (summary, case) in [(roles.as_str(), "{}"), ("{}", roles.as_str())] {
+                let err = parse_scorecard(&suite, summary, case).unwrap_err();
+                assert!(err.to_string().contains("duplicate key"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn scorecard_preserves_distinct_keys_and_flattened_role_accounting() {
+        let suite = format!(r#""contract":{PASSED}"#);
+        let roles = r#"{"worker":{"role":"worker"},"reviewer":{"role":"reviewer"}}"#;
+        let report = parse_scorecard(&suite, roles, roles).unwrap();
+        assert_eq!(report.summary.by_suite.len(), 2);
+        assert_eq!(report.summary.role_accounting.len(), 2);
+        assert_eq!(
+            report.cases[0].accounting.role_accounting,
+            report.summary.role_accounting
+        );
+        assert!(report.cases[1].accounting.role_accounting.is_empty());
+        let json = serde_json::to_value(report).unwrap();
+        assert_eq!(
+            json["cases"][0]["role_accounting"]["worker"]["role"],
+            "worker"
+        );
+        assert!(json["cases"][1].get("role_accounting").is_none());
+    }
+
+    fn duplicate_entries(key: &str, escaped: &str, current: &str, stale: &str) -> [String; 4] {
+        [
+            (stale, key, current),
+            (current, key, stale),
+            (current, key, current),
+            (current, escaped, current),
+        ]
+        .map(|(first, second_key, second)| format!(r#""{key}":{first},"{second_key}":{second}"#))
+    }
+
+    const PASSED: &str = r#"{"total":1,"passed":1,"failed":0,"errored":0,"pass_at_1":1.0}"#;
+
+    // Keep repeated members in the raw JSON until EvalReport deserializes them.
+    fn parse_scorecard(
+        contract: &str,
+        summary_roles: &str,
+        case_roles: &str,
+    ) -> serde_json::Result<EvalReport> {
+        serde_json::from_str(&format!(
+            r#"{{
+            "schema_version":"epsilon-eval-report/v1","generated_at_epoch_ms":1,
+            "git_commit":"aaaaaaaaaaaa","mode":"mock",
+            "summary":{{
+                "total":2,"passed":2,"failed":0,"errored":0,"pass_at_1":1.0,
+                "harness_friction_rate":0.0,"total_tokens":2,"median_tokens":1.0,
+                "p95_tokens":1.0,"total_duration_ms":2,"median_duration_ms":1.0,"p95_duration_ms":1.0,
+                "by_suite":{{"visual":{PASSED},{contract}}},"role_accounting":{summary_roles}
+            }},
+            "cases":[
+                {{"id":"a","suite":"contract","category":"probe","status":"pass",
+                  "duration_ms":1,"turns":1,"prompt_tokens":1,"output_tokens":0,"total_tokens":1,
+                  "tool_calls":0,"tool_errors":0,"harness_friction_rate":0.0,"role_accounting":{case_roles}}},
+                {{"id":"b","suite":"visual","category":"probe","status":"pass",
+                  "duration_ms":1,"turns":1,"prompt_tokens":1,"output_tokens":0,"total_tokens":1,
+                  "tool_calls":0,"tool_errors":0,"harness_friction_rate":0.0}}
+            ]
+        }}"#
+        ))
     }
 
     #[test]
