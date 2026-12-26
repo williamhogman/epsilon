@@ -97,17 +97,31 @@ pub struct CompareReport {
     pub unchanged_count: usize,
 }
 
+fn case_key(case: &CaseReport) -> (&str, Option<usize>) {
+    (&case.id, case.accounting.trial_index)
+}
+
+/// Reject ambiguous scorecards before a later row can hide an earlier regression.
+pub fn try_compare_reports(base: &EvalReport, cand: &EvalReport) -> Result<CompareReport, String> {
+    for (side, report) in [("baseline", base), ("candidate", cand)] {
+        let mut seen = BTreeSet::new();
+        for (id, trial) in report.cases.iter().map(case_key) {
+            if !seen.insert((id, trial)) {
+                let index = trial.map_or_else(|| "none".to_owned(), |i| i.to_string());
+                return Err(format!(
+                    "invalid {side} report: duplicate case id {id:?} (trial_index={index})"
+                ));
+            }
+        }
+    }
+    Ok(compare_reports(base, cand))
+}
+
+/// Each report must have unique `(id, trial_index)` pairs. Use [`try_compare_reports`]
+/// for unvalidated scorecards, since duplicate keys overwrite earlier rows here.
 pub fn compare_reports(base: &EvalReport, cand: &EvalReport) -> CompareReport {
-    let base_map: BTreeMap<(&str, Option<usize>), &CaseReport> = base
-        .cases
-        .iter()
-        .map(|c| ((c.id.as_str(), c.accounting.trial_index), c))
-        .collect();
-    let cand_map: BTreeMap<(&str, Option<usize>), &CaseReport> = cand
-        .cases
-        .iter()
-        .map(|c| ((c.id.as_str(), c.accounting.trial_index), c))
-        .collect();
+    let base_map: BTreeMap<_, _> = base.cases.iter().map(|c| (case_key(c), c)).collect();
+    let cand_map: BTreeMap<_, _> = cand.cases.iter().map(|c| (case_key(c), c)).collect();
 
     let mut regressions = Vec::new();
     let mut improvements = Vec::new();
@@ -779,6 +793,57 @@ mod tests {
             swarm_overhead: Some(0.2),
             failure_reason: None,
         })
+    }
+
+    fn trial_report(rows: &[(Option<usize>, CaseStatus)]) -> EvalReport {
+        let cases = rows
+            .iter()
+            .map(|&(index, status)| {
+                let mut case = sample_case("case\n1", status, 200, 100);
+                case.accounting.trial_index = index;
+                case
+            })
+            .collect();
+        EvalReport::from_cases(1, "aaa".to_owned(), RunMode::Mock, None, None, cases)
+    }
+
+    #[test]
+    fn compare_rejects_duplicate_case_keys_on_either_side() {
+        use CaseStatus::{Error, Fail, Pass};
+
+        for (index, label) in [(None, "none"), (Some(2), "2")] {
+            let valid = trial_report(&[(index, Pass)]);
+            for (first, last) in [(Fail, Pass), (Pass, Fail), (Error, Pass), (Pass, Pass)] {
+                let duplicate = trial_report(&[(index, first), (index, last)]);
+                for (side, base, cand) in [
+                    ("baseline", &duplicate, &valid),
+                    ("candidate", &valid, &duplicate),
+                ] {
+                    let err = try_compare_reports(base, cand).expect_err("ambiguous scorecard");
+                    assert!(err.contains(side), "{err}");
+                    assert!(err.contains(r#"duplicate case id "case\n1""#), "{err}");
+                    assert!(err.contains(&format!("trial_index={label}")), "{err}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_preserves_distinct_trials_and_unindexed_cases() {
+        use CaseStatus::{Fail, Pass};
+
+        let base = trial_report(&[(Some(1), Pass), (Some(2), Pass)]);
+        let cand = trial_report(&[(Some(2), Pass), (Some(1), Fail)]);
+        let diff = try_compare_reports(&base, &cand).expect("distinct trials");
+        assert_eq!(diff.unchanged_count, 1);
+        assert_eq!(diff.regressions.len(), 1);
+        assert_eq!(diff.regressions[0].trial_index, Some(1));
+
+        let legacy = trial_report(&[(None, Pass)]);
+        let diff = try_compare_reports(&legacy, &base).expect("legacy scorecard");
+        assert_eq!(diff.added.len(), 2);
+        assert_eq!(diff.removed.len(), 1);
+        assert_eq!(diff.removed[0].trial_index, None);
     }
 
     #[test]

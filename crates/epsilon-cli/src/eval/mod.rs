@@ -9,6 +9,7 @@ pub mod toml_lite;
 pub mod trajectory_runner;
 pub mod visual_runner;
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -16,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use self::compare::{compare_reports, render_compare_markdown};
+use self::compare::{render_compare_markdown, try_compare_reports};
 use self::contract_runner::run_contract_case;
 use self::schema::{
     CaseReport, CaseStatus, EvalReport, EvalSuite, LoadedCase, RunMode, discover_cases,
@@ -84,7 +85,7 @@ pub struct ListArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// Specific case ID(s) to run (runs all selected suite cases when empty).
+    /// Unique case IDs to run (all selected suite cases when empty). Use --trials to repeat.
     #[arg(value_name = "CASE_ID")]
     pub case_ids: Vec<String>,
 
@@ -240,6 +241,14 @@ fn validate_run_args(args: &RunArgs) -> Result<(), String> {
 
     if args.trials == 0 {
         return Err("--trials must be >= 1".to_owned());
+    }
+    let mut seen_ids = BTreeSet::new();
+    for id in &args.case_ids {
+        if !seen_ids.insert(id) {
+            return Err(format!(
+                "duplicate case id {id:?}. Use --trials <K> to repeat each selected case"
+            ));
+        }
     }
     if let Some(usd) = args.max_usd {
         if !usd.is_finite() || usd <= 0.0 {
@@ -413,7 +422,7 @@ fn cmd_compare(args: CompareArgs) -> Result<ExitCode, String> {
     let cand: EvalReport = serde_json::from_str(&cand_raw)
         .map_err(|e| format!("parse candidate {}: {e}", args.candidate.display()))?;
 
-    let diff = compare_reports(&base, &cand);
+    let diff = try_compare_reports(&base, &cand)?;
     if args.json {
         println!(
             "{}",
@@ -666,6 +675,29 @@ mod tests {
                 .any(|c| c.spec.id == "traj-10-strict-equal-spend-accounting"),
             "expected traj-10-strict-equal-spend-accounting to be discovered"
         );
+    }
+
+    #[test]
+    fn cli_run_rejects_repeated_case_ids_and_recommends_trials() {
+        let cli = EvalCli::try_parse_from([
+            "epsilon-eval",
+            "run",
+            "--trials",
+            "2",
+            "case\n1",
+            "case-2",
+            "case\n1",
+        ])
+        .expect("parse");
+        let EvalCommands::Run(mut args) = cli.command else {
+            panic!("expected Run");
+        };
+        let err = validate_run_args(&args).expect_err("repeated selector");
+        assert!(err.contains(r#"duplicate case id "case\n1""#), "{err}");
+        assert!(err.contains("--trials"), "{err}");
+
+        args.case_ids.pop();
+        validate_run_args(&args).expect("distinct selectors with multiple trials");
     }
 
     #[test]
