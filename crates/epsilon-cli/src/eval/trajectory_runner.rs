@@ -1049,7 +1049,7 @@ async fn execute_trajectory(
                 .iter()
                 .any(MockReplySpec::uses_extended_accounting)
             {
-                let ext = ExtendedTrajectoryMockServer::start(&traj.mock_replies)
+                let ext = ExtendedTrajectoryMockServer::start(traj)
                     .await
                     .map_err(|e| (ExtractedTelemetry::default(), e))?;
                 ActiveMockServer::Extended(ext)
@@ -2579,6 +2579,13 @@ struct ExtendedMockMetrics {
     cache_write_by_role: BTreeMap<String, u64>,
 }
 
+impl ExtendedMockMetrics {
+    fn record_cache_write(&mut self, role: String, tokens: u64) {
+        let total = self.cache_write_by_role.entry(role).or_default();
+        *total = total.saturating_add(tokens);
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ExtendedMockRule {
     call_id: String,
@@ -2611,15 +2618,13 @@ struct ExtendedTrajectoryMockServer {
 }
 
 impl ExtendedTrajectoryMockServer {
-    async fn start(replies: &[MockReplySpec]) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("bind extended mock server: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("extended mock server local_addr: {e}"))?;
-
-        let rules = replies
+    fn rules(traj: &TrajectorySpec) -> Vec<ExtendedMockRule> {
+        // A single worker can mention other roles in its prompt.
+        let default_role = match traj.workflow.as_str() {
+            "single" | "compaction" | "background" | "budget" | "steer" => Some("worker"),
+            _ => None,
+        };
+        traj.mock_replies
             .iter()
             .enumerate()
             .map(|(idx, spec)| ExtendedMockRule {
@@ -2639,12 +2644,21 @@ impl ExtendedTrajectoryMockServer {
                 reasoning_tokens: spec.reasoning_tokens,
                 omit_usage: spec.omit_usage,
                 remaining_retries: spec.retry_before_success,
-                role: spec.role.clone(),
+                role: spec.role.as_deref().or(default_role).map(str::to_owned),
             })
-            .collect();
+            .collect()
+    }
+
+    async fn start(traj: &TrajectorySpec) -> Result<Self, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("bind extended mock server: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("extended mock server local_addr: {e}"))?;
 
         let state = Arc::new(Mutex::new(ExtendedMockState {
-            rules,
+            rules: Self::rules(traj),
             call_seq: 0,
             metrics: ExtendedMockMetrics::default(),
         }));
@@ -2807,7 +2821,7 @@ async fn handle_extended_request(
             } else {
                 let rule = guard.rules.remove(idx);
                 if let Some(cw) = rule.cache_write_tokens {
-                    *guard.metrics.cache_write_by_role.entry(role).or_insert(0) += cw;
+                    guard.metrics.record_cache_write(role, cw);
                 }
                 guard.call_seq += 1;
                 let id = format!("resp_eval_{}", guard.call_seq);
@@ -3646,6 +3660,74 @@ mod tests {
         assert_eq!(acct.observed_tokens, Some(100));
         assert!(!acct.role_accounting["worker"].usage_complete);
         assert!(!acct.role_accounting["reviewer"].usage_complete);
+    }
+
+    #[test]
+    fn extended_mock_cache_writes_saturate_per_role() {
+        let max_toml_integer = i64::MAX as u64;
+        for (first, expected) in [(0, u64::MAX - 1), (1, u64::MAX), (2, u64::MAX)] {
+            let mut metrics = ExtendedMockMetrics::default();
+            for tokens in [first, max_toml_integer, max_toml_integer] {
+                metrics.record_cache_write("worker".to_owned(), tokens);
+            }
+            metrics.record_cache_write("reviewer".to_owned(), 1);
+            assert_eq!(metrics.cache_write_by_role["worker"], expected);
+            assert_eq!(metrics.cache_write_by_role["reviewer"], 1);
+        }
+    }
+
+    fn extended_mock_rules(workflow: &str) -> Vec<ExtendedMockRule> {
+        let traj = serde_json::from_value(json!({
+            "workflow": workflow,
+            "mock_replies": [
+                {"retry_before_success": 1, "cache_write_tokens": 20},
+                {"role": "reviewer"},
+                {"role": "coordinator"},
+                {"role": "worker"}
+            ]
+        }))
+        .unwrap();
+        ExtendedTrajectoryMockServer::rules(&traj)
+    }
+
+    #[test]
+    fn extended_mock_single_worker_ignores_role_mentions() {
+        for workflow in ["single", "compaction", "background", "budget", "steer"] {
+            let rules = extended_mock_rules(workflow);
+            for body in [
+                "ask the reviewer",
+                "ask the coordinator",
+                "FRESH_REVIEW",
+                "COORD_",
+            ] {
+                assert_eq!(
+                    infer_role_from_body(rules[0].role.as_deref(), body),
+                    "worker",
+                    "{workflow}: {body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn extended_mock_preserves_explicit_roles() {
+        for workflow in ["single", "swarm"] {
+            let rules = extended_mock_rules(workflow);
+            assert_eq!(rules[1].role.as_deref(), Some("reviewer"));
+            assert_eq!(rules[2].role.as_deref(), Some("coordinator"));
+            assert_eq!(rules[3].role.as_deref(), Some("worker"));
+        }
+    }
+
+    #[test]
+    fn extended_mock_preserves_body_fallback_for_other_workflows() {
+        for workflow in ["swarm", "unsupported"] {
+            let rules = extended_mock_rules(workflow);
+            let hint = rules[0].role.as_deref();
+            assert_eq!(infer_role_from_body(hint, "FRESH_REVIEW"), "reviewer");
+            assert_eq!(infer_role_from_body(hint, "COORD_"), "coordinator");
+            assert_eq!(infer_role_from_body(hint, "ordinary prompt"), "worker");
+        }
     }
 
     #[test]
