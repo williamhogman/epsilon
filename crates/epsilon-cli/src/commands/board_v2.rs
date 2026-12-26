@@ -251,6 +251,9 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 for line in format_post_routing_lines(&analysis) {
                     println!("{line}");
                 }
+                if let Some(note) = reply_to_advisory(entry.reply_to.as_deref()) {
+                    println!("{note}");
+                }
             } else {
                 print_json(&val)?;
             }
@@ -827,6 +830,15 @@ fn format_posted_entry_line(entry: &BoardEntry) -> String {
     parts.join(" ")
 }
 
+fn reply_to_advisory(reply_to: Option<&str>) -> Option<&'static str> {
+    let parent = reply_to?;
+    let digits = parent.strip_prefix('#').unwrap_or(parent);
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(
+        "  note: --reply-to used a literal operation ID. If you meant a sequence number, \
+         copy the parent's .entry.op_id from `epsilon board get <SEQ> --swarm <ID> --json`.",
+    )
+}
+
 fn format_resolved_entry_line(resolved: &ResolvedBoardEntry) -> String {
     format_board_entry(resolved, false)
 }
@@ -950,6 +962,24 @@ mod tests {
         validate_cli_optional_id,
     };
     use crate::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
+
+    #[test]
+    fn reply_to_advisory_explains_literal_decimal_ids() {
+        for parent in ["7", "#7", "007", "0", "18446744073709551616"] {
+            let note = super::reply_to_advisory(Some(parent)).expect("sequence-like ID");
+            assert!(note.contains("--reply-to used a literal operation ID"));
+            assert!(note.contains(".entry.op_id"));
+            assert!(note.contains("epsilon board get <SEQ> --swarm <ID> --json"));
+        }
+    }
+
+    #[test]
+    fn reply_to_advisory_ignores_missing_and_other_ids() {
+        assert_eq!(super::reply_to_advisory(None), None);
+        for parent in ["", "#", "##7", "op-7", "7a", "123é", "７", "#٧"] {
+            assert_eq!(super::reply_to_advisory(Some(parent)), None, "{parent}");
+        }
+    }
 
     #[test]
     fn board_v2_cli_flags_and_subcommands_parse_cleanly() {

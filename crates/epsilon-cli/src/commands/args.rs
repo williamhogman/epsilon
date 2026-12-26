@@ -1937,7 +1937,8 @@ pub enum BoardCommands {
         /// Optional thread identifier for threaded Board v2 conversations.
         #[arg(long, value_name = "THREAD_ID")]
         thread: Option<String>,
-        /// Optional parent op_id this entry replies to.
+        /// Copy the parent entry's `op_id` from `epsilon board get <SEQ> --swarm <ID> --json`.
+        /// This flag treats sequence numbers as literal operation IDs.
         #[arg(long, value_name = "OP_ID")]
         reply_to: Option<String>,
         /// Optional structured JSON payload matching `--kind`.
