@@ -43,6 +43,53 @@ jobs:
       - name: Run tools/verify full
         run: tools/verify full
 
+      - name: Run offline benchmark and experiment checks
+        run: |
+          set -e
+          # A unittest fixture can exit zero before the runner checks its results.
+          receipt=$(mktemp)
+          trap 'rm -f -- "$receipt"' EXIT
+          tools/dev python3 -B -c '
+          import subprocess
+          import sys
+          import unittest
+          from pathlib import Path
+
+          # Discovery from evals/ misses the benchmark tests.
+          for directory, minimum in (("evals/benchmarks", 17), ("evals/experiments/tests", 92)):
+              suite = unittest.TestLoader().discover(directory)
+              count = suite.countTestCases()
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              if count < minimum or result.testsRun != count:
+                  raise SystemExit(f"{directory}: ran {result.testsRun} of {count}, expected at least {minimum}")
+              if not result.wasSuccessful() or result.skipped or result.expectedFailures:
+                  raise SystemExit(f"{directory}: every offline test must pass")
+
+          def file_count(directory):
+              count = len(list(Path("evals/experiments", directory).glob("*.json")))
+              if count < 5:
+                  raise SystemExit(f"{directory}: expected at least 5 JSON files")
+              return count
+
+          manifests = file_count("manifests")
+          fixtures = file_count("fixtures")
+          for command, summary in (
+              ("validate-manifests", f"manifest-validation: PASS ({manifests} manifests)"),
+              ("selftest", f"synthetic-selftest: PASS ({fixtures} fixtures, $0 spend)"),
+          ):
+              args = [sys.executable, "-B", "-m", "evals.experiments.ablation", command]
+              run = subprocess.run(args, stdout=subprocess.PIPE, text=True)
+              print(run.stdout, end="", flush=True)
+              run.check_returncode()
+              if run.stdout.splitlines()[-1:] != [summary]:
+                  raise SystemExit(f"{command}: missing completion summary")
+          Path(sys.argv[1]).write_text("PASS\n")
+          ' "$receipt"
+          if ! grep -Fxq PASS "$receipt"; then
+            echo "Offline checks exited before completion" >&2
+            exit 1
+          fi
+
       - name: Build WASM WebUI release artifact
         run: tools/dev cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release
 
