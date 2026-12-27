@@ -728,6 +728,11 @@ else
 fi
 
 case "$1" in
+  "sh -s")
+    cat > "$LOG_DIR/probe_stdin.sh"
+    printf 'EPSILON_BIN=\nHAS_NIX=1\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n'
+    exit 0
+    ;;
   "sh -s -- '"*"'")
     printf '%s' "$1" > "$LOG_DIR/step1_cmd.txt"
     cat > "$LOG_DIR/step1_stdin.sh"
@@ -799,11 +804,16 @@ exit 97
     assert_eq!(summary["pair"]["remote_label"], json!("vm-bootstrapped"));
     assert_eq!(summary["pair"]["trust_tier"], json!("dev_server"));
     assert_eq!(summary["pair"]["can_enroll_ephemeral"], json!(true));
+    let policy_hint = summary["inbound_policy_hint"].as_str().unwrap_or("");
     assert!(
-        summary["inbound_policy_hint"]
-            .as_str()
-            .unwrap_or("")
-            .contains("policy set")
+        policy_hint.contains(&format!(
+            "epsilon --ssh fakehost policy set --peer {laptop_peer} ask"
+        )),
+        "expected valid policy set hint with local peer_id, got: {policy_hint}"
+    );
+    assert!(
+        !policy_hint.contains("--default") && !policy_hint.contains("--mode"),
+        "invalid policy hint flag must never appear: {policy_hint}"
     );
 
     // 5. Verify Step 1 single-quoted the flake ref cleanly, and Step 2 streamed secrets
@@ -1003,6 +1013,11 @@ else
   exit 99
 fi
 case "$1" in
+  "sh -s")
+    cat >/dev/null
+    printf 'EPSILON_BIN=\nHAS_NIX=1\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n'
+    exit 0
+    ;;
   "sh -s -- '"*"'")
     cat >/dev/null
     exit 0
@@ -1124,4 +1139,501 @@ exit 98
     );
 
     remote.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn top_level_bootstrap_auto_ca_preinstalled_fast_path_default_env_and_progress_e2e() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    // Fresh uninitialized laptop (NO `mesh init` called!) and isolated remote daemon.
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-auto-ca").await;
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-preinstalled").await;
+    let remote_status = remote.run_json(&["mesh", "status", "--json"]).await;
+    let remote_peer = remote_status["peer_id"].as_str().unwrap().to_owned();
+
+    // Place a valid mode-0600 default `daemon.env` in laptop's disposable `$EPSILON_HOME`.
+    let secret_sentinel = "DEFAULT_LOCAL_ENV_SECRET_NEVER_IN_ARGV_77a1b2";
+    let local_env = laptop.home.join("daemon.env");
+    fs::write(
+        &local_env,
+        format!("GEMINI_API_KEY={secret_sentinel}\nEPSILON_IROH_RELAY=local\n"),
+    )
+    .expect("write local daemon.env");
+    fs::set_permissions(&local_env, fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+
+    // Put fake `ssh` shim directly on PATH (no EPSILON_SSH_BIN override!).
+    let bin_dir = tmp.path().join("fake-bin");
+    let log_dir = tmp.path().join("ssh-logs");
+    fs::create_dir_all(&bin_dir).expect("mkdir fake-bin");
+    fs::create_dir_all(&log_dir).expect("mkdir log_dir");
+    let fake_ssh = bin_dir.join("ssh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_DIR='{log_dir}'
+printf '%s\n' "$*" >> "$LOG_DIR/all_argv.log"
+
+if [ "$1" = "-T" ] && [ "$2" = "-o" ] && [ "$3" = "BatchMode=yes" ] && [ "$4" = "--" ] && [ "$5" = "ops@preinstalled.example" ]; then
+  shift 5
+else
+  echo "unexpected ssh prefix: $*" >&2
+  exit 99
+fi
+
+case "$1" in
+  "sh -s")
+    cat > "$LOG_DIR/probe_stdin.sh"
+    # Preinstalled epsilon, NO Nix, fresh remote (HAS_REMOTE_ENV=0).
+    printf 'EPSILON_BIN=/home/ops/.local/bin/epsilon\nHAS_NIX=0\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n'
+    exit 0
+    ;;
+  "sh -s -- '"*"'")
+    echo "Nix install must NOT run on preinstalled fast path!" >&2
+    exit 96
+    ;;
+  *"exec epsilon daemon install"*)
+    printf '%s' "$1" > "$LOG_DIR/daemon_install_cmd.txt"
+    cat > "$LOG_DIR/daemon_install_stdin.env"
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true,"peer_id":"{remote_peer}"}}\n'
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ] && [ "${{3:-}}" = "--stdio" ]; then
+  exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
+fi
+
+echo "unexpected remote command: $*" >&2
+exit 97
+"#,
+        log_dir = log_dir.display(),
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+        remote_peer = remote_peer,
+    );
+    fs::write(&fake_ssh, script).expect("write fake ssh");
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", bin_dir.display());
+
+    // Run zero-flag human-mode `epsilon bootstrap ops@preinstalled.example`.
+    let out = laptop
+        .run_with_env(
+            &[("PATH", &test_path)],
+            &["bootstrap", "ops@preinstalled.example"],
+        )
+        .await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "bootstrap failed (status {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+        out.status
+    );
+
+    // 1. Verify auto-CA init happened on laptop and emitted crisp notice on stderr.
+    assert!(
+        stderr.contains("Initialized local Personal Mesh Root CA"),
+        "expected auto-CA init notice on stderr:\n{stderr}"
+    );
+    let laptop_status = laptop.run_json(&["mesh", "status", "--json"]).await;
+    assert_eq!(laptop_status["initialized"], json!(true));
+    assert_eq!(laptop_status["has_root_ca"], json!(true));
+    let laptop_peer = laptop_status["peer_id"].as_str().unwrap().to_owned();
+
+    // 2. Verify live [1/4]..[4/4] progress on stderr (never leaked into stdout summary).
+    for step in ["[1/4]", "[2/4]", "[3/4]", "[4/4]"] {
+        assert!(
+            stderr.contains(step),
+            "expected progress step {step} on stderr:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains(step),
+            "progress step {step} must stay on stderr, not stdout:\n{stdout}"
+        );
+    }
+
+    // 3. Verify valid `policy set --peer <local_peer_id> ask` hint on stdout (NO `--default` / `--mode`).
+    let expected_hint =
+        format!("epsilon --ssh ops@preinstalled.example policy set --peer {laptop_peer} ask");
+    assert!(
+        stdout.contains(&expected_hint),
+        "expected valid policy hint '{expected_hint}' in stdout:\n{stdout}"
+    );
+    assert!(!stdout.contains("--default"), "stdout: {stdout}");
+    assert!(!stdout.contains("--mode"), "stdout: {stdout}");
+    assert!(stdout.contains("preinstalled (/home/ops/.local/bin/epsilon)"));
+
+    // 4. Verify default local daemon.env streamed strictly on stdin, NEVER in argv.
+    let all_argv = fs::read_to_string(log_dir.join("all_argv.log")).expect("read all_argv");
+    assert!(
+        !all_argv.contains(secret_sentinel),
+        "secret must NEVER appear in SSH argv:\n{all_argv}"
+    );
+    let daemon_cmd =
+        fs::read_to_string(log_dir.join("daemon_install_cmd.txt")).expect("read daemon cmd");
+    assert!(daemon_cmd.contains("$HOME/.local/bin"));
+    assert!(daemon_cmd.contains("--env-stdin"));
+    assert!(!daemon_cmd.contains("--force-env"));
+    let streamed_env =
+        fs::read_to_string(log_dir.join("daemon_install_stdin.env")).expect("read streamed env");
+    assert!(streamed_env.contains(secret_sentinel));
+
+    remote.stop().await;
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn top_level_bootstrap_binary_upload_preserves_remote_env_accept_host_key_and_json_e2e() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-binary").await;
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-binary").await;
+    let init = laptop
+        .run_json(&["mesh", "init", "--label", "laptop-bin", "--json"])
+        .await;
+    let laptop_peer = init["peer_id"].as_str().unwrap().to_owned();
+    let remote_status = remote.run_json(&["mesh", "status", "--json"]).await;
+    let remote_peer = remote_status["peer_id"].as_str().unwrap().to_owned();
+
+    // Prepare a synthetic local binary, SSH key, and local daemon.env (which must NOT clobber remote!).
+    let local_bin = tmp.path().join("epsilon-upload-bin");
+    let bin_bytes = b"#!/bin/sh\necho synthetic-uploaded-epsilon-binary\n";
+    fs::write(&local_bin, bin_bytes).expect("write local binary");
+    fs::set_permissions(&local_bin, fs::Permissions::from_mode(0o755)).expect("chmod bin");
+
+    let ssh_key = tmp.path().join("id_bootstrap_test");
+    fs::write(&ssh_key, "synthetic-ssh-key").expect("write ssh key");
+    fs::set_permissions(&ssh_key, fs::Permissions::from_mode(0o600)).expect("chmod key");
+
+    let local_env = laptop.home.join("daemon.env");
+    fs::write(&local_env, "GEMINI_API_KEY=SHOULD_NOT_CLOBBER_REMOTE\n").expect("write local env");
+    fs::set_permissions(&local_env, fs::Permissions::from_mode(0o600)).expect("chmod env");
+
+    let fake_remote_home = tmp.path().join("fake-remote-home");
+    fs::create_dir_all(&fake_remote_home).expect("mkdir fake remote home");
+
+    let bin_dir = tmp.path().join("fake-bin");
+    let log_dir = tmp.path().join("ssh-logs");
+    fs::create_dir_all(&bin_dir).expect("mkdir fake-bin");
+    fs::create_dir_all(&log_dir).expect("mkdir log_dir");
+    let fake_ssh = bin_dir.join("ssh");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+LOG_DIR='{log_dir}'
+printf '%s\n' "$*" >> "$LOG_DIR/all_argv.log"
+
+# Verify unified SSH flags + Strictly `StrictHostKeyChecking=accept-new` before `--`.
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+HOST="$1"
+shift
+if [ "$HOST" != "binary.example" ]; then
+  echo "unexpected host: $HOST" >&2
+  exit 99
+fi
+
+case "$1" in
+  "sh -s")
+    cat >/dev/null
+    # No epsilon installed, no Nix, AND existing remote daemon.env (HAS_REMOTE_ENV=1).
+    printf 'EPSILON_BIN=\nHAS_NIX=0\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=1\n'
+    exit 0
+    ;;
+  "sh -c '"*"' epsilon-install '"*"'")
+    # Execute the REAL constant REMOTE_BINARY_INSTALL_SCRIPT into fake remote $HOME!
+    HOME='{fake_remote_home}' sh -c "$1"
+    exit 0
+    ;;
+  *"exec epsilon daemon install"*)
+    printf '%s' "$1" > "$LOG_DIR/daemon_install_cmd.txt"
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true,"peer_id":"{remote_peer}"}}\n'
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ] && [ "${{3:-}}" = "--stdio" ]; then
+  exec '{epsilon_bin}' --home '{remote_home}' --sock '{remote_sock}' attach --stdio
+fi
+
+echo "unexpected remote command: $*" >&2
+exit 97
+"#,
+        log_dir = log_dir.display(),
+        fake_remote_home = fake_remote_home.display(),
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+        remote_peer = remote_peer,
+    );
+    fs::write(&fake_ssh, script).expect("write fake ssh");
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).expect("chmod fake ssh");
+
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", bin_dir.display());
+
+    let out = laptop
+        .run_with_env(
+            &[("PATH", &test_path)],
+            &[
+                "bootstrap",
+                "binary.example",
+                "--user",
+                "ops",
+                "--port",
+                "2222",
+                "--key",
+                ssh_key.to_str().unwrap(),
+                "--accept-host-key",
+                "--binary",
+                local_bin.to_str().unwrap(),
+                "--label",
+                "bin-vm",
+                "--json",
+            ],
+        )
+        .await;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "binary bootstrap failed: stdout={} stderr={stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+
+    // 1. Pure JSON on stdout.
+    let summary: Value = serde_json::from_slice(&out.stdout).expect("pure JSON stdout");
+    assert_eq!(summary["mode"], json!("remote"));
+    assert_eq!(summary["install_strategy"], json!("binary"));
+    assert_eq!(summary["auto_initialized_local_ca"], json!(false));
+    assert_eq!(summary["env_streamed"], json!(false));
+    assert_eq!(summary["env_preserved"], json!(true));
+    assert_eq!(summary["verified"], json!(true));
+    assert_eq!(summary["pair"]["local_peer_id"], json!(laptop_peer));
+    assert_eq!(summary["pair"]["remote_peer_id"], json!(remote_peer));
+    assert!(
+        summary["inbound_policy_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains(&format!("policy set --peer {laptop_peer} ask"))
+    );
+
+    // 2. Uploaded binary was SHA-256 verified and atomically installed at $HOME/.local/bin/epsilon (0755).
+    let installed_bin = fake_remote_home.join(".local/bin/epsilon");
+    assert_eq!(fs::read(&installed_bin).expect("read installed"), bin_bytes);
+    let mode = fs::metadata(&installed_bin).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+
+    // 3. Existing remote daemon.env was preserved (no `--env-stdin`, clear stderr note).
+    assert!(
+        stderr.contains("Preserving existing remote daemon.env (pass --force-env to overwrite)"),
+        "expected preserve note on stderr:\n{stderr}"
+    );
+    let daemon_cmd =
+        fs::read_to_string(log_dir.join("daemon_install_cmd.txt")).expect("read daemon cmd");
+    assert!(!daemon_cmd.contains("--env-stdin"));
+
+    // 4. SSH argv passed `-o StrictHostKeyChecking=accept-new`, `-p 2222`, `-l ops`, `-i <key>`, and NEVER `StrictHostKeyChecking=no`.
+    let all_argv = fs::read_to_string(log_dir.join("all_argv.log")).expect("read all_argv");
+    assert!(all_argv.contains("StrictHostKeyChecking=accept-new"));
+    assert!(!all_argv.contains("StrictHostKeyChecking=no"));
+    assert!(all_argv.contains("-p 2222"));
+    assert!(all_argv.contains("-l ops"));
+    assert!(all_argv.contains(ssh_key.to_str().unwrap()));
+
+    remote.stop().await;
+    laptop.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn top_level_bootstrap_surfaces_host_key_hint_and_fails_closed_on_quic_verify_failure_e2e() {
+    use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let laptop = IsolatedNode::spawn(tmp.path(), "laptop-failclosed").await;
+    let remote = IsolatedNode::spawn(tmp.path(), "remote-failclosed").await;
+    let _ = laptop
+        .run_json(&["mesh", "init", "--label", "laptop-fc", "--json"])
+        .await;
+    let remote_status = remote.run_json(&["mesh", "status", "--json"]).await;
+    let remote_peer = remote_status["peer_id"].as_str().unwrap().to_owned();
+
+    let bin_dir = tmp.path().join("fake-bin");
+    fs::create_dir_all(&bin_dir).expect("mkdir fake-bin");
+    let fake_ssh = bin_dir.join("ssh");
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{base_path}", bin_dir.display());
+
+    // 1. Unknown first-contact host key without `--accept-host-key` -> actionable hint.
+    fs::write(
+        &fake_ssh,
+        "#!/bin/sh\necho 'Host key verification failed.' >&2\nexit 255\n",
+    )
+    .expect("write host-key fail ssh");
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let out_hk = laptop
+        .run_with_env(&[("PATH", &test_path)], &["bootstrap", "newvm.example"])
+        .await;
+    assert!(!out_hk.status.success());
+    let hk_stderr = String::from_utf8_lossy(&out_hk.stderr);
+    assert!(
+        hk_stderr.contains("ssh newvm.example"),
+        "stderr: {hk_stderr}"
+    );
+    assert!(
+        hk_stderr.contains("--accept-host-key"),
+        "stderr: {hk_stderr}"
+    );
+
+    // 2. Changed/MITM host key -> fails closed WITHOUT suggesting `--accept-host-key`.
+    fs::write(
+        &fake_ssh,
+        "#!/bin/sh\necho 'WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!' >&2\necho 'Host key verification failed.' >&2\nexit 255\n",
+    )
+    .expect("write mitm ssh");
+    let out_mitm = laptop
+        .run_with_env(&[("PATH", &test_path)], &["bootstrap", "mitm.example"])
+        .await;
+    assert!(!out_mitm.status.success());
+    let mitm_stderr = String::from_utf8_lossy(&out_mitm.stderr);
+    assert!(
+        !mitm_stderr.contains("--accept-host-key"),
+        "MITM key change must NOT suggest --accept-host-key:\n{mitm_stderr}"
+    );
+
+    // 3. Post-pair QUIC verification failure: rewrite remote `bound_addrs` in attach JSON to
+    //    unreachable loopback port 1 so pairing succeeds while live QUIC verification fails closed!
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+shift # host
+
+case "$1" in
+  "sh -s")
+    cat >/dev/null
+    printf 'EPSILON_BIN=/usr/local/bin/epsilon\nHAS_NIX=0\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n'
+    exit 0
+    ;;
+  *"exec epsilon daemon install"*)
+    printf '{{"service_active":true,"iroh_listening":true,"service_scope":"user","linger_enabled":true,"peer_id":"{remote_peer}"}}\n'
+    exit 0
+    ;;
+esac
+
+if [ "$1" = "epsilon" ] && [ "${{2:-}}" = "attach" ] && [ "${{3:-}}" = "--stdio" ]; then
+  exec python3 -c '
+import json, subprocess, sys
+p = subprocess.Popen(
+    [sys.argv[1], "--home", sys.argv[2], "--sock", sys.argv[3], "attach", "--stdio"],
+    stdin=sys.stdin, stdout=subprocess.PIPE
+)
+for raw in p.stdout:
+    try:
+        obj = json.loads(raw)
+        res = obj.get("result")
+        if isinstance(res, dict) and "bound_addrs" in res:
+            res["bound_addrs"] = ["127.0.0.1:1"]
+            raw = (json.dumps(obj) + "\n").encode()
+    except Exception:
+        pass
+    sys.stdout.buffer.write(raw)
+    sys.stdout.buffer.flush()
+sys.exit(p.wait())
+' '{epsilon_bin}' '{remote_home}' '{remote_sock}'
+fi
+
+exit 97
+"#,
+        remote_peer = remote_peer,
+        epsilon_bin = epsilon_bin(),
+        remote_home = remote.home.display(),
+        remote_sock = remote.sock.display(),
+    );
+    fs::write(&fake_ssh, script).expect("write verify-fail ssh");
+    fs::set_permissions(&fake_ssh, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    // 3a. Without `--no-verify`: returns non-zero exit (1) AND emits pure JSON containing `remediation`.
+    let out_fail = laptop
+        .run_with_env(
+            &[("PATH", &test_path)],
+            &[
+                "bootstrap",
+                "nat-blocked.example",
+                "--iroh-port",
+                "11204",
+                "--no-env",
+                "--json",
+            ],
+        )
+        .await;
+    assert_eq!(
+        out_fail.status.code(),
+        Some(1),
+        "QUIC verification failure must exit 1\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_fail.stdout),
+        String::from_utf8_lossy(&out_fail.stderr),
+    );
+    let summary_fail: Value =
+        serde_json::from_slice(&out_fail.stdout).expect("pure JSON stdout even on verify failure");
+    assert_eq!(summary_fail["verified"], json!(false));
+    let rem = summary_fail["remediation"]
+        .as_str()
+        .expect("remediation field must be present");
+    assert!(rem.contains("UDP port 11204"), "rem: {rem}");
+    assert!(
+        rem.contains("epsilon mesh relay set <domain>"),
+        "rem: {rem}"
+    );
+    assert!(
+        rem.contains("epsilon --ssh nat-blocked.example daemon status"),
+        "rem: {rem}"
+    );
+    assert!(rem.contains("--no-verify"), "rem: {rem}");
+
+    // 3b. With `--no-verify`: returns exit 0 with `verified: false` and no `remediation`.
+    let out_skip = laptop
+        .run_with_env(
+            &[("PATH", &test_path)],
+            &[
+                "bootstrap",
+                "nat-blocked.example",
+                "--no-env",
+                "--no-verify",
+                "--json",
+            ],
+        )
+        .await;
+    assert!(
+        out_skip.status.success(),
+        "`--no-verify` must exit 0\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_skip.stdout),
+        String::from_utf8_lossy(&out_skip.stderr),
+    );
+    let summary_skip: Value =
+        serde_json::from_slice(&out_skip.stdout).expect("pure JSON stdout on --no-verify");
+    assert_eq!(summary_skip["verified"], json!(false));
+    assert!(summary_skip.get("remediation").is_none());
+
+    remote.stop().await;
+    laptop.stop().await;
 }

@@ -135,7 +135,8 @@ pub fn is_strictly_local_command(command: Option<&Commands>) -> bool {
         Some(Commands::Patch(_))
         | Some(Commands::Read(_))
         | Some(Commands::Attach(_))
-        | Some(Commands::Ssh(_)) => true,
+        | Some(Commands::Ssh(_))
+        | Some(Commands::Bootstrap(_)) => true,
         Some(Commands::Daemon(args)) => matches!(
             args.action,
             None | Some(DaemonAction::Upgrade(_))
@@ -188,18 +189,23 @@ impl DaemonTransport {
         endpoints: DaemonEndpoints,
         autostart: bool,
     ) -> CliResult<Self> {
-        if cli.ssh_key.is_some()
-            && cli.ssh.is_none()
-            && !matches!(
+        let allows_global_ssh_key = cli.ssh.is_some()
+            || matches!(
                 cli.command,
                 Some(Commands::Ssh(_))
+                    | Some(Commands::Bootstrap(_))
                     | Some(Commands::Pair(crate::commands::pair::PairArgs {
                         action: crate::commands::pair::PairAction::Ssh(_)
                     }))
             )
-        {
+            || matches!(
+                cli.command,
+                Some(Commands::Mesh(ref m))
+                    if matches!(m.command, MeshCommands::Bootstrap(ref b) if b.host.is_some())
+            );
+        if cli.ssh_key.is_some() && !allows_global_ssh_key {
             return Err(CliError::Usage(
-                "`--ssh-key` requires `--ssh <host>`, `epsilon ssh <host>`, or `epsilon pair ssh <host>`"
+                "`--ssh-key` requires `--ssh <host>`, `epsilon ssh <host>`, `epsilon pair ssh <host>`, or `epsilon bootstrap <host>`"
                     .to_owned(),
             ));
         }
