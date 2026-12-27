@@ -739,6 +739,9 @@ pub struct SetupArgs {
     /// Skip registering the current git repository as an epsilon project.
     #[arg(long)]
     pub no_register_project: bool,
+    /// Scaffold `epsilon.toml` in the current git repository if absent.
+    #[arg(long)]
+    pub init: bool,
     /// Skip live `models.list` verification after configuring credentials.
     #[arg(long)]
     pub skip_verify: bool,
@@ -762,6 +765,9 @@ pub struct InitArgs {
     /// Overwrite an existing `epsilon.toml`.
     #[arg(long)]
     pub force: bool,
+    /// Skip registering the repository with the local daemon (for offline/CI scaffolding).
+    #[arg(long)]
+    pub no_register: bool,
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,

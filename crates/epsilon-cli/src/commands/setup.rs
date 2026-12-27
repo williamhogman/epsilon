@@ -22,16 +22,19 @@ use super::{
     resolve_local_workspace,
 };
 use crate::connect::{
-    DEFAULT_AUTOSTART_TIMEOUT, DaemonEndpoints, DaemonLaunchOptions,
-    connect_local_daemon_with_launch_options,
+    ConnectError, DEFAULT_AUTOSTART_TIMEOUT, DaemonEndpoints, DaemonLaunchOptions,
+    connect_local_daemon, connect_local_daemon_with_launch_options,
 };
 
 /// Detected local authentication sources (never holding raw secret values in reports).
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct DetectedAuthSources {
     pub env_gemini_api_key: bool,
+    pub env_google_api_key: bool,
+    pub env_google_oauth_access_token: bool,
     pub env_openai_api_key: bool,
     pub env_vertex_adc: bool,
+    pub env_vertex_project: bool,
     pub daemon_env_exists: bool,
     pub daemon_env_keys: Vec<String>,
     pub gcloud_adc_path: Option<String>,
@@ -39,30 +42,32 @@ pub struct DetectedAuthSources {
 
 impl DetectedAuthSources {
     pub fn any_configured(&self) -> bool {
-        self.env_gemini_api_key
-            || self.env_openai_api_key
-            || self.env_vertex_adc
-            || self.gcloud_adc_path.is_some()
-            || self.daemon_env_keys.iter().any(|k| {
-                matches!(
-                    k.as_str(),
-                    "GEMINI_API_KEY"
-                        | "OPENAI_API_KEY"
-                        | "GOOGLE_APPLICATION_CREDENTIALS"
-                        | "GOOGLE_CLOUD_PROJECT"
-                        | "VERTEX_PROJECT"
-                )
-            })
+        has_effective_provider_auth(self, &BTreeMap::new(), None)
     }
 }
 
 /// Detect existing credentials without reading or logging secret values.
 pub fn detect_auth_sources(home_dir: &Path) -> DetectedAuthSources {
-    let env_gemini_api_key = env_var_non_empty("GEMINI_API_KEY");
-    let env_openai_api_key = env_var_non_empty("OPENAI_API_KEY");
-    let env_vertex_adc = env_var_non_empty("GOOGLE_APPLICATION_CREDENTIALS")
-        || env_var_non_empty("VERTEX_PROJECT")
-        || env_var_non_empty("GOOGLE_CLOUD_PROJECT");
+    let user_home = dirs::home_dir();
+    detect_auth_sources_with(home_dir, |k| std::env::var(k).ok(), user_home.as_deref())
+}
+
+/// Pure, hermetic credential-source detector suitable for deterministic unit tests.
+pub(crate) fn detect_auth_sources_with<F>(
+    home_dir: &Path,
+    env_lookup: F,
+    user_home: Option<&Path>,
+) -> DetectedAuthSources
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty = |key: &str| env_lookup(key).is_some_and(|v| !v.trim().is_empty());
+    let env_gemini_api_key = non_empty("GEMINI_API_KEY");
+    let env_google_api_key = non_empty("GOOGLE_API_KEY");
+    let env_google_oauth_access_token = non_empty("GOOGLE_OAUTH_ACCESS_TOKEN");
+    let env_openai_api_key = non_empty("OPENAI_API_KEY");
+    let env_vertex_adc = non_empty("GOOGLE_APPLICATION_CREDENTIALS");
+    let env_vertex_project = non_empty("GOOGLE_CLOUD_PROJECT") || non_empty("VERTEX_PROJECT");
 
     let env_path = home_dir.join("daemon.env");
     let (daemon_env_exists, daemon_env_keys) = match fs::read_to_string(&env_path) {
@@ -70,32 +75,43 @@ pub fn detect_auth_sources(home_dir: &Path) -> DetectedAuthSources {
         Err(_) => (env_path.exists(), Vec::new()),
     };
 
-    let gcloud_adc_path = find_gcloud_adc_path().map(|p| p.display().to_string());
+    let gcloud_adc_path =
+        find_gcloud_adc_path_with(&env_lookup, user_home).map(|p| p.display().to_string());
 
     DetectedAuthSources {
         env_gemini_api_key,
+        env_google_api_key,
+        env_google_oauth_access_token,
         env_openai_api_key,
         env_vertex_adc,
+        env_vertex_project,
         daemon_env_exists,
         daemon_env_keys,
         gcloud_adc_path,
     }
 }
 
-fn env_var_non_empty(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| !v.trim().is_empty())
-}
-
-fn find_gcloud_adc_path() -> Option<PathBuf> {
-    if let Ok(raw) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
-        let p = PathBuf::from(raw.trim());
-        if !raw.trim().is_empty() && p.is_file() {
+fn find_gcloud_adc_path_with<F>(env_lookup: &F, user_home: Option<&Path>) -> Option<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(raw) = env_lookup("GOOGLE_APPLICATION_CREDENTIALS") {
+        let trimmed = raw.trim();
+        let p = PathBuf::from(trimmed);
+        if !trimmed.is_empty() && p.is_file() {
             return Some(p);
         }
     }
-    let home = dirs::home_dir()?;
+    if let Some(raw_cfg) = env_lookup("CLOUDSDK_CONFIG") {
+        let trimmed = raw_cfg.trim();
+        if !trimmed.is_empty() {
+            let adc = PathBuf::from(trimmed).join("application_default_credentials.json");
+            if adc.is_file() {
+                return Some(adc);
+            }
+        }
+    }
+    let home = user_home?;
     let default_adc = home
         .join(".config")
         .join("gcloud")
@@ -387,7 +403,8 @@ fn extract_default_model_str(info: &Value) -> Option<String> {
 }
 
 /// Strictly verify actual credential presence (never treating `EPSILON_MODEL` as auth),
-/// and require provider-specific credentials when `--provider` is explicitly specified.
+/// require BOTH credentials AND project for Vertex AI, and require provider-specific credentials
+/// when `--provider` is explicitly specified.
 pub(crate) fn has_effective_provider_auth(
     detected: &DetectedAuthSources,
     env_updates: &BTreeMap<String, String>,
@@ -397,19 +414,294 @@ pub(crate) fn has_effective_provider_auth(
         env_updates.get(name).is_some_and(|v| !v.trim().is_empty())
             || detected.daemon_env_keys.iter().any(|k| k == name)
     };
-    let has_gemini = detected.env_gemini_api_key || has_key("GEMINI_API_KEY");
+    let has_gemini = detected.env_gemini_api_key
+        || detected.env_google_api_key
+        || has_key("GEMINI_API_KEY")
+        || has_key("GOOGLE_API_KEY");
     let has_openai = detected.env_openai_api_key || has_key("OPENAI_API_KEY");
-    let has_vertex = detected.env_vertex_adc
+    let has_vertex_creds = detected.env_vertex_adc
         || detected.gcloud_adc_path.is_some()
+        || detected.env_google_oauth_access_token
         || has_key("GOOGLE_APPLICATION_CREDENTIALS")
-        || has_key("GOOGLE_CLOUD_PROJECT")
-        || has_key("VERTEX_PROJECT");
+        || has_key("GOOGLE_OAUTH_ACCESS_TOKEN");
+    let has_vertex_project =
+        detected.env_vertex_project || has_key("GOOGLE_CLOUD_PROJECT") || has_key("VERTEX_PROJECT");
+    let has_vertex = has_vertex_creds && has_vertex_project;
 
     match requested_provider {
         Some(SetupProvider::Gemini) => has_gemini,
         Some(SetupProvider::Openai) => has_openai,
         Some(SetupProvider::Vertex) => has_vertex,
         None => has_gemini || has_openai || has_vertex,
+    }
+}
+
+fn has_daemon_env_provider_auth(detected: &DetectedAuthSources) -> bool {
+    let has_key = |name: &str| detected.daemon_env_keys.iter().any(|k| k == name);
+    let gemini = has_key("GEMINI_API_KEY") || has_key("GOOGLE_API_KEY");
+    let openai = has_key("OPENAI_API_KEY");
+    let vertex_creds = has_key("GOOGLE_APPLICATION_CREDENTIALS")
+        || has_key("GOOGLE_OAUTH_ACCESS_TOKEN")
+        || detected.gcloud_adc_path.is_some();
+    let vertex_project = has_key("GOOGLE_CLOUD_PROJECT") || has_key("VERTEX_PROJECT");
+    gemini || openai || (vertex_creds && vertex_project)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InteractiveProviderChoice {
+    Keep,
+    Gemini,
+    Openai,
+    Vertex,
+}
+
+pub(crate) fn format_configured_providers_summary(
+    gemini: bool,
+    openai: bool,
+    vertex: bool,
+) -> String {
+    format!(
+        "gemini {}, openai {}, vertex {}",
+        if gemini { "✓" } else { "✗" },
+        if openai { "✓" } else { "✗" },
+        if vertex { "✓" } else { "✗" },
+    )
+}
+
+pub(crate) fn parse_interactive_provider_action(raw: &str) -> CliResult<InteractiveProviderChoice> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "k" | "keep" => Ok(InteractiveProviderChoice::Keep),
+        "g" | "gemini" | "1" => Ok(InteractiveProviderChoice::Gemini),
+        "o" | "openai" | "2" => Ok(InteractiveProviderChoice::Openai),
+        "v" | "vertex" | "3" => Ok(InteractiveProviderChoice::Vertex),
+        other => Err(CliError::Usage(format!(
+            "unknown provider selection '{other}' (choose [k]eep, [g]emini, [o]penai, or [v]ertex)"
+        ))),
+    }
+}
+
+fn read_existing_daemon_env_model(home_dir: &Path) -> Option<String> {
+    let env_path = home_dir.join("daemon.env");
+    let raw = fs::read_to_string(env_path).ok()?;
+    let map = epsilon_daemon::parse_daemon_env_str(&raw).ok()?;
+    map.get(epsilon_daemon::ENV_EPSILON_MODEL)
+        .or_else(|| map.get(epsilon_daemon::ENV_EPSILON_DEFAULT_MODEL))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+/// Ensure `EPSILON_MODEL` in `env_updates` / `daemon.env` never disagrees with the configured
+/// provider(s) when `--model` was not explicitly supplied.
+pub(crate) fn reconcile_default_model_update(
+    detected: &DetectedAuthSources,
+    env_updates: &mut BTreeMap<String, String>,
+    requested_provider: Option<SetupProvider>,
+    explicit_model: Option<&str>,
+    existing_env_model: Option<&str>,
+) {
+    if explicit_model.is_some() || env_updates.contains_key("EPSILON_MODEL") {
+        return;
+    }
+
+    let has_gemini =
+        has_effective_provider_auth(detected, env_updates, Some(SetupProvider::Gemini))
+            || has_effective_provider_auth(detected, env_updates, Some(SetupProvider::Vertex));
+    let has_openai =
+        has_effective_provider_auth(detected, env_updates, Some(SetupProvider::Openai));
+    let existing_provider = existing_env_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(epsilon_daemon::provider_for_model);
+
+    match requested_provider {
+        Some(SetupProvider::Openai) => {
+            if existing_provider != Some(epsilon_daemon::ModelProvider::OpenAi) {
+                env_updates.insert(
+                    "EPSILON_MODEL".to_owned(),
+                    epsilon_daemon::DEFAULT_OPENAI_FALLBACK_MODEL.to_owned(),
+                );
+            }
+        }
+        Some(SetupProvider::Gemini | SetupProvider::Vertex) => {
+            if existing_provider == Some(epsilon_daemon::ModelProvider::OpenAi) && !has_openai {
+                env_updates.insert(
+                    "EPSILON_MODEL".to_owned(),
+                    epsilon_daemon::DEFAULT_MODEL_NAME.to_owned(),
+                );
+            }
+        }
+        None => {
+            if has_openai && !has_gemini {
+                if existing_provider != Some(epsilon_daemon::ModelProvider::OpenAi) {
+                    env_updates.insert(
+                        "EPSILON_MODEL".to_owned(),
+                        epsilon_daemon::DEFAULT_OPENAI_FALLBACK_MODEL.to_owned(),
+                    );
+                }
+            } else if has_gemini
+                && !has_openai
+                && existing_provider == Some(epsilon_daemon::ModelProvider::OpenAi)
+            {
+                env_updates.insert(
+                    "EPSILON_MODEL".to_owned(),
+                    epsilon_daemon::DEFAULT_MODEL_NAME.to_owned(),
+                );
+            }
+        }
+    }
+}
+
+fn non_empty_process_env(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn collect_gemini_credentials(
+    env_updates: &mut BTreeMap<String, String>,
+    interactive: bool,
+) -> CliResult<()> {
+    if let Some(key) = non_empty_process_env("GEMINI_API_KEY") {
+        env_updates.insert("GEMINI_API_KEY".to_owned(), key);
+    } else if let Some(key) = non_empty_process_env("GOOGLE_API_KEY") {
+        env_updates.insert("GOOGLE_API_KEY".to_owned(), key);
+    } else if interactive {
+        let key = read_secret_from_tty("Enter GEMINI_API_KEY (input hidden): ")?;
+        if !key.is_empty() {
+            env_updates.insert("GEMINI_API_KEY".to_owned(), key);
+        }
+    }
+    Ok(())
+}
+
+fn collect_openai_credentials(
+    env_updates: &mut BTreeMap<String, String>,
+    interactive: bool,
+) -> CliResult<()> {
+    if let Some(key) = non_empty_process_env("OPENAI_API_KEY") {
+        env_updates.insert("OPENAI_API_KEY".to_owned(), key);
+    } else if interactive {
+        let key = read_secret_from_tty("Enter OPENAI_API_KEY (input hidden): ")?;
+        if !key.is_empty() {
+            env_updates.insert("OPENAI_API_KEY".to_owned(), key);
+        }
+    }
+    Ok(())
+}
+
+fn collect_vertex_credentials(
+    env_updates: &mut BTreeMap<String, String>,
+    interactive: bool,
+) -> CliResult<()> {
+    if let Some(creds) = non_empty_process_env("GOOGLE_APPLICATION_CREDENTIALS") {
+        env_updates.insert("GOOGLE_APPLICATION_CREDENTIALS".to_owned(), creds);
+    }
+    if let Some(token) = non_empty_process_env("GOOGLE_OAUTH_ACCESS_TOKEN") {
+        env_updates.insert("GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(), token);
+    }
+    if let Some(proj) = non_empty_process_env("GOOGLE_CLOUD_PROJECT")
+        .or_else(|| non_empty_process_env("VERTEX_PROJECT"))
+    {
+        env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj);
+    } else if interactive {
+        let proj = read_line_prompt("Enter GOOGLE_CLOUD_PROJECT: ")?;
+        if !proj.is_empty() {
+            env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj);
+        }
+    }
+    Ok(())
+}
+
+/// Scaffold `epsilon.toml` in `target_dir`. Fails closed on symlinks or existing files unless
+/// `force` is `true`.
+fn scaffold_epsilon_toml(target_dir: &Path, force: bool) -> CliResult<(PathBuf, String, String)> {
+    let config_path = target_dir.join(PROJECT_CONFIG_FILENAME);
+    match fs::symlink_metadata(&config_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::Usage(format!(
+                    "refusing symlink '{}' for {}",
+                    config_path.display(),
+                    PROJECT_CONFIG_FILENAME
+                )));
+            }
+            if !force {
+                return Err(CliError::Usage(format!(
+                    "'{}' already exists (pass `--force` to overwrite)",
+                    config_path.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
+    let dir_name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project");
+    let slug = derive_project_slug(dir_name);
+    let rendered = render_default_epsilon_toml(Some(&slug), Some(dir_name));
+
+    // Self-verify the rendered scaffold passes strict parsing before writing.
+    parse_project_config(&rendered)?;
+    fs::write(&config_path, rendered.as_bytes())?;
+    Ok((config_path, slug, dir_name.to_owned()))
+}
+
+/// Idempotently register `repo_info` with the local daemon (`project.list` -> `project.create`).
+async fn register_repo_with_daemon(
+    client: &RpcClient,
+    repo_info: &DetectedRepoInfo,
+    slug_override: Option<&str>,
+    title_override: Option<&str>,
+) -> Result<(String, &'static str), String> {
+    let existing_projects = client
+        .call("project.list", json!({}))
+        .await
+        .ok()
+        .and_then(|v| v.get("projects").and_then(Value::as_array).cloned())
+        .unwrap_or_default();
+    let already = existing_projects.iter().find(|p| {
+        p.get("repo_path")
+            .and_then(Value::as_str)
+            .is_some_and(|rp| rp == repo_info.repo_root)
+    });
+    if let Some(found) = already {
+        let slug = found
+            .get("slug")
+            .and_then(Value::as_str)
+            .or(slug_override)
+            .unwrap_or(&repo_info.derived_slug);
+        return Ok((slug.to_owned(), "already registered"));
+    }
+
+    let effective_slug = slug_override.unwrap_or(&repo_info.derived_slug);
+    let effective_title = title_override.unwrap_or(&repo_info.derived_title);
+    let mut create_params = json!({
+        "slug": effective_slug,
+        "repo_path": repo_info.repo_root,
+        "title": effective_title,
+    });
+    if let Some(ref remote) = repo_info.origin_remote
+        && let Some(obj) = create_params.as_object_mut()
+    {
+        obj.insert(
+            "canonical_git_remote".to_owned(),
+            Value::String(remote.clone()),
+        );
+    }
+    match client.call("project.create", create_params).await {
+        Ok(created) => {
+            let slug = created
+                .get("project")
+                .and_then(|p| p.get("slug"))
+                .and_then(Value::as_str)
+                .unwrap_or(effective_slug);
+            Ok((slug.to_owned(), "registered"))
+        }
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -427,6 +719,7 @@ pub(super) async fn run_setup_command(
         && io::stdout().is_terminal();
 
     let detected = detect_auth_sources(&endpoints.home_dir);
+    let existing_env_model = read_existing_daemon_env_model(&endpoints.home_dir);
     let mut env_updates: BTreeMap<String, String> = BTreeMap::new();
 
     if let Some(ref model) = args.model {
@@ -437,100 +730,64 @@ pub(super) async fn run_setup_command(
         env_updates.insert("EPSILON_MODEL".to_owned(), trimmed.to_owned());
     }
 
-    // Carry process-env API keys into mode-0600 `daemon.env` when explicitly selecting a provider
-    // or when `daemon.env` does not yet have credentials configured.
+    // Carry process-env credentials into mode-0600 `daemon.env` when explicitly selecting a
+    // provider or when `daemon.env` does not yet have credentials configured; in interactive mode,
+    // allow keeping existing providers or adding/updating a 2nd provider.
     match args.provider {
         Some(SetupProvider::Gemini) => {
-            if let Ok(key) = std::env::var("GEMINI_API_KEY")
-                && !key.trim().is_empty()
-            {
-                env_updates.insert("GEMINI_API_KEY".to_owned(), key.trim().to_owned());
-            } else if interactive {
-                let key = read_secret_from_tty("Enter GEMINI_API_KEY (input hidden): ")?;
-                if !key.is_empty() {
-                    env_updates.insert("GEMINI_API_KEY".to_owned(), key);
-                }
-            }
+            collect_gemini_credentials(&mut env_updates, interactive)?;
         }
         Some(SetupProvider::Openai) => {
-            if let Ok(key) = std::env::var("OPENAI_API_KEY")
-                && !key.trim().is_empty()
-            {
-                env_updates.insert("OPENAI_API_KEY".to_owned(), key.trim().to_owned());
-            } else if interactive {
-                let key = read_secret_from_tty("Enter OPENAI_API_KEY (input hidden): ")?;
-                if !key.is_empty() {
-                    env_updates.insert("OPENAI_API_KEY".to_owned(), key);
-                }
-            }
-            if args.model.is_none() {
-                env_updates
-                    .entry("EPSILON_MODEL".to_owned())
-                    .or_insert_with(|| "gpt-5".to_owned());
-            }
+            collect_openai_credentials(&mut env_updates, interactive)?;
         }
         Some(SetupProvider::Vertex) => {
-            if let Ok(creds) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
-                && !creds.trim().is_empty()
-            {
-                env_updates.insert(
-                    "GOOGLE_APPLICATION_CREDENTIALS".to_owned(),
-                    creds.trim().to_owned(),
-                );
-            }
-            if let Ok(proj) =
-                std::env::var("GOOGLE_CLOUD_PROJECT").or_else(|_| std::env::var("VERTEX_PROJECT"))
-                && !proj.trim().is_empty()
-            {
-                env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj.trim().to_owned());
-            } else if interactive {
-                let proj = read_line_prompt("Enter GOOGLE_CLOUD_PROJECT (optional): ")?;
-                if !proj.is_empty() {
-                    env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj);
-                }
-            }
+            collect_vertex_credentials(&mut env_updates, interactive)?;
         }
         None => {
-            if !detected.daemon_env_keys.iter().any(|k| {
-                matches!(
-                    k.as_str(),
-                    "GEMINI_API_KEY" | "OPENAI_API_KEY" | "GOOGLE_APPLICATION_CREDENTIALS"
-                )
-            }) {
-                if let Ok(key) = std::env::var("GEMINI_API_KEY")
-                    && !key.trim().is_empty()
+            if !has_daemon_env_provider_auth(&detected) {
+                if let Some(key) = non_empty_process_env("GEMINI_API_KEY") {
+                    env_updates.insert("GEMINI_API_KEY".to_owned(), key);
+                } else if let Some(key) = non_empty_process_env("GOOGLE_API_KEY") {
+                    env_updates.insert("GOOGLE_API_KEY".to_owned(), key);
+                }
+                if let Some(key) = non_empty_process_env("OPENAI_API_KEY") {
+                    env_updates.insert("OPENAI_API_KEY".to_owned(), key);
+                }
+                if let Some(creds) = non_empty_process_env("GOOGLE_APPLICATION_CREDENTIALS") {
+                    env_updates.insert("GOOGLE_APPLICATION_CREDENTIALS".to_owned(), creds);
+                }
+                if let Some(token) = non_empty_process_env("GOOGLE_OAUTH_ACCESS_TOKEN") {
+                    env_updates.insert("GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(), token);
+                }
+                if let Some(proj) = non_empty_process_env("GOOGLE_CLOUD_PROJECT")
+                    .or_else(|| non_empty_process_env("VERTEX_PROJECT"))
                 {
-                    env_updates.insert("GEMINI_API_KEY".to_owned(), key.trim().to_owned());
-                } else if let Ok(key) = std::env::var("OPENAI_API_KEY")
-                    && !key.trim().is_empty()
-                {
-                    env_updates.insert("OPENAI_API_KEY".to_owned(), key.trim().to_owned());
-                } else if interactive && !detected.any_configured() {
+                    env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj);
+                }
+
+                if interactive && !has_effective_provider_auth(&detected, &env_updates, None) {
                     println!("No model provider credentials detected yet.");
                     println!("Choose a provider:");
-                    println!("  1) Gemini AI Studio (GEMINI_API_KEY)");
+                    println!("  1) Gemini AI Studio (GEMINI_API_KEY / GOOGLE_API_KEY)");
                     println!("  2) OpenAI (OPENAI_API_KEY)");
-                    println!("  3) Google Cloud Vertex AI (gcloud ADC)");
+                    println!("  3) Google Cloud Vertex AI (gcloud ADC + GOOGLE_CLOUD_PROJECT)");
                     let choice = read_line_prompt("Provider [1]: ")?;
-                    match choice.as_str() {
-                        "" | "1" | "gemini" => {
+                    match choice.trim().to_ascii_lowercase().as_str() {
+                        "" | "1" | "g" | "gemini" => {
                             let key =
                                 read_secret_from_tty("Enter GEMINI_API_KEY (input hidden): ")?;
                             if !key.is_empty() {
                                 env_updates.insert("GEMINI_API_KEY".to_owned(), key);
                             }
                         }
-                        "2" | "openai" => {
+                        "2" | "o" | "openai" => {
                             let key =
                                 read_secret_from_tty("Enter OPENAI_API_KEY (input hidden): ")?;
                             if !key.is_empty() {
                                 env_updates.insert("OPENAI_API_KEY".to_owned(), key);
                             }
-                            if args.model.is_none() {
-                                env_updates.insert("EPSILON_MODEL".to_owned(), "gpt-5".to_owned());
-                            }
                         }
-                        "3" | "vertex" => {
+                        "3" | "v" | "vertex" => {
                             let proj = read_line_prompt("Enter GOOGLE_CLOUD_PROJECT: ")?;
                             if !proj.is_empty() {
                                 env_updates.insert("GOOGLE_CLOUD_PROJECT".to_owned(), proj);
@@ -543,38 +800,90 @@ pub(super) async fn run_setup_command(
                         }
                     }
                 }
+            } else if interactive {
+                let gemini_ok = has_effective_provider_auth(
+                    &detected,
+                    &env_updates,
+                    Some(SetupProvider::Gemini),
+                );
+                let openai_ok = has_effective_provider_auth(
+                    &detected,
+                    &env_updates,
+                    Some(SetupProvider::Openai),
+                );
+                let vertex_ok = has_effective_provider_auth(
+                    &detected,
+                    &env_updates,
+                    Some(SetupProvider::Vertex),
+                );
+                println!(
+                    "Configured providers: {}",
+                    format_configured_providers_summary(gemini_ok, openai_ok, vertex_ok)
+                );
+                let choice = read_line_prompt(
+                    "Keep existing or add/update a provider? [k]eep / [g]emini / [o]penai / [v]ertex [k]: ",
+                )?;
+                match parse_interactive_provider_action(&choice)? {
+                    InteractiveProviderChoice::Keep => {}
+                    InteractiveProviderChoice::Gemini => {
+                        collect_gemini_credentials(&mut env_updates, true)?;
+                    }
+                    InteractiveProviderChoice::Openai => {
+                        collect_openai_credentials(&mut env_updates, true)?;
+                    }
+                    InteractiveProviderChoice::Vertex => {
+                        collect_vertex_credentials(&mut env_updates, true)?;
+                    }
+                }
             }
         }
     }
+
+    reconcile_default_model_update(
+        &detected,
+        &mut env_updates,
+        args.provider,
+        args.model.as_deref(),
+        existing_env_model.as_deref(),
+    );
 
     let have_auth = has_effective_provider_auth(&detected, &env_updates, args.provider);
     if !have_auth && (args.non_interactive || !interactive) {
         let env_path = endpoints.home_dir.join("daemon.env");
         if args.json {
             let report = json!({
+                "ok": false,
                 "configured": false,
                 "env_file": env_path.display().to_string(),
                 "detected_auth": detected,
                 "next_steps": [
                     "export GEMINI_API_KEY=<your-key> && epsilon setup --non-interactive",
+                    "export GOOGLE_API_KEY=<your-key> && epsilon setup --non-interactive",
+                    "export OPENAI_API_KEY=<your-key> && epsilon setup --provider openai --non-interactive",
+                    "export GOOGLE_CLOUD_PROJECT=<your-project> && epsilon setup --provider vertex --non-interactive",
                     "epsilon setup (in an interactive terminal)",
                 ],
             });
             print_json(&report)?;
             return Err(CliError::ExitCode {
                 code: 1,
-                message: "no provider credentials found in environment, daemon.env, or gcloud ADC"
+                message: "no provider credentials found in environment, daemon.env, or gcloud ADC + GOOGLE_CLOUD_PROJECT"
                     .to_owned(),
             });
         }
-        return Err(CliError::Usage(format!(
-            "no provider credentials detected.\n\
-             Run `epsilon setup` in an interactive terminal, or export a key and re-run:\n\
-             \x20 export GEMINI_API_KEY=<your-key> && epsilon setup --non-interactive\n\
-             \x20 export OPENAI_API_KEY=<your-key> && epsilon setup --provider openai --non-interactive\n\
-             Credentials are stored privately (mode 0600) in {}.",
-            env_path.display()
-        )));
+        return Err(CliError::ExitCode {
+            code: 1,
+            message: format!(
+                "no provider credentials detected.\n\
+                 Run `epsilon setup` in an interactive terminal, or export credentials and re-run:\n\
+                 \x20 export GEMINI_API_KEY=<your-key> && epsilon setup --non-interactive\n\
+                 \x20 export GOOGLE_API_KEY=<your-key> && epsilon setup --non-interactive\n\
+                 \x20 export OPENAI_API_KEY=<your-key> && epsilon setup --provider openai --non-interactive\n\
+                 \x20 export GOOGLE_CLOUD_PROJECT=<your-project> && epsilon setup --provider vertex --non-interactive\n\
+                 Credentials are stored privately (mode 0600) in {}.",
+                env_path.display()
+            ),
+        });
     }
 
     let mut env_file_written = false;
@@ -584,84 +893,91 @@ pub(super) async fn run_setup_command(
         env_file_written = true;
     }
 
-    // Ensure daemon is running; if already running, hot-reload credentials via `daemon.reload_config`.
-    let (client, daemon_reloaded, reload_response) =
-        match RpcClient::connect_unix(&endpoints.socket_path).await {
-            Ok(client) => match client.call("daemon.reload_config", json!({})).await {
-                Ok(resp) => (client, true, Some(resp)),
-                Err(_) => (client, false, None),
-            },
-            Err(_) => {
-                let launch_opts = DaemonLaunchOptions {
-                    model: args.model.as_deref(),
-                    iroh_relay: None,
-                    iroh_port: None,
-                    direnv_mode: None,
-                };
-                let client = connect_local_daemon_with_launch_options(
-                    endpoints,
-                    true,
-                    None,
-                    launch_opts,
-                    DEFAULT_AUTOSTART_TIMEOUT,
-                )
-                .await?;
-                (client, false, None)
+    // Ensure daemon is running; if already running, hot-reload credentials via `daemon.reload_config`
+    // and propagate any reload error fail-closed so a stale daemon never hides broken auth.
+    let (client, daemon_reloaded, reload_response) = match RpcClient::connect_unix(
+        &endpoints.socket_path,
+    )
+    .await
+    {
+        Ok(client) => match client.call("daemon.reload_config", json!({})).await {
+            Ok(resp) => (client, true, Some(resp)),
+            Err(err) => {
+                let reload_err = err.to_string();
+                if args.json {
+                    let payload = json!({
+                        "ok": false,
+                        "configured": false,
+                        "env_file": env_file_path.display().to_string(),
+                        "env_file_written": env_file_written,
+                        "daemon_reloaded": false,
+                        "reload_error": reload_err,
+                        "next_steps": [
+                            "epsilon daemon stop && epsilon setup",
+                            "epsilon doctor",
+                        ],
+                    });
+                    print_json(&payload)?;
+                }
+                return Err(CliError::ExitCode {
+                    code: 1,
+                    message: format!(
+                        "failed to hot-reload running daemon via daemon.reload_config: {reload_err}\n\
+                             Fix the error above or restart the daemon (`epsilon daemon stop && epsilon setup`)."
+                    ),
+                });
             }
-        };
+        },
+        Err(_) => {
+            let launch_opts = DaemonLaunchOptions {
+                model: args.model.as_deref(),
+                iroh_relay: None,
+                iroh_port: None,
+                direnv_mode: None,
+            };
+            let client = connect_local_daemon_with_launch_options(
+                endpoints,
+                true,
+                None,
+                launch_opts,
+                DEFAULT_AUTOSTART_TIMEOUT,
+            )
+            .await?;
+            (client, false, None)
+        }
+    };
 
-    // Optionally register current git repository as a project (skipping if already registered).
+    // Optionally scaffold `epsilon.toml` (`--init`) and register the current git repository.
+    let repo_info = detect_repo_info(None).ok().filter(|r| r.is_git_repo);
+    let mut init_config_path: Option<String> = None;
+    let mut init_status: Option<String> = None;
+    if args.init
+        && let Some(ref repo) = repo_info
+    {
+        let root_path = Path::new(&repo.repo_root);
+        let cfg_path = root_path.join(PROJECT_CONFIG_FILENAME);
+        if cfg_path.exists() {
+            init_config_path = Some(cfg_path.display().to_string());
+            init_status = Some("already exists".to_owned());
+        } else {
+            let (written_path, _, _) = scaffold_epsilon_toml(root_path, false)?;
+            init_config_path = Some(written_path.display().to_string());
+            init_status = Some("created".to_owned());
+        }
+    }
+
     let mut registered_project: Option<String> = None;
     let mut project_note: Option<String> = None;
     if !args.no_register_project
-        && let Ok(repo_info) = detect_repo_info(None)
-        && repo_info.is_git_repo
+        && let Some(ref repo) = repo_info
     {
-        let existing_projects = client
-            .call("project.list", json!({}))
-            .await
-            .ok()
-            .and_then(|v| v.get("projects").and_then(Value::as_array).cloned())
-            .unwrap_or_default();
-        let already = existing_projects.iter().find(|p| {
-            p.get("repo_path")
-                .and_then(Value::as_str)
-                .is_some_and(|rp| rp == repo_info.repo_root)
-        });
-        if let Some(found) = already {
-            let slug = found
-                .get("slug")
-                .and_then(Value::as_str)
-                .unwrap_or(&repo_info.derived_slug);
-            registered_project = Some(slug.to_owned());
-            project_note = Some("already registered".to_owned());
-        } else {
-            let mut create_params = json!({
-                "slug": repo_info.derived_slug,
-                "repo_path": repo_info.repo_root,
-                "title": repo_info.derived_title,
-            });
-            if let Some(ref remote) = repo_info.origin_remote
-                && let Some(obj) = create_params.as_object_mut()
-            {
-                obj.insert(
-                    "canonical_git_remote".to_owned(),
-                    Value::String(remote.clone()),
-                );
+        match register_repo_with_daemon(&client, repo, None, None).await {
+            Ok((slug, status)) => {
+                registered_project = Some(slug);
+                project_note = Some(status.to_owned());
             }
-            match client.call("project.create", create_params).await {
-                Ok(created) => {
-                    let slug = created
-                        .get("project")
-                        .and_then(|p| p.get("slug"))
-                        .and_then(Value::as_str)
-                        .unwrap_or(&repo_info.derived_slug);
-                    registered_project = Some(slug.to_owned());
-                    project_note = Some("registered".to_owned());
-                }
-                Err(err) => {
-                    project_note = Some(format!("skipped ({err})"));
-                }
+            Err(err) => {
+                project_note = Some(format!("skipped ({err})"));
             }
         }
     }
@@ -698,8 +1014,29 @@ pub(super) async fn run_setup_command(
         }
     };
 
+    let setup_ok = model_configured && (args.skip_verify || models_verified);
+    let failure_message = if !model_configured {
+        Some(format!(
+            "model provider authentication is not configured: {}",
+            model_auth_error
+                .as_deref()
+                .unwrap_or("run `epsilon doctor` for details")
+        ))
+    } else if !args.skip_verify && !models_verified {
+        Some(format!(
+            "live model verification failed: {}",
+            models_error
+                .as_deref()
+                .unwrap_or("models.list did not succeed")
+        ))
+    } else {
+        None
+    };
+
     if args.json {
         let payload = json!({
+            "ok": setup_ok,
+            "configured": model_configured,
             "env_file": env_file_path.display().to_string(),
             "env_file_written": env_file_written,
             "daemon_reloaded": daemon_reloaded,
@@ -709,6 +1046,8 @@ pub(super) async fn run_setup_command(
             "model_configured": model_configured,
             "model_auth_error": model_auth_error,
             "providers": daemon_info.get("providers").cloned().unwrap_or(Value::Null),
+            "init_config_path": init_config_path,
+            "init_status": init_status,
             "project": registered_project,
             "project_status": project_note,
             "models_verified": models_verified,
@@ -716,10 +1055,20 @@ pub(super) async fn run_setup_command(
             "models_error": models_error,
         });
         print_json(&payload)?;
+        if let Some(msg) = failure_message {
+            return Err(CliError::ExitCode {
+                code: 1,
+                message: msg,
+            });
+        }
         return Ok(());
     }
 
-    println!("epsilon setup complete");
+    if setup_ok {
+        println!("epsilon setup complete");
+    } else {
+        println!("epsilon setup failed");
+    }
     println!(
         "  env_file:         {} ({})",
         env_file_path.display(),
@@ -765,7 +1114,13 @@ pub(super) async fn run_setup_command(
             models_count.unwrap_or(0)
         );
     } else if let Some(ref err) = models_error {
-        println!("  live_verify:      warning ({err})");
+        println!("  live_verify:      failed ({err})");
+    }
+    if let Some(ref cfg_path) = init_config_path {
+        println!(
+            "  epsilon_toml:     {cfg_path} ({})",
+            init_status.as_deref().unwrap_or("ok")
+        );
     }
     if let Some(ref slug) = registered_project {
         println!(
@@ -773,6 +1128,18 @@ pub(super) async fn run_setup_command(
             project_note.as_deref().unwrap_or("ok")
         );
     }
+
+    if let Some(msg) = failure_message {
+        println!("\nFix steps:");
+        println!("  1. Verify your API key / project and re-run `epsilon setup`");
+        println!("  2. Run `epsilon doctor` to inspect daemon auth and env permissions");
+        println!("  3. If offline, re-run with `epsilon setup --skip-verify`");
+        return Err(CliError::ExitCode {
+            code: 1,
+            message: msg,
+        });
+    }
+
     println!("\nNext steps:");
     println!("  epsilon                  # launch the interactive TUI");
     println!("  epsilon cos status       # inspect Chief of Staff");
@@ -1041,11 +1408,19 @@ fn check_provider_auth(home_dir: &Path, daemon_info: Option<&Value>) -> DoctorCh
             if detected.env_gemini_api_key {
                 sources.push("env:GEMINI_API_KEY");
             }
+            if detected.env_google_api_key {
+                sources.push("env:GOOGLE_API_KEY");
+            }
             if detected.env_openai_api_key {
                 sources.push("env:OPENAI_API_KEY");
             }
-            if detected.gcloud_adc_path.is_some() || detected.env_vertex_adc {
-                sources.push("gcloud:ADC");
+            if detected.env_google_oauth_access_token {
+                sources.push("env:GOOGLE_OAUTH_ACCESS_TOKEN");
+            }
+            if (detected.gcloud_adc_path.is_some() || detected.env_vertex_adc)
+                && detected.env_vertex_project
+            {
+                sources.push("gcloud:ADC+project");
             }
             if !detected.daemon_env_keys.is_empty() {
                 sources.push("daemon.env");
@@ -1300,8 +1675,13 @@ fn check_web_wasm(exe_dir: Option<&Path>) -> DoctorCheck {
 // -----------------------------------------------------------------------------
 
 /// Scaffold a clean, commented `epsilon.toml` (`schema_version = 1`, `[workspace] default_mode = "worktree"`,
-/// NO `[budget]` / NO starter budget).
-pub(super) fn run_init_command(args: InitArgs) -> CliResult<()> {
+/// NO `[budget]` / NO starter budget) and automatically register the repository with the local
+/// daemon (idempotent if already registered; opt out via `--no-register`).
+pub(super) async fn run_init_command(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: InitArgs,
+) -> CliResult<()> {
     let target_dir = match args.path.as_deref() {
         Some(p) => {
             if !p.exists() {
@@ -1321,24 +1701,37 @@ pub(super) fn run_init_command(args: InitArgs) -> CliResult<()> {
         None => std::env::current_dir()?,
     };
 
-    let config_path = target_dir.join(PROJECT_CONFIG_FILENAME);
-    if config_path.exists() && !args.force {
-        return Err(CliError::Usage(format!(
-            "'{}' already exists (pass `--force` to overwrite)",
-            config_path.display()
-        )));
+    let (config_path, slug, dir_name) = scaffold_epsilon_toml(&target_dir, args.force)?;
+    let repo_info = detect_repo_info(Some(&target_dir))?;
+
+    let mut registered = false;
+    let mut registered_project: Option<String> = None;
+    let project_status: String;
+
+    if args.no_register {
+        project_status = "skipped (--no-register)".to_owned();
+    } else {
+        match connect_local_daemon(endpoints, autostart).await {
+            Ok(client) => {
+                match register_repo_with_daemon(&client, &repo_info, Some(&slug), Some(&dir_name))
+                    .await
+                {
+                    Ok((proj_slug, status)) => {
+                        registered = true;
+                        registered_project = Some(proj_slug);
+                        project_status = status.to_owned();
+                    }
+                    Err(err) => {
+                        project_status = format!("failed ({err})");
+                    }
+                }
+            }
+            Err(ConnectError::DaemonNotRunning { .. }) if !autostart => {
+                project_status = "skipped (daemon not running; --no-autostart set)".to_owned();
+            }
+            Err(err) => return Err(CliError::Connect(err)),
+        }
     }
-
-    let dir_name = target_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("project");
-    let slug = derive_project_slug(dir_name);
-    let rendered = render_default_epsilon_toml(Some(&slug), Some(dir_name));
-
-    // Self-verify the rendered scaffold passes strict parsing before writing.
-    parse_project_config(&rendered)?;
-    fs::write(&config_path, rendered.as_bytes())?;
 
     if args.json {
         print_json(&json!({
@@ -1347,12 +1740,23 @@ pub(super) fn run_init_command(args: InitArgs) -> CliResult<()> {
             "schema_version": epsilon_core::PROJECT_CONFIG_SCHEMA_VERSION,
             "default_workspace_mode": "worktree",
             "budget": Value::Null,
+            "registered": registered,
+            "project": registered_project,
+            "project_status": project_status,
         }))?;
     } else {
         println!("created {}", config_path.display());
+        if let Some(ref proj_slug) = registered_project {
+            println!("project: {proj_slug} ({project_status})");
+        } else {
+            println!("project: {project_status}");
+        }
         println!("Next steps:");
-        println!("  epsilon project add      # register this repository with the daemon");
+        if !registered {
+            println!("  epsilon project add      # register this repository with the daemon");
+        }
         println!("  epsilon                  # launch the interactive TUI");
+        println!("  epsilon swarm create     # spin up a parallel worktree swarm");
     }
     Ok(())
 }
@@ -1449,13 +1853,190 @@ mod tests {
     }
 
     #[test]
-    fn init_scaffolds_valid_epsilon_toml_without_starter_budget_and_refuses_overwrite() {
+    fn detect_auth_sources_and_vertex_readiness_require_project_and_support_google_keys() {
         let tmp = TempDir::new().expect("tempdir");
-        run_init_command(InitArgs {
-            path: Some(tmp.path().to_path_buf()),
-            force: false,
-            json: false,
-        })
+        let eps_home = tmp.path().join("eps-home");
+        let fake_home = tmp.path().join("user-home");
+        let gcloud_dir = fake_home.join(".config").join("gcloud");
+        fs::create_dir_all(&gcloud_dir).expect("mkdir gcloud");
+        let adc_file = gcloud_dir.join("application_default_credentials.json");
+        fs::write(&adc_file, r#"{"type":"authorized_user"}"#).expect("write adc");
+
+        // 1. Bare gcloud ADC file WITHOUT GOOGLE_CLOUD_PROJECT / VERTEX_PROJECT MUST NOT be ready!
+        let bare_adc = detect_auth_sources_with(&eps_home, |_| None, Some(&fake_home));
+        assert!(bare_adc.gcloud_adc_path.is_some());
+        assert!(!bare_adc.env_vertex_project);
+        assert!(
+            !bare_adc.any_configured(),
+            "bare ADC without Vertex project must not mark configured"
+        );
+        assert!(!has_effective_provider_auth(
+            &bare_adc,
+            &BTreeMap::new(),
+            Some(SetupProvider::Vertex)
+        ));
+
+        // 2. ADC file + GOOGLE_CLOUD_PROJECT in env -> Vertex IS ready!
+        let adc_plus_proj = detect_auth_sources_with(
+            &eps_home,
+            |k| (k == "GOOGLE_CLOUD_PROJECT").then(|| "my-gcp-proj".to_owned()),
+            Some(&fake_home),
+        );
+        assert!(adc_plus_proj.env_vertex_project);
+        assert!(adc_plus_proj.any_configured());
+        assert!(has_effective_provider_auth(
+            &adc_plus_proj,
+            &BTreeMap::new(),
+            Some(SetupProvider::Vertex)
+        ));
+
+        // 3. ADC file + GOOGLE_CLOUD_PROJECT in env_updates -> Vertex IS ready!
+        let mut updates = BTreeMap::new();
+        updates.insert(
+            "GOOGLE_CLOUD_PROJECT".to_owned(),
+            "proj-from-update".to_owned(),
+        );
+        assert!(has_effective_provider_auth(
+            &bare_adc,
+            &updates,
+            Some(SetupProvider::Vertex)
+        ));
+
+        // 4. GOOGLE_API_KEY in env -> detected and satisfies Gemini auth.
+        let google_key = detect_auth_sources_with(
+            &eps_home,
+            |k| (k == "GOOGLE_API_KEY").then(|| "AIza-fake-key".to_owned()),
+            None,
+        );
+        assert!(google_key.env_google_api_key);
+        assert!(google_key.any_configured());
+        assert!(has_effective_provider_auth(
+            &google_key,
+            &BTreeMap::new(),
+            Some(SetupProvider::Gemini)
+        ));
+
+        // 5. GOOGLE_OAUTH_ACCESS_TOKEN alone (without project) is NOT enough for Vertex; with project IS ready.
+        let oauth_only = detect_auth_sources_with(
+            &eps_home,
+            |k| (k == "GOOGLE_OAUTH_ACCESS_TOKEN").then(|| "ya29.fake".to_owned()),
+            None,
+        );
+        assert!(oauth_only.env_google_oauth_access_token);
+        assert!(!oauth_only.any_configured());
+        assert!(has_effective_provider_auth(
+            &oauth_only,
+            &updates,
+            Some(SetupProvider::Vertex)
+        ));
+    }
+
+    #[test]
+    fn reconcile_default_model_keeps_openai_and_gemini_consistent() {
+        // 1. OpenAI-only without --model sets EPSILON_MODEL=gpt-5.
+        let openai_only = DetectedAuthSources {
+            env_openai_api_key: true,
+            ..DetectedAuthSources::default()
+        };
+        let mut updates = BTreeMap::new();
+        reconcile_default_model_update(&openai_only, &mut updates, None, None, None);
+        assert_eq!(
+            updates.get("EPSILON_MODEL").map(String::as_str),
+            Some(epsilon_daemon::DEFAULT_OPENAI_FALLBACK_MODEL)
+        );
+
+        // 2. Preserves an existing OpenAI model override (e.g. gpt-5-mini).
+        let mut updates2 = BTreeMap::new();
+        reconcile_default_model_update(&openai_only, &mut updates2, None, None, Some("gpt-5-mini"));
+        assert!(!updates2.contains_key("EPSILON_MODEL"));
+
+        // 3. Replaces a stale Gemini model in daemon.env when only OpenAI is configured.
+        let mut updates3 = BTreeMap::new();
+        reconcile_default_model_update(
+            &openai_only,
+            &mut updates3,
+            None,
+            None,
+            Some("gemini-2.5-pro"),
+        );
+        assert_eq!(
+            updates3.get("EPSILON_MODEL").map(String::as_str),
+            Some(epsilon_daemon::DEFAULT_OPENAI_FALLBACK_MODEL)
+        );
+
+        // 4. Never overrides explicit --model.
+        let mut updates4 = BTreeMap::new();
+        reconcile_default_model_update(
+            &openai_only,
+            &mut updates4,
+            Some(SetupProvider::Openai),
+            Some("gpt-5-nano"),
+            None,
+        );
+        assert!(!updates4.contains_key("EPSILON_MODEL"));
+
+        // 5. Replaces stale OpenAI model when only Gemini is configured.
+        let gemini_only = DetectedAuthSources {
+            env_gemini_api_key: true,
+            ..DetectedAuthSources::default()
+        };
+        let mut updates5 = BTreeMap::new();
+        reconcile_default_model_update(&gemini_only, &mut updates5, None, None, Some("gpt-5"));
+        assert_eq!(
+            updates5.get("EPSILON_MODEL").map(String::as_str),
+            Some(epsilon_daemon::DEFAULT_MODEL_NAME)
+        );
+    }
+
+    #[test]
+    fn interactive_second_provider_summary_and_parser_work() {
+        assert_eq!(
+            format_configured_providers_summary(true, false, false),
+            "gemini ✓, openai ✗, vertex ✗"
+        );
+        assert_eq!(
+            format_configured_providers_summary(true, true, true),
+            "gemini ✓, openai ✓, vertex ✓"
+        );
+        assert_eq!(
+            parse_interactive_provider_action("").unwrap(),
+            InteractiveProviderChoice::Keep
+        );
+        assert_eq!(
+            parse_interactive_provider_action("k").unwrap(),
+            InteractiveProviderChoice::Keep
+        );
+        assert_eq!(
+            parse_interactive_provider_action("G").unwrap(),
+            InteractiveProviderChoice::Gemini
+        );
+        assert_eq!(
+            parse_interactive_provider_action("openai").unwrap(),
+            InteractiveProviderChoice::Openai
+        );
+        assert_eq!(
+            parse_interactive_provider_action("v").unwrap(),
+            InteractiveProviderChoice::Vertex
+        );
+        assert!(parse_interactive_provider_action("nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn init_scaffolds_valid_epsilon_toml_without_starter_budget_and_refuses_overwrite() {
+        let tmp = TempDir::new().expect("tempdir");
+        let endpoints =
+            DaemonEndpoints::resolve_from(Some(&tmp.path().join("eps-home")), None, None, None);
+        run_init_command(
+            &endpoints,
+            false,
+            InitArgs {
+                path: Some(tmp.path().to_path_buf()),
+                force: false,
+                no_register: true,
+                json: false,
+            },
+        )
+        .await
         .expect("init fresh dir");
 
         let cfg_path = tmp.path().join(PROJECT_CONFIG_FILENAME);
@@ -1466,20 +2047,32 @@ mod tests {
         assert_eq!(parsed.budget.max_tokens, None);
 
         // Second run without --force must fail closed.
-        let err = run_init_command(InitArgs {
-            path: Some(tmp.path().to_path_buf()),
-            force: false,
-            json: false,
-        })
+        let err = run_init_command(
+            &endpoints,
+            false,
+            InitArgs {
+                path: Some(tmp.path().to_path_buf()),
+                force: false,
+                no_register: true,
+                json: false,
+            },
+        )
+        .await
         .expect_err("must refuse overwrite without --force");
         assert!(err.to_string().contains("--force"));
 
-        // With --force succeeds.
-        run_init_command(InitArgs {
-            path: Some(tmp.path().to_path_buf()),
-            force: true,
-            json: false,
-        })
-        .expect("init --force");
+        // With --force and --no-autostart (stopped daemon) succeeds cleanly without crashing.
+        run_init_command(
+            &endpoints,
+            false,
+            InitArgs {
+                path: Some(tmp.path().to_path_buf()),
+                force: true,
+                no_register: false,
+                json: false,
+            },
+        )
+        .await
+        .expect("init --force with stopped daemon and --no-autostart");
     }
 }

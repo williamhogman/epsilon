@@ -146,7 +146,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
     let transport = DaemonTransport::resolve(&cli, endpoints.clone(), autostart)?;
 
     match cli.command {
-        None => run_tui_command(transport, TuiArgs::default()).await,
+        None => run_tui_command(transport, TuiArgs::default(), true).await,
         Some(Commands::Setup(args)) => {
             transport.require_local("setup")?;
             run_setup_command(&endpoints, args).await
@@ -157,13 +157,13 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Init(args)) => {
             transport.require_local("init")?;
-            run_init_command(args)
+            run_init_command(&endpoints, autostart, args).await
         }
         Some(Commands::Status(args)) => {
             let conn = transport.connect().await?;
             crate::status::run_status_command(&conn, args).await
         }
-        Some(Commands::Tui(args)) => run_tui_command(transport, args).await,
+        Some(Commands::Tui(args)) => run_tui_command(transport, args, false).await,
         Some(Commands::Web(args)) => run_web_command(&transport, args).await,
         Some(Commands::Daemon(args)) => {
             if let Some(DaemonAction::Status(status_args)) = &args.action
