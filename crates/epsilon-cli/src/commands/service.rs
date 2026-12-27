@@ -1590,96 +1590,230 @@ pub fn verify_service_daemon_pid(
     Ok(())
 }
 
+/// Hard upper bound on `daemon.pid` bytes read during detached-daemon handoff (`PR-08`).
+const MAX_LOCKFILE_PID_BYTES: u64 = 64;
+
+/// Kernel-verified Unix domain socket peer identity (`SO_PEERCRED` on Linux; `getpeereid` +
+/// `LOCAL_PEERPID` on macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnixPeerIdentity {
+    pub pid: Option<u32>,
+    pub uid: u32,
+}
+
+/// Pure fail-closed validator checking kernel-verified Unix socket peer credentials against the
+/// PID reported by `daemon.info` and the allowed owner UID(s).
+pub fn verify_handoff_peer_identity(
+    peer: Option<UnixPeerIdentity>,
+    reported_pid: u32,
+    allowed_uids: &[u32],
+    socket_path: &Path,
+) -> CliResult<()> {
+    let peer = peer.ok_or_else(|| {
+        CliError::Usage(format!(
+            "cannot verify kernel peer credentials for '{}'; refusing unsafe detached daemon handoff",
+            socket_path.display()
+        ))
+    })?;
+    let peer_pid = peer.pid.ok_or_else(|| {
+        CliError::Usage(format!(
+            "kernel peer PID unavailable for '{}'; refusing unsafe detached daemon handoff",
+            socket_path.display()
+        ))
+    })?;
+    if peer_pid != reported_pid {
+        return Err(CliError::Usage(format!(
+            "refusing to signal detached daemon on '{}': kernel peer PID {peer_pid} does not match daemon.info PID {reported_pid}",
+            socket_path.display()
+        )));
+    }
+    if !allowed_uids.contains(&peer.uid) {
+        return Err(CliError::Usage(format!(
+            "refusing to signal detached daemon on '{}': kernel peer UID {} is not in allowed UIDs {:?}",
+            socket_path.display(),
+            peer.uid,
+            allowed_uids
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn extract_unix_peer_identity(stream: &tokio::net::UnixStream) -> Option<UnixPeerIdentity> {
+    let cred = stream.peer_cred().ok()?;
+    let uid = cred.uid();
+
+    #[cfg(target_os = "macos")]
+    let pid = {
+        use std::os::unix::io::AsRawFd;
+        let mut pid_val: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        // SAFETY: `stream.as_raw_fd()` is a live Unix socket fd; `pid_val` and `len` are valid
+        // out pointers for `getsockopt(SOL_LOCAL, LOCAL_PEERPID)`.
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_LOCAL,
+                libc::LOCAL_PEERPID,
+                (&mut pid_val as *mut libc::pid_t).cast::<libc::c_void>(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            u32::try_from(pid_val).ok().filter(|&p| p > 1)
+        } else {
+            None
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let pid = cred
+        .pid()
+        .and_then(|p| u32::try_from(p).ok())
+        .filter(|&p| p > 1);
+
+    Some(UnixPeerIdentity { pid, uid })
+}
+
+/// Hardened open + `fstat` regular-file check + `flock` verification + bounded 64-byte read for
+/// `daemon.pid`, refusing symlinks (`O_NOFOLLOW`) and FIFOs/non-regular files (`O_NONBLOCK` +
+/// `fstat`).
+#[cfg(unix)]
+pub(crate) fn open_verified_daemon_lockfile(lock_path: &Path) -> CliResult<(fs::File, u32)> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock_path)
+        .map_err(|err| {
+            CliError::Usage(format!(
+                "cannot verify detached daemon PID before handoff: failed to open lockfile '{}': {err}",
+                lock_path.display()
+            ))
+        })?;
+    let meta = lock_file.metadata()?;
+    if !meta.is_file() {
+        return Err(CliError::Usage(format!(
+            "refusing non-regular lockfile '{}' during detached daemon handoff",
+            lock_path.display()
+        )));
+    }
+    if !super::daemon::probe_fd_lock_held(&lock_file)? {
+        return Err(CliError::Usage(format!(
+            "refusing to signal detached daemon: lockfile '{}' is not actively locked",
+            lock_path.display()
+        )));
+    }
+    let mut raw_lock = String::new();
+    (&lock_file)
+        .take(MAX_LOCKFILE_PID_BYTES)
+        .read_to_string(&mut raw_lock)?;
+    let lock_pid: u32 = raw_lock.trim().parse().map_err(|_| {
+        CliError::Usage(format!(
+            "invalid PID '{}' in lockfile '{}'; refusing unsafe handoff",
+            raw_lock.trim(),
+            lock_path.display()
+        ))
+    })?;
+    if lock_pid <= 1 || lock_pid > i32::MAX as u32 || lock_pid == std::process::id() {
+        return Err(CliError::Usage(format!(
+            "refusing unsafe PID {lock_pid} in lockfile '{}'",
+            lock_path.display()
+        )));
+    }
+    Ok((lock_file, lock_pid))
+}
+
 /// Safely drain and stop a detached (non-service-managed) local daemon holding `socket_path` and
 /// `daemon.pid` before starting the OS service.
 ///
 /// Safety invariants:
 /// - In `dry_run` mode, never connects, drains, or signals any process.
-/// - Only signals a PID verified identically by BOTH live `daemon.info` over `socket_path` AND
-///   the active `flock`-held `daemon.pid` file descriptor (never killing an unrelated process).
-/// - Uses `daemon.drain` + `SIGTERM`, escalating to `SIGKILL` only if the exact same `flock`-held
-///   lockfile remains held after the bounded grace timeout.
+/// - Requires kernel-verified Unix socket peer credentials (`SO_PEERCRED` / `LOCAL_PEERPID`)
+///   matching BOTH `daemon.info` PID AND allowed owner UID(s) (`geteuid()` and optional resolved
+///   `--service system` account UID) BEFORE draining or signaling.
+/// - Opens `daemon.pid` with `O_NOFOLLOW | O_NONBLOCK`, verifies `fstat().is_file()` and active
+///   `flock`, performs a bounded 64-byte read, and verifies `lock_pid == peer_pid == info_pid`.
+/// - Re-checks active `flock` on that exact fd immediately before `SIGTERM` (closing any drain
+///   TOCTOU window) and again before `SIGKILL` fallback.
 pub async fn handoff_detached_daemon(
     home_dir: &Path,
     socket_path: &Path,
     service_main_pid: Option<u32>,
+    allowed_service_uid: Option<u32>,
     dry_run: bool,
 ) -> CliResult<HandoffOutcome> {
     if dry_run {
         return Ok(HandoffOutcome::SkippedDryRun);
     }
 
-    let probed = tokio::time::timeout(Duration::from_secs(2), async {
-        let client = RpcClient::connect_unix(socket_path).await?;
-        let info = client.call("daemon.info", json!({})).await?;
-        Ok::<_, epsilon_daemon::RpcClientError>((client, info))
-    })
-    .await;
-
-    let (client, info) = match probed {
-        Ok(Ok(pair)) => pair,
-        _ => return Ok(HandoffOutcome::NoExistingDaemon),
-    };
-
-    let info_pid = info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
-        CliError::Usage(format!(
-            "live daemon at '{}' did not report a valid numeric pid in daemon.info; refusing unsafe handoff",
-            socket_path.display()
-        ))
-    })?;
-    if info_pid <= 1 || info_pid > i32::MAX as u64 || info_pid == u64::from(std::process::id()) {
-        return Err(CliError::Usage(format!(
-            "refusing to signal unsafe daemon pid {info_pid} reported by '{}'",
-            socket_path.display()
-        )));
+    #[cfg(not(unix))]
+    {
+        let _ = (home_dir, socket_path, service_main_pid, allowed_service_uid);
+        return Err(CliError::Usage(
+            "detached daemon handoff is only supported on Unix platforms".to_owned(),
+        ));
     }
-    let sock_pid = info_pid as u32;
 
-    match classify_existing_daemon_for_handoff(Some(sock_pid), service_main_pid) {
-        HandoffDecision::NoExistingDaemon => Ok(HandoffOutcome::NoExistingDaemon),
-        HandoffDecision::ManagedByService { pid } => {
-            Ok(HandoffOutcome::AlreadyManagedByService { pid })
+    #[cfg(unix)]
+    {
+        let probed = tokio::time::timeout(Duration::from_secs(2), async {
+            let stream = tokio::net::UnixStream::connect(socket_path).await?;
+            let peer_identity = extract_unix_peer_identity(&stream);
+            let (reader, writer) = stream.into_split();
+            let client = RpcClient::connect_io(reader, writer);
+            let info = client.call("daemon.info", json!({})).await?;
+            Ok::<_, epsilon_daemon::RpcClientError>((client, info, peer_identity))
+        })
+        .await;
+
+        let (client, info, peer_identity) = match probed {
+            Ok(Ok(triple)) => triple,
+            _ => return Ok(HandoffOutcome::NoExistingDaemon),
+        };
+
+        let info_pid = info.get("pid").and_then(Value::as_u64).ok_or_else(|| {
+            CliError::Usage(format!(
+                "live daemon at '{}' did not report a valid numeric pid in daemon.info; refusing unsafe handoff",
+                socket_path.display()
+            ))
+        })?;
+        if info_pid <= 1 || info_pid > i32::MAX as u64 || info_pid == u64::from(std::process::id())
+        {
+            return Err(CliError::Usage(format!(
+                "refusing to signal unsafe daemon pid {info_pid} reported by '{}'",
+                socket_path.display()
+            )));
         }
-        HandoffDecision::StopDetached { pid } => {
-            #[cfg(not(unix))]
-            {
-                let _ = (home_dir, client, pid);
-                return Err(CliError::Usage(
-                    "detached daemon handoff is only supported on Unix platforms".to_owned(),
-                ));
-            }
+        let sock_pid = info_pid as u32;
 
-            #[cfg(unix)]
-            {
+        match classify_existing_daemon_for_handoff(Some(sock_pid), service_main_pid) {
+            HandoffDecision::NoExistingDaemon => Ok(HandoffOutcome::NoExistingDaemon),
+            HandoffDecision::ManagedByService { pid } => {
+                Ok(HandoffOutcome::AlreadyManagedByService { pid })
+            }
+            HandoffDecision::StopDetached { pid } => {
+                // 1. Verify kernel peer PID + UID BEFORE touching lockfile, draining, or signaling.
+                // SAFETY: `geteuid()` is a pure POSIX syscall.
+                let caller_uid = unsafe { libc::geteuid() };
+                let mut allowed_uids = vec![caller_uid];
+                if let Some(svc_uid) = allowed_service_uid
+                    && !allowed_uids.contains(&svc_uid)
+                {
+                    allowed_uids.push(svc_uid);
+                }
+                verify_handoff_peer_identity(peer_identity, pid, &allowed_uids, socket_path)?;
+
+                // 2. Hardened lockfile open (O_NOFOLLOW | O_NONBLOCK + fstat is_file + flock +
+                //    bounded 64-byte read) and strict PID match.
                 let endpoints = DaemonEndpoints {
                     home_dir: home_dir.to_path_buf(),
                     socket_path: socket_path.to_path_buf(),
                     explicit_home: true,
                 };
                 let lock_path = endpoints.to_daemon_config().lock_path;
-
-                // Open lockfile ONCE and verify flock on that exact fd before reading PID.
-                let mut lock_file = OpenOptions::new().read(true).open(&lock_path).map_err(|err| {
-                    CliError::Usage(format!(
-                        "cannot verify detached daemon PID before handoff: failed to open lockfile '{}': {err}",
-                        lock_path.display()
-                    ))
-                })?;
-                if !super::daemon::probe_fd_lock_held(&lock_file)? {
-                    return Err(CliError::Usage(format!(
-                        "refusing to signal daemon pid {pid}: lockfile '{}' is not actively locked",
-                        lock_path.display()
-                    )));
-                }
-                let mut raw_lock = String::new();
-                lock_file.read_to_string(&mut raw_lock)?;
-                let lock_pid: u32 = raw_lock.trim().parse().map_err(|_| {
-                    CliError::Usage(format!(
-                        "invalid PID '{}' in lockfile '{}'; refusing unsafe handoff",
-                        raw_lock.trim(),
-                        lock_path.display()
-                    ))
-                })?;
+                let (lock_file, lock_pid) = open_verified_daemon_lockfile(&lock_path)?;
                 if lock_pid != pid {
                     return Err(CliError::Usage(format!(
                         "refusing to signal mismatched detached daemon PID (lockfile '{}' reports {lock_pid}, daemon.info on '{}' reports {pid})",
@@ -1688,7 +1822,7 @@ pub async fn handoff_detached_daemon(
                     )));
                 }
 
-                // Best-effort graceful drain before SIGTERM.
+                // 3. Best-effort graceful drain before SIGTERM.
                 let _ = tokio::time::timeout(
                     Duration::from_secs(5),
                     client.call("daemon.drain", json!({ "timeout_ms": 4_000 })),
@@ -1696,8 +1830,15 @@ pub async fn handoff_detached_daemon(
                 .await;
                 drop(client);
 
-                // SAFETY: `pid` is in `2..=i32::MAX`, distinct from our PID, and verified against
-                // BOTH live `daemon.info` on `socket_path` AND the `flock`-held `lock_file` fd.
+                // 4. Close the drain -> SIGTERM TOCTOU window: re-verify that the exact same
+                //    `flock`-held fd is STILL locked before sending SIGTERM.
+                if !super::daemon::probe_fd_lock_held(&lock_file)? {
+                    return Ok(HandoffOutcome::StoppedDetached { pid });
+                }
+
+                // SAFETY: `pid` is in `2..=i32::MAX`, distinct from our PID, verified by kernel
+                // peer credentials (PID + allowed UID), matched against `daemon.info` and the
+                // regular `O_NOFOLLOW` lockfile, and `lock_file` is STILL `flock`-held right now.
                 let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
                 if rc != 0 {
                     let err = io::Error::last_os_error();
@@ -1720,8 +1861,7 @@ pub async fn handoff_detached_daemon(
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
 
-                // Escalate to SIGKILL ONLY if the exact same lockfile fd is STILL held (eliminating
-                // any PID-reuse hazard).
+                // 5. Escalate to SIGKILL ONLY if the exact same lockfile fd is STILL held.
                 if super::daemon::probe_fd_lock_held(&lock_file)? {
                     // SAFETY: `lock_file` is still actively `flock`-held by `pid`.
                     let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
@@ -1973,10 +2113,25 @@ async fn install_launchd_service(
         let plist_str = plist_path.to_string_lossy().into_owned();
 
         // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting launchd.
+        let allowed_service_uid = if args.service == DaemonServiceScope::System {
+            if let Some(ref user) = args.user {
+                let group = args.group.as_deref().unwrap_or(user.as_str());
+                Some(resolve_unix_user_group(user, group)?.0)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let pre_service_pid = query_launchd_service_pid(args.service);
-        let handoff =
-            handoff_detached_daemon(&home_dir, &effective_socket_path, pre_service_pid, false)
-                .await?;
+        let handoff = handoff_detached_daemon(
+            &home_dir,
+            &effective_socket_path,
+            pre_service_pid,
+            allowed_service_uid,
+            false,
+        )
+        .await?;
 
         // Best-effort bootout if an older plist was already loaded.
         let _ = run_launchctl(&["bootout", &domain, &plist_str]);
@@ -2204,9 +2359,19 @@ async fn install_systemd_service(
 
     // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting systemd so
     // the service never collides on the lockfile and health checks never probe a stale process.
+    #[cfg(unix)]
+    let allowed_service_uid = system_ids.map(|(uid, _)| uid);
+    #[cfg(not(unix))]
+    let allowed_service_uid: Option<u32> = None;
     let pre_main_pid = query_systemd_main_pid(args.service);
-    let handoff =
-        handoff_detached_daemon(&home_dir, &effective_socket_path, pre_main_pid, false).await?;
+    let handoff = handoff_detached_daemon(
+        &home_dir,
+        &effective_socket_path,
+        pre_main_pid,
+        allowed_service_uid,
+        false,
+    )
+    .await?;
 
     // Reload systemd, enable unit at boot, and restart so upgrades / flag changes / `--force-env`
     // rotations always reload any previously running daemon process.
@@ -3186,14 +3351,14 @@ PID\tStatus\tLabel\n\
         let sock = home.join("daemon.sock");
 
         // 1. No daemon listening -> NoExistingDaemon.
-        let none_res = handoff_detached_daemon(&home, &sock, None, false)
+        let none_res = handoff_detached_daemon(&home, &sock, None, None, false)
             .await
             .expect("no daemon");
         assert_eq!(none_res, HandoffOutcome::NoExistingDaemon);
 
         // 2. Dry-run never connects or signals even when a socket exists.
         let listener = UnixListener::bind(&sock).expect("bind mock sock");
-        let dry_res = handoff_detached_daemon(&home, &sock, None, true)
+        let dry_res = handoff_detached_daemon(&home, &sock, None, None, true)
             .await
             .expect("dry run");
         assert_eq!(dry_res, HandoffOutcome::SkippedDryRun);
@@ -3217,7 +3382,7 @@ PID\tStatus\tLabel\n\
         });
 
         // 3. Managed-by-service (MainPID == socket PID) -> AlreadyManagedByService (no signal).
-        let managed_res = handoff_detached_daemon(&home, &sock, Some(fake_pid), false)
+        let managed_res = handoff_detached_daemon(&home, &sock, Some(fake_pid), None, false)
             .await
             .expect("managed");
         assert_eq!(
@@ -3225,15 +3390,117 @@ PID\tStatus\tLabel\n\
             HandoffOutcome::AlreadyManagedByService { pid: fake_pid }
         );
 
-        // 4. Detached daemon without an actively flock-held daemon.pid -> fails closed (no signal!).
-        let err = handoff_detached_daemon(&home, &sock, None, false)
+        // 4. Spoofed daemon.info PID mismatching kernel peer PID -> fails closed without signaling!
+        let err = handoff_detached_daemon(&home, &sock, None, None, false)
             .await
-            .expect_err("must refuse signaling without verified flock-held daemon.pid");
+            .expect_err("must refuse signaling when kernel peer PID != daemon.info PID");
         assert!(
-            err.to_string().contains("lockfile"),
-            "expected lockfile verification error, got: {err}"
+            err.to_string().contains("kernel peer PID"),
+            "expected kernel peer PID mismatch error, got: {err}"
         );
 
         server_task.await.expect("mock server done");
+    }
+
+    #[test]
+    fn verify_handoff_peer_identity_enforces_kernel_pid_and_uid_fail_closed() {
+        let sock = Path::new("/tmp/daemon.sock");
+
+        // Missing peer credentials fails closed.
+        let missing = verify_handoff_peer_identity(None, 4242, &[1000], sock)
+            .expect_err("missing peer credentials must fail closed");
+        assert!(missing.to_string().contains("kernel peer credentials"));
+
+        // Missing peer PID fails closed.
+        let no_pid = verify_handoff_peer_identity(
+            Some(UnixPeerIdentity {
+                pid: None,
+                uid: 1000,
+            }),
+            4242,
+            &[1000],
+            sock,
+        )
+        .expect_err("missing peer PID must fail closed");
+        assert!(no_pid.to_string().contains("kernel peer PID unavailable"));
+
+        // Mismatched peer PID fails closed.
+        let bad_pid = verify_handoff_peer_identity(
+            Some(UnixPeerIdentity {
+                pid: Some(7777),
+                uid: 1000,
+            }),
+            4242,
+            &[1000],
+            sock,
+        )
+        .expect_err("mismatched peer PID must fail closed");
+        assert!(
+            bad_pid.to_string().contains("7777") && bad_pid.to_string().contains("4242"),
+            "bad_pid={bad_pid}"
+        );
+
+        // Disallowed peer UID fails closed (prevents root killing another user's process).
+        let bad_uid = verify_handoff_peer_identity(
+            Some(UnixPeerIdentity {
+                pid: Some(4242),
+                uid: 2000,
+            }),
+            4242,
+            &[0, 1000],
+            sock,
+        )
+        .expect_err("disallowed peer UID must fail closed");
+        assert!(bad_uid.to_string().contains("kernel peer UID 2000"));
+
+        // Matching peer PID and allowed UID (either caller UID or service UID) passes.
+        verify_handoff_peer_identity(
+            Some(UnixPeerIdentity {
+                pid: Some(4242),
+                uid: 1000,
+            }),
+            4242,
+            &[0, 1000],
+            sock,
+        )
+        .expect("matching peer PID + service UID must pass");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_verified_daemon_lockfile_rejects_symlinks_non_regular_files_and_unlocked_files() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir_in("/tmp").expect("tempdir");
+
+        // 1. Symlinked daemon.pid MUST be rejected via O_NOFOLLOW fail-closed.
+        let real_target = tmp.path().join("real.pid");
+        fs::write(&real_target, "4242\n").expect("write real");
+        let sym_lock = tmp.path().join("daemon.pid");
+        symlink(&real_target, &sym_lock).expect("create symlink");
+        let sym_err = open_verified_daemon_lockfile(&sym_lock)
+            .expect_err("symlinked daemon.pid must be rejected fail-closed");
+        assert!(
+            sym_err.to_string().contains("failed to open lockfile"),
+            "sym_err={sym_err}"
+        );
+
+        // 2. Non-regular file (directory) MUST be rejected via fstat is_file().
+        let dir_lock = tmp.path().join("dir.pid");
+        fs::create_dir(&dir_lock).expect("mkdir");
+        let dir_err = open_verified_daemon_lockfile(&dir_lock)
+            .expect_err("non-regular daemon.pid must be rejected fail-closed");
+        assert!(
+            dir_err.to_string().contains("non-regular lockfile"),
+            "dir_err={dir_err}"
+        );
+
+        // 3. Unlocked regular file MUST be rejected.
+        let unlocked_err = open_verified_daemon_lockfile(&real_target)
+            .expect_err("unlocked daemon.pid must be rejected");
+        assert!(
+            unlocked_err.to_string().contains("not actively locked"),
+            "unlocked_err={unlocked_err}"
+        );
     }
 }

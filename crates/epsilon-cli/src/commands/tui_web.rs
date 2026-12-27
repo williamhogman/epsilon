@@ -229,6 +229,10 @@ pub(super) fn should_run_inline_setup(response: &str) -> bool {
     )
 }
 
+pub(super) fn should_run_inline_setup_from_read(read_bytes: usize, response: &str) -> bool {
+    read_bytes > 0 && should_run_inline_setup(response)
+}
+
 pub(super) fn check_tui_tty_available(stdin_tty: bool, stdout_tty: bool) -> CliResult<()> {
     if !stdin_tty || !stdout_tty {
         return Err(CliError::Usage(
@@ -287,8 +291,8 @@ pub(super) async fn run_tui_command(
         print!("No model provider configured yet. Run 'epsilon setup' now? [Y/n] ");
         let _ = io::stdout().flush();
         let mut line = String::new();
-        if io::stdin().lock().read_line(&mut line).is_ok()
-            && should_run_inline_setup(&line)
+        if let Ok(read_bytes) = io::stdin().lock().read_line(&mut line)
+            && should_run_inline_setup_from_read(read_bytes, &line)
             && let Err(err) =
                 super::setup::run_setup_command(&endpoints, SetupArgs::default()).await
         {

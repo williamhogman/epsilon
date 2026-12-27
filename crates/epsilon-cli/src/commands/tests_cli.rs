@@ -3841,6 +3841,12 @@ fn non_tty_tui_guard_and_daemon_not_running_error_are_actionable_without_phantom
     assert!(super::tui_web::should_run_inline_setup("YES"));
     assert!(!super::tui_web::should_run_inline_setup("n"));
     assert!(!super::tui_web::should_run_inline_setup("no"));
+    assert!(super::tui_web::should_run_inline_setup_from_read(1, "\n"));
+    assert!(super::tui_web::should_run_inline_setup_from_read(2, "y\n"));
+    assert!(
+        !super::tui_web::should_run_inline_setup_from_read(0, ""),
+        "EOF (0 bytes / Ctrl-D) must decline inline setup"
+    );
 }
 
 #[test]

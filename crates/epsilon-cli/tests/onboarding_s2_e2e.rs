@@ -587,18 +587,30 @@ async fn service_handoff_stops_real_detached_daemon_and_refuses_pid_mismatch() {
     let live_pid = info["pid"].as_u64().expect("live pid") as u32;
     drop(client);
 
-    // 1. Dry-run never signals the live detached daemon.
-    let dry = handoff_detached_daemon(&iso.eps_home, &iso.sock, None, true)
+    // 1. Dry-run (both helper AND full `epsilon daemon install --dry-run`) never signals the live
+    //    detached daemon.
+    let dry = handoff_detached_daemon(&iso.eps_home, &iso.sock, None, None, true)
         .await
         .expect("dry run");
     assert_eq!(dry, HandoffOutcome::SkippedDryRun);
+    let cli_dry = iso
+        .run_async(&["daemon", "install", "--dry-run", "--json"], &[], None)
+        .await;
+    assert!(
+        cli_dry.status.success(),
+        "daemon install --dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cli_dry.stdout),
+        String::from_utf8_lossy(&cli_dry.stderr)
+    );
+    let cli_dry_json: Value = serde_json::from_slice(&cli_dry.stdout).expect("parse dry-run json");
+    assert_eq!(cli_dry_json["dry_run"], Value::Bool(true));
     assert!(
         RpcClient::connect_unix(&iso.sock).await.is_ok(),
-        "dry run must leave daemon running"
+        "dry run must leave detached daemon running"
     );
 
     // 2. When OS service MainPID matches live_pid -> AlreadyManagedByService (no signal).
-    let managed = handoff_detached_daemon(&iso.eps_home, &iso.sock, Some(live_pid), false)
+    let managed = handoff_detached_daemon(&iso.eps_home, &iso.sock, Some(live_pid), None, false)
         .await
         .expect("managed check");
     assert_eq!(
@@ -610,39 +622,39 @@ async fn service_handoff_stops_real_detached_daemon_and_refuses_pid_mismatch() {
         "managed service check must leave daemon running"
     );
 
-    // 3. Mismatched socket PID vs flock-held daemon.pid -> fails closed without signaling!
+    // 3. Spoofed socket reporting live_pid from a different process (this test process) -> kernel
+    //    peer PID mismatch fails closed WITHOUT signaling!
     let mismatch_sock = iso.eps_home.join("mismatch.sock");
     let mismatch_listener = UnixListener::bind(&mismatch_sock).expect("bind mismatch sock");
-    let wrong_pid = live_pid.saturating_add(1);
+    let spoofed_pid = live_pid;
     let mismatch_srv = tokio::spawn(async move {
         let (stream, _) = mismatch_listener.accept().await.expect("accept");
         let (reader, mut writer) = stream.into_split();
         let mut lines = BufReader::new(reader).lines();
         if let Ok(Some(line)) = lines.next_line().await {
             let req: RpcRequest = serde_json::from_str(&line).expect("parse req");
-            let resp = RpcResponse::ok(req.id, json!({ "pid": wrong_pid }));
+            let resp = RpcResponse::ok(req.id, json!({ "pid": spoofed_pid }));
             let mut frame = serde_json::to_vec(&ServerFrame::response(resp)).unwrap();
             frame.push(b'\n');
             writer.write_all(&frame).await.unwrap();
         }
     });
-    let mismatch_err = handoff_detached_daemon(&iso.eps_home, &mismatch_sock, None, false)
+    let mismatch_err = handoff_detached_daemon(&iso.eps_home, &mismatch_sock, None, None, false)
         .await
-        .expect_err("must refuse PID mismatch");
+        .expect_err("must refuse kernel peer PID mismatch");
     mismatch_srv.await.expect("mismatch srv done");
     assert!(
-        mismatch_err
-            .to_string()
-            .contains("mismatched detached daemon PID"),
-        "unexpected error: {mismatch_err}"
+        mismatch_err.to_string().contains("kernel peer PID"),
+        "expected kernel peer PID mismatch error, got: {mismatch_err}"
     );
     assert!(
         RpcClient::connect_unix(&iso.sock).await.is_ok(),
-        "mismatch refusal must leave real daemon untouched"
+        "peer PID mismatch refusal must leave real daemon untouched"
     );
 
-    // 4. Real detached handoff stops the detached daemon cleanly and releases daemon.pid.
-    let stopped = handoff_detached_daemon(&iso.eps_home, &iso.sock, None, false)
+    // 4. Real detached handoff (where kernel peer PID == daemon.info PID == flock daemon.pid PID
+    //    and peer UID == geteuid()) stops the detached daemon cleanly and releases daemon.pid.
+    let stopped = handoff_detached_daemon(&iso.eps_home, &iso.sock, None, None, false)
         .await
         .expect("stop detached daemon");
     assert_eq!(stopped, HandoffOutcome::StoppedDetached { pid: live_pid });
