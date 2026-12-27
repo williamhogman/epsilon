@@ -933,6 +933,47 @@ async fn pair_device_auto_inits_host_ca_and_pair_join_never_creates_competing_ca
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
 
+    // 2b. Passing `--expected-origin` against a non-web v3 device session MUST fail closed
+    //     without burning or mutating the pending session!
+    let bad_origin_device = Command::new(epsilon_bin())
+        .args([
+            "--home",
+            home_a.to_str().unwrap(),
+            "--sock",
+            sock_a.to_str().unwrap(),
+            "--no-autostart",
+            "pair",
+            "confirm",
+            &session_id,
+            "--sas",
+            &sas_display,
+            "--expected-origin",
+            "https://unexpected.epsilon.example",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("run epsilon pair confirm with --expected-origin on v3 device");
+    assert!(
+        !bad_origin_device.status.success(),
+        "`--expected-origin` on non-web v3 device session must fail closed"
+    );
+    let bad_origin_stderr = String::from_utf8_lossy(&bad_origin_device.stderr);
+    assert!(
+        bad_origin_stderr.contains("--expected-origin"),
+        "expected --expected-origin rejection message, got: {bad_origin_stderr}"
+    );
+    let st_still_awaiting = rpc_a
+        .call("mesh.pair.status", json!({ "session_id": session_id }))
+        .await
+        .expect("poll status A after rejected confirm");
+    assert_eq!(
+        st_still_awaiting["state"].as_str(),
+        Some("awaiting_sas_confirm"),
+        "rejected --expected-origin pre-check must not burn v3 device session"
+    );
+
     // 3. Confirm via `epsilon pair confirm <SESSION_ID> --sas <SAS> --json` on Node A.
     let confirm_out = Command::new(epsilon_bin())
         .args([
@@ -1269,6 +1310,78 @@ async fn pair_web_async_json_then_pair_confirm_and_offline_device_auto_ca_e2e() 
         tokio::time::sleep(Duration::from_millis(15)).await;
     };
 
+    // 2a. Confirming an origin-bound loopback web session WITHOUT `--expected-origin` MUST fail
+    //     closed BEFORE calling `mesh.pair.confirm` (neither enrolling nor burning the session)!
+    let missing_origin_out = Command::new(epsilon_bin())
+        .args([
+            "--home",
+            home_dir.to_str().unwrap(),
+            "--sock",
+            sock.to_str().unwrap(),
+            "--no-autostart",
+            "pair",
+            "confirm",
+            &session_id,
+            "--sas",
+            &sas_display,
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("pair confirm without --expected-origin");
+    assert!(
+        !missing_origin_out.status.success(),
+        "origin-bound web session confirm without --expected-origin MUST fail closed"
+    );
+    let missing_origin_stderr = String::from_utf8_lossy(&missing_origin_out.stderr);
+    assert!(
+        missing_origin_stderr.contains("--expected-origin"),
+        "expected actionable --expected-origin error, got: {missing_origin_stderr}"
+    );
+    let st_after_missing = rpc
+        .call("mesh.pair.status", json!({ "session_id": session_id }))
+        .await
+        .expect("status after missing --expected-origin");
+    assert_eq!(
+        st_after_missing["state"].as_str(),
+        Some("awaiting_owner_confirm"),
+        "session must remain awaiting_owner_confirm (neither enrolled nor burned)"
+    );
+    let list_before_confirm = rpc.call("mesh.list", json!({})).await.expect("mesh.list");
+    assert_eq!(
+        list_before_confirm["peer_count"],
+        json!(0),
+        "no browser peer may be enrolled without --expected-origin verification"
+    );
+
+    // 2b. Whitespace-only `--expected-origin` also fails closed without burning the session.
+    let blank_origin_out = Command::new(epsilon_bin())
+        .args([
+            "--home",
+            home_dir.to_str().unwrap(),
+            "--sock",
+            sock.to_str().unwrap(),
+            "--no-autostart",
+            "pair",
+            "confirm",
+            &session_id,
+            "--sas",
+            &sas_display,
+            "--expected-origin",
+            "   ",
+            "--json",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("pair confirm with blank --expected-origin");
+    assert!(
+        !blank_origin_out.status.success(),
+        "whitespace-only --expected-origin must fail closed"
+    );
+
+    // 2c. Re-running WITH matching `--expected-origin` succeeds and enrolls the browser!
     let confirm_out = Command::new(epsilon_bin())
         .args([
             "--home",

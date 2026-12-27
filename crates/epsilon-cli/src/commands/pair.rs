@@ -452,6 +452,42 @@ async fn run_pair_join(
     run_mesh_pair_v3_join(&client, &mesh_args).await
 }
 
+fn validate_pair_confirm_status(
+    session_id: &str,
+    status: &Value,
+    expected_origin: Option<&str>,
+) -> CliResult<()> {
+    if let Some(origin) = expected_origin
+        && origin.trim().is_empty()
+    {
+        return Err(CliError::Usage(
+            "`--expected-origin` must not be empty".to_owned(),
+        ));
+    }
+
+    if status["mode"].as_str() == Some("web") {
+        let state = status["state"].as_str().unwrap_or("<unknown>");
+        if state != "awaiting_owner_confirm" {
+            return Err(CliError::Mesh(format!(
+                "web pairing session '{session_id}' is in state '{state}', expected 'awaiting_owner_confirm'"
+            )));
+        }
+        if let Some(origin) = status["browser_origin"].as_str()
+            && expected_origin.is_none()
+        {
+            return Err(CliError::Usage(format!(
+                "web pairing session '{session_id}' is bound to browser Origin '{origin}'; pass `--expected-origin <ORIGIN>` to confirm"
+            )));
+        }
+    } else if expected_origin.is_some() {
+        return Err(CliError::Usage(format!(
+            "`--expected-origin` is only valid for web pairing sessions (session '{session_id}' is not a web pairing session)"
+        )));
+    }
+
+    Ok(())
+}
+
 async fn run_pair_confirm(
     endpoints: &DaemonEndpoints,
     autostart: bool,
@@ -471,6 +507,12 @@ async fn run_pair_confirm(
     }
 
     let client = connect_local_daemon(endpoints, autostart).await?;
+    let status = client
+        .call("mesh.pair.status", json!({ "session_id": session_id }))
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+    validate_pair_confirm_status(session_id, &status, args.expected_origin.as_deref())?;
+
     let mut payload = serde_json::Map::new();
     payload.insert(
         "session_id".to_owned(),
@@ -962,5 +1004,62 @@ mod tests {
         // `--json` on non-TTY is allowed (async start-only mode).
         let json_args = PairWebArgs { json: true, ..args };
         assert!(validate_pair_web_preflight(&json_args, false).is_ok());
+    }
+
+    #[test]
+    fn validate_pair_confirm_status_enforces_origin_and_state_fail_closed() {
+        // 1. Web session not yet in `awaiting_owner_confirm` fails closed (blocks TOCTOU).
+        let waiting = json!({
+            "mode": "web",
+            "state": "waiting_for_joiner",
+            "browser_origin": null,
+        });
+        let err = validate_pair_confirm_status("sess-1", &waiting, None)
+            .expect_err("waiting web session must fail closed");
+        assert!(matches!(err, CliError::Mesh(_)), "got {err:?}");
+
+        // 2. Origin-bound web session without `--expected-origin` fails closed.
+        let origin_bound = json!({
+            "mode": "web",
+            "state": "awaiting_owner_confirm",
+            "browser_origin": "https://app.epsilon.example",
+        });
+        let err = validate_pair_confirm_status("sess-1", &origin_bound, None)
+            .expect_err("origin-bound web session without --expected-origin must fail closed");
+        assert!(matches!(err, CliError::Usage(_)), "got {err:?}");
+        assert!(err.to_string().contains("--expected-origin"));
+
+        // 3. Origin-bound web session WITH `--expected-origin` passes pre-check.
+        assert!(
+            validate_pair_confirm_status(
+                "sess-1",
+                &origin_bound,
+                Some("https://app.epsilon.example")
+            )
+            .is_ok()
+        );
+
+        // 4. Relay-only web session (`browser_origin: null`) without `--expected-origin` passes.
+        let relay_only = json!({
+            "mode": "web",
+            "state": "awaiting_owner_confirm",
+            "browser_origin": null,
+        });
+        assert!(validate_pair_confirm_status("sess-1", &relay_only, None).is_ok());
+
+        // 5. Non-web v3 device session rejects `--expected-origin` fail-closed.
+        let v3_device = json!({
+            "session_id": "v3-1",
+            "state": "awaiting_sas_confirm",
+        });
+        let err = validate_pair_confirm_status("v3-1", &v3_device, Some("https://app.example"))
+            .expect_err("v3 device session with --expected-origin must fail closed");
+        assert!(matches!(err, CliError::Usage(_)), "got {err:?}");
+        assert!(validate_pair_confirm_status("v3-1", &v3_device, None).is_ok());
+
+        // 6. Whitespace-only `--expected-origin` fails closed.
+        let err = validate_pair_confirm_status("sess-1", &origin_bound, Some("   "))
+            .expect_err("whitespace --expected-origin must fail closed");
+        assert!(matches!(err, CliError::Usage(_)), "got {err:?}");
     }
 }
