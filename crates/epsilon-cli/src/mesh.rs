@@ -314,10 +314,13 @@ pub struct MeshBootstrapArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum MeshTrustTierArg {
+    #[value(alias = "owner_device")]
     OwnerDevice,
+    #[value(alias = "dev_server")]
     DevServer,
+    #[value(alias = "ephemeral_vm")]
     EphemeralVm,
 }
 
@@ -432,7 +435,7 @@ pub struct MeshJoinArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Default, Args)]
 pub struct MeshPairArgs {
     /// Inline JSON string of a `SignedNodeCert` (single-sided certificate pairing).
     #[arg(long, value_name = "JSON", conflicts_with = "cert_file")]
@@ -485,6 +488,10 @@ pub struct MeshPairArgs {
     /// Start an ephemeral v3 pairing session and display a scannable UTF-8 QR code.
     #[arg(long)]
     pub qr: bool,
+
+    /// Suppress terminal UTF-8 QR code output in human mode.
+    #[arg(long = "no-qr")]
+    pub no_qr: bool,
 
     /// Write a scannable CSP-safe SVG QR code (`0600`) for the pairing URI to this path.
     #[arg(long = "qr-svg", value_name = "PATH")]
@@ -926,6 +933,7 @@ async fn route_mesh_pair(
     }
 
     let wants_v3_host = cmd.qr
+        || cmd.no_qr
         || cmd.qr_svg.is_some()
         || cmd.pair_ttl.is_some()
         || cmd.confirm_sas
@@ -1907,7 +1915,71 @@ fn parse_pair_v3_ttl_ms(raw: &str) -> CliResult<u64> {
     Ok(ttl_ms)
 }
 
-async fn run_mesh_pair_v3_host(
+/// Ensure the local daemon has an initialized Personal Mesh identity, automatically initializing
+/// a Personal Mesh Root CA on fresh (uninitialized) nodes during host/initiator pairing flows.
+///
+/// Security invariants:
+/// - NEVER overwrites or mutates an already-initialized node (whether Root CA or joined peer).
+/// - MUST NOT be called from joiner flows (`epsilon pair join`, `epsilon mesh pair --uri`,
+///   `epsilon mesh join`).
+pub async fn ensure_local_mesh_ca_initialized(
+    client: &epsilon_daemon::RpcClient,
+) -> CliResult<Option<String>> {
+    let status = client.call("mesh.status", json!({})).await?;
+    let initialized = status["initialized"].as_bool().unwrap_or(false);
+    let has_root_ca = status["has_root_ca"].as_bool().unwrap_or(false);
+    if initialized || has_root_ca {
+        return Ok(None);
+    }
+
+    let label = detect_default_auto_ca_label();
+    match client
+        .call(
+            "mesh.init",
+            json!({
+                "label": label,
+                "ttl_ms": DEFAULT_ROOT_NODE_CERT_TTL_MS,
+            }),
+        )
+        .await
+    {
+        Ok(_) => Ok(Some(label)),
+        Err(err)
+            if err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("already initialized") =>
+        {
+            // Concurrent initializer won the race; re-check status fail-closed.
+            let refreshed = client.call("mesh.status", json!({})).await?;
+            if refreshed["initialized"].as_bool().unwrap_or(false)
+                || refreshed["has_root_ca"].as_bool().unwrap_or(false)
+            {
+                Ok(None)
+            } else {
+                Err(err.into())
+            }
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Emit the single-line auto-CA notice to human stdout, or to stderr in `--json` mode so stdout
+/// stays 100% pure parseable JSON.
+pub(crate) fn emit_auto_ca_notice<W: Write>(
+    label: &str,
+    json_mode: bool,
+    out: &mut W,
+) -> io::Result<()> {
+    if json_mode {
+        eprintln!("Initialized Personal Mesh Root CA (label: {label})");
+        Ok(())
+    } else {
+        writeln!(out, "Initialized Personal Mesh Root CA (label: {label})")
+    }
+}
+
+pub(crate) async fn run_mesh_pair_v3_host(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
 ) -> CliResult<()> {
@@ -1930,6 +2002,12 @@ async fn run_mesh_pair_v3_host(
         Some(raw) => Some(parse_node_ttl_ms(raw)?),
         None => None,
     };
+
+    let auto_ca_label = ensure_local_mesh_ca_initialized(client).await?;
+    if let Some(ref label) = auto_ca_label {
+        let mut stdout = io::stdout();
+        emit_auto_ca_notice(label, cmd.json, &mut stdout)?;
+    }
 
     let mut payload = Map::new();
     payload.insert("ttl_ms".to_owned(), json!(ttl_ms));
@@ -1975,19 +2053,27 @@ async fn run_mesh_pair_v3_host(
     // `mesh.pair.status` + `mesh.pair.confirm` asynchronously.
     if cmd.json && !cmd.confirm_sas {
         let mut out = started.clone();
+        out["auto_initialized_ca"] = json!(auto_ca_label.is_some());
         if let Some(ref svg_path) = cmd.qr_svg {
             out["qr_svg_path"] = json!(svg_path.display().to_string());
         }
         return print_json(&out);
     }
 
-    let qr = QrCode::encode_auto(pairing_uri.as_bytes())
-        .map_err(|err| CliError::Usage(format!("failed encoding v3 QR code: {err}")))?;
-    println!(
-        "Scan this QR code on the joining device (expires in {}s):",
-        ttl_ms / 1000
-    );
-    println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
+    if !cmd.no_qr {
+        let qr = QrCode::encode_auto(pairing_uri.as_bytes())
+            .map_err(|err| CliError::Usage(format!("failed encoding v3 QR code: {err}")))?;
+        println!(
+            "Scan this QR code on the joining device (expires in {}s):",
+            ttl_ms / 1000
+        );
+        println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
+    } else {
+        println!(
+            "Device pairing session started (expires in {}s):",
+            ttl_ms / 1000
+        );
+    }
     println!("session_id: {session_id}");
     println!("pairing_uri: {pairing_uri}");
     if let Some(ref svg_path) = cmd.qr_svg {
@@ -1996,10 +2082,26 @@ async fn run_mesh_pair_v3_host(
     println!("Waiting for joiner connection...");
 
     // Poll `mesh.pair.status` until a joiner connects or session expires/cancels.
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    tokio::pin!(ctrl_c);
     let awaiting: PairV3SessionStatus = loop {
-        let raw_status = client
-            .call("mesh.pair.status", json!({ "session_id": session_id }))
-            .await?;
+        let raw_status = tokio::select! {
+            biased;
+            () = &mut ctrl_c => {
+                let _ = client
+                    .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+                    .await;
+                println!("Pairing cancelled.");
+                return Err(CliError::Cancelled(
+                    "device pairing cancelled by user".to_owned(),
+                ));
+            }
+            res = client.call("mesh.pair.status", json!({ "session_id": session_id })) => {
+                res?
+            }
+        };
         let status: PairV3SessionStatus = serde_json::from_value(raw_status)
             .map_err(|err| CliError::Usage(format!("invalid mesh.pair.status response: {err}")))?;
         match status.state {
@@ -2013,7 +2115,19 @@ async fn run_mesh_pair_v3_host(
                         "pairing session expired before any device connected".to_owned(),
                     ));
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::select! {
+                    biased;
+                    () = &mut ctrl_c => {
+                        let _ = client
+                            .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+                            .await;
+                        println!("Pairing cancelled.");
+                        return Err(CliError::Cancelled(
+                            "device pairing cancelled by user".to_owned(),
+                        ));
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
             }
             PairV3SessionState::AwaitingSasConfirm => break status,
             PairV3SessionState::Expired => {
@@ -2141,7 +2255,7 @@ async fn run_mesh_pair_v3_cancel(
     Ok(())
 }
 
-async fn run_mesh_pair_v3_join(
+pub(crate) async fn run_mesh_pair_v3_join(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
 ) -> CliResult<()> {
@@ -2172,7 +2286,7 @@ async fn run_mesh_pair_v3_join(
     Ok(())
 }
 
-async fn run_mesh_pair_offline_v2(
+pub(crate) async fn run_mesh_pair_offline_v2(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
 ) -> CliResult<()> {
@@ -2199,6 +2313,11 @@ async fn run_mesh_pair_offline_v2(
         Some(raw) => parse_node_ttl_ms(raw)?,
         None => DEFAULT_NODE_INVITE_TTL_MS,
     };
+
+    if let Some(auto_label) = ensure_local_mesh_ca_initialized(client).await? {
+        let mut stdout = io::stdout();
+        emit_auto_ca_notice(&auto_label, cmd.json, &mut stdout)?;
+    }
 
     let mut payload = Map::new();
     payload.insert("peer_id".to_owned(), json!(peer));
@@ -2244,7 +2363,7 @@ async fn run_mesh_pair_offline_v2(
     }
 
     let mut rendered = write_and_render_pairing_uri_v2(&uri, &meta, cmd.out.as_deref(), cmd.json)?;
-    if cmd.out.is_none() && !cmd.json {
+    if cmd.out.is_none() && !cmd.json && !cmd.no_qr {
         let qr = QrCode::encode_auto(uri.as_str().as_bytes())
             .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
         println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
@@ -2509,7 +2628,7 @@ async fn perform_mesh_pair_ssh(
     Ok(Value::Object(summary))
 }
 
-async fn run_mesh_pair_ssh(
+pub(crate) async fn run_mesh_pair_ssh(
     host: &str,
     ssh_key: Option<&Path>,
     endpoints: &DaemonEndpoints,
@@ -2525,9 +2644,12 @@ async fn run_mesh_pair_ssh(
         validate_ssh_user(user)?;
         if host.contains('@') {
             return Err(CliError::Usage(
-                "cannot specify both 'user@host' in `--ssh` and explicit `--ssh-user`".to_owned(),
+                "cannot specify both 'user@host' and explicit `--user` / `--ssh-user`".to_owned(),
             ));
         }
+    }
+    if let Some(resolved_key) = resolve_ssh_key(ssh_key) {
+        validate_ssh_key_path(&resolved_key)?;
     }
 
     let label = match args.label {
@@ -2567,6 +2689,10 @@ async fn run_mesh_pair_ssh(
     }
 
     let local_client = connect_local_daemon(endpoints, autostart).await?;
+    if let Some(auto_label) = ensure_local_mesh_ca_initialized(&local_client).await? {
+        let mut stdout = io::stdout();
+        emit_auto_ca_notice(&auto_label, args.json, &mut stdout)?;
+    }
     let local_auth = verify_local_mesh_enrollment_authority(&local_client, tier).await?;
     let req = MeshPairSshRequest {
         host,
@@ -3402,6 +3528,72 @@ fn parse_node_ttl_ms(raw: &str) -> CliResult<u64> {
         )));
     }
     Ok(ms)
+}
+
+fn sanitize_default_mesh_label(raw: &str) -> Option<String> {
+    let first_line = raw.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return None;
+    }
+    let mut slug: String = first_line
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.starts_with('-') {
+        slug.remove(0);
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() > 64 {
+        slug.truncate(64);
+        while slug.ends_with('-') {
+            slug.pop();
+        }
+    }
+    if slug.is_empty() || validate_mesh_label(&slug).is_err() {
+        None
+    } else {
+        Some(slug)
+    }
+}
+
+fn detect_system_hostname() -> Option<String> {
+    if let Ok(host) = std::env::var("HOSTNAME")
+        && let Some(clean) = sanitize_default_mesh_label(&host)
+    {
+        return Some(clean);
+    }
+    if let Ok(host) = fs::read_to_string("/etc/hostname")
+        && let Some(clean) = sanitize_default_mesh_label(&host)
+    {
+        return Some(clean);
+    }
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast::<libc::c_char>(), buf.len()) };
+        if rc == 0 {
+            buf[255] = 0;
+            if let Ok(cstr) = std::ffi::CStr::from_bytes_until_nul(&buf)
+                && let Ok(raw) = cstr.to_str()
+                && let Some(clean) = sanitize_default_mesh_label(raw)
+            {
+                return Some(clean);
+            }
+        }
+    }
+    None
+}
+
+fn detect_default_auto_ca_label() -> String {
+    detect_system_hostname().unwrap_or_else(|| "owner-device".to_owned())
 }
 
 fn default_node_label() -> String {
@@ -4695,5 +4887,28 @@ mod tests {
             }
             _ => panic!("expected Pair"),
         }
+    }
+
+    #[test]
+    fn sanitize_default_mesh_label_handles_valid_dirty_long_and_empty_inputs() {
+        assert_eq!(
+            sanitize_default_mesh_label("orcrist\n"),
+            Some("orcrist".to_owned())
+        );
+        assert_eq!(
+            sanitize_default_mesh_label("  my-macbook.local  "),
+            Some("my-macbook.local".to_owned())
+        );
+        assert_eq!(
+            sanitize_default_mesh_label("bad host/name!@#"),
+            Some("bad-host-name".to_owned())
+        );
+        assert_eq!(sanitize_default_mesh_label("   \n\t  "), None);
+        assert_eq!(sanitize_default_mesh_label("---!!!---"), None);
+
+        let long_host = "a".repeat(100);
+        let sanitized = sanitize_default_mesh_label(&long_host).expect("truncated label");
+        assert_eq!(sanitized.len(), 64);
+        assert!(validate_mesh_label(&sanitized).is_ok());
     }
 }

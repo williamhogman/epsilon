@@ -190,10 +190,17 @@ impl DaemonTransport {
     ) -> CliResult<Self> {
         if cli.ssh_key.is_some()
             && cli.ssh.is_none()
-            && !matches!(cli.command, Some(Commands::Ssh(_)))
+            && !matches!(
+                cli.command,
+                Some(Commands::Ssh(_))
+                    | Some(Commands::Pair(crate::commands::pair::PairArgs {
+                        action: crate::commands::pair::PairAction::Ssh(_)
+                    }))
+            )
         {
             return Err(CliError::Usage(
-                "`--ssh-key` requires `--ssh <host>` or `epsilon ssh <host>`".to_owned(),
+                "`--ssh-key` requires `--ssh <host>`, `epsilon ssh <host>`, or `epsilon pair ssh <host>`"
+                    .to_owned(),
             ));
         }
 

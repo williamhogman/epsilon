@@ -1,24 +1,41 @@
-//! Top-level `epsilon pair web` command for un-hijackable local/relay SPAKE2 browser pairing
-//! (`PR-08`, ADR 0027).
+//! Top-level `epsilon pair` umbrella for Personal Mesh pairing (`PR-08`, ADR 0019, ADR 0027).
+//!
+//! Subcommands:
+//! - `epsilon pair web`: un-hijackable local/relay SPAKE2 browser pairing
+//! - `epsilon pair ssh <HOST>`: 1-command mutual SSH pairing into your Personal Mesh
+//! - `epsilon pair device`: ephemeral v3 QR/URI pairing (or `--offline` v2 credentials fallback)
+//! - `epsilon pair join <URI>`: join an existing Personal Mesh via v3 URI (never auto-inits a CA)
+//! - `epsilon pair confirm <SESSION_ID>`: confirm a pending web or v3 pairing session with SAS
+//! - `epsilon pair cancel <SESSION_ID>`: cancel and burn a pending pairing session
 //!
 //! Security invariants:
 //! - Connects strictly via local `LocalUnix` `daemon.sock` (never over remote `--node`).
-//! - Prints SPAKE2 PIN, `slot_id`, daemon `tunnel_x25519_pubkey_hex`, `loopback_ws_port`, and
-//!   `#fragment`-only invite URI.
-//! - Polls `mesh.pair.status` until a browser joins, explicitly prints BOTH the verified browser
-//!   **Origin** AND **6-digit SAS**, and requires explicit owner confirmation (`[y/N]` or BOTH
-//!   `--confirm-origin <ORIGIN> --confirm-sas <SAS>` — NEVER blind `--yes`).
+//! - Host/initiator flows (`web`, `ssh`, `device`) auto-initialize a Personal Mesh Root CA ONLY
+//!   when the local node is completely uninitialized — never overwriting an existing CA or joined
+//!   peer. Joiner flows (`join`) NEVER auto-initialize a Root CA.
+//! - `epsilon pair web` prints SPAKE2 PIN, `slot_id`, daemon `tunnel_x25519_pubkey_hex`,
+//!   `loopback_ws_port`, reachability status, and `#fragment`-only invite URI, and requires
+//!   explicit owner confirmation (`[y/N]` or BOTH `--confirm-origin <ORIGIN> --confirm-sas <SAS>`
+//!   — NEVER blind `--yes`).
+//! - `epsilon pair confirm` NEVER allows blind confirmation without `--sas`.
 
+use std::future::Future;
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use clap::{Args, Subcommand};
+use epsilon_bus::parse_pairing_uri_v3;
 use epsilon_daemon::RpcClient;
-use epsilon_proto::{DEFAULT_QR_QUIET_ZONE, NodeTrustTier, QrCode};
+use epsilon_proto::{DEFAULT_QR_QUIET_ZONE, NodeTrustTier, QrCode, reject_if_pairing_uri_v1};
 use serde_json::{Value, json};
 
-use super::{CliError, CliResult, parse_duration_ms};
+use super::{CliError, CliResult, parse_duration_ms, print_json};
 use crate::connect::{DaemonEndpoints, connect_local_daemon};
+use crate::mesh::{
+    MeshPairArgs, MeshTrustTierArg, emit_auto_ca_notice, ensure_local_mesh_ca_initialized,
+    run_mesh_pair_offline_v2, run_mesh_pair_ssh, run_mesh_pair_v3_host, run_mesh_pair_v3_join,
+};
 
 /// Top-level `epsilon pair` arguments.
 #[derive(Debug, Args)]
@@ -31,6 +48,181 @@ pub struct PairArgs {
 pub enum PairAction {
     /// Start an un-hijackable SPAKE2 web browser pairing session on the local daemon.
     Web(PairWebArgs),
+    /// Mutually pair an SSH-reachable remote node into your Personal Mesh in one command.
+    Ssh(PairSshArgs),
+    /// Start an ephemeral v3 QR/URI pairing session on this host (or `--offline` v2 fallback).
+    Device(PairDeviceArgs),
+    /// Join an existing Personal Mesh using an `epsilon-pair://v3#...` pairing URI.
+    Join(PairJoinArgs),
+    /// Confirm a pending web or device pairing session using its 6-digit SAS code.
+    Confirm(PairConfirmArgs),
+    /// Cancel and burn a pending web or device pairing session.
+    Cancel(PairCancelArgs),
+}
+
+/// Arguments for `epsilon pair ssh <HOST>`.
+#[derive(Debug, Args)]
+pub struct PairSshArgs {
+    /// Remote SSH host (`host` or `user@host`).
+    #[arg(value_name = "HOST")]
+    pub host: String,
+
+    /// Explicit SSH username (`-l <USER>`).
+    #[arg(long, value_name = "USER")]
+    pub user: Option<String>,
+
+    /// Explicit SSH TCP port (`-p <PORT>`, `1..=65535`).
+    #[arg(long, value_name = "PORT")]
+    pub port: Option<u16>,
+
+    /// Explicit SSH private identity key path (`0600`/`0400`, overrides global `--ssh-key`).
+    #[arg(long, value_name = "PATH")]
+    pub key: Option<PathBuf>,
+
+    /// Trust tier assigned to the remote peer (default: `dev-server`).
+    #[arg(long, value_enum, value_name = "TIER")]
+    pub tier: Option<MeshTrustTierArg>,
+
+    /// Human-friendly label for the remote peer (defaults to sanitized host).
+    #[arg(long, alias = "alias", value_name = "NAME")]
+    pub label: Option<String>,
+
+    /// Opt-in flag allowing a paired `dev-server` to mint depth-2 `ephemeral-vm` certs offline.
+    #[arg(long)]
+    pub can_enroll_ephemeral: bool,
+
+    /// Project slug(s) permitted for the paired peer (repeatable; required when `--tier ephemeral-vm`).
+    #[arg(long = "project", value_name = "SLUG")]
+    pub projects: Vec<String>,
+
+    /// Validity window for the issued certificate (default: `30d`, or `24h` for `ephemeral-vm`).
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<String>,
+
+    /// Skip live mutual mTLS QUIC connectivity verification (`mesh.gateway.proxy`) after pairing.
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `epsilon pair device`.
+#[derive(Debug, Args)]
+pub struct PairDeviceArgs {
+    /// Human-friendly label for the paired device.
+    #[arg(long, alias = "alias", value_name = "NAME")]
+    pub label: Option<String>,
+
+    /// Trust tier assigned to the paired device (default: `owner-device`).
+    #[arg(long, value_enum, value_name = "TIER")]
+    pub tier: Option<MeshTrustTierArg>,
+
+    /// Pairing session TTL for online v3 pairing (default: `120s`, max: `300s`), or certificate
+    /// TTL when `--offline` is set (default: `30d`).
+    #[arg(long, value_name = "DURATION")]
+    pub ttl: Option<String>,
+
+    /// Validity window for the issued device certificate in online v3 mode (e.g. `30d`).
+    #[arg(long = "cert-ttl", value_name = "DURATION")]
+    pub cert_ttl: Option<String>,
+
+    /// Optional HTTP(S) relay URL advertised for online v3 or offline v2 pairing.
+    #[arg(long = "relay-url", value_name = "URL")]
+    pub relay_url: Option<String>,
+
+    /// Optional Rendezvous `/v2` base URL (used with `--offline` v2 credentials).
+    #[arg(long = "rendezvous-url", value_name = "URL")]
+    pub rendezvous_url: Option<String>,
+
+    /// Optional 64-lowercase-hex Rendezvous `/v2` key (used with `--offline` v2 credentials).
+    #[arg(long = "rendezvous-key", value_name = "HEX")]
+    pub rendezvous_key: Option<String>,
+
+    /// Target node's `PeerId` (required when `--offline` is set).
+    #[arg(long, value_name = "PEER_ID")]
+    pub peer: Option<String>,
+
+    /// Atomically write (`0600`) the `--offline` v2 pairing URI to this path without echoing it.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Write a scannable CSP-safe SVG QR code (`0600`) for the pairing URI to this path.
+    #[arg(long = "qr-svg", value_name = "PATH")]
+    pub qr_svg: Option<PathBuf>,
+
+    /// Project slug(s) permitted for the paired device (repeatable; required for `ephemeral-vm`).
+    #[arg(long = "project", value_name = "SLUG")]
+    pub projects: Vec<String>,
+
+    /// Opt-in flag allowing a paired `dev-server` to mint depth-2 `ephemeral-vm` certs offline.
+    #[arg(long)]
+    pub can_enroll_ephemeral: bool,
+
+    /// Suppress terminal UTF-8 QR code output in human mode.
+    #[arg(long = "no-qr")]
+    pub no_qr: bool,
+
+    /// Offline fallback mode: emit a `#fragment`-only `epsilon-pair://v2#` credentials URI.
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `epsilon pair join <URI>`.
+#[derive(Debug, Args)]
+pub struct PairJoinArgs {
+    /// Ephemeral v3 pairing URI (`epsilon-pair://v3#...`) emitted by the host node.
+    #[arg(value_name = "URI")]
+    pub uri: String,
+
+    /// Optional human-readable label for this joining device.
+    #[arg(long, alias = "alias", value_name = "NAME")]
+    pub label: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `epsilon pair confirm <SESSION_ID>`.
+#[derive(Debug, Args)]
+pub struct PairConfirmArgs {
+    /// Active web or device pairing session ID (`slot_id` / `session_id`).
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    /// Required 6-digit SAS verification code (e.g. `123-456` or `123456`; never blind confirm).
+    #[arg(long, value_name = "SAS")]
+    pub sas: String,
+
+    /// Optional exact expected browser `Origin` (enforced for web pairing sessions).
+    #[arg(long = "expected-origin", value_name = "ORIGIN")]
+    pub expected_origin: Option<String>,
+
+    /// Optional human-readable label override for the paired peer.
+    #[arg(long, value_name = "LABEL")]
+    pub label: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `epsilon pair cancel <SESSION_ID>`.
+#[derive(Debug, Args)]
+pub struct PairCancelArgs {
+    /// Active web or device pairing session ID to cancel and burn.
+    #[arg(value_name = "SESSION_ID")]
+    pub session_id: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Arguments for `epsilon pair web`.
@@ -89,6 +281,25 @@ fn parse_trust_tier(raw: &str) -> CliResult<NodeTrustTier> {
     }
 }
 
+fn validate_sas_arg(raw: &str, flag_name: &str) -> CliResult<String> {
+    let mut digits = String::with_capacity(6);
+    for ch in raw.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !matches!(ch, '-' | ' ' | '\t') {
+            return Err(CliError::Usage(format!(
+                "`{flag_name}` must be a 6-digit verification code (e.g. `123-456` or `123456`)"
+            )));
+        }
+    }
+    if digits.len() != 6 {
+        return Err(CliError::Usage(format!(
+            "`{flag_name}` must contain exactly 6 digits (e.g. `123-456` or `123456`)"
+        )));
+    }
+    Ok(digits)
+}
+
 fn canonicalize_sas_digits(raw: &str) -> String {
     raw.chars().filter(|c| c.is_ascii_digit()).collect()
 }
@@ -96,18 +307,261 @@ fn canonicalize_sas_digits(raw: &str) -> String {
 pub(super) async fn run_pair_command(
     endpoints: &DaemonEndpoints,
     autostart: bool,
+    global_ssh_key: Option<&Path>,
     args: PairArgs,
 ) -> CliResult<()> {
     match args.action {
         PairAction::Web(web_args) => {
-            let client = connect_local_daemon(endpoints, autostart).await?;
             let stdin = io::stdin();
             let is_tty = stdin.is_terminal();
+            // Fail closed BEFORE connecting/autostarting daemon on invalid CLI combinations!
+            validate_pair_web_preflight(&web_args, is_tty)?;
+            let client = connect_local_daemon(endpoints, autostart).await?;
             let mut input = stdin.lock();
             let mut stdout = io::stdout();
-            run_pair_web_with_io(&client, web_args, is_tty, &mut input, &mut stdout).await
+            let ctrl_c = async {
+                let _ = tokio::signal::ctrl_c().await;
+            };
+            run_pair_web_with_io_and_cancel(
+                &client,
+                web_args,
+                is_tty,
+                &mut input,
+                &mut stdout,
+                ctrl_c,
+            )
+            .await
         }
+        PairAction::Ssh(ssh_args) => {
+            run_pair_ssh(endpoints, autostart, global_ssh_key, ssh_args).await
+        }
+        PairAction::Device(dev_args) => run_pair_device(endpoints, autostart, dev_args).await,
+        PairAction::Join(join_args) => run_pair_join(endpoints, autostart, join_args).await,
+        PairAction::Confirm(confirm_args) => {
+            run_pair_confirm(endpoints, autostart, confirm_args).await
+        }
+        PairAction::Cancel(cancel_args) => run_pair_cancel(endpoints, autostart, cancel_args).await,
     }
+}
+
+async fn run_pair_ssh(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    global_ssh_key: Option<&Path>,
+    args: PairSshArgs,
+) -> CliResult<()> {
+    let effective_key = args.key.as_deref().or(global_ssh_key);
+    let mesh_args = MeshPairArgs {
+        ssh_user: args.user,
+        ssh_port: args.port,
+        tier: args.tier,
+        label: args.label,
+        can_enroll_ephemeral: args.can_enroll_ephemeral,
+        projects: args.projects,
+        ttl: args.ttl,
+        no_verify: args.no_verify,
+        json: args.json,
+        ..MeshPairArgs::default()
+    };
+    run_mesh_pair_ssh(&args.host, effective_key, endpoints, autostart, mesh_args).await
+}
+
+async fn run_pair_device(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: PairDeviceArgs,
+) -> CliResult<()> {
+    if !args.offline {
+        if args.rendezvous_url.is_some() || args.rendezvous_key.is_some() {
+            return Err(CliError::Usage(
+                "`--rendezvous-url` and `--rendezvous-key` are only used with `--offline` v2 credentials (for online v3 pairing, pass `--relay-url`)"
+                    .to_owned(),
+            ));
+        }
+        if args.peer.is_some() || args.out.is_some() {
+            return Err(CliError::Usage(
+                "`--peer` and `--out` are only used with `--offline` v2 credentials".to_owned(),
+            ));
+        }
+    } else if args.cert_ttl.is_some() {
+        return Err(CliError::Usage(
+            "`--cert-ttl` is only used with online v3 pairing (pass `--ttl` with `--offline`)"
+                .to_owned(),
+        ));
+    }
+
+    let mesh_args = if args.offline {
+        MeshPairArgs {
+            offline: true,
+            peer: args.peer,
+            label: args.label,
+            tier: args.tier,
+            ttl: args.ttl,
+            relay_url: args.relay_url,
+            rendezvous_url: args.rendezvous_url,
+            rendezvous_key: args.rendezvous_key,
+            out: args.out,
+            qr_svg: args.qr_svg,
+            projects: args.projects,
+            can_enroll_ephemeral: args.can_enroll_ephemeral,
+            no_qr: args.no_qr,
+            json: args.json,
+            ..MeshPairArgs::default()
+        }
+    } else {
+        MeshPairArgs {
+            qr: !args.no_qr,
+            no_qr: args.no_qr,
+            label: args.label,
+            tier: args.tier,
+            pair_ttl: args.ttl,
+            ttl: args.cert_ttl,
+            relay_url: args.relay_url,
+            qr_svg: args.qr_svg,
+            projects: args.projects,
+            can_enroll_ephemeral: args.can_enroll_ephemeral,
+            json: args.json,
+            ..MeshPairArgs::default()
+        }
+    };
+
+    let client = connect_local_daemon(endpoints, autostart).await?;
+    if mesh_args.offline {
+        run_mesh_pair_offline_v2(&client, &mesh_args).await
+    } else {
+        run_mesh_pair_v3_host(&client, &mesh_args).await
+    }
+}
+
+async fn run_pair_join(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: PairJoinArgs,
+) -> CliResult<()> {
+    // Validate v3 URI fail-closed BEFORE connecting to the local daemon; NEVER auto-init a CA!
+    reject_if_pairing_uri_v1(&args.uri).map_err(CliError::Usage)?;
+    parse_pairing_uri_v3(&args.uri).map_err(|err| CliError::Usage(err.to_string()))?;
+
+    let client = connect_local_daemon(endpoints, autostart).await?;
+    let mesh_args = MeshPairArgs {
+        uri: Some(args.uri),
+        label: args.label,
+        json: args.json,
+        ..MeshPairArgs::default()
+    };
+    run_mesh_pair_v3_join(&client, &mesh_args).await
+}
+
+async fn run_pair_confirm(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: PairConfirmArgs,
+) -> CliResult<()> {
+    let session_id = args.session_id.trim();
+    if session_id.is_empty() {
+        return Err(CliError::Usage("`SESSION_ID` must not be empty".to_owned()));
+    }
+    let canonical_sas = validate_sas_arg(&args.sas, "--sas")?;
+    if let Some(ref origin) = args.expected_origin
+        && origin.trim().is_empty()
+    {
+        return Err(CliError::Usage(
+            "`--expected-origin` must not be empty".to_owned(),
+        ));
+    }
+
+    let client = connect_local_daemon(endpoints, autostart).await?;
+    let mut payload = serde_json::Map::new();
+    payload.insert(
+        "session_id".to_owned(),
+        Value::String(session_id.to_owned()),
+    );
+    payload.insert("confirm".to_owned(), Value::Bool(true));
+    payload.insert("sas_code".to_owned(), Value::String(canonical_sas));
+    if let Some(ref origin) = args.expected_origin {
+        payload.insert("expected_origin".to_owned(), Value::String(origin.clone()));
+    }
+    if let Some(ref label) = args.label {
+        payload.insert("label".to_owned(), Value::String(label.clone()));
+    }
+
+    let result = client
+        .call("mesh.pair.confirm", Value::Object(payload))
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+
+    if result["confirmed"].as_bool() == Some(false) {
+        if args.json {
+            print_json(&result)?;
+        }
+        return Err(CliError::Mesh(format!(
+            "pairing confirmation rejected for session '{session_id}'"
+        )));
+    }
+
+    if args.json {
+        return print_json(&result);
+    }
+
+    let peer_id = result["peer_id"]
+        .as_str()
+        .or_else(|| result["peer"]["peer_id"].as_str())
+        .unwrap_or("");
+    if let Some(origin) = result["bound_origin"].as_str() {
+        println!("Confirmed pairing session {session_id} (peer={peer_id}, origin={origin})");
+    } else {
+        println!("Confirmed pairing session {session_id} (peer={peer_id})");
+    }
+    Ok(())
+}
+
+async fn run_pair_cancel(
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    args: PairCancelArgs,
+) -> CliResult<()> {
+    let session_id = args.session_id.trim();
+    if session_id.is_empty() {
+        return Err(CliError::Usage("`SESSION_ID` must not be empty".to_owned()));
+    }
+
+    let client = connect_local_daemon(endpoints, autostart).await?;
+    let result = client
+        .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+        .await
+        .map_err(|e| CliError::Mesh(e.to_string()))?;
+
+    if args.json {
+        return print_json(&result);
+    }
+    println!("Cancelled pairing session {session_id}.");
+    Ok(())
+}
+
+fn validate_pair_web_preflight(args: &PairWebArgs, stdin_is_tty: bool) -> CliResult<()> {
+    // Reject half-specified non-interactive confirmation flags fail-closed (NEVER blind `--yes`).
+    if args.confirm_origin.is_some() != args.confirm_sas.is_some() {
+        return Err(CliError::Usage(
+            "`--confirm-origin` and `--confirm-sas` MUST be provided together (never blind confirm)"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref raw_sas) = args.confirm_sas {
+        validate_sas_arg(raw_sas, "--confirm-sas")?;
+    }
+    if !stdin_is_tty && !args.json && args.confirm_origin.is_none() {
+        return Err(CliError::Usage(
+            "non-interactive stdin requires BOTH '--confirm-origin <ORIGIN>' and '--confirm-sas <SAS>' (or pass '--json' to start the session and confirm asynchronously)"
+                .to_owned(),
+        ));
+    }
+    if let Some(ref tier_str) = args.trust_tier {
+        parse_trust_tier(tier_str)?;
+    }
+    if let Some(ref ttl_str) = args.ttl {
+        parse_duration_ms(ttl_str)?;
+    }
+    Ok(())
 }
 
 /// Core `epsilon pair web` workflow parameterized over `RpcClient` + I/O streams for deterministic
@@ -119,13 +573,33 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     input: &mut R,
     out: &mut W,
 ) -> CliResult<()> {
-    // Reject half-specified non-interactive confirmation flags fail-closed (NEVER blind `--yes`).
-    if args.confirm_origin.is_some() != args.confirm_sas.is_some() {
-        return Err(CliError::Usage(
-            "`--confirm-origin` and `--confirm-sas` MUST be provided together (never blind confirm)"
-                .to_owned(),
-        ));
-    }
+    run_pair_web_with_io_and_cancel(
+        client,
+        args,
+        stdin_is_tty,
+        input,
+        out,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+
+/// Core `epsilon pair web` workflow parameterized over `RpcClient`, I/O streams, and a
+/// cancellation future (wired to `Ctrl+C` in production CLI, and deterministic channels in tests).
+pub async fn run_pair_web_with_io_and_cancel<R, W, F>(
+    client: &RpcClient,
+    args: PairWebArgs,
+    stdin_is_tty: bool,
+    input: &mut R,
+    out: &mut W,
+    cancel_fut: F,
+) -> CliResult<()>
+where
+    R: BufRead,
+    W: Write,
+    F: Future<Output = ()>,
+{
+    validate_pair_web_preflight(&args, stdin_is_tty)?;
 
     let mut start_params = serde_json::Map::new();
     start_params.insert("mode".to_owned(), Value::String("web".to_owned()));
@@ -150,6 +624,11 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
         start_params.insert("pwa_url".to_owned(), Value::String(pwa_url.clone()));
     }
 
+    let auto_ca_label = ensure_local_mesh_ca_initialized(client).await?;
+    if let Some(ref label) = auto_ca_label {
+        emit_auto_ca_notice(label, args.json, out)?;
+    }
+
     let started = client
         .call("mesh.pair.start", Value::Object(start_params))
         .await
@@ -160,6 +639,7 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
         .ok_or_else(|| CliError::Mesh("mesh.pair.start response missing session_id".to_owned()))?
         .to_owned();
     let slot_id = started["slot_id"].as_str().unwrap_or(&session_id);
+    let pin = started["pin"].as_str().unwrap_or("");
     let pin_display = started["pin_display"]
         .as_str()
         .or_else(|| started["pin"].as_str())
@@ -168,8 +648,37 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     let loopback_port = started["loopback_ws_port"].as_u64();
     let invite_uri = started["invite_uri"].as_str().unwrap_or("");
     let pwa_url_active = started["pwa_url"].as_str();
+    let relay_url_active = started["relay_url"].as_str().filter(|s| !s.is_empty());
+
+    // Async `--json` start-only mode (matches `mesh pair --qr --json`): return immediately without
+    // deadlocking on stdin/browser join so scripts can poll status and confirm/cancel separately.
+    if args.json && args.confirm_origin.is_none() && args.confirm_sas.is_none() {
+        let payload = json!({
+            "session_id": session_id,
+            "slot_id": slot_id,
+            "pin": pin,
+            "pin_display": pin_display,
+            "tunnel_x25519_pubkey_hex": tunnel_pub,
+            "loopback_ws_port": loopback_port,
+            "invite_uri": invite_uri,
+            "pwa_url": pwa_url_active,
+            "relay_url": relay_url_active,
+            "auto_initialized_ca": auto_ca_label.is_some(),
+            "next_steps": [
+                format!("epsilon pair confirm {session_id} --sas <SAS> --expected-origin <ORIGIN>"),
+                format!("epsilon pair cancel {session_id}"),
+            ],
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&payload).unwrap())?;
+        out.flush()?;
+        return Ok(());
+    }
 
     if !args.json {
+        let has_relay = relay_url_active.is_some()
+            || started["coords"]
+                .as_array()
+                .is_some_and(|coords| !coords.is_empty());
         writeln!(out, "Web pairing session started:")?;
         writeln!(out, "  PIN:         {pin_display}")?;
         writeln!(out, "  Slot ID:     {slot_id}")?;
@@ -179,8 +688,23 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
         } else {
             writeln!(out, "  Loopback WS: (not bound; relay-only)")?;
         }
+        if let Some(relay) = relay_url_active {
+            writeln!(out, "  Relay URL:   {relay}")?;
+        }
         if let Some(pwa) = pwa_url_active {
             writeln!(out, "  Hosted PWA:  {pwa}")?;
+        }
+        match (has_relay, loopback_port.is_some()) {
+            (true, true) => writeln!(out, "  Reachability: relay + loopback")?,
+            (true, false) => writeln!(out, "  Reachability: relay-only")?,
+            (false, true) => writeln!(
+                out,
+                "  Reachability: same-machine loopback only (for phones or remote browsers, pass --relay-url <URL> or run 'epsilon mesh relay set <domain>')"
+            )?,
+            (false, false) => writeln!(
+                out,
+                "  Reachability: none (no loopback WS or relay configured; pass --relay-url <URL> or run 'epsilon mesh relay set <domain>')"
+            )?,
         }
         writeln!(out, "  Invite URI:  {invite_uri}")?;
         if !args.no_qr
@@ -199,15 +723,45 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     }
 
     let poll_interval = Duration::from_millis(args.poll_interval_ms.clamp(10, 5_000));
+    tokio::pin!(cancel_fut);
     let joined_status = loop {
-        let status = client
-            .call("mesh.pair.status", json!({ "session_id": session_id }))
-            .await
-            .map_err(|e| CliError::Mesh(e.to_string()))?;
+        let status = tokio::select! {
+            biased;
+            () = &mut cancel_fut => {
+                let _ = client
+                    .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+                    .await;
+                if !args.json {
+                    let _ = writeln!(out, "Pairing cancelled.");
+                    let _ = out.flush();
+                }
+                return Err(CliError::Cancelled(
+                    "web pairing cancelled by user".to_owned(),
+                ));
+            }
+            res = client.call("mesh.pair.status", json!({ "session_id": session_id })) => {
+                res.map_err(|e| CliError::Mesh(e.to_string()))?
+            }
+        };
         let state = status["state"].as_str().unwrap_or("");
         match state {
             "waiting_for_joiner" => {
-                tokio::time::sleep(poll_interval).await;
+                tokio::select! {
+                    biased;
+                    () = &mut cancel_fut => {
+                        let _ = client
+                            .call("mesh.pair.cancel", json!({ "session_id": session_id }))
+                            .await;
+                        if !args.json {
+                            let _ = writeln!(out, "Pairing cancelled.");
+                            let _ = out.flush();
+                        }
+                        return Err(CliError::Cancelled(
+                            "web pairing cancelled by user".to_owned(),
+                        ));
+                    }
+                    () = tokio::time::sleep(poll_interval) => {}
+                }
             }
             "awaiting_owner_confirm" => break status,
             "expired" => {
@@ -286,7 +840,7 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
             .call("mesh.pair.cancel", json!({ "session_id": session_id }))
             .await;
         return Err(CliError::Usage(
-            "non-interactive stdin requires BOTH `--confirm-origin <ORIGIN>` and `--confirm-sas <SAS>`"
+            "non-interactive stdin requires BOTH '--confirm-origin <ORIGIN>' and '--confirm-sas <SAS>' (or pass '--json' to start the session and confirm asynchronously)"
                 .to_owned(),
         ));
     };
@@ -315,7 +869,10 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     let mut confirm_params = serde_json::Map::new();
     confirm_params.insert("session_id".to_owned(), Value::String(session_id.clone()));
     confirm_params.insert("confirm".to_owned(), Value::Bool(true));
-    confirm_params.insert("sas_code".to_owned(), Value::String(sas_code.to_owned()));
+    confirm_params.insert(
+        "sas_code".to_owned(),
+        Value::String(canonicalize_sas_digits(sas_code)),
+    );
     if let Some(origin) = browser_origin {
         confirm_params.insert(
             "expected_origin".to_owned(),
@@ -339,6 +896,8 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
                 "tunnel_x25519_pubkey_hex": tunnel_pub,
                 "loopback_ws_port": loopback_port,
                 "invite_uri": invite_uri,
+                "relay_url": relay_url_active,
+                "auto_initialized_ca": auto_ca_label.is_some(),
             },
             "joined": {
                 "browser_origin": browser_origin,
@@ -362,4 +921,46 @@ pub async fn run_pair_web_with_io<R: BufRead, W: Write>(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_sas_arg_accepts_formatted_6_digits_and_rejects_malformed() {
+        assert_eq!(validate_sas_arg("123-456", "--sas").unwrap(), "123456");
+        assert_eq!(validate_sas_arg(" 123 456 ", "--sas").unwrap(), "123456");
+        assert_eq!(validate_sas_arg("000000", "--sas").unwrap(), "000000");
+        assert!(validate_sas_arg("12345", "--sas").is_err());
+        assert!(validate_sas_arg("1234567", "--sas").is_err());
+        assert!(validate_sas_arg("abc123456", "--sas").is_err());
+        assert!(validate_sas_arg("", "--sas").is_err());
+    }
+
+    #[test]
+    fn validate_pair_web_preflight_rejects_non_tty_without_json_or_confirm_flags() {
+        let args = PairWebArgs {
+            label: None,
+            trust_tier: None,
+            ttl: None,
+            relay_url: None,
+            pwa_url: None,
+            no_qr: false,
+            confirm_origin: None,
+            confirm_sas: None,
+            poll_interval_ms: 250,
+            json: false,
+        };
+        let err = validate_pair_web_preflight(&args, false)
+            .expect_err("non-TTY without --json or confirm flags must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("--confirm-origin"), "got: {msg}");
+        assert!(msg.contains("--confirm-sas"), "got: {msg}");
+        assert!(msg.contains("--json"), "got: {msg}");
+
+        // `--json` on non-TTY is allowed (async start-only mode).
+        let json_args = PairWebArgs { json: true, ..args };
+        assert!(validate_pair_web_preflight(&json_args, false).is_ok());
+    }
 }
