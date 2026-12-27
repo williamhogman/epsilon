@@ -1144,56 +1144,64 @@ fn user_systemd_env_overrides() -> Vec<(String, String)> {
     }
 }
 
+/// Resolve a Unix user name to numeric `uid` via reentrant `getpwnam_r`, failing closed if the
+/// account does not exist (`PR-08`).
+#[cfg(unix)]
+pub fn resolve_unix_user_uid(user: &str) -> CliResult<libc::uid_t> {
+    use std::ffi::CString;
+
+    validate_posix_account_name(user, "--user")?;
+
+    let c_user = CString::new(user)
+        .map_err(|_| CliError::Usage("`--user` must not contain NUL bytes".to_owned()))?;
+
+    let mut buf_len = 1024usize;
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+        let mut buf = vec![0u8; buf_len];
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `c_user` is a valid NUL-terminated C string; `pwd`, `buf`, and `result` are
+        // valid pointers for the duration of `getpwnam_r`.
+        let rc = unsafe {
+            libc::getpwnam_r(
+                c_user.as_ptr(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf_len < 1024 * 1024 {
+            buf_len *= 2;
+            continue;
+        }
+        if rc != 0 {
+            return Err(CliError::Usage(format!(
+                "failed to look up system user '{user}': {}",
+                io::Error::from_raw_os_error(rc)
+            )));
+        }
+        if result.is_null() {
+            return Err(CliError::Usage(format!(
+                "system user '{user}' does not exist; create it before running `epsilon daemon install --service system`"
+            )));
+        }
+        // SAFETY: `result` is non-null, so `getpwnam_r` initialized `pwd`.
+        return Ok(unsafe { pwd.assume_init().pw_uid });
+    }
+}
+
 /// Resolve a Unix user and group name to numeric `(uid, gid)` via reentrant `getpwnam_r` and
 /// `getgrnam_r`, failing closed if either account does not exist (`PR-08`).
 #[cfg(unix)]
 pub fn resolve_unix_user_group(user: &str, group: &str) -> CliResult<(libc::uid_t, libc::gid_t)> {
     use std::ffi::CString;
 
-    validate_posix_account_name(user, "--user")?;
+    let uid = resolve_unix_user_uid(user)?;
     validate_posix_account_name(group, "--group")?;
 
-    let c_user = CString::new(user)
-        .map_err(|_| CliError::Usage("`--user` must not contain NUL bytes".to_owned()))?;
     let c_group = CString::new(group)
         .map_err(|_| CliError::Usage("`--group` must not contain NUL bytes".to_owned()))?;
-
-    let uid = {
-        let mut buf_len = 1024usize;
-        loop {
-            let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-            let mut buf = vec![0u8; buf_len];
-            let mut result: *mut libc::passwd = std::ptr::null_mut();
-            // SAFETY: `c_user` is a valid NUL-terminated C string; `pwd`, `buf`, and `result` are
-            // valid pointers for the duration of `getpwnam_r`.
-            let rc = unsafe {
-                libc::getpwnam_r(
-                    c_user.as_ptr(),
-                    pwd.as_mut_ptr(),
-                    buf.as_mut_ptr().cast::<libc::c_char>(),
-                    buf.len(),
-                    &mut result,
-                )
-            };
-            if rc == libc::ERANGE && buf_len < 1024 * 1024 {
-                buf_len *= 2;
-                continue;
-            }
-            if rc != 0 {
-                return Err(CliError::Usage(format!(
-                    "failed to look up system user '{user}': {}",
-                    io::Error::from_raw_os_error(rc)
-                )));
-            }
-            if result.is_null() {
-                return Err(CliError::Usage(format!(
-                    "system user '{user}' does not exist; create it before running `epsilon daemon install --service system`"
-                )));
-            }
-            // SAFETY: `result` is non-null, so `getpwnam_r` initialized `pwd`.
-            break unsafe { pwd.assume_init().pw_uid };
-        }
-    };
 
     let gid = {
         let mut buf_len = 1024usize;
@@ -1659,7 +1667,7 @@ fn extract_unix_peer_identity(stream: &tokio::net::UnixStream) -> Option<UnixPee
                 &mut len,
             )
         };
-        if rc == 0 {
+        if rc == 0 && len as usize == std::mem::size_of::<libc::pid_t>() {
             u32::try_from(pid_val).ok().filter(|&p| p > 1)
         } else {
             None
@@ -2087,6 +2095,16 @@ async fn install_launchd_service(
 
     #[cfg(target_os = "macos")]
     {
+        // Resolve `--user` UID fail-closed BEFORE mutating disk so invalid accounts abort cleanly.
+        let allowed_service_uid = if args.service == DaemonServiceScope::System {
+            match args.user.as_deref() {
+                Some(user) => Some(resolve_unix_user_uid(user)?),
+                None => None,
+            }
+        } else {
+            None
+        };
+
         ensure_private_dir(&home_dir, "daemon home directory")?;
         ensure_private_dir(&home_dir.join("mesh"), "daemon mesh directory")?;
         ensure_private_dir(&logs_dir, "daemon logs directory")?;
@@ -2113,16 +2131,6 @@ async fn install_launchd_service(
         let plist_str = plist_path.to_string_lossy().into_owned();
 
         // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting launchd.
-        let allowed_service_uid = if args.service == DaemonServiceScope::System {
-            if let Some(ref user) = args.user {
-                let group = args.group.as_deref().unwrap_or(user.as_str());
-                Some(resolve_unix_user_group(user, group)?.0)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
         let pre_service_pid = query_launchd_service_pid(args.service);
         let handoff = handoff_detached_daemon(
             &home_dir,
@@ -3495,12 +3503,46 @@ PID\tStatus\tLabel\n\
             "dir_err={dir_err}"
         );
 
-        // 3. Unlocked regular file MUST be rejected.
+        // 3. Non-regular FIFO MUST be rejected without blocking via O_NONBLOCK + fstat is_file().
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let fifo_lock = tmp.path().join("fifo.pid");
+            let c_fifo = CString::new(fifo_lock.as_os_str().as_bytes()).expect("cstr");
+            // SAFETY: `c_fifo` is a valid NUL-terminated path inside our temp directory.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+            let fifo_err = open_verified_daemon_lockfile(&fifo_lock)
+                .expect_err("FIFO daemon.pid must be rejected non-blocking fail-closed");
+            assert!(
+                fifo_err.to_string().contains("non-regular lockfile"),
+                "fifo_err={fifo_err}"
+            );
+        }
+
+        // 4. Unlocked regular file MUST be rejected.
         let unlocked_err = open_verified_daemon_lockfile(&real_target)
             .expect_err("unlocked daemon.pid must be rejected");
         assert!(
             unlocked_err.to_string().contains("not actively locked"),
             "unlocked_err={unlocked_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_unix_user_uid_resolves_current_user_and_rejects_nonexistent() {
+        let username = current_username().expect("current username");
+        let resolved = resolve_unix_user_uid(&username).expect("resolve current user uid");
+        // SAFETY: `geteuid()` is a standard POSIX syscall.
+        let expected = unsafe { libc::geteuid() };
+        assert_eq!(resolved, expected);
+
+        let err = resolve_unix_user_uid("definitely-nonexistent-eps-user-99999")
+            .expect_err("nonexistent user must fail closed");
+        assert!(
+            err.to_string().contains("does not exist"),
+            "unexpected error: {err}"
         );
     }
 }
