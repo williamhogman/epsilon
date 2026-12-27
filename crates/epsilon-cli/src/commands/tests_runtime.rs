@@ -14,7 +14,7 @@ use super::daemon::{
 use super::gemini::load_cache_create_payloads;
 use super::session::read_bounded_tail_lines;
 use super::transfer::{CpDirection, parse_cp_endpoints, parse_single_local_bundle_head};
-use super::tui_web::{hydrate_tui_state, resolve_web_wasm_source};
+use super::tui_web::{hydrate_tui_state, hydrate_tui_state_with_swarm, resolve_web_wasm_source};
 use super::*;
 
 #[test]
@@ -1480,4 +1480,107 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
         assert_eq!(v2_calls[0].1["kind"], json!("handoff"));
         assert_eq!(v2_calls[0].1["thread_id"], json!("thr-synth"));
     }
+}
+
+#[tokio::test]
+async fn hydrate_tui_state_with_swarm_attaches_coordinator_session_and_subscribes_swarm() {
+    use epsilon_tui::{ChannelTransport, ConnectionStatus, TransportError};
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+    let seen_bg = std::sync::Arc::clone(&seen);
+    let responder = tokio::spawn(async move {
+        while let Some(call) = handle.rpc_rx.recv().await {
+            seen_bg
+                .lock()
+                .unwrap()
+                .push((call.method.clone(), call.params.clone()));
+            let resp = match call.method.as_str() {
+                "daemon.info" => Ok(json!({
+                    "pid": 42,
+                    "home_dir": "/tmp/eps",
+                    "socket_path": "/tmp/eps/daemon.sock",
+                    "model_configured": true,
+                })),
+                "session.list" => Ok(json!({ "sessions": [] })),
+                "swarm.status" => Ok(json!({
+                    "roster": {
+                        "swarm_id": "sw-attach",
+                        "title": "Attach Demo",
+                        "base_repo_path": "/tmp/ws",
+                        "created_at_ms": 1,
+                        "members": {
+                            "coordinator": {
+                                "name": "coordinator",
+                                "session_id": "sess-coord-99",
+                                "state": "waiting",
+                                "model": { "model": "gemini-4-neon", "thinking_level": "high" },
+                                "workspace_mode": "inherit",
+                                "workspace_path": "/tmp/ws",
+                                "depth": 0,
+                                "last_board_seq": 0
+                            }
+                        }
+                    }
+                })),
+                "session.open" => Ok(json!({
+                    "meta": {
+                        "session_id": "sess-coord-99",
+                        "project_key": "proj",
+                        "workspace_path": "/tmp/ws",
+                        "swarm_id": "sw-attach",
+                        "agent_name": "coordinator",
+                        "model": { "model": "gemini-4-neon", "thinking_level": "high" },
+                        "created_at_ms": 1
+                    },
+                    "state": "idle",
+                    "entries": [],
+                    "tree_entries": [],
+                    "running_tasks": [],
+                    "last_seq": 0,
+                    "prompt_templates": []
+                })),
+                "events.subscribe" => Ok(json!({ "subscribed": true })),
+                other => Err(TransportError::Rpc {
+                    code: -32601,
+                    message: format!("unexpected method {other}"),
+                    data: None,
+                }),
+            };
+            let _ = call.reply.send(resp);
+        }
+    });
+
+    let _state = hydrate_tui_state_with_swarm(
+        &transport,
+        ConnectionTarget::Local,
+        Some("/tmp/ws".to_owned()),
+        None,
+        Some("sw-attach"),
+        None,
+        &GeminiToolFlags::default(),
+        false,
+        None,
+    )
+    .await
+    .expect("hydrate_tui_state_with_swarm");
+    drop(transport);
+    let _ = responder.await;
+
+    let calls = seen.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|(m, p)| m == "swarm.status" && p["swarm_id"] == json!("sw-attach"))
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|(m, p)| m == "session.open" && p["session_id"] == json!("sess-coord-99"))
+    );
+    assert!(calls.iter().any(|(m, p)| {
+        m == "events.subscribe"
+            && p["scope"] == json!(epsilon_proto::EventScope::Swarm(SwarmId::from("sw-attach")))
+    }));
 }

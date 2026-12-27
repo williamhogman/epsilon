@@ -25,14 +25,14 @@ use super::{
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ResolvedCliBoardSender {
-    from: String,
-    from_swarm: Option<SwarmId>,
+pub(super) struct ResolvedCliBoardSender {
+    pub(super) from: String,
+    pub(super) from_swarm: Option<SwarmId>,
 }
 
 /// Deterministically resolve CLI board sender identity (`from` + optional originating
 /// `from_swarm`) without ever silently rewriting solo or agent identities (`PR-08`).
-fn resolve_cli_board_sender(
+pub(super) fn resolve_cli_board_sender(
     target_swarm: &SwarmId,
     cli_from: Option<String>,
     env_agent: Option<String>,

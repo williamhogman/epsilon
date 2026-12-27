@@ -19,12 +19,42 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
+use super::board_v2::resolve_cli_board_sender;
 use super::{
     BoardArgs, BoardCommands, CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT,
-    ProjectArgs, ProjectCommands, SwarmArgs, SwarmCommands, UserAgentArgs, UserAgentCommands,
-    bool_toggle_pair, non_empty_env_string, print_json, read_optional_text_or_file,
-    resolve_local_workspace, resolve_requester, resolve_swarm_id,
+    ENV_EPSILON_SWARM, ProjectArgs, ProjectCommands, SwarmArgs, SwarmCommands, UserAgentArgs,
+    UserAgentCommands, bool_toggle_pair, non_empty_env_string, print_json,
+    read_optional_text_or_file, resolve_local_workspace, resolve_requester, resolve_swarm_id,
 };
+
+/// Resolve and fail-closed validate an optional `--prompt` / `--prompt-file` BEFORE creating a
+/// swarm so missing, unreadable, or empty inputs never leave an orphan swarm behind (`PR-08`).
+pub(super) fn resolve_initial_swarm_prompt(
+    prompt: Option<String>,
+    prompt_file: Option<&str>,
+) -> CliResult<Option<String>> {
+    if prompt.is_none() && prompt_file.is_none() {
+        return Ok(None);
+    }
+    let text = match read_optional_text_or_file(prompt, prompt_file) {
+        Ok(Some(text)) => text,
+        Ok(None) => return Ok(None),
+        Err(err) => {
+            if let Some(path) = prompt_file {
+                return Err(CliError::Usage(format!(
+                    "failed to read `--prompt-file` '{path}': {err}"
+                )));
+            }
+            return Err(err);
+        }
+    };
+    if text.trim().is_empty() {
+        return Err(CliError::Usage(
+            "`epsilon swarm create` `--prompt` / `--prompt-file` must not be empty".to_owned(),
+        ));
+    }
+    Ok(Some(text))
+}
 
 pub(super) async fn run_swarm_command(
     client: &RpcClient,
@@ -43,7 +73,13 @@ pub(super) async fn run_swarm_command(
             persistent,
             stall_timeout_ms,
             direnv,
+            prompt,
+            prompt_file,
         } => {
+            // Validate initial prompt before making any mutating RPC so invalid/missing/empty
+            // `--prompt` / `--prompt-file` fails closed without creating an orphan swarm.
+            let initial_prompt = resolve_initial_swarm_prompt(prompt, prompt_file.as_deref())?;
+
             let base_repo_path = if let Some(explicit_repo) = repo.as_deref() {
                 if is_remote {
                     explicit_repo.to_string_lossy().into_owned()
@@ -102,17 +138,68 @@ pub(super) async fn run_swarm_command(
                     obj.insert("direnv_mode".to_owned(), json!(mode));
                 }
             }
-            let val = client.call("swarm.create", params).await?;
+            let mut val = client.call("swarm.create", params).await?;
+            let roster = val
+                .get("roster")
+                .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok());
+            let swarm_id = roster.as_ref().map(|r| r.swarm_id.clone()).or_else(|| {
+                val.get("swarm_id")
+                    .and_then(Value::as_str)
+                    .map(SwarmId::from)
+            });
+
+            let initial_post = if let Some(prompt_body) = initial_prompt {
+                let target_swarm = swarm_id.as_ref().ok_or_else(|| {
+                    CliError::Usage(
+                        "swarm.create response missing swarm_id for initial prompt post".to_owned(),
+                    )
+                })?;
+                let resolved_sender = resolve_cli_board_sender(
+                    target_swarm,
+                    None,
+                    non_empty_env_string(ENV_EPSILON_AGENT),
+                    non_empty_env_string(ENV_EPSILON_SWARM),
+                );
+                let mut post_params = json!({
+                    "swarm_id": target_swarm,
+                    "from": resolved_sender.from,
+                    "to": ["coordinator"],
+                    "body": prompt_body,
+                    "urgent": false,
+                });
+                if let Some(src_swarm) = resolved_sender.from_swarm
+                    && let Some(obj) = post_params.as_object_mut()
+                {
+                    obj.insert("from_swarm".to_owned(), json!(src_swarm));
+                }
+                let post_val = client.call("board.post", post_params).await?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("initial_post".to_owned(), post_val.clone());
+                }
+                Some(post_val)
+            } else {
+                None
+            };
+
             if json_out {
                 print_json(&val)?;
-            } else if let Some(roster) = val
-                .get("roster")
-                .and_then(|v| serde_json::from_value::<SwarmRoster>(v.clone()).ok())
-            {
+            } else if let Some(roster) = roster {
                 println!(
                     "created swarm {} ({}) repo={}",
                     roster.swarm_id, roster.title, roster.base_repo_path
                 );
+                if let Some(ref post_val) = initial_post {
+                    let seq = post_val
+                        .pointer("/message/seq")
+                        .or_else(|| post_val.get("seq"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(1);
+                    println!("dispatched initial prompt to @coordinator (board #{seq})");
+                }
+                println!("next:");
+                println!("  epsilon swarm status --swarm {}", roster.swarm_id);
+                println!("  epsilon board tail --swarm {}", roster.swarm_id);
+                println!("  epsilon --swarm {}", roster.swarm_id);
             } else {
                 print_json(&val)?;
             }

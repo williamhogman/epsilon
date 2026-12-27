@@ -1,12 +1,14 @@
-//! CLI command handlers for `epsilon compute {providers,provision,list,status,destroy}`
-//! (`epsilon-compute-v1`, `[D8]`, `PR-09`).
+//! CLI command handlers for `epsilon compute {init,providers,provision,list,status,destroy}`
+//! (`epsilon-compute-v1`, `[D8]`, `PR-08`, `PR-09`).
 
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use epsilon_compute::{COMPUTE_CONFIG_SCHEMA_VERSION, ComputeConfig};
 use epsilon_daemon::RpcClient;
 use epsilon_proto::{
     AttachmentMode, ComputeBudget, ComputeProviderInfo, SandboxHandle, SandboxSalvageFormat,
@@ -15,15 +17,186 @@ use epsilon_proto::{
 use serde_json::{Value, json};
 
 use crate::commands::args::{CliAttachmentMode, ComputeArgs, ComputeCommands};
+use crate::commands::service::{ensure_private_dir, write_file_atomic_mode};
 use crate::commands::{CliError, CliResult, print_json};
+use crate::connect::DaemonEndpoints;
+
+/// Resolve the default `compute.json` path matching daemon config resolution:
+/// `<home_dir>/config/compute.json` when `--home`/`$EPSILON_HOME` is explicit, or
+/// `~/.config/epsilon/compute.json` otherwise.
+pub fn resolve_default_compute_config_path(endpoints: &DaemonEndpoints) -> PathBuf {
+    endpoints
+        .to_daemon_config()
+        .global_config_dir
+        .join("compute.json")
+}
+
+/// Resolve and normalize the target `compute.json` path without following symlinks (`PR-08`).
+pub fn resolve_compute_config_path(
+    endpoints: &DaemonEndpoints,
+    explicit_path: Option<&Path>,
+) -> CliResult<PathBuf> {
+    let raw = match explicit_path {
+        Some(path) => path.to_path_buf(),
+        None => resolve_default_compute_config_path(endpoints),
+    };
+    normalize_compute_config_path(&raw)
+}
+
+fn normalize_compute_config_path(raw: &Path) -> CliResult<PathBuf> {
+    let raw_bytes = raw.as_os_str().as_encoded_bytes();
+    if raw_bytes.is_empty() {
+        return Err(CliError::Usage(
+            "compute config path must not be empty".to_owned(),
+        ));
+    }
+    if raw_bytes.iter().any(|&b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(CliError::Usage(
+            "compute config path must not contain NUL, newline, or control characters".to_owned(),
+        ));
+    }
+    if raw_bytes.len() > 1 && raw_bytes.ends_with(b"/") {
+        return Err(CliError::Usage(format!(
+            "compute config path '{}' must name a file, not a trailing-slash directory",
+            raw.display()
+        )));
+    }
+
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(raw)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::ParentDir => {
+                return Err(CliError::Usage(format!(
+                    "compute config path '{}' must not contain '..' traversal segments",
+                    raw.display()
+                )));
+            }
+            Component::CurDir => {}
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    if normalized.file_name().is_none() || normalized.parent().is_none() {
+        return Err(CliError::Usage(format!(
+            "compute config path '{}' must include a file name and parent directory",
+            raw.display()
+        )));
+    }
+    Ok(normalized)
+}
+
+/// Render and self-verify the default fail-closed `compute.json` scaffold against the real
+/// `epsilon-compute` parser before touching disk (`PR-08`, `[D8]`).
+pub fn render_compute_config_template() -> CliResult<String> {
+    let template = ComputeConfig::default();
+    let mut rendered = serde_json::to_string_pretty(&template)?;
+    rendered.push('\n');
+    // Self-verify against the exact daemon config parser before writing to disk.
+    let parsed = ComputeConfig::from_json_str(&rendered)?;
+    debug_assert_eq!(parsed.schema_version, COMPUTE_CONFIG_SCHEMA_VERSION);
+    debug_assert!(!parsed.budget.owner_approved);
+    Ok(rendered)
+}
+
+/// Local-only `epsilon compute init [--path <PATH>] [--force] [--json]` handler.
+///
+/// Does not require a running daemon. Fails closed on symlinks, non-regular targets, and existing
+/// files unless `--force` is passed. Creates parent directories with mode `0700` and writes
+/// atomically with mode `0600` (`PR-08`, `[D8]`).
+pub fn run_compute_init_command(
+    endpoints: &DaemonEndpoints,
+    explicit_path: Option<PathBuf>,
+    force: bool,
+    json_out: bool,
+) -> CliResult<()> {
+    let target_path = resolve_compute_config_path(endpoints, explicit_path.as_deref())?;
+
+    let overwritten = match fs::symlink_metadata(&target_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::Usage(format!(
+                    "refusing to overwrite symlink '{}' for compute config",
+                    target_path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(CliError::Usage(format!(
+                    "refusing to overwrite non-regular file '{}' for compute config",
+                    target_path.display()
+                )));
+            }
+            if !force {
+                return Err(CliError::Usage(format!(
+                    "compute config '{}' already exists; pass `--force` to overwrite",
+                    target_path.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
+    let parent = target_path.parent().ok_or_else(|| {
+        CliError::Usage(format!(
+            "compute config '{}' has no parent directory",
+            target_path.display()
+        ))
+    })?;
+    ensure_private_dir(parent, "compute config directory")?;
+
+    let rendered = render_compute_config_template()?;
+    write_file_atomic_mode(&target_path, rendered.as_bytes(), 0o600, "compute config")?;
+
+    // Verify the written file passes the exact daemon on-disk loader (including 0600 permissions).
+    let _ = ComputeConfig::load_from_path(&target_path)?;
+
+    if json_out {
+        print_json(&json!({
+            "path": target_path.display().to_string(),
+            "schema_version": COMPUTE_CONFIG_SCHEMA_VERSION,
+            "mode": "0600",
+            "overwritten": overwritten,
+        }))?;
+    } else {
+        let verb = if overwritten { "overwrote" } else { "wrote" };
+        println!(
+            "{verb} compute config template to {} (mode 0600)",
+            target_path.display()
+        );
+        println!("next:");
+        println!(
+            "  1. Add a provider under \"providers\" (for example `{{\"local\": {{\"kind\": \"local\"}}}}` or an external `epsilon-compute-v1` adapter) and set \"default_provider\""
+        );
+        println!(
+            "  2. For paid external compute, set \"budget.max_instances\", \"budget.max_spend_cents\", and \"budget.owner_approved\": true ([D8])"
+        );
+        println!(
+            "  3. Inspect with `epsilon compute providers` (restart the daemon if already running to reload)"
+        );
+    }
+    Ok(())
+}
 
 pub async fn run_compute_command(
     client: &RpcClient,
-    home_dir: &Path,
+    endpoints: &DaemonEndpoints,
     args: ComputeArgs,
 ) -> CliResult<()> {
+    let home_dir = endpoints.home_dir.as_path();
     let json_out = args.json;
     match args.command {
+        ComputeCommands::Init { path, force } => {
+            run_compute_init_command(endpoints, path, force, json_out)?;
+        }
         ComputeCommands::Providers => {
             let val = client.call("compute.providers", json!({})).await?;
             if json_out {
@@ -53,7 +226,11 @@ pub async fn run_compute_command(
                     budget.max_spend_cents
                 );
                 if providers.is_empty() {
-                    println!("(no compute providers configured in ~/.config/epsilon/compute.json)");
+                    let cfg_path = resolve_default_compute_config_path(endpoints);
+                    println!(
+                        "(no compute providers configured in {}; run `epsilon compute init` to scaffold one)",
+                        cfg_path.display()
+                    );
                 } else {
                     for p in providers {
                         let status = if p.available {
@@ -500,5 +677,93 @@ mod tests {
             ])
             .is_err()
         );
+
+        let parsed = Cli::try_parse_from([
+            "epsilon",
+            "compute",
+            "init",
+            "--path",
+            "/tmp/custom-compute.json",
+            "--force",
+            "--json",
+        ])
+        .expect("parse compute init");
+        assert!(matches!(
+            parsed.command,
+            Some(Commands::Compute(ref args))
+                if args.json
+                    && matches!(
+                        args.command,
+                        ComputeCommands::Init {
+                            path: Some(ref p),
+                            force: true,
+                        } if p == std::path::Path::new("/tmp/custom-compute.json")
+                    )
+        ));
+    }
+
+    #[test]
+    fn compute_init_scaffolds_private_valid_config_and_enforces_safety_guards() {
+        use super::*;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let home = tmp.path().join("eps-home");
+        let endpoints = DaemonEndpoints::resolve_from(Some(&home), None, None, None);
+
+        let default_path = resolve_default_compute_config_path(&endpoints);
+        assert_eq!(default_path, home.join("config").join("compute.json"));
+
+        // 1. Fresh init writes valid mode-0600 compute.json under <home>/config/compute.json.
+        run_compute_init_command(&endpoints, None, false, false).expect("initial compute init");
+        let loaded = ComputeConfig::load_from_path(&default_path)
+            .expect("generated compute.json must parse cleanly with daemon loader");
+        assert_eq!(loaded.schema_version, COMPUTE_CONFIG_SCHEMA_VERSION);
+        assert_eq!(loaded.default_provider, None);
+        assert!(!loaded.budget.owner_approved);
+        assert!(loaded.providers.is_empty());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::symlink_metadata(&default_path)
+                .expect("file meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(file_mode, 0o600, "compute.json must be mode 0600");
+            let dir_mode = fs::symlink_metadata(default_path.parent().unwrap())
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "compute config dir must be mode 0700");
+        }
+
+        // 2. Existing file without --force must fail closed.
+        let err = run_compute_init_command(&endpoints, None, false, false)
+            .expect_err("existing file without --force must fail closed");
+        assert!(err.to_string().contains("--force"), "err={err}");
+
+        // 3. Existing file WITH --force overwrites cleanly.
+        run_compute_init_command(&endpoints, None, true, false)
+            .expect("compute init --force overwrites cleanly");
+        ComputeConfig::load_from_path(&default_path).expect("re-load after --force");
+
+        // 4. Symlink target must fail closed even with --force.
+        #[cfg(unix)]
+        {
+            let real_target = tmp.path().join("real.json");
+            fs::write(&real_target, "{}").expect("write real target");
+            let link_path = tmp.path().join("link-compute.json");
+            std::os::unix::fs::symlink(&real_target, &link_path).expect("create symlink");
+            let err = run_compute_init_command(&endpoints, Some(link_path.clone()), true, false)
+                .expect_err("symlink target must fail closed even with --force");
+            assert!(err.to_string().contains("symlink"), "err={err}");
+            assert_eq!(
+                fs::read_to_string(&real_target).expect("read real target"),
+                "{}",
+                "symlink target must remain untouched"
+            );
+        }
     }
 }

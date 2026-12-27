@@ -1021,6 +1021,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "epsilon-bus",
+ "epsilon-compute",
  "epsilon-coord",
  "epsilon-core",
  "epsilon-crypto",
