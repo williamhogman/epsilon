@@ -194,6 +194,7 @@ impl DaemonState {
             params.persistent_mode,
         )?;
         validate_model_config_rpc(&coordinator_model)?;
+        self.ensure_provider_configured_for_model(&coordinator_model)?;
 
         let override_slot = Arc::new(StdMutex::new(None));
         self.register_swarm_workspace_override(swarm_id.clone(), Arc::clone(&override_slot));
@@ -797,6 +798,12 @@ impl DaemonState {
                         "fork source member '{src_name}'"
                     ))));
                 }
+                if let Some(ref model_input) = params.model {
+                    let cfg = model_input.clone().into_config();
+                    self.ensure_provider_configured_for_model(&cfg)?;
+                } else {
+                    self.ensure_provider_configured_for_model(&requester_member.model)?;
+                }
             }
 
             for worker_name in planned_names {
@@ -904,6 +911,11 @@ impl DaemonState {
                 }
                 None => None,
             };
+            if let Some(ref cfg) = resolved_model {
+                self.ensure_provider_configured_for_model(cfg)?;
+            } else if let Some(req_member) = swarm.member(&requester) {
+                self.ensure_provider_configured_for_model(&req_member.model)?;
+            }
             let members = swarm
                 .add_worker_with_cache_override(
                     AddWorkerRequest {
@@ -1229,6 +1241,7 @@ impl DaemonState {
                                 cached_content,
                                 persistent_mode,
                             )?;
+                            self.ensure_provider_configured_for_model(&next)?;
                             swarm
                                 .set_member_model(&requester, &member, next)
                                 .await
@@ -1271,6 +1284,7 @@ impl DaemonState {
                 cached_content,
                 persistent_mode,
             )?;
+            self.ensure_provider_configured_for_model(&next)?;
             swarm
                 .set_member_model(&requester, &member, next)
                 .await

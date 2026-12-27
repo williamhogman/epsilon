@@ -1988,7 +1988,29 @@ async fn daemon_env_startup_fail_closed_and_hot_reload_config_end_to_end() {
         .await;
     assert_eq!(bad_key.error().expect("err").code, RpcError::INVALID_PARAMS);
 
-    // 5. Create a session BEFORE reload with gpt-5 so we prove existing sessions pick up hot reload.
+    // 5. Explicit unconfigured model fails closed BEFORE reload; omitted-model session creation
+    //    stays allowed (bare TUI startup) and picks up hot reload with zero daemon restart.
+    let rejected = state
+        .handle_request(RpcRequest::new(
+            30u64,
+            "session.create",
+            json!({
+                "session_id": "sess-pre-reload-rejected",
+                "workspace_path": ws.to_string_lossy(),
+                "model": "gpt-5",
+            }),
+        ))
+        .await;
+    let rej_err = rejected
+        .error()
+        .expect("explicit unconfigured gpt-5 must fail closed");
+    assert_eq!(rej_err.code, error_codes::INVALID_STATE);
+    assert!(
+        rej_err.message.contains("OPENAI_API_KEY") && rej_err.message.contains("epsilon setup"),
+        "unexpected error: {}",
+        rej_err.message
+    );
+
     let created = state
         .handle_request(RpcRequest::new(
             3u64,
@@ -1996,7 +2018,6 @@ async fn daemon_env_startup_fail_closed_and_hot_reload_config_end_to_end() {
             json!({
                 "session_id": "sess-pre-reload",
                 "workspace_path": ws.to_string_lossy(),
-                "model": "gpt-5",
             }),
         ))
         .await;
@@ -2071,6 +2092,22 @@ async fn daemon_env_startup_fail_closed_and_hot_reload_config_end_to_end() {
     assert_eq!(info["providers"]["gemini"]["configured"], json!(false));
 
     // 8. Existing session created BEFORE reload immediately succeeds with zero daemon restart!
+    let switched = state
+        .handle_request(RpcRequest::new(
+            61u64,
+            "session.set_model",
+            json!({
+                "session_id": "sess-pre-reload",
+                "model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert!(
+        switched.error().is_none(),
+        "post-reload session.set_model must succeed: {:?}",
+        switched.error()
+    );
+
     let turn1 = state
         .handle_request(RpcRequest::new(
             7u64,
@@ -3702,4 +3739,292 @@ fn build_swarm_mention_notice_handles_multibyte_utf8_boundaries_safely() {
             assert!(marker.contains("epsilon board tail --swarm eps-utf8 --since 41"));
         }
     }
+}
+
+#[tokio::test]
+async fn provider_readiness_fails_closed_for_swarm_and_explicit_session_rpcs() {
+    let tmp = tempfile::TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    let empty_gcloud = tmp.path().join("empty-gcloud");
+    std::fs::create_dir_all(&ws).expect("mkdir ws");
+    std::fs::create_dir_all(&empty_gcloud).expect("mkdir empty gcloud");
+    let git_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&ws)
+        .status()
+        .expect("git init")
+        .success();
+    assert!(git_ok, "git init ws");
+
+    let (state, _rx) = DaemonState::initialize(DaemonConfig::for_home_dir(&home))
+        .await
+        .expect("init daemon");
+
+    // 1. Force deterministic zero-provider state regardless of host env.
+    let unconfigured = state
+        .reload_provider_runtime_with_lookup(|_| None, false)
+        .expect("unconfigured reload");
+    assert!(!unconfigured.custom_model_override);
+    assert!(!unconfigured.gemini_configured);
+    assert!(!unconfigured.openai_configured);
+
+    // `swarm.create` fails closed for BOTH default (Gemini) and explicit OpenAI models.
+    let sw_default = state
+        .handle_request(RpcRequest::new(
+            1u64,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-unconfigured-default",
+                "title": "Unconfigured Default",
+                "base_repo_path": ws.to_string_lossy(),
+            }),
+        ))
+        .await;
+    let sw_default_err = sw_default.error().expect("swarm.create default must fail");
+    assert_eq!(sw_default_err.code, error_codes::INVALID_STATE);
+    assert!(
+        sw_default_err.message.contains("Gemini")
+            && sw_default_err.message.contains("GEMINI_API_KEY")
+            && sw_default_err.message.contains("epsilon setup"),
+        "unexpected error: {}",
+        sw_default_err.message
+    );
+
+    let sw_openai = state
+        .handle_request(RpcRequest::new(
+            2u64,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-unconfigured-openai",
+                "title": "Unconfigured OpenAI",
+                "base_repo_path": ws.to_string_lossy(),
+                "coordinator_model": "gpt-6.3-astra",
+            }),
+        ))
+        .await;
+    let sw_openai_err = sw_openai.error().expect("swarm.create openai must fail");
+    assert_eq!(sw_openai_err.code, error_codes::INVALID_STATE);
+    assert!(
+        sw_openai_err.message.contains("gpt-6.3-astra")
+            && sw_openai_err.message.contains("OpenAI")
+            && sw_openai_err.message.contains("OPENAI_API_KEY")
+            && sw_openai_err
+                .message
+                .contains("epsilon setup --provider openai"),
+        "unexpected error: {}",
+        sw_openai_err.message
+    );
+
+    // Zero swarms persisted!
+    let listed = state
+        .handle_request(RpcRequest::new(3u64, "swarm.list", json!({})))
+        .await;
+    assert_eq!(
+        listed.result().expect("swarm.list")["swarms"]
+            .as_array()
+            .expect("swarms array")
+            .len(),
+        0
+    );
+
+    // `session.create` with explicit model fails closed; omitted model succeeds (bare TUI).
+    let sess_explicit = state
+        .handle_request(RpcRequest::new(
+            4u64,
+            "session.create",
+            json!({
+                "session_id": "sess-explicit-fail",
+                "workspace_path": ws.to_string_lossy(),
+                "model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert_eq!(
+        sess_explicit
+            .error()
+            .expect("explicit session.create must fail")
+            .code,
+        error_codes::INVALID_STATE
+    );
+
+    let sess_omitted = state
+        .handle_request(RpcRequest::new(
+            5u64,
+            "session.create",
+            json!({
+                "session_id": "sess-omitted-ok",
+                "workspace_path": ws.to_string_lossy(),
+            }),
+        ))
+        .await;
+    assert!(
+        sess_omitted.error().is_none(),
+        "omitted-model session.create must stay allowed for TUI: {:?}",
+        sess_omitted.error()
+    );
+
+    // `session.set_model` with explicit unconfigured model fails closed.
+    let set_model_fail = state
+        .handle_request(RpcRequest::new(
+            6u64,
+            "session.set_model",
+            json!({
+                "session_id": "sess-omitted-ok",
+                "model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert_eq!(
+        set_model_fail
+            .error()
+            .expect("explicit session.set_model must fail")
+            .code,
+        error_codes::INVALID_STATE
+    );
+
+    // 2. Configure OpenAI-only via atomic 0600 daemon.env + hermetic reload.
+    let env_path = crate::env_file::daemon_env_path(&home);
+    let mut entries = BTreeMap::new();
+    entries.insert("OPENAI_API_KEY".to_owned(), "sk-test-readiness".to_owned());
+    entries.insert(
+        "CLOUDSDK_CONFIG".to_owned(),
+        empty_gcloud.to_string_lossy().into_owned(),
+    );
+    crate::env_file::write_daemon_env_file_atomic(&env_path, &entries).expect("write env");
+    let openai_only = state
+        .reload_provider_runtime_with_lookup(|_| None, false)
+        .expect("openai-only reload");
+    assert!(openai_only.openai_configured);
+    assert!(!openai_only.gemini_configured);
+
+    // `swarm.create` with OpenAI model succeeds!
+    let sw_ok = state
+        .handle_request(RpcRequest::new(
+            7u64,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-openai-ok",
+                "title": "OpenAI Ready",
+                "base_repo_path": ws.to_string_lossy(),
+                "coordinator_model": "gpt-5",
+            }),
+        ))
+        .await;
+    assert!(
+        sw_ok.error().is_none(),
+        "swarm.create with configured OpenAI must succeed: {:?}",
+        sw_ok.error()
+    );
+
+    // `swarm.add` (single & sharded) with unconfigured Gemini fails closed, persisting 0 workers.
+    for (req_id, name, shards) in [
+        (8u64, "w-gem-single", json!(null)),
+        (9u64, "w-gem-shard", json!(2)),
+    ] {
+        let mut params = json!({
+            "swarm_id": "sw-openai-ok",
+            "name": name,
+            "workspace_mode": "inherit",
+            "model": "gemini-4-neon",
+            "start": false,
+        });
+        if !shards.is_null() {
+            params["shards"] = shards;
+        }
+        let resp = state
+            .handle_request(RpcRequest::new(req_id, "swarm.add", params))
+            .await;
+        let err = resp.error().expect("unconfigured Gemini spawn must fail");
+        assert_eq!(err.code, error_codes::INVALID_STATE);
+        assert!(
+            err.message.contains("Gemini") && err.message.contains("epsilon setup"),
+            "unexpected error: {}",
+            err.message
+        );
+    }
+
+    // `swarm.add` with configured OpenAI (inherited from coordinator) succeeds.
+    let spawn_ok = state
+        .handle_request(RpcRequest::new(
+            10u64,
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-openai-ok",
+                "name": "w-openai",
+                "workspace_mode": "inherit",
+                "start": false,
+            }),
+        ))
+        .await;
+    assert!(
+        spawn_ok.error().is_none(),
+        "swarm.add with configured OpenAI must succeed: {:?}",
+        spawn_ok.error()
+    );
+
+    // `swarm.model` switching to unconfigured Gemini fails closed without mutating roster.
+    let sw_model_fail = state
+        .handle_request(RpcRequest::new(
+            11u64,
+            "swarm.model",
+            json!({
+                "swarm_id": "sw-openai-ok",
+                "member": "w-openai",
+                "model": "gemini-4-neon",
+            }),
+        ))
+        .await;
+    let sw_model_err = sw_model_fail
+        .error()
+        .expect("swarm.model to unconfigured Gemini must fail");
+    assert_eq!(sw_model_err.code, error_codes::INVALID_STATE);
+    assert!(sw_model_err.message.contains("GEMINI_API_KEY"));
+
+    // `swarm.model` switching to configured OpenAI succeeds.
+    let sw_model_ok = state
+        .handle_request(RpcRequest::new(
+            12u64,
+            "swarm.model",
+            json!({
+                "swarm_id": "sw-openai-ok",
+                "member": "w-openai",
+                "model": "gpt-5-mini",
+            }),
+        ))
+        .await;
+    assert!(
+        sw_model_ok.error().is_none(),
+        "swarm.model to configured OpenAI must succeed: {:?}",
+        sw_model_ok.error()
+    );
+    assert_eq!(
+        sw_model_ok.result().expect("member")["member"]["model"]["model"],
+        json!("gpt-5-mini")
+    );
+
+    // 3. Custom mock `ModelClient` (`DaemonConfig::with_model`) bypasses provider checks.
+    let mock_home = tmp.path().join("mock-home");
+    let mock_cfg = DaemonConfig::for_home_dir(&mock_home).with_model(Arc::new(StubDoneModelClient));
+    let (mock_state, _rx2) = DaemonState::initialize(mock_cfg)
+        .await
+        .expect("init mock daemon");
+    assert!(mock_state.provider_runtime_snapshot().custom_model_override);
+    let mock_sw = mock_state
+        .handle_request(RpcRequest::new(
+            13u64,
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-mock-openai",
+                "title": "Mock OpenAI",
+                "base_repo_path": ws.to_string_lossy(),
+                "coordinator_model": "gpt-6.3-astra",
+            }),
+        ))
+        .await;
+    assert!(
+        mock_sw.error().is_none(),
+        "custom mock client must stay allowed: {:?}",
+        mock_sw.error()
+    );
 }

@@ -492,10 +492,35 @@ fn resolve_session_id(cli_session: Option<String>) -> CliResult<SessionId> {
         })
 }
 
-fn resolve_requester(cli_requester: Option<String>) -> String {
-    cli_requester
-        .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
-        .unwrap_or_else(|| epsilon_core::COORDINATOR_NAME.to_owned())
+pub(crate) fn resolve_requester_for_swarm(
+    cli_requester: Option<String>,
+    target_swarm: &SwarmId,
+    env_swarm: Option<&str>,
+    env_agent: Option<&str>,
+) -> String {
+    if let Some(explicit) = cli_requester {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let same_swarm = env_swarm
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s == target_swarm.as_str());
+    if same_swarm && let Some(agent) = env_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        return agent.to_owned();
+    }
+    epsilon_core::COORDINATOR_NAME.to_owned()
+}
+
+fn resolve_requester(cli_requester: Option<String>, target_swarm: &SwarmId) -> String {
+    resolve_requester_for_swarm(
+        cli_requester,
+        target_swarm,
+        non_empty_env_string(ENV_EPSILON_SWARM).as_deref(),
+        non_empty_env_string(ENV_EPSILON_AGENT).as_deref(),
+    )
 }
 
 fn resolve_daemon_model_from(

@@ -230,6 +230,12 @@ pub struct DaemonInfoSummary {
     pub pid: u64,
     pub default_model: String,
     pub model_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_auth_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gemini_configured: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub openai_configured: Option<bool>,
     pub draining: bool,
     pub active_turns: u64,
     pub running_tasks: u64,
@@ -244,6 +250,7 @@ pub struct DaemonInfoSummary {
 
 impl DaemonInfoSummary {
     pub fn from_value(val: &Value) -> Self {
+        let providers = val.get("providers");
         Self {
             pid: val.get("pid").and_then(Value::as_u64).unwrap_or(0),
             default_model: val
@@ -265,6 +272,20 @@ impl DaemonInfoSummary {
                 .get("model_configured")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            model_auth_error: val
+                .get("model_auth_error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            gemini_configured: providers
+                .and_then(|p| p.get("gemini"))
+                .and_then(|g| g.get("configured"))
+                .and_then(Value::as_bool),
+            openai_configured: providers
+                .and_then(|p| p.get("openai"))
+                .and_then(|o| o.get("configured"))
+                .and_then(Value::as_bool),
             draining: val
                 .get("draining")
                 .and_then(Value::as_bool)
@@ -759,6 +780,29 @@ pub fn format_status_report(report: &StatusReport) -> String {
         report.daemon.running_tasks,
         drain_badge
     ));
+    let provider_summary = match (
+        report.daemon.gemini_configured,
+        report.daemon.openai_configured,
+    ) {
+        (Some(g), Some(o)) => Some(format!(
+            "gemini: {}, openai: {}",
+            if g { "ok" } else { "missing" },
+            if o { "ok" } else { "missing" },
+        )),
+        (Some(g), None) => Some(format!("gemini: {}", if g { "ok" } else { "missing" })),
+        (None, Some(o)) => Some(format!("openai: {}", if o { "ok" } else { "missing" })),
+        (None, None) => None,
+    };
+    if !report.daemon.model_configured {
+        match provider_summary {
+            Some(summary) => out.push_str(&format!(
+                "Auth: NOT CONFIGURED - run 'epsilon setup' ({summary})\n"
+            )),
+            None => out.push_str("Auth: NOT CONFIGURED - run 'epsilon setup'\n"),
+        }
+    } else if let Some(summary) = provider_summary {
+        out.push_str(&format!("Auth: configured ({summary})\n"));
+    }
     if report.attention.has_projection {
         out.push_str(&format!(
             "Attention: {} open ({} needs_approval, {} questions, {} alerts_and_updates, {} snoozed)\n",
@@ -1718,5 +1762,44 @@ mod tests {
         let report_offline = build_status_report(true, &json!({}), &snap_offline, &json!({}), None);
         assert_eq!(report_offline.active_agents_total, 2);
         assert_eq!(report_offline.nodes[0].active_agents, 2);
+    }
+
+    #[test]
+    fn status_report_surfaces_unconfigured_auth_and_provider_summary() {
+        let snap = sample_snapshot();
+        let unconfigured_info = json!({
+            "pid": 1001,
+            "default_model_name": "gemini-4-neon",
+            "model_configured": false,
+            "model_auth_error": "no model providers configured",
+            "providers": {
+                "gemini": { "configured": false },
+                "openai": { "configured": false }
+            }
+        });
+        let report = build_status_report(true, &unconfigured_info, &snap, &json!({}), None);
+        let rendered = format_status_report(&report);
+        assert!(
+            rendered.contains(
+                "Auth: NOT CONFIGURED - run 'epsilon setup' (gemini: missing, openai: missing)"
+            ),
+            "rendered={rendered}"
+        );
+
+        let configured_info = json!({
+            "pid": 1002,
+            "default_model_name": "gpt-5",
+            "model_configured": true,
+            "providers": {
+                "gemini": { "configured": false },
+                "openai": { "configured": true }
+            }
+        });
+        let report_ok = build_status_report(true, &configured_info, &snap, &json!({}), None);
+        let rendered_ok = format_status_report(&report_ok);
+        assert!(
+            rendered_ok.contains("Auth: configured (gemini: missing, openai: ok)"),
+            "rendered_ok={rendered_ok}"
+        );
     }
 }

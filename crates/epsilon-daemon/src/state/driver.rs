@@ -1983,15 +1983,16 @@ impl DaemonState {
 
             drop(agent);
 
-            // P0.4: Surface unrecoverable non-coordinator worker turn errors to `@coordinator`
-            // on the swarm's durable board (or emit a deduplicated `@user` `worker_orphaned_fault`
-            // Alert Card when no live parent/coordinator exists) so crashed workers never silently
-            // hang in `waiting`, while preserving P0.4's contract that coordinator `TurnError`s
-            // never recursively post board entries.
+            // P0.4: Surface unrecoverable swarm turn errors without silent hangs in `waiting`:
+            // - Non-coordinator workers post `[daemon fault alert]` to their live parent /
+            //   `@coordinator` (or emit a deduplicated `@user` `worker_orphaned_fault` Alert Card
+            //   if no live parent exists).
+            // - Coordinator `TurnError`s NEVER post a board message to `@coordinator` (preventing
+            //   recursive self-wake loops), and instead emit 1 deduplicated `@user`
+            //   `coordinator_turn_fault` Alert Card visible in `inbox.list` / `card.list`.
             if let Some(err_text) = worker_fault_alert_msg
                 && !is_system_or_reflector_excluded
                 && let (Some(swarm_id), Some(member_name)) = (&record.swarm_id, &record.agent_name)
-                && member_name != epsilon_core::COORDINATOR_NAME
             {
                 let should_alert = {
                     let dispatch = record
@@ -2003,13 +2004,22 @@ impl DaemonState {
                         && !self.is_session_killed(&record.session_id)
                 };
                 if should_alert {
-                    self.post_worker_turn_error_alert(
-                        swarm_id,
-                        member_name,
-                        &record.session_id,
-                        &err_text,
-                    )
-                    .await;
+                    if member_name == epsilon_core::COORDINATOR_NAME {
+                        self.post_coordinator_turn_error_alert(
+                            swarm_id,
+                            &record.session_id,
+                            &err_text,
+                        )
+                        .await;
+                    } else {
+                        self.post_worker_turn_error_alert(
+                            swarm_id,
+                            member_name,
+                            &record.session_id,
+                            &err_text,
+                        )
+                        .await;
+                    }
                 }
             }
 
@@ -2324,6 +2334,43 @@ impl DaemonState {
                 }
             }
         }
+    }
+
+    pub(super) async fn post_coordinator_turn_error_alert(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        session_id: &SessionId,
+        err_text: &str,
+    ) {
+        if !self.swarms.lock().await.contains_key(swarm_id) {
+            return;
+        }
+        let Ok(scope_id) = epsilon_proto::ScopeId::new(swarm_id.as_str()) else {
+            return;
+        };
+        let sanitized = sanitize_fault_alert_text(err_text, 400);
+        let dedup_key = format!("coordinator_fault:{swarm_id}");
+        let mut details = BTreeMap::new();
+        details.insert("swarm_id".to_owned(), swarm_id.as_str().to_owned());
+        details.insert(
+            "member".to_owned(),
+            epsilon_core::COORDINATOR_NAME.to_owned(),
+        );
+        details.insert("session_id".to_owned(), session_id.as_str().to_owned());
+        let _ = self
+            .emit_deduplicated_escalation_card(
+                &scope_id,
+                &dedup_key,
+                "coordinator_turn_fault",
+                epsilon_proto::AlertSeverity::Error,
+                Some(format!("Coordinator faulted in swarm '{swarm_id}'")),
+                format!(
+                    "Coordinator (session '{session_id}') in swarm '{swarm_id}' hit an unrecoverable turn error: {sanitized}"
+                ),
+                details,
+                Some(epsilon_core::COORDINATOR_NAME.to_owned()),
+            )
+            .await;
     }
 
     pub(super) async fn post_worker_turn_error_alert(

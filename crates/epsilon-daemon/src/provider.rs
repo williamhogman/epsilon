@@ -211,6 +211,9 @@ pub struct ProviderRuntimeState {
     pub default_model: ModelConfig,
     pub model_auth_error: Option<String>,
     pub env_file_loaded: bool,
+    /// `true` ONLY when an explicit custom/mock `ModelClient` was injected via
+    /// `DaemonConfig::with_model(...)` (preserves unit/simulation tests).
+    pub custom_model_override: bool,
 }
 
 impl fmt::Debug for ProviderRuntimeState {
@@ -221,6 +224,7 @@ impl fmt::Debug for ProviderRuntimeState {
             .field("default_model", &self.default_model)
             .field("model_configured", &self.model_auth_error.is_none())
             .field("env_file_loaded", &self.env_file_loaded)
+            .field("custom_model_override", &self.custom_model_override)
             .finish()
     }
 }
@@ -685,7 +689,7 @@ impl ModelClient for MultiProviderModelClient {
                         .map(|e| format!(" ({e})"))
                         .unwrap_or_default();
                     return Err(CoreError::Model(format!(
-                        "OpenAI model client is not configured for model '{normalized}': set {ENV_OPENAI_API_KEY}{detail}"
+                        "OpenAI model client is not configured for model '{normalized}': set {ENV_OPENAI_API_KEY}{detail}; run 'epsilon setup --provider openai'"
                     )));
                 };
                 req.model.model = normalized;
@@ -699,7 +703,7 @@ impl ModelClient for MultiProviderModelClient {
                         .map(|e| format!(" ({e})"))
                         .unwrap_or_default();
                     return Err(CoreError::Model(format!(
-                        "Gemini model client is not configured for model '{trimmed}': set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC{detail}"
+                        "Gemini model client is not configured for model '{trimmed}': set GEMINI_API_KEY or GOOGLE_API_KEY, or configure gcloud ADC{detail}; run 'epsilon setup'"
                     )));
                 };
                 client.stream_turn(req).await
@@ -1110,6 +1114,7 @@ mod tests {
             default_model: ModelConfig::new(DEFAULT_MODEL_NAME),
             model_auth_error: None,
             env_file_loaded: false,
+            custom_model_override: false,
         }));
         let reloadable = ReloadableModelClient::new(Arc::clone(&runtime));
 

@@ -373,6 +373,28 @@ impl DaemonState {
             None
         };
 
+        let explicit_model = params.model.is_some();
+        let mut model = params
+            .model
+            .map(ModelInput::into_config)
+            .or_else(|| effective_policy.default_model.clone())
+            .unwrap_or_else(|| self.default_model());
+        apply_model_tool_overrides(
+            &mut model,
+            params.google_search,
+            params.url_context,
+            params.code_execution,
+            params.cached_content.map(Some),
+            params.persistent_mode,
+        )?;
+        validate_model_config_rpc(&model)?;
+        // Fail closed when an explicit model is requested whose provider is not configured.
+        // Omitted-model `session.create` stays allowed so bare `epsilon` TUI startup can open
+        // and display its auth warning banner.
+        if explicit_model {
+            self.ensure_provider_configured_for_model(&model)?;
+        }
+
         let _load_guard = self.session_load_lock.write().await;
         if self.sessions.lock().await.contains_key(&session_id) {
             return Err(RpcError::new(
@@ -428,20 +450,6 @@ impl DaemonState {
             ));
         }
 
-        let mut model = params
-            .model
-            .map(ModelInput::into_config)
-            .or_else(|| effective_policy.default_model.clone())
-            .unwrap_or_else(|| self.default_model());
-        apply_model_tool_overrides(
-            &mut model,
-            params.google_search,
-            params.url_context,
-            params.code_execution,
-            params.cached_content.map(Some),
-            params.persistent_mode,
-        )?;
-        validate_model_config_rpc(&model)?;
         let agent_name = params.agent_name.unwrap_or_else(|| "solo".to_owned());
 
         // Discover context (`AGENTS.md`, skills, `memory/MEMORY.md`) and resolve boot skills (`OPP-10`).
@@ -1921,6 +1929,7 @@ impl DaemonState {
         }
 
         let (model, entry) = if has_model_or_tool_update {
+            let explicit_model = params.model.is_some();
             let model = resolve_updated_model_config(
                 agent.model_config(),
                 params.model,
@@ -1930,6 +1939,9 @@ impl DaemonState {
                 params.cached_content,
                 params.persistent_mode,
             )?;
+            if explicit_model {
+                self.ensure_provider_configured_for_model(&model)?;
+            }
             self.validate_ephemeral_persistent_exclusion(&record, &model)
                 .await?;
             let cos_id_opt = self

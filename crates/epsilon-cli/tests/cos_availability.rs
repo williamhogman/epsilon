@@ -135,7 +135,7 @@ async fn missing_method_names_the_actual_call_and_scope_without_request_values()
         );
         assert!(stderr.contains("selected daemon") && stderr.contains("placement"));
         assert!(stderr.contains("method support"));
-        assert!(stderr.contains("error: RPC server returned error -32601: no such operation\n"));
+        assert!(stderr.contains("error: no such operation\n"), "{stderr}");
         assert!(!stderr.contains("private-"));
     }
 }
@@ -156,17 +156,11 @@ async fn other_codes_and_unrelated_methods_keep_the_original_error() {
             )
             .await,
         );
-        assert_eq!(
-            stderr,
-            format!("error: RPC server returned error {code}: {message}\n")
-        );
+        assert_eq!(stderr, format!("error: {message}\n"));
     }
     let error = RpcError::new(RpcError::METHOD_NOT_FOUND, message);
     let stderr = failure(exchange("project list", "project.list", Err(error)).await);
-    assert_eq!(
-        stderr,
-        format!("error: RPC server returned error -32601: {message}\n")
-    );
+    assert_eq!(stderr, format!("error: {message}\n"));
 }
 
 #[tokio::test]

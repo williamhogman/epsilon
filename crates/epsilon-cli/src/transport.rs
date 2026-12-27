@@ -703,12 +703,52 @@ pub fn format_mesh_error(code: i32, raw_message: &str, selector: Option<&str>) -
     format!("mesh error ({kind}, {code}){target_note}: {raw_message}\n  hint: {hint}")
 }
 
+/// Strip redundant JSON-RPC / `CoreError` plumbing prefixes from human-facing CLI error messages
+/// while preserving the underlying actionable detail.
+fn clean_rpc_error_message(message: &str) -> String {
+    let trimmed = message.trim();
+    for prefix in [
+        "invalid state transition: ",
+        "invalid params: ",
+        "model client error: ",
+        "authentication required: ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return rest.to_owned();
+            }
+        }
+    }
+    for prefix in ["resource not found: ", "not found: "] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                if rest.to_ascii_lowercase().contains("not found") {
+                    return rest.to_owned();
+                }
+                return format!("{rest} not found");
+            }
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Format an [`RpcClientError`], upgrading structured mesh error codes `-32040..-32049` with
-/// actionable remediation hints.
+/// actionable remediation hints and stripping raw JSON-RPC plumbing prefixes in human-facing CLI
+/// errors while preserving the underlying actionable message.
 pub fn format_rpc_client_error(err: &RpcClientError) -> String {
     match err {
         RpcClientError::Rpc { code, message, .. } if mesh_error_kind_from_code(*code).is_some() => {
             format_mesh_error(*code, message, None)
+        }
+        RpcClientError::Rpc { message, .. } => {
+            let cleaned = clean_rpc_error_message(message);
+            if cleaned.is_empty() {
+                err.to_string()
+            } else {
+                cleaned
+            }
         }
         other => other.to_string(),
     }
@@ -980,5 +1020,59 @@ mod tests {
             assert!(rendered.contains("hint:"), "missing hint in {rendered}");
             assert!(rendered.contains("[node: orcrist]"));
         }
+    }
+
+    #[test]
+    fn format_rpc_client_error_strips_json_rpc_plumbing_and_preserves_actionable_text() {
+        let invalid_state = RpcClientError::Rpc {
+            code: -32010,
+            message: "invalid state transition: model 'gpt-6.3-astra' requires OpenAI credentials; run 'epsilon setup --provider openai'".to_owned(),
+            data: None,
+        };
+        assert_eq!(
+            format_rpc_client_error(&invalid_state),
+            "model 'gpt-6.3-astra' requires OpenAI credentials; run 'epsilon setup --provider openai'"
+        );
+
+        let not_found_resource = RpcClientError::Rpc {
+            code: -32004,
+            message: "resource not found: swarm member 'cos/epsilon'".to_owned(),
+            data: None,
+        };
+        assert_eq!(
+            format_rpc_client_error(&not_found_resource),
+            "swarm member 'cos/epsilon' not found"
+        );
+
+        let not_found_already_phrased = RpcClientError::Rpc {
+            code: -32004,
+            message: "not found: swarm 'demo' not found".to_owned(),
+            data: None,
+        };
+        assert_eq!(
+            format_rpc_client_error(&not_found_already_phrased),
+            "swarm 'demo' not found"
+        );
+
+        let model_err = RpcClientError::Rpc {
+            code: -32015,
+            message:
+                "model client error: Gemini model client is not configured; run 'epsilon setup'"
+                    .to_owned(),
+            data: None,
+        };
+        assert_eq!(
+            format_rpc_client_error(&model_err),
+            "Gemini model client is not configured; run 'epsilon setup'"
+        );
+
+        // Structured mesh errors retain their mesh error code and hint.
+        let mesh_err = RpcClientError::Rpc {
+            code: -32043,
+            message: "revoked".to_owned(),
+            data: None,
+        };
+        let rendered_mesh = format_rpc_client_error(&mesh_err);
+        assert!(rendered_mesh.contains("-32043") && rendered_mesh.contains("hint:"));
     }
 }

@@ -255,7 +255,7 @@ pub(super) async fn run_swarm_command(
             approve_budget,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let brief_text = read_optional_text_or_file(brief, brief_file.as_deref())?;
             let ws_mode: WorkspaceMode = workspace.into();
             let resolved_workspace_dir = match workspace_dir {
@@ -368,7 +368,7 @@ pub(super) async fn run_swarm_command(
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let gs = bool_toggle_pair(google_search, no_google_search);
             let uc = bool_toggle_pair(url_context, no_url_context);
             let ce = bool_toggle_pair(code_execution, no_code_execution);
@@ -442,7 +442,7 @@ pub(super) async fn run_swarm_command(
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "requester": requester_name,
