@@ -10,22 +10,23 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub use epsilon_crypto::spake2::{PairConfirmFrame, PairRole, Spake2DerivedKeys};
-use epsilon_crypto::{CryptoError, Ed25519KeyPair, Zeroize, Zeroizing, decode_base64};
-use epsilon_proto::PeerId;
+pub use mesh_crypto::spake2::{PairConfirmFrame, PairRole, Spake2DerivedKeys};
+use mesh_crypto::{CryptoError, Ed25519KeyPair, ProtocolDomain, Zeroize, Zeroizing, decode_base64};
+use mesh_wire::PeerId;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use url::Url;
 
 use crate::auth::TokenBucket;
+use crate::brand::CoordBrandConfig;
 use crate::config::{
     MAX_CONFIGURABLE_PIN_ATTEMPTS, MIN_PAIR_TTL_MS, MIN_PIN_ATTEMPTS, PairingLimits,
 };
 use crate::error::{CoordError, CoordResult};
 
-/// Invite URI scheme and authority prefix for coordinator pairing.
-pub const PAIR_URI_PREFIX: &str = "eps://pair/v1";
+/// Default invite URI scheme and authority prefix for coordinator pairing.
+pub const PAIR_URI_PREFIX: &str = CoordBrandConfig::EPSILON_DEFAULT.pair_uri_prefix;
 
 /// Unambiguous 64-word lowercase list for `word-word-123` mobile short PINs.
 const PIN_WORDS: [&str; 64] = [
@@ -71,9 +72,9 @@ pub fn generate_mobile_pin(format: PinFormat, rng: &mut impl RngCore) -> Zeroizi
 
 /// Strictly validate and canonicalize a mobile short PIN or high-entropy URI PIN.
 ///
-/// Delegates to [`epsilon_crypto::spake2::canonicalize_pin`].
+/// Delegates to [`mesh_crypto::spake2::canonicalize_pin`].
 pub fn canonicalize_pin(raw: &str) -> CoordResult<Zeroizing<String>> {
-    epsilon_crypto::spake2::canonicalize_pin(raw).map_err(|err| match err {
+    mesh_crypto::spake2::canonicalize_pin(raw).map_err(|err| match err {
         CryptoError::InvalidInput(msg) => CoordError::InvalidPin(msg),
         other => CoordError::InvalidPin(other.to_string()),
     })
@@ -125,9 +126,16 @@ impl PairInviteUri {
         })
     }
 
-    /// Format as `eps://pair/v1?coord=...&slot=...#pin=...` keeping the secret strictly in `#fragment`.
+    /// Format as `<pair_uri_prefix>?coord=...&slot=...#pin=...` using
+    /// [`CoordBrandConfig::EPSILON_DEFAULT`], keeping the secret strictly in `#fragment`.
     pub fn format_uri(&self) -> CoordResult<String> {
-        let mut url = Url::parse(PAIR_URI_PREFIX)
+        self.format_uri_with_brand(&CoordBrandConfig::EPSILON_DEFAULT)
+    }
+
+    /// Format as `<brand.pair_uri_prefix>?coord=...&slot=...#pin=...` keeping the secret
+    /// strictly in `#fragment`.
+    pub fn format_uri_with_brand(&self, brand: &CoordBrandConfig) -> CoordResult<String> {
+        let mut url = Url::parse(brand.pair_uri_prefix)
             .map_err(|e| CoordError::InvalidInput(format!("base URI error: {e}")))?;
         url.query_pairs_mut()
             .append_pair("coord", &self.coord_url)
@@ -139,13 +147,25 @@ impl PairInviteUri {
     /// Parse `eps://pair/v1?coord=...&slot=...#pin=...`, failing closed if `pin` appears in the
     /// query string instead of `#fragment`.
     pub fn parse_uri(raw: &str) -> CoordResult<Self> {
+        Self::parse_uri_with_brand(raw, &CoordBrandConfig::EPSILON_DEFAULT)
+    }
+
+    /// Parse `<brand.pair_uri_prefix>?coord=...&slot=...#pin=...`, failing closed if the prefix
+    /// does not match `brand.pair_uri_prefix` or if `pin` appears in the query string.
+    pub fn parse_uri_with_brand(raw: &str, brand: &CoordBrandConfig) -> CoordResult<Self> {
         let trimmed = raw.trim();
+        let expected_base = Url::parse(brand.pair_uri_prefix)
+            .map_err(|e| CoordError::InvalidInput(format!("invalid brand pair URI prefix: {e}")))?;
         let url = Url::parse(trimmed)
             .map_err(|e| CoordError::InvalidInput(format!("invalid pair URI: {e}")))?;
-        if url.scheme() != "eps" || url.host_str() != Some("pair") || url.path() != "/v1" {
-            return Err(CoordError::InvalidInput(
-                "pair URI must start with eps://pair/v1".to_owned(),
-            ));
+        if url.scheme() != expected_base.scheme()
+            || url.host_str() != expected_base.host_str()
+            || url.path() != expected_base.path()
+        {
+            return Err(CoordError::InvalidInput(format!(
+                "pair URI must start with {}",
+                brand.pair_uri_prefix
+            )));
         }
         let mut coord_url: Option<String> = None;
         let mut slot_id: Option<String> = None;
@@ -182,32 +202,44 @@ impl PairInviteUri {
 
 /// Validate a 16..=64 hex pairing slot identifier.
 ///
-/// Delegates to [`epsilon_crypto::spake2::validate_slot_id`].
+/// Delegates to [`mesh_crypto::spake2::validate_slot_id`].
 pub fn validate_slot_id(slot_id: &str) -> CoordResult<()> {
-    epsilon_crypto::spake2::validate_slot_id(slot_id).map_err(|err| match err {
+    mesh_crypto::spake2::validate_slot_id(slot_id).map_err(|err| match err {
         CryptoError::InvalidInput(msg) => CoordError::InvalidInput(msg),
         other => CoordError::InvalidInput(other.to_string()),
     })
 }
 
 // ============================================================================
-// SPAKE2 over Ristretto255 (delegated to `epsilon_crypto::spake2`)
+// SPAKE2 over Ristretto255 (delegated to `mesh_crypto::spake2`)
 // ============================================================================
 
 /// Host-side SPAKE2 state (reusable across up to 3 joiner attempts on the same slot).
-pub struct Spake2Host(epsilon_crypto::spake2::Spake2Host);
+pub struct Spake2Host(mesh_crypto::spake2::Spake2Host);
 
 impl Spake2Host {
-    /// Start a host-side SPAKE2 session for `slot_id` and `pin`.
+    /// Start a host-side SPAKE2 session for `slot_id` and `pin` using
+    /// [`ProtocolDomain::EPSILON_DEFAULT`].
     /// Returns `(host_state, p_a_bytes)` where `p_a_bytes` is safe to post to the untrusted broker.
     pub fn start(
         slot_id: &str,
         pin: &str,
         rng: &mut impl RngCore,
     ) -> CoordResult<(Self, [u8; 32])> {
+        Self::start_with_domain(ProtocolDomain::EPSILON_DEFAULT, slot_id, pin, rng)
+    }
+
+    /// Start a host-side SPAKE2 session under an explicit [`ProtocolDomain`].
+    pub fn start_with_domain(
+        domain: ProtocolDomain,
+        slot_id: &str,
+        pin: &str,
+        rng: &mut impl RngCore,
+    ) -> CoordResult<(Self, [u8; 32])> {
         validate_slot_id(slot_id)?;
         let _ = canonicalize_pin(pin)?;
-        let (inner, p_a_bytes) = epsilon_crypto::spake2::Spake2Host::start(slot_id, pin, rng)?;
+        let (inner, p_a_bytes) =
+            mesh_crypto::spake2::Spake2Host::start_with_domain(domain, slot_id, pin, rng)?;
         Ok((Self(inner), p_a_bytes))
     }
 
@@ -225,18 +257,30 @@ impl Spake2Host {
 }
 
 /// Joiner-side SPAKE2 state.
-pub struct Spake2Joiner(epsilon_crypto::spake2::Spake2Joiner);
+pub struct Spake2Joiner(mesh_crypto::spake2::Spake2Joiner);
 
 impl Spake2Joiner {
-    /// Start a joiner-side SPAKE2 attempt for `slot_id` and `pin`.
+    /// Start a joiner-side SPAKE2 attempt for `slot_id` and `pin` using
+    /// [`ProtocolDomain::EPSILON_DEFAULT`].
     pub fn start(
+        slot_id: &str,
+        pin: &str,
+        rng: &mut impl RngCore,
+    ) -> CoordResult<(Self, [u8; 32])> {
+        Self::start_with_domain(ProtocolDomain::EPSILON_DEFAULT, slot_id, pin, rng)
+    }
+
+    /// Start a joiner-side SPAKE2 attempt under an explicit [`ProtocolDomain`].
+    pub fn start_with_domain(
+        domain: ProtocolDomain,
         slot_id: &str,
         pin: &str,
         rng: &mut impl RngCore,
     ) -> CoordResult<(Self, [u8; 32])> {
         validate_slot_id(slot_id)?;
         let _ = canonicalize_pin(pin)?;
-        let (inner, p_b_bytes) = epsilon_crypto::spake2::Spake2Joiner::start(slot_id, pin, rng)?;
+        let (inner, p_b_bytes) =
+            mesh_crypto::spake2::Spake2Joiner::start_with_domain(domain, slot_id, pin, rng)?;
         Ok((Self(inner), p_b_bytes))
     }
 
@@ -257,13 +301,13 @@ impl Spake2Joiner {
 // ============================================================================
 
 /// Ed25519-signed peer identity proof bound to the SPAKE2 transcript hash and encrypted
-/// under the derived E2EE session key (thin wrapper over [`epsilon_crypto::spake2::PairIdentityProof`]).
+/// under the derived E2EE session key (thin wrapper over [`mesh_crypto::spake2::PairIdentityProof`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct PairIdentityProof(pub epsilon_crypto::spake2::PairIdentityProof);
+pub struct PairIdentityProof(pub mesh_crypto::spake2::PairIdentityProof);
 
 impl Deref for PairIdentityProof {
-    type Target = epsilon_crypto::spake2::PairIdentityProof;
+    type Target = mesh_crypto::spake2::PairIdentityProof;
 
     fn deref(&self) -> &Self::Target {
         &self.0
@@ -278,7 +322,26 @@ impl PairIdentityProof {
         x25519_pubkey_hex: impl Into<String>,
         transcript_hash: &[u8; 32],
     ) -> Self {
-        Self(epsilon_crypto::spake2::PairIdentityProof::sign(
+        Self::sign_with_domain(
+            ProtocolDomain::EPSILON_DEFAULT,
+            role,
+            node_id,
+            keypair,
+            x25519_pubkey_hex,
+            transcript_hash,
+        )
+    }
+
+    pub fn sign_with_domain(
+        domain: ProtocolDomain,
+        role: PairRole,
+        node_id: PeerId,
+        keypair: &Ed25519KeyPair,
+        x25519_pubkey_hex: impl Into<String>,
+        transcript_hash: &[u8; 32],
+    ) -> Self {
+        Self(mesh_crypto::spake2::PairIdentityProof::sign_with_domain(
+            domain,
             role,
             node_id,
             keypair,
@@ -292,8 +355,21 @@ impl PairIdentityProof {
         expected_role: PairRole,
         expected_transcript: &[u8; 32],
     ) -> CoordResult<()> {
+        self.verify_with_domain(
+            ProtocolDomain::EPSILON_DEFAULT,
+            expected_role,
+            expected_transcript,
+        )
+    }
+
+    pub fn verify_with_domain(
+        &self,
+        domain: ProtocolDomain,
+        expected_role: PairRole,
+        expected_transcript: &[u8; 32],
+    ) -> CoordResult<()> {
         self.0
-            .verify(expected_role, expected_transcript)
+            .verify_with_domain(domain, expected_role, expected_transcript)
             .map_err(|err| match err {
                 CryptoError::Unauthorized(_) => {
                     if self.0.role != expected_role {
@@ -318,7 +394,8 @@ impl PairIdentityProof {
     }
 }
 
-/// Seal a peer's confirmation MAC and AEAD-encrypted [`PairIdentityProof`].
+/// Seal a peer's confirmation MAC and AEAD-encrypted [`PairIdentityProof`] using
+/// [`ProtocolDomain::EPSILON_DEFAULT`].
 pub fn seal_pair_confirm_frame(
     slot_id: &str,
     role: PairRole,
@@ -326,35 +403,77 @@ pub fn seal_pair_confirm_frame(
     proof: &PairIdentityProof,
     rng: &mut impl RngCore,
 ) -> CoordResult<PairConfirmFrame> {
-    epsilon_crypto::spake2::seal_pair_confirm_frame(slot_id, role, keys, &proof.0, rng).map_err(
-        |err| match err {
-            CryptoError::InvalidEntry(msg) => CoordError::Serialization(msg),
-            other => CoordError::Crypto(other),
-        },
+    seal_pair_confirm_frame_with_domain(
+        ProtocolDomain::EPSILON_DEFAULT,
+        slot_id,
+        role,
+        keys,
+        proof,
+        rng,
     )
 }
 
+/// Seal a peer's confirmation MAC and AEAD-encrypted [`PairIdentityProof`] under an explicit
+/// [`ProtocolDomain`].
+pub fn seal_pair_confirm_frame_with_domain(
+    domain: ProtocolDomain,
+    slot_id: &str,
+    role: PairRole,
+    keys: &Spake2DerivedKeys,
+    proof: &PairIdentityProof,
+    rng: &mut impl RngCore,
+) -> CoordResult<PairConfirmFrame> {
+    mesh_crypto::spake2::seal_pair_confirm_frame_with_domain(
+        domain, slot_id, role, keys, &proof.0, rng,
+    )
+    .map_err(|err| match err {
+        CryptoError::InvalidEntry(msg) => CoordError::Serialization(msg),
+        other => CoordError::Crypto(other),
+    })
+}
+
 /// Verify constant-time key confirmation MAC, AEAD-decrypt [`PairIdentityProof`], and verify
-/// the peer's Ed25519 identity signature fail-closed.
+/// the peer's Ed25519 identity signature fail-closed using [`ProtocolDomain::EPSILON_DEFAULT`].
 pub fn open_pair_confirm_frame(
     slot_id: &str,
     expected_role: PairRole,
     keys: &Spake2DerivedKeys,
     frame: &PairConfirmFrame,
 ) -> CoordResult<PairIdentityProof> {
-    let inner =
-        epsilon_crypto::spake2::open_pair_confirm_frame(slot_id, expected_role, keys, frame)
-            .map_err(|err| match err {
-                CryptoError::InvalidInput(msg) => CoordError::InvalidInput(msg),
-                CryptoError::Crypto(msg) if msg.contains("signature") => {
-                    CoordError::InvalidSignature(msg)
-                }
-                CryptoError::Unauthorized(msg) => CoordError::IdentityMismatch {
-                    expected: expected_role.tag().to_owned(),
-                    actual: msg,
-                },
-                _ => CoordError::KeyConfirmationFailed,
-            })?;
+    open_pair_confirm_frame_with_domain(
+        ProtocolDomain::EPSILON_DEFAULT,
+        slot_id,
+        expected_role,
+        keys,
+        frame,
+    )
+}
+
+/// Verify constant-time key confirmation MAC, AEAD-decrypt [`PairIdentityProof`], and verify
+/// the peer's Ed25519 identity signature fail-closed under an explicit [`ProtocolDomain`].
+pub fn open_pair_confirm_frame_with_domain(
+    domain: ProtocolDomain,
+    slot_id: &str,
+    expected_role: PairRole,
+    keys: &Spake2DerivedKeys,
+    frame: &PairConfirmFrame,
+) -> CoordResult<PairIdentityProof> {
+    let inner = mesh_crypto::spake2::open_pair_confirm_frame_with_domain(
+        domain,
+        slot_id,
+        expected_role,
+        keys,
+        frame,
+    )
+    .map_err(|err| match err {
+        CryptoError::InvalidInput(msg) => CoordError::InvalidInput(msg),
+        CryptoError::Crypto(msg) if msg.contains("signature") => CoordError::InvalidSignature(msg),
+        CryptoError::Unauthorized(msg) => CoordError::IdentityMismatch {
+            expected: expected_role.tag().to_owned(),
+            actual: msg,
+        },
+        _ => CoordError::KeyConfirmationFailed,
+    })?;
     Ok(PairIdentityProof(inner))
 }
 
@@ -514,8 +633,7 @@ impl PairingBroker {
         }
         let mut arr = [0u8; 32];
         arr.copy_from_slice(&raw);
-        epsilon_crypto::spake2::validate_pake_point(&arr)
-            .map_err(|_| CoordError::InvalidPakePoint)?;
+        mesh_crypto::spake2::validate_pake_point(&arr).map_err(|_| CoordError::InvalidPakePoint)?;
         Ok(())
     }
 

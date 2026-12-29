@@ -2,7 +2,7 @@
 //!
 //! Hard Trustless Invariant (ADR 0027):
 //! - The relay forwards opaque E2EE ciphertext bytes strictly by blinded `{slot}` identifier
-//!   (`epsilon_crypto::validate_slot_id`), NEVER raw `PeerId`, and NEVER inspects stream payloads.
+//!   (`mesh_crypto::validate_slot_id`), NEVER raw `PeerId`, and NEVER inspects stream payloads.
 //! - Daemon slot registration requires a non-empty opaque `slot_claim_token` (supplied via
 //!   `X-Epsilon-Relay-Claim` header or first-frame `RelayOp::Auth`), whose SHA-256 hash is pinned
 //!   to `{slot}` in constant time so an attacker knowing `{slot}` can NEVER hijack or evict an
@@ -13,36 +13,53 @@
 //! - Enforces strict memory, slot, stream, frame-size, clamped per-stream directional credit
 //!   bounds, and fail-closed overflow teardown (zero silent frame drops or leaked stream entries).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+#[cfg(feature = "server")]
+use std::collections::{BTreeSet, VecDeque};
+#[cfg(feature = "server")]
+use std::sync::Arc;
+use std::sync::Mutex;
+#[cfg(feature = "server")]
 use std::time::Duration;
 
-use epsilon_crypto::{Clock, constant_time_eq, sha256, validate_slot_id};
+#[cfg(feature = "server")]
 use futures::{SinkExt, StreamExt};
 use http::header::{HeaderName, HeaderValue};
 use http::{HeaderMap, header};
+#[cfg(feature = "server")]
 use hyper_util::rt::TokioIo;
+#[cfg(feature = "server")]
+use mesh_crypto::{Clock, constant_time_eq};
+use mesh_crypto::{sha256, validate_slot_id};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "server")]
 use tokio::sync::{broadcast, mpsc};
+#[cfg(feature = "server")]
 use tokio_tungstenite::WebSocketStream;
+#[cfg(feature = "server")]
 use tokio_tungstenite::tungstenite::Message;
+#[cfg(feature = "server")]
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+#[cfg(feature = "server")]
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+#[cfg(feature = "server")]
 use tracing::{debug, warn};
 
-use crate::auth::{
-    CoordAuth, HEADER_NODE_CERT, HEADER_NODE_ID, HEADER_POW, HEADER_PUBKEY_HEX, HEADER_SIGNATURE,
-    HEADER_TIMESTAMP_MS, build_auth_headers, verify_pow_header, verify_private_auth,
-};
-use crate::config::{HostingMode, RelayStreamLimits};
+#[cfg(feature = "server")]
+use crate::auth::{CertVerifier, verify_pow_header_with_brand, verify_private_auth_with};
+use crate::auth::{CoordAuth, build_auth_headers_with_brand};
+use crate::brand::CoordBrandConfig;
+#[cfg(feature = "server")]
+use crate::config::HostingMode;
+use crate::config::RelayStreamLimits;
 use crate::error::{CoordError, CoordResult};
 
 /// Fixed 5-byte binary relay frame header: `[stream_id: u32 BE || relay_op: u8]`.
 pub const RELAY_HEADER_LEN: usize = 5;
 
-/// Optional native HTTP upgrade header carrying the daemon's opaque blind-relay slot ownership
+/// Default native HTTP upgrade header carrying the daemon's opaque blind-relay slot ownership
 /// claim token (`16..=256` non-whitespace ASCII bytes; hashed with SHA-256 on the relay).
-pub const HEADER_RELAY_CLAIM: &str = "x-epsilon-relay-claim";
+pub const HEADER_RELAY_CLAIM: &str = CoordBrandConfig::EPSILON_DEFAULT.header_relay_claim;
 
 const MIN_CLAIM_TOKEN_LEN: usize = 16;
 const MAX_CLAIM_TOKEN_LEN: usize = 256;
@@ -157,67 +174,92 @@ impl RelayAuthFrame {
         self
     }
 
-    /// Build a [`RelayAuthFrame`] from any [`CoordAuth`] strategy for a `GET <path>` upgrade.
-    pub fn from_coord_auth(auth: &CoordAuth, path: &str, now_ms: u64) -> CoordResult<Self> {
-        let headers = build_auth_headers(auth, "GET", path, &[], now_ms)?;
+    /// Build a [`RelayAuthFrame`] from any [`CoordAuth`] strategy for a `GET <path>` upgrade
+    /// using [`CoordBrandConfig::EPSILON_DEFAULT`].
+    pub fn from_coord_auth<Scope: Serialize>(
+        auth: &CoordAuth<Scope>,
+        path: &str,
+        now_ms: u64,
+    ) -> CoordResult<Self> {
+        Self::from_coord_auth_with_brand(auth, &CoordBrandConfig::EPSILON_DEFAULT, path, now_ms)
+    }
+
+    /// Build a [`RelayAuthFrame`] from any [`CoordAuth`] strategy for a `GET <path>` upgrade
+    /// using an explicit [`CoordBrandConfig`].
+    pub fn from_coord_auth_with_brand<Scope: Serialize>(
+        auth: &CoordAuth<Scope>,
+        brand: &CoordBrandConfig,
+        path: &str,
+        now_ms: u64,
+    ) -> CoordResult<Self> {
+        let headers = build_auth_headers_with_brand(auth, brand, "GET", path, &[], now_ms)?;
         let mut frame = Self::default();
         for (name, value) in headers {
-            match name.as_str() {
-                "authorization" => {
-                    if let Some(tok) = value.strip_prefix("Bearer ") {
-                        frame.token = Some(tok.to_owned());
-                    }
+            if name == "authorization" {
+                if let Some(tok) = value.strip_prefix("Bearer ") {
+                    frame.token = Some(tok.to_owned());
                 }
-                HEADER_NODE_ID => frame.node_id = Some(value),
-                HEADER_PUBKEY_HEX => frame.pubkey_hex = Some(value),
-                HEADER_TIMESTAMP_MS => {
-                    frame.timestamp_ms =
-                        Some(value.parse::<u64>().map_err(|_| {
-                            CoordError::InvalidInput("invalid timestamp".to_owned())
-                        })?);
-                }
-                HEADER_SIGNATURE => frame.signature = Some(value),
-                HEADER_NODE_CERT => frame.node_cert_b64 = Some(value),
-                HEADER_POW => frame.pow = Some(value),
-                _ => {}
+            } else if name == brand.header_node_id {
+                frame.node_id = Some(value);
+            } else if name == brand.header_pubkey_hex {
+                frame.pubkey_hex = Some(value);
+            } else if name == brand.header_timestamp_ms {
+                frame.timestamp_ms = Some(
+                    value
+                        .parse::<u64>()
+                        .map_err(|_| CoordError::InvalidInput("invalid timestamp".to_owned()))?,
+                );
+            } else if name == brand.header_signature {
+                frame.signature = Some(value);
+            } else if name == brand.header_node_cert {
+                frame.node_cert_b64 = Some(value);
+            } else if name == brand.header_pow {
+                frame.pow = Some(value);
             }
         }
         Ok(frame)
     }
 
-    /// Convert this auth frame into a synthetic HTTP [`HeaderMap`] verified by `auth.rs`.
+    /// Convert this auth frame into a synthetic HTTP [`HeaderMap`] verified by `auth.rs` using
+    /// [`CoordBrandConfig::EPSILON_DEFAULT`].
     pub fn to_header_map(&self) -> CoordResult<HeaderMap> {
+        self.to_header_map_with_brand(&CoordBrandConfig::EPSILON_DEFAULT)
+    }
+
+    /// Convert this auth frame into a synthetic HTTP [`HeaderMap`] verified by `auth.rs` using
+    /// an explicit [`CoordBrandConfig`].
+    pub fn to_header_map_with_brand(&self, brand: &CoordBrandConfig) -> CoordResult<HeaderMap> {
         let mut map = HeaderMap::new();
         if let Some(ref token) = self.token {
             let val = HeaderValue::from_str(&format!("Bearer {token}"))
                 .map_err(|_| CoordError::Unauthorized("invalid bearer token header".to_owned()))?;
             map.insert(header::AUTHORIZATION, val);
         }
-        let insert_custom =
-            |map: &mut HeaderMap, key: &'static str, val: &str| -> CoordResult<()> {
-                let hname = HeaderName::from_static(key);
-                let hval = HeaderValue::from_str(val)
-                    .map_err(|_| CoordError::Unauthorized(format!("invalid auth field {key}")))?;
-                map.insert(hname, hval);
-                Ok(())
-            };
+        let insert_custom = |map: &mut HeaderMap, key: &str, val: &str| -> CoordResult<()> {
+            let hname = HeaderName::from_bytes(key.as_bytes())
+                .map_err(|_| CoordError::Unauthorized(format!("invalid auth header {key}")))?;
+            let hval = HeaderValue::from_str(val)
+                .map_err(|_| CoordError::Unauthorized(format!("invalid auth field {key}")))?;
+            map.insert(hname, hval);
+            Ok(())
+        };
         if let Some(ref v) = self.node_id {
-            insert_custom(&mut map, HEADER_NODE_ID, v)?;
+            insert_custom(&mut map, brand.header_node_id, v)?;
         }
         if let Some(ref v) = self.pubkey_hex {
-            insert_custom(&mut map, HEADER_PUBKEY_HEX, v)?;
+            insert_custom(&mut map, brand.header_pubkey_hex, v)?;
         }
         if let Some(ts) = self.timestamp_ms {
-            insert_custom(&mut map, HEADER_TIMESTAMP_MS, &ts.to_string())?;
+            insert_custom(&mut map, brand.header_timestamp_ms, &ts.to_string())?;
         }
         if let Some(ref v) = self.signature {
-            insert_custom(&mut map, HEADER_SIGNATURE, v)?;
+            insert_custom(&mut map, brand.header_signature, v)?;
         }
         if let Some(ref v) = self.node_cert_b64 {
-            insert_custom(&mut map, HEADER_NODE_CERT, v)?;
+            insert_custom(&mut map, brand.header_node_cert, v)?;
         }
         if let Some(ref v) = self.pow {
-            insert_custom(&mut map, HEADER_POW, v)?;
+            insert_custom(&mut map, brand.header_pow, v)?;
         }
         Ok(map)
     }
@@ -238,20 +280,25 @@ pub fn hash_slot_claim_token(token: &str) -> CoordResult<[u8; 32]> {
     Ok(sha256(token.as_bytes()))
 }
 
-/// Extract and hash an optional `X-Epsilon-Relay-Claim` HTTP upgrade header fail-closed.
-pub(crate) fn parse_claim_token_header(headers: &HeaderMap) -> CoordResult<Option<[u8; 32]>> {
-    let mut vals = headers.get_all(HEADER_RELAY_CLAIM).iter();
+/// Extract and hash an optional daemon relay-claim HTTP upgrade header fail-closed.
+#[cfg(feature = "server")]
+pub(crate) fn parse_claim_token_header(
+    headers: &HeaderMap,
+    brand: &CoordBrandConfig,
+) -> CoordResult<Option<[u8; 32]>> {
+    let mut vals = headers.get_all(brand.header_relay_claim).iter();
     let Some(first) = vals.next() else {
         return Ok(None);
     };
     if vals.next().is_some() {
-        return Err(CoordError::InvalidInput(
-            "duplicate X-Epsilon-Relay-Claim header".to_owned(),
-        ));
+        return Err(CoordError::InvalidInput(format!(
+            "duplicate {} header",
+            brand.header_relay_claim
+        )));
     }
-    let raw = first
-        .to_str()
-        .map_err(|_| CoordError::InvalidInput("invalid X-Epsilon-Relay-Claim header".to_owned()))?;
+    let raw = first.to_str().map_err(|_| {
+        CoordError::InvalidInput(format!("invalid {} header", brand.header_relay_claim))
+    })?;
     hash_slot_claim_token(raw).map(Some)
 }
 
@@ -420,46 +467,70 @@ impl RelayFrame {
 }
 
 /// Evaluate upgrade HTTP headers for `/v1/relay/*`.
+#[cfg(feature = "server")]
 pub(crate) fn check_relay_upgrade_headers(
     mode: &HostingMode,
+    brand: &CoordBrandConfig,
+    cert_verifier: &dyn CertVerifier,
     headers: &HeaderMap,
     path: &str,
     now_ms: u64,
 ) -> CoordResult<bool> {
     match mode {
         HostingMode::Private(priv_cfg) => {
-            let has_upgrade_auth =
-                headers.contains_key(header::AUTHORIZATION) || headers.contains_key(HEADER_NODE_ID);
+            let has_upgrade_auth = headers.contains_key(header::AUTHORIZATION)
+                || headers.contains_key(brand.header_node_id);
             if !has_upgrade_auth {
                 return Ok(false);
             }
-            verify_private_auth(priv_cfg, headers, "GET", path, &[], now_ms)?;
+            verify_private_auth_with(
+                priv_cfg,
+                brand,
+                cert_verifier,
+                headers,
+                "GET",
+                path,
+                &[],
+                now_ms,
+            )?;
             Ok(true)
         }
         HostingMode::Open(open_cfg) => {
             if open_cfg.pow_difficulty_bits == 0 {
                 return Ok(true);
             }
-            let Some(pow_raw) = headers.get(HEADER_POW).and_then(|v| v.to_str().ok()) else {
+            let Some(pow_raw) = headers.get(brand.header_pow).and_then(|v| v.to_str().ok()) else {
                 return Ok(false);
             };
-            verify_pow_header(pow_raw, "GET", path, now_ms, open_cfg)?;
+            verify_pow_header_with_brand(pow_raw, brand, "GET", path, now_ms, open_cfg)?;
             Ok(true)
         }
     }
 }
 
 /// Verify a first-frame [`RelayAuthFrame`] against the server's [`HostingMode`].
+#[cfg(feature = "server")]
 pub(crate) fn verify_relay_auth_frame(
     mode: &HostingMode,
+    brand: &CoordBrandConfig,
+    cert_verifier: &dyn CertVerifier,
     auth: &RelayAuthFrame,
     path: &str,
     now_ms: u64,
 ) -> CoordResult<()> {
     match mode {
         HostingMode::Private(priv_cfg) => {
-            let headers = auth.to_header_map()?;
-            verify_private_auth(priv_cfg, &headers, "GET", path, &[], now_ms)
+            let headers = auth.to_header_map_with_brand(brand)?;
+            verify_private_auth_with(
+                priv_cfg,
+                brand,
+                cert_verifier,
+                &headers,
+                "GET",
+                path,
+                &[],
+                now_ms,
+            )
         }
         HostingMode::Open(open_cfg) => {
             if open_cfg.pow_difficulty_bits == 0 {
@@ -468,7 +539,7 @@ pub(crate) fn verify_relay_auth_frame(
             let pow = auth.pow.as_deref().ok_or_else(|| {
                 CoordError::InvalidPow("missing PoW solution in relay Auth frame".to_owned())
             })?;
-            verify_pow_header(pow, "GET", path, now_ms, open_cfg)
+            verify_pow_header_with_brand(pow, brand, "GET", path, now_ms, open_cfg)
         }
     }
 }
@@ -477,6 +548,7 @@ pub(crate) fn verify_relay_auth_frame(
 // Blind Relay Hub State
 // ============================================================================
 
+#[cfg(feature = "server")]
 struct DaemonEndpoint {
     daemon_id: u64,
     tx: mpsc::Sender<RelayFrame>,
@@ -484,11 +556,13 @@ struct DaemonEndpoint {
     streams: BTreeSet<u32>,
 }
 
+#[cfg(feature = "server")]
 struct ClientEndpoint {
     tx: mpsc::Sender<RelayFrame>,
     streams: BTreeSet<u32>,
 }
 
+#[allow(dead_code)]
 struct StreamRoute {
     slot_id: String,
     daemon_id: u64,
@@ -497,6 +571,7 @@ struct StreamRoute {
     d2c_credits: u32,
 }
 
+#[cfg(feature = "server")]
 struct SlotOwnerRecord {
     claim_token_hash: [u8; 32],
     last_touch_seq: u64,
@@ -504,12 +579,17 @@ struct SlotOwnerRecord {
 
 struct RelayHubInner {
     limits: RelayStreamLimits,
+    #[cfg(feature = "server")]
     next_conn_id: u64,
+    #[cfg(feature = "server")]
     next_slot_seq: u64,
     /// Remembered SHA-256 claim token hashes per slot (prevents unauthorized takeover/eviction
     /// both while active and across brief daemon reconnects; bounded by `max_relay_slots`).
+    #[cfg(feature = "server")]
     slot_owners: BTreeMap<String, SlotOwnerRecord>,
+    #[cfg(feature = "server")]
     daemons_by_slot: BTreeMap<String, DaemonEndpoint>,
+    #[cfg(feature = "server")]
     clients: BTreeMap<u64, ClientEndpoint>,
     /// `(client_id, client_stream_id) -> StreamRoute`
     client_streams: BTreeMap<(u64, u32), StreamRoute>,
@@ -517,6 +597,7 @@ struct RelayHubInner {
     daemon_streams: BTreeMap<(u64, u32), (u64, u32)>,
 }
 
+#[cfg(feature = "server")]
 enum OutboundTarget {
     Client {
         client_id: u64,
@@ -529,6 +610,7 @@ enum OutboundTarget {
     },
 }
 
+#[cfg(feature = "server")]
 type OutboundAction = (OutboundTarget, RelayFrame);
 
 /// Thread-safe, strictly bounded blind relay stream router shared across server tasks.
@@ -541,10 +623,15 @@ impl RelayHub {
         Self {
             inner: Mutex::new(RelayHubInner {
                 limits,
+                #[cfg(feature = "server")]
                 next_conn_id: 1,
+                #[cfg(feature = "server")]
                 next_slot_seq: 1,
+                #[cfg(feature = "server")]
                 slot_owners: BTreeMap::new(),
+                #[cfg(feature = "server")]
                 daemons_by_slot: BTreeMap::new(),
+                #[cfg(feature = "server")]
                 clients: BTreeMap::new(),
                 client_streams: BTreeMap::new(),
                 daemon_streams: BTreeMap::new(),
@@ -565,7 +652,10 @@ impl RelayHub {
         let inner = self.inner.lock().expect("relay hub lock poisoned");
         inner.client_streams.len().max(inner.daemon_streams.len())
     }
+}
 
+#[cfg(feature = "server")]
+impl RelayHub {
     fn channel_capacity(limits: &RelayStreamLimits) -> usize {
         limits.per_stream_queue_frames.clamp(1, 1024)
     }
@@ -1226,6 +1316,7 @@ impl RelayHub {
     }
 }
 
+#[cfg(feature = "server")]
 fn relay_ws_config(limits: &RelayStreamLimits) -> WebSocketConfig {
     let max_wire = limits
         .max_relay_frame_bytes
@@ -1236,6 +1327,7 @@ fn relay_ws_config(limits: &RelayStreamLimits) -> WebSocketConfig {
     cfg
 }
 
+#[cfg(feature = "server")]
 async fn close_ws_policy(ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) {
     let _ = ws
         .send(Message::Close(Some(CloseFrame {
@@ -1246,6 +1338,7 @@ async fn close_ws_policy(ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgrad
     let _ = ws.close(None).await;
 }
 
+#[cfg(feature = "server")]
 async fn read_first_auth_frame(
     ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     limits: &RelayStreamLimits,
@@ -1287,9 +1380,13 @@ async fn read_first_auth_frame(
 
 /// Complete mandatory first-frame `RelayOp::Auth` for client sockets if upgrade headers did not
 /// already authenticate.
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 async fn ensure_client_ws_authenticated(
     ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     hosting_mode: &HostingMode,
+    brand: &CoordBrandConfig,
+    cert_verifier: &dyn CertVerifier,
     clock: &Arc<dyn Clock>,
     path: &str,
     limits: &RelayStreamLimits,
@@ -1300,7 +1397,14 @@ async fn ensure_client_ws_authenticated(
     }
     let auth_frame = read_first_auth_frame(ws, limits).await?;
     let now_ms = clock.now_ms();
-    if let Err(err) = verify_relay_auth_frame(hosting_mode, &auth_frame, path, now_ms) {
+    if let Err(err) = verify_relay_auth_frame(
+        hosting_mode,
+        brand,
+        cert_verifier,
+        &auth_frame,
+        path,
+        now_ms,
+    ) {
         debug!(path = %path, error = %err, "relay client first-frame auth rejected");
         close_ws_policy(ws).await;
         return Err(());
@@ -1309,10 +1413,14 @@ async fn ensure_client_ws_authenticated(
 }
 
 /// Authenticate a daemon socket AND require a valid non-empty `slot_claim_token` (from
-/// `X-Epsilon-Relay-Claim` upgrade header OR first-frame `RelayOp::Auth`).
+/// the relay-claim upgrade header OR first-frame `RelayOp::Auth`).
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 async fn ensure_daemon_ws_authenticated_and_claimed(
     ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     hosting_mode: &HostingMode,
+    brand: &CoordBrandConfig,
+    cert_verifier: &dyn CertVerifier,
     clock: &Arc<dyn Clock>,
     path: &str,
     limits: &RelayStreamLimits,
@@ -1326,7 +1434,14 @@ async fn ensure_daemon_ws_authenticated_and_claimed(
     let auth_frame = read_first_auth_frame(ws, limits).await?;
     if !already_authenticated {
         let now_ms = clock.now_ms();
-        if let Err(err) = verify_relay_auth_frame(hosting_mode, &auth_frame, path, now_ms) {
+        if let Err(err) = verify_relay_auth_frame(
+            hosting_mode,
+            brand,
+            cert_verifier,
+            &auth_frame,
+            path,
+            now_ms,
+        ) {
             debug!(path = %path, error = %err, "relay daemon first-frame auth rejected");
             close_ws_policy(ws).await;
             return Err(());
@@ -1362,11 +1477,14 @@ async fn ensure_daemon_ws_authenticated_and_claimed(
 }
 
 /// Serve a daemon outbound registration WebSocket (`GET /v1/relay/daemon/{slot}/ws`).
+#[cfg(feature = "server")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_relay_daemon_ws(
     upgraded: hyper::upgrade::Upgraded,
     hub: Arc<RelayHub>,
     hosting_mode: HostingMode,
+    brand: CoordBrandConfig,
+    cert_verifier: Arc<dyn CertVerifier>,
     clock: Arc<dyn Clock>,
     slot_id: String,
     path: String,
@@ -1385,6 +1503,8 @@ pub(crate) async fn serve_relay_daemon_ws(
     let Ok(claim_hash) = ensure_daemon_ws_authenticated_and_claimed(
         &mut ws,
         &hosting_mode,
+        &brand,
+        cert_verifier.as_ref(),
         &clock,
         &path,
         &limits,
@@ -1473,10 +1593,14 @@ pub(crate) async fn serve_relay_daemon_ws(
 }
 
 /// Serve a client multiplexed stream WebSocket (`GET /v1/relay/client/ws`).
+#[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_relay_client_ws(
     upgraded: hyper::upgrade::Upgraded,
     hub: Arc<RelayHub>,
     hosting_mode: HostingMode,
+    brand: CoordBrandConfig,
+    cert_verifier: Arc<dyn CertVerifier>,
     clock: Arc<dyn Clock>,
     path: String,
     already_authenticated: bool,
@@ -1493,6 +1617,8 @@ pub(crate) async fn serve_relay_client_ws(
     if ensure_client_ws_authenticated(
         &mut ws,
         &hosting_mode,
+        &brand,
+        cert_verifier.as_ref(),
         &clock,
         &path,
         &limits,

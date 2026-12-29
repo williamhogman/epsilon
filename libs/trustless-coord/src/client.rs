@@ -6,17 +6,18 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epsilon_crypto::{Clock, Ed25519KeyPair, Zeroizing, decode_base64, encode_base64};
-use epsilon_proto::PeerId;
 use futures::StreamExt;
 use http::Method;
+use mesh_crypto::{Clock, Ed25519KeyPair, Zeroizing, decode_base64, encode_base64};
+use mesh_wire::PeerId;
 use rand::RngCore;
 use reqwest::StatusCode;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 
-use crate::auth::{CoordAuth, build_auth_headers};
+use crate::auth::{CoordAuth, build_auth_headers_with_brand};
+use crate::brand::CoordBrandConfig;
 use crate::config::CoordServerInfo;
 use crate::directory::{DirectoryEpochTracker, NodeAnnouncement, blinded_directory_key};
 use crate::error::{CoordError, CoordResult};
@@ -32,8 +33,8 @@ use crate::mailbox::{
 use crate::pairing::{
     CreatePairSlotRequest, CreatePairSlotResponse, PairConfirmAction, PairIdentityProof, PairRole,
     PairSlotPollResponse, Spake2Host, Spake2Joiner, SubmitPairAttemptRequest,
-    SubmitPairAttemptResponse, SubmitPairConfirmRequest, open_pair_confirm_frame,
-    seal_pair_confirm_frame,
+    SubmitPairAttemptResponse, SubmitPairConfirmRequest, open_pair_confirm_frame_with_domain,
+    seal_pair_confirm_frame_with_domain,
 };
 
 /// Result of a completed SPAKE2/PIN pairing handshake.
@@ -44,7 +45,7 @@ pub struct CompletedPairing {
     pub peer_proof: PairIdentityProof,
 }
 
-/// Fail-closed HTTP + WebSocket client for a single `epsilon-coord` instance.
+/// Fail-closed HTTP + WebSocket client for a single `trustless-coord` instance.
 #[derive(Clone)]
 pub struct CoordClient {
     base_url: String,
@@ -52,12 +53,17 @@ pub struct CoordClient {
     default_timeout: Duration,
     dns_override: Option<DnsLookupFn>,
     http: reqwest::Client,
-    auth: CoordAuth,
+    auth: CoordAuth<String>,
+    brand: CoordBrandConfig,
     clock: Arc<dyn Clock>,
 }
 
 impl CoordClient {
-    pub fn new(base_url: impl Into<String>, auth: CoordAuth, clock: Arc<dyn Clock>) -> Self {
+    pub fn new<Scope: AsRef<str>>(
+        base_url: impl Into<String>,
+        auth: CoordAuth<Scope>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         let allow_loopback = is_explicit_loopback_literal_url(&base_url);
         let http = build_hardened_http_client(COORD_DEFAULT_TIMEOUT, allow_loopback, None)
@@ -68,16 +74,17 @@ impl CoordClient {
             default_timeout: COORD_DEFAULT_TIMEOUT,
             dns_override: None,
             http,
-            auth,
+            auth: auth.into_string_scope(),
+            brand: CoordBrandConfig::EPSILON_DEFAULT,
             clock,
         }
     }
 
     /// Construct a `CoordClient` with an explicit [`SafeDnsResolver`] and timeout (used by
     /// offline adversarial DNS-rebinding & timeout tests).
-    pub fn with_transport(
+    pub fn with_transport<Scope: AsRef<str>>(
         base_url: impl Into<String>,
-        auth: CoordAuth,
+        auth: CoordAuth<Scope>,
         clock: Arc<dyn Clock>,
         timeout: Duration,
         dns_resolver: Arc<SafeDnsResolver>,
@@ -95,9 +102,20 @@ impl CoordClient {
             default_timeout,
             dns_override,
             http,
-            auth,
+            auth: auth.into_string_scope(),
+            brand: CoordBrandConfig::EPSILON_DEFAULT,
             clock,
         })
+    }
+
+    /// Attach a custom [`CoordBrandConfig`] for auth headers, PoW domain, and pairing crypto domain.
+    pub fn with_brand(mut self, brand: CoordBrandConfig) -> Self {
+        self.brand = brand;
+        self
+    }
+
+    pub fn brand(&self) -> &CoordBrandConfig {
+        &self.brand
     }
 
     pub fn base_url(&self) -> &str {
@@ -130,8 +148,14 @@ impl CoordClient {
         validate_http_target_url(&url, true, self.allow_loopback)?;
 
         let now_ms = self.clock.now_ms();
-        let auth_headers =
-            build_auth_headers(&self.auth, method.as_str(), path, &body_bytes, now_ms)?;
+        let auth_headers = build_auth_headers_with_brand(
+            &self.auth,
+            &self.brand,
+            method.as_str(),
+            path,
+            &body_bytes,
+            now_ms,
+        )?;
         let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
             .map_err(|e| CoordError::Transport(e.to_string()))?;
         let mut builder = self.http.request(reqwest_method, &url).timeout(timeout);
@@ -414,35 +438,49 @@ impl CoordClient {
             }
         };
 
-        let peer_proof =
-            match open_pair_confirm_frame(slot_id, PairRole::Joiner, &keys, joiner_confirm) {
-                Ok(p) => p,
-                Err(err) => {
-                    let report = self
-                        .submit_pair_confirm(
-                            slot_id,
-                            &SubmitPairConfirmRequest {
-                                attempt_id: attempt_id.to_owned(),
-                                role: PairRole::Host,
-                                action: PairConfirmAction::ReportFailure,
-                            },
-                        )
-                        .await;
-                    if let Err(CoordError::SlotBurned) = report {
-                        return Err(CoordError::SlotBurned);
-                    }
-                    return Err(err);
+        let domain = self.brand.crypto_domain;
+        let peer_proof = match open_pair_confirm_frame_with_domain(
+            domain,
+            slot_id,
+            PairRole::Joiner,
+            &keys,
+            joiner_confirm,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let report = self
+                    .submit_pair_confirm(
+                        slot_id,
+                        &SubmitPairConfirmRequest {
+                            attempt_id: attempt_id.to_owned(),
+                            role: PairRole::Host,
+                            action: PairConfirmAction::ReportFailure,
+                        },
+                    )
+                    .await;
+                if let Err(CoordError::SlotBurned) = report {
+                    return Err(CoordError::SlotBurned);
                 }
-            };
+                return Err(err);
+            }
+        };
 
-        let host_proof = PairIdentityProof::sign(
+        let host_proof = PairIdentityProof::sign_with_domain(
+            domain,
             PairRole::Host,
             host_node_id,
             host_keypair,
             host_x25519_pubkey_hex,
             &keys.transcript_hash,
         );
-        let host_frame = seal_pair_confirm_frame(slot_id, PairRole::Host, &keys, &host_proof, rng)?;
+        let host_frame = seal_pair_confirm_frame_with_domain(
+            domain,
+            slot_id,
+            PairRole::Host,
+            &keys,
+            &host_proof,
+            rng,
+        )?;
         self.submit_pair_confirm(
             slot_id,
             &SubmitPairConfirmRequest {
@@ -473,7 +511,8 @@ impl CoordClient {
         wait_ms: u64,
         rng: &mut impl RngCore,
     ) -> CoordResult<(String, crate::pairing::Spake2DerivedKeys, CompletedPairing)> {
-        let (joiner_pake, pb_bytes) = Spake2Joiner::start(slot_id, pin, rng)?;
+        let domain = self.brand.crypto_domain;
+        let (joiner_pake, pb_bytes) = Spake2Joiner::start_with_domain(domain, slot_id, pin, rng)?;
         let att = self
             .submit_pair_attempt(
                 slot_id,
@@ -490,15 +529,22 @@ impl CoordClient {
         pa.copy_from_slice(&pa_raw);
         let keys = joiner_pake.finish(&pa)?;
 
-        let joiner_proof = PairIdentityProof::sign(
+        let joiner_proof = PairIdentityProof::sign_with_domain(
+            domain,
             PairRole::Joiner,
             joiner_node_id,
             joiner_keypair,
             joiner_x25519_pubkey_hex,
             &keys.transcript_hash,
         );
-        let joiner_frame =
-            seal_pair_confirm_frame(slot_id, PairRole::Joiner, &keys, &joiner_proof, rng)?;
+        let joiner_frame = seal_pair_confirm_frame_with_domain(
+            domain,
+            slot_id,
+            PairRole::Joiner,
+            &keys,
+            &joiner_proof,
+            rng,
+        )?;
         self.submit_pair_confirm(
             slot_id,
             &SubmitPairConfirmRequest {
@@ -518,7 +564,13 @@ impl CoordClient {
         let Some(host_frame) = poll.host_confirm else {
             return Err(CoordError::KeyConfirmationFailed);
         };
-        let peer_proof = open_pair_confirm_frame(slot_id, PairRole::Host, &keys, &host_frame)?;
+        let peer_proof = open_pair_confirm_frame_with_domain(
+            domain,
+            slot_id,
+            PairRole::Host,
+            &keys,
+            &host_frame,
+        )?;
         let _ = self
             .submit_pair_confirm(
                 slot_id,
@@ -614,7 +666,14 @@ impl CoordClient {
             .as_str()
             .into_client_request()
             .map_err(|e| CoordError::Transport(e.to_string()))?;
-        let auth_headers = build_auth_headers(&self.auth, "GET", &path, &[], self.clock.now_ms())?;
+        let auth_headers = build_auth_headers_with_brand(
+            &self.auth,
+            &self.brand,
+            "GET",
+            &path,
+            &[],
+            self.clock.now_ms(),
+        )?;
         for (k, v) in auth_headers {
             let name = HeaderName::from_bytes(k.as_bytes())
                 .map_err(|e| CoordError::Transport(e.to_string()))?;

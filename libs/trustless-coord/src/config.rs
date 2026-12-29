@@ -1,23 +1,24 @@
-//! Configuration and public capability advertisement types for `epsilon-coord` (ADR 0027).
+//! Configuration and public capability advertisement types for `trustless-coord`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use epsilon_crypto::Zeroizing;
-use epsilon_proto::PeerId;
 use http::HeaderMap;
+use mesh_crypto::Zeroizing;
+use mesh_wire::PeerId;
 use serde::{Deserialize, Serialize};
 
+use crate::brand::CoordBrandConfig;
 use crate::discovery::{
     MAX_DISCOVERED_COORDS, validate_bare_domain, validate_discovered_coord_origin,
 };
 use crate::error::{CoordError, CoordResult};
 use crate::ui_static::{RELAY_CLIENT_WS_PATH, UiServeConfig};
 
-/// Wire protocol version advertised by `/v1/info`.
-pub const COORD_PROTOCOL_VERSION: &str = "epsilon-coord/v1";
+/// Default wire protocol version advertised by `/v1/info`.
+pub const COORD_PROTOCOL_VERSION: &str = CoordBrandConfig::EPSILON_DEFAULT.protocol_version;
 
 /// Default maximum failed pairing attempts before a pairing slot is permanently burned (`410 Gone`).
 pub const MAX_PAIR_ATTEMPTS: u8 = 3;
@@ -153,11 +154,11 @@ pub struct RelayConfig {
 /// Private operator hosting mode configuration (ADR 0027).
 ///
 /// Supports constant-time bearer token, Ed25519 `NodeId` allowlist (with pinned public key),
-/// and/or Personal Mesh root CA certificate verification (`epsilon_crypto::verify_node_cert`).
+/// and/or Personal Mesh root CA certificate verification (`mesh_crypto::verify_node_cert`).
 /// Fails closed if all mechanisms are empty.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PrivateModeConfig {
-    /// Optional bearer token verified in constant time via `epsilon_crypto::constant_time_eq`.
+    /// Optional bearer token verified in constant time via `mesh_crypto::constant_time_eq`.
     pub access_token: Option<String>,
     /// Allowed `PeerId`s mapped to their pinned 64-hex Ed25519 public key.
     /// If a `PeerId` is itself a 64-hex Ed25519 public key, it can also be inserted via
@@ -353,7 +354,7 @@ impl Default for MailboxLimits {
     }
 }
 
-/// Complete configuration for an `epsilon-coord` HTTP/WebSocket server instance.
+/// Complete configuration for a `trustless-coord` HTTP/WebSocket server instance.
 #[derive(Debug, Clone)]
 pub struct CoordServerConfig {
     pub bind_addr: SocketAddr,
@@ -374,11 +375,13 @@ pub struct CoordServerConfig {
     pub max_connections: usize,
     /// Optional static PWA WebUI hosting configuration (`--serve-ui <DIR>`).
     pub ui_serve: UiServeConfig,
-    /// Optional public DNS hostname for static `GET /.well-known/epsilon.json` (`--public-domain`).
+    /// Optional public DNS hostname for static well-known discovery (`--public-domain`).
     pub public_domain: Option<String>,
-    /// Optional explicit coordinator `https://` origins served by `GET /.well-known/epsilon.json`
+    /// Optional explicit coordinator `https://` origins served by static well-known discovery
     /// (`--well-known-coord`, max 2). Overrides `public_domain` when non-empty.
     pub well_known_coords: Vec<String>,
+    /// Wire-level brand and cryptographic domain configuration (defaults to Epsilon parity).
+    pub brand: CoordBrandConfig,
 }
 
 impl Default for CoordServerConfig {
@@ -398,6 +401,7 @@ impl Default for CoordServerConfig {
             ui_serve: UiServeConfig::default(),
             public_domain: None,
             well_known_coords: Vec::new(),
+            brand: CoordBrandConfig::EPSILON_DEFAULT,
         }
     }
 }
@@ -433,6 +437,7 @@ impl CoordServerConfig {
 
     /// Validate server configuration fail-closed before binding.
     pub fn validate(&self) -> CoordResult<()> {
+        self.brand.validate()?;
         if self.max_connections == 0 {
             return Err(CoordError::InvalidInput(
                 "max_connections must be >= 1".to_owned(),
