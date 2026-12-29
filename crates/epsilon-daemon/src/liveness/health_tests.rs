@@ -1,34 +1,23 @@
+use std::path::Path;
+use std::sync::Arc;
+
+use epsilon_core::ProcessIdentity;
+use epsilon_proto::{AgentHealthSnapshot, TaskId};
+use proc_liveness::os::{DetachedSamplerHarness, SamplerCommandKind};
+
 use super::*;
 
 // Hold sampler commands until the test explicitly delivers a sample. Drop the
 // receiver first so shutdown never waits on the single-slot test queue.
 struct Harness {
-    commands: mpsc::Receiver<SamplerCommand>,
+    sampler: DetachedSamplerHarness<SessionId, TaskId, PeerId, ProjectSlug>,
     registry: ProcessWatchdogRegistry,
 }
 
 impl Harness {
     fn new(home: &Path) -> Self {
-        let (cmd_tx, commands) = mpsc::sync_channel(1);
-        Self {
-            commands,
-            registry: ProcessWatchdogRegistry {
-                home_dir: home.to_owned(),
-                forensics_dir: home.join("forensics"),
-                guard: KillSafetyGuard::for_current_process(None),
-                cgroup_mgr: Arc::new(CgroupV2Manager::non_cgroup()),
-                active_tasks: Arc::new(ActiveTasksStore::new(home)),
-                shm_slot: Arc::default(),
-                shared: Arc::default(),
-                sampler: DedicatedSamplerThread {
-                    cmd_tx,
-                    handle: Mutex::new(None),
-                },
-                watchdog_mode: WatchdogMode::Observe,
-                enforcement_mode: EnforcementMode::Observe,
-                max_snooze_extensions: SubprocessWatchdogConfig::default().max_snooze_extensions,
-            },
-        }
+        let (registry, sampler) = ProcessWatchdogRegistry::new_detached_for_test(home);
+        Self { sampler, registry }
     }
 
     fn register(&self, key: &str, sample: &AgentHealthSnapshot) -> Arc<str> {
@@ -51,19 +40,11 @@ impl Harness {
             started_at_ms: 0,
             max_wall_ms: None,
         });
-        let SamplerCommand::RegisterTask(_, registration) = self.commands.try_recv().unwrap()
-        else {
-            panic!("expected registration");
-        };
-        registration
+        self.sampler.recv_registration()
     }
 
     fn publish(&self, registration: &Arc<str>, sample: &AgentHealthSnapshot) {
-        self.registry
-            .shared
-            .lock()
-            .unwrap()
-            .publish_health(registration, Box::new(sample.clone()));
+        self.sampler.publish_health(registration, sample.clone());
     }
 }
 
@@ -94,10 +75,10 @@ fn unregister_fences_late_health_even_with_a_full_queue_and_reused_key() {
     sampler.publish(&registration, &old);
     assert!(registry.snapshot_health(sid).is_none());
     assert!(registry.list_health().is_empty());
-    assert!(matches!(
-        sampler.commands.try_recv(),
-        Ok(SamplerCommand::UpdateOutput { .. })
-    ));
+    assert_eq!(
+        sampler.sampler.try_recv_kind(),
+        Some(SamplerCommandKind::UpdateOutput)
+    );
 
     let new = sample("session", Some("task"), 2);
     let replacement = sampler.register("key", &new);
@@ -156,10 +137,10 @@ fn unregister_distinguishes_foreground_tasks_without_task_ids() {
     registry.unregister_task("first", sid, None);
     sampler.publish(&first_key, &first);
     assert_eq!(registry.snapshot_health(sid).as_ref(), Some(&second));
-    assert!(matches!(
-        sampler.commands.try_recv(),
-        Ok(SamplerCommand::UnregisterTask { .. })
-    ));
+    assert_eq!(
+        sampler.sampler.try_recv_kind(),
+        Some(SamplerCommandKind::UnregisterTask)
+    );
 
     let promoted = sample("session", Some("promoted"), 2);
     registry.promote_task_to_background("second", TaskId::from("promoted"));

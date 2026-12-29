@@ -13,10 +13,14 @@ use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use epsilon_core::{ProcessTreeSample, canonical_forensic_json_bytes, forensic_bundle_sha256_hex};
-use epsilon_proto::{
-    DescendantForensicRow, FaultClass, FaultEnforcementTrack, ForensicBundle,
-    ForensicCaptureStatus, PeerId, ProjectSlug, SessionId,
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::classifier::{
+    ProcessTreeSample, canonical_forensic_json_bytes, forensic_bundle_sha256_hex,
+};
+use crate::types::{
+    DescendantForensicRow, FaultClass, FaultEnforcementTrack, ForensicBundle, ForensicCaptureStatus,
 };
 
 /// Default maximum serialized forensic bundle size (`F1-C5`, TBD, measure first).
@@ -68,11 +72,11 @@ pub fn redact_secrets(input: &str) -> String {
 
 /// Build a canonical [`ForensicBundle`] strictly in memory from a live [`ProcessTreeSample`].
 #[allow(clippy::too_many_arguments)]
-pub fn build_forensic_bundle_in_memory(
+pub fn build_forensic_bundle_in_memory<SessionKey, PeerKey, ProjectKey>(
     bundle_id: String,
-    session_id: SessionId,
-    target_peer_id: Option<PeerId>,
-    project_slug: Option<ProjectSlug>,
+    session_id: SessionKey,
+    target_peer_id: Option<PeerKey>,
+    project_slug: Option<ProjectKey>,
     incident_epoch: u64,
     captured_at_ms: u64,
     fault_class: FaultClass,
@@ -82,7 +86,12 @@ pub fn build_forensic_bundle_in_memory(
     deduplicated_tail: &str,
     platform_tracking_mode: &str,
     max_bytes: usize,
-) -> ForensicBundle {
+) -> ForensicBundle<SessionKey, PeerKey, ProjectKey>
+where
+    SessionKey: Serialize,
+    PeerKey: Serialize,
+    ProjectKey: Serialize,
+{
     let mut process_tree = Vec::new();
     if let Some(tree) = sample {
         for node in tree.nodes.values() {
@@ -170,11 +179,16 @@ pub fn build_forensic_bundle_in_memory(
 /// Persist `bundle` atomically (`0600`, `O_CREAT | O_EXCL | O_NOFOLLOW`, `sync_data`, `rename`,
 /// parent dir `fsync`). On ANY write/ENOSPC/permission error, degrades cleanly to
 /// [`ForensicCaptureStatus::Degraded`] while preserving `bundle_sha256` (`F1-C5`).
-pub fn persist_forensic_bundle_or_degrade(
+pub fn persist_forensic_bundle_or_degrade<SessionKey, PeerKey, ProjectKey>(
     forensics_root: &Path,
-    mut bundle: ForensicBundle,
-) -> ForensicBundle {
-    let safe_sid = sanitize_component(bundle.session_id.as_str());
+    mut bundle: ForensicBundle<SessionKey, PeerKey, ProjectKey>,
+) -> ForensicBundle<SessionKey, PeerKey, ProjectKey>
+where
+    SessionKey: AsRef<str> + Serialize,
+    PeerKey: Serialize,
+    ProjectKey: Serialize,
+{
+    let safe_sid = sanitize_component(bundle.session_id.as_ref());
     let safe_id = sanitize_component(&bundle.bundle_id);
     let session_dir = forensics_root.join(&safe_sid);
     let final_path = session_dir.join(format!("{safe_id}.json"));
@@ -205,12 +219,17 @@ pub fn persist_forensic_bundle_or_degrade(
 }
 
 /// Read a persisted [`ForensicBundle`] from `<forensics_root>/<sid>/<bundle_id>.json`.
-pub fn load_forensic_bundle(
+pub fn load_forensic_bundle<SessionKey, PeerKey, ProjectKey>(
     forensics_root: &Path,
-    session_id: &SessionId,
+    session_id: &SessionKey,
     bundle_id: Option<&str>,
-) -> io::Result<Option<ForensicBundle>> {
-    let session_dir = forensics_root.join(sanitize_component(session_id.as_str()));
+) -> io::Result<Option<ForensicBundle<SessionKey, PeerKey, ProjectKey>>>
+where
+    SessionKey: AsRef<str> + DeserializeOwned,
+    PeerKey: DeserializeOwned,
+    ProjectKey: DeserializeOwned,
+{
+    let session_dir = forensics_root.join(sanitize_component(session_id.as_ref()));
     if !session_dir.exists() {
         return Ok(None);
     }
@@ -234,7 +253,7 @@ pub fn load_forensic_bundle(
         last
     };
     let raw = std::fs::read(&path)?;
-    let parsed: ForensicBundle = serde_json::from_slice(&raw)
+    let parsed: ForensicBundle<SessionKey, PeerKey, ProjectKey> = serde_json::from_slice(&raw)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     Ok(Some(parsed))
 }
@@ -348,8 +367,8 @@ mod tests {
     #[test]
     fn persists_atomically_0600_and_degrades_cleanly_on_unwritable_path() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let sid = SessionId::from("sess-f1");
-        let bundle = build_forensic_bundle_in_memory(
+        let sid = "sess-f1".to_owned();
+        let bundle: ForensicBundle = build_forensic_bundle_in_memory(
             "for-001".to_owned(),
             sid.clone(),
             None,

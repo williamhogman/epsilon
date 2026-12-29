@@ -21,9 +21,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use epsilon_core::ProcessIdentity;
-use epsilon_proto::{SessionId, TaskId};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+
+use crate::types::ProcessIdentity;
 
 use super::cgroup_v2::{CgroupTeardownOutcome, CgroupV2Manager};
 use super::{KillGuardRefused, KillSafetyGuard};
@@ -40,13 +41,17 @@ pub const DEFAULT_SIGKILL_REAP_POLL_MS: u64 = 150;
 /// Cgroup `populated 0` poll budget before deferring `rmdir` (TBD, measure first).
 pub const DEFAULT_CGROUP_EMPTY_POLL_MS: u64 = 250;
 
+fn default_none<T>() -> Option<T> {
+    None
+}
+
 /// Persisted record for one live supervised `bash` process tree (`#6 §3.4`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActiveTaskRecord {
+pub struct ActiveTaskRecord<SessionKey = String, TaskKey = String> {
     pub task_key: String,
-    pub session_id: SessionId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<TaskId>,
+    pub session_id: SessionKey,
+    #[serde(default = "default_none", skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskKey>,
     pub root: ProcessIdentity,
     pub root_pgid: i32,
     pub proc_tag: String,
@@ -58,20 +63,24 @@ pub struct ActiveTaskRecord {
     pub started_at_ms: u64,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-struct ActiveTasksManifest {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ActiveTasksManifest<SessionKey = String, TaskKey = String> {
     schema_version: u32,
-    tasks: BTreeMap<String, ActiveTaskRecord>,
+    tasks: BTreeMap<String, ActiveTaskRecord<SessionKey, TaskKey>>,
 }
 
 /// Atomic `<home>/active_tasks.json` persistence store (`0600` + `O_NOFOLLOW` + rename + `fsync`).
 #[derive(Debug)]
-pub struct ActiveTasksStore {
+pub struct ActiveTasksStore<SessionKey = String, TaskKey = String> {
     path: PathBuf,
-    records: Mutex<BTreeMap<String, ActiveTaskRecord>>,
+    records: Mutex<BTreeMap<String, ActiveTaskRecord<SessionKey, TaskKey>>>,
 }
 
-impl ActiveTasksStore {
+impl<SessionKey, TaskKey> ActiveTasksStore<SessionKey, TaskKey>
+where
+    SessionKey: Clone + Serialize + DeserializeOwned,
+    TaskKey: Clone + Serialize + DeserializeOwned,
+{
     pub fn new(home_dir: &Path) -> Self {
         let path = home_dir.join(ACTIVE_TASKS_FILENAME);
         let initial = load_active_tasks_file(&path).unwrap_or_default();
@@ -85,7 +94,7 @@ impl ActiveTasksStore {
         &self.path
     }
 
-    pub fn upsert(&self, record: ActiveTaskRecord) -> io::Result<()> {
+    pub fn upsert(&self, record: ActiveTaskRecord<SessionKey, TaskKey>) -> io::Result<()> {
         let snapshot = {
             let mut guard = self.records.lock().unwrap_or_else(|p| p.into_inner());
             guard.insert(record.task_key.clone(), record);
@@ -124,7 +133,7 @@ impl ActiveTasksStore {
         persist_active_tasks_file(&self.path, &snapshot)
     }
 
-    pub fn list(&self) -> Vec<ActiveTaskRecord> {
+    pub fn list(&self) -> Vec<ActiveTaskRecord<SessionKey, TaskKey>> {
         self.records
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -420,11 +429,15 @@ impl GraduatedTeardownEngine {
     ///
     /// Handles BOTH live-root entries AND dead-root entries whose cgroup or
     /// `escaped_descendants` survived daemon crash!
-    pub fn reap_active_tasks_on_boot(
-        store: &ActiveTasksStore,
+    pub fn reap_active_tasks_on_boot<SessionKey, TaskKey>(
+        store: &ActiveTasksStore<SessionKey, TaskKey>,
         guard: &KillSafetyGuard,
         cgroup_mgr: &CgroupV2Manager,
-    ) -> BootReapReport {
+    ) -> BootReapReport
+    where
+        SessionKey: Clone + Serialize + DeserializeOwned,
+        TaskKey: Clone + Serialize + DeserializeOwned,
+    {
         let mut report = BootReapReport::default();
         let records = store.list();
         report.records_inspected = records.len();
@@ -579,7 +592,7 @@ fn is_untraced_stopped_t(pid: u32) -> bool {
             && st.state_char == 'T'
         {
             let (tracer, _) = super::linux_proc::read_proc_status_fields(pid);
-            return tracer == epsilon_proto::Sampled::Available(0);
+            return tracer == crate::types::Sampled::Available(0);
         }
         false
     }
@@ -740,20 +753,30 @@ fn discover_live_tree_identities(
     found.into_values().collect()
 }
 
-fn load_active_tasks_file(path: &Path) -> io::Result<BTreeMap<String, ActiveTaskRecord>> {
+fn load_active_tasks_file<SessionKey, TaskKey>(
+    path: &Path,
+) -> io::Result<BTreeMap<String, ActiveTaskRecord<SessionKey, TaskKey>>>
+where
+    SessionKey: DeserializeOwned,
+    TaskKey: DeserializeOwned,
+{
     if !path.exists() {
         return Ok(BTreeMap::new());
     }
     let raw = std::fs::read(path)?;
-    let parsed: ActiveTasksManifest = serde_json::from_slice(&raw)
+    let parsed: ActiveTasksManifest<SessionKey, TaskKey> = serde_json::from_slice(&raw)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
     Ok(parsed.tasks)
 }
 
-fn persist_active_tasks_file(
+fn persist_active_tasks_file<SessionKey, TaskKey>(
     path: &Path,
-    records: &BTreeMap<String, ActiveTaskRecord>,
-) -> io::Result<()> {
+    records: &BTreeMap<String, ActiveTaskRecord<SessionKey, TaskKey>>,
+) -> io::Result<()>
+where
+    SessionKey: Clone + Serialize,
+    TaskKey: Clone + Serialize,
+{
     let dir = path.parent().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

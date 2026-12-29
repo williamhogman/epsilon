@@ -1,0 +1,24 @@
+[package]
+name = "proc-liveness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic zero-false-positive process-tree liveness classifier, subprocess watchdog FSM, and optional Unix OS supervisor (Linux cgroup v2 /proc/pidfd, macOS libproc)"
+
+[features]
+default = []
+os = ["dep:libc", "dep:tokio", "dep:tracing"]
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints.clippy]
+disallowed_types = "forbid"
+disallowed_methods = "deny"

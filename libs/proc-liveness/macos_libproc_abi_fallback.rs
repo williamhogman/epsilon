@@ -1,0 +1,52 @@
+/// Static Darwin LP64 (arm64 / x86_64) `<libproc.h>`, `<sys/proc_info.h>`, and `<sys/resource.h>`
+/// ABI table emitted when cross-compiling for `target_os = "macos"` from a non-macOS host.
+///
+/// Native macOS builds (`HOST` containing `apple-darwin`) compile and run the C ABI probe against
+/// the local Apple SDK headers instead of using this static fallback.
+pub const MACOS_LIBPROC_ABI_FALLBACK: &str = "\
+pub const EXPECTED_SIZE_PROC_BSDINFO: usize = 136;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_FLAGS: usize = 0;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_STATUS: usize = 4;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_PID: usize = 12;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_PPID: usize = 16;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_UID: usize = 20;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_PGID: usize = 100;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_COMM: usize = 48;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_START_TVSEC: usize = 120;
+pub const EXPECTED_OFFSET_PROC_BSDINFO_START_TVUSEC: usize = 128;
+pub const EXPECTED_SIZE_PROC_TASKINFO: usize = 96;
+pub const EXPECTED_OFFSET_PROC_TASKINFO_RESIDENT_SIZE: usize = 8;
+pub const EXPECTED_OFFSET_PROC_TASKINFO_TOTAL_USER: usize = 16;
+pub const EXPECTED_OFFSET_PROC_TASKINFO_TOTAL_SYSTEM: usize = 24;
+pub const EXPECTED_OFFSET_PROC_TASKINFO_FAULTS: usize = 52;
+pub const EXPECTED_OFFSET_PROC_TASKINFO_THREADNUM: usize = 84;
+pub const EXPECTED_SIZE_PROC_THREADINFO: usize = 112;
+pub const EXPECTED_OFFSET_PROC_THREADINFO_USER_TIME: usize = 0;
+pub const EXPECTED_OFFSET_PROC_THREADINFO_SYSTEM_TIME: usize = 8;
+pub const EXPECTED_OFFSET_PROC_THREADINFO_RUN_STATE: usize = 24;
+pub const EXPECTED_OFFSET_PROC_THREADINFO_FLAGS: usize = 28;
+pub const EXPECTED_SIZE_RUSAGE_INFO_V4: usize = 296;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_USER_TIME: usize = 16;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_SYSTEM_TIME: usize = 24;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_CHILD_USER_TIME: usize = 96;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_CHILD_SYSTEM_TIME: usize = 104;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_DISKIO_READ: usize = 144;
+pub const EXPECTED_OFFSET_RUSAGE_INFO_V4_DISKIO_WRITE: usize = 152;
+pub const EXPECTED_SIZE_PROC_FDINFO: usize = 8;
+pub const EXPECTED_OFFSET_PROC_FDINFO_FD: usize = 0;
+pub const EXPECTED_OFFSET_PROC_FDINFO_FDTYPE: usize = 4;
+pub const EXPECTED_SIZE_PIPE_FDINFO: usize = 184;
+pub const EXPECTED_OFFSET_PIPE_FDINFO_HANDLE: usize = 160;
+pub const EXPECTED_OFFSET_PIPE_FDINFO_PEERHANDLE: usize = 168;
+pub const EXPECTED_SIZE_SOCKET_FDINFO: usize = 792;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_FAMILY: usize = 184;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_KIND: usize = 256;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_SOI_PCB: usize = 168;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CONN_PCB: usize = 272;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CADDR: usize = 535;
+pub const EXPECTED_OFFSET_SOCKET_FDINFO_UNSI_CADDR_SUN_PATH: usize = 537;
+pub const EXPECTED_SIZE_VNODE_FDINFOWITHPATH: usize = 1200;
+pub const EXPECTED_OFFSET_VNODE_FDINFOWITHPATH_PATH: usize = 176;
+pub const EXPECTED_SIZE_PROC_VNODEPATHINFO: usize = 2352;
+pub const EXPECTED_OFFSET_PROC_VNODEPATHINFO_CWD_PATH: usize = 152;
+";
