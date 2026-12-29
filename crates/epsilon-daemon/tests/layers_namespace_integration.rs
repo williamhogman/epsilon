@@ -1,22 +1,16 @@
 //! End-to-end integration tests for `[D74]` strict 5-layer orthogonal RPC namespace consolidation
 //! and Layer-5 unified `Inbox` projection (ADR 0020, `PR-01`, `PR-02`, `PR-08`):
-//! - `mesh.bus.id` <-> `bus.id` identity parity
-//! - `mesh.cert.{issue,verify}` <-> `bus.cert.{issue,verify}` bidirectional interop
-//! - `mesh.rendezvous.{announce,discover,post,poll}` <-> `bus.rendezvous.*` bidirectional interop
+//! - `mesh.bus.id` canonical identity + fail-closed retirement of legacy `bus.*` / v1 rendezvous RPCs
 //! - `session.set_tools` <-> `session.set_model` parity (and retired cache/file RPCs `[D92]`)
 //! - `inbox.list` backwards-compatible `"approvals"` + `"pending_count"` alongside additive
 //!   `"items"`, `"open_decisions_count"`, `"open_alerts_count"`, and fail-closed `kind` filtering.
-//!
-//! Zero internet calls (`[D8]`): all rendezvous traffic hits an in-process loopback
-//! `RendezvousServer` (`127.0.0.1:0`).
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_bus::{RendezvousServer, SwarmKey};
-use epsilon_core::{ApprovalQueueStore, Clock, decode_base64, encode_base64, hash_swarm_id};
+use epsilon_core::{ApprovalQueueStore, Clock};
 use epsilon_daemon::layers_rpc::{
     ArchitectureLayer, LAYER_NAMESPACE_MAP, canonical_rpc_alias, rpc_architecture_layer,
 };
@@ -26,7 +20,7 @@ use epsilon_daemon::{
 };
 use epsilon_proto::{
     InboxItem, InboxItemKind, NodeTrustTier, PeerId, ProjectSlug, RemoteDispatchOp,
-    RemoteDispatchRequest, RpcError, SignedJoinCert, SwarmId, WorkspaceMode,
+    RemoteDispatchRequest, RpcError, SwarmId, WorkspaceMode,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -127,362 +121,51 @@ fn expect_rpc_err(res: Result<Value, RpcClientError>, context: &str) -> RpcError
     }
 }
 
-fn encode_hex_lower(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
 // -----------------------------------------------------------------------------
-// 1. Layer-1 `mesh.bus.id` <-> `bus.id` Identity Parity
+// 1. Layer-1 `mesh.bus.id` Canonical Identity & Retired Legacy `bus.*` Fail-Closed
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn mesh_bus_id_matches_legacy_bus_id_exactly() {
+async fn mesh_bus_id_is_deterministic_and_retired_bus_rpcs_fail_closed() {
     let daemon = TestDaemon::start().await;
     let client = daemon.connect().await;
 
-    let mesh_id = client
+    let first = client
         .call("mesh.bus.id", json!({}))
         .await
-        .expect("mesh.bus.id");
-    let legacy_id = client.call("bus.id", json!({})).await.expect("bus.id");
+        .expect("mesh.bus.id first");
+    let second = client
+        .call("mesh.bus.id", Value::Null)
+        .await
+        .expect("mesh.bus.id second");
+    assert_eq!(first["peer_id"], second["peer_id"]);
+    assert_eq!(first["public_key_hex"], second["public_key_hex"]);
+    assert_eq!(first["key_path"], second["key_path"]);
 
-    assert_eq!(mesh_id["peer_id"], legacy_id["peer_id"]);
-    assert_eq!(mesh_id["public_key_hex"], legacy_id["public_key_hex"]);
-    assert_eq!(mesh_id["key_path"], legacy_id["key_path"]);
-    assert_eq!(canonical_rpc_alias("bus.id"), Some("mesh.bus.id"));
-    assert_eq!(
-        rpc_architecture_layer("mesh.bus.id"),
-        Some(ArchitectureLayer::MeshTransport)
-    );
+    for retired in [
+        "bus.id",
+        "bus.cert.issue",
+        "bus.cert.verify",
+        "bus.rendezvous.announce",
+        "bus.rendezvous.discover",
+        "bus.rendezvous.post",
+        "bus.rendezvous.poll",
+        "mesh.cert.issue",
+        "mesh.cert.verify",
+        "mesh.rendezvous.announce",
+        "mesh.rendezvous.discover",
+        "mesh.rendezvous.post",
+        "mesh.rendezvous.poll",
+    ] {
+        let err = expect_rpc_err(client.call(retired, json!({})).await, retired);
+        assert_eq!(
+            err.code,
+            RpcError::METHOD_NOT_FOUND,
+            "retired RPC '{retired}' must fail closed with METHOD_NOT_FOUND"
+        );
+    }
 
     daemon.shutdown().await;
-}
-
-// -----------------------------------------------------------------------------
-// 2. Layer-1 `mesh.cert.{issue,verify}` <-> `bus.cert.{issue,verify}` Interop
-// -----------------------------------------------------------------------------
-
-#[tokio::test]
-async fn mesh_cert_and_legacy_bus_cert_interoperate_bidirectionally() {
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-    let daemon = TestDaemon::start_with_clock(clock).await;
-    let client = daemon.connect().await;
-
-    let peer_id = client
-        .call("mesh.bus.id", json!({}))
-        .await
-        .expect("mesh.bus.id")["peer_id"]
-        .as_str()
-        .expect("peer_id string")
-        .to_owned();
-
-    // Direction A: issue via canonical `mesh.cert.issue`, verify via legacy `bus.cert.verify`.
-    let issued_mesh = client
-        .call(
-            "mesh.cert.issue",
-            json!({
-                "swarm_id": "layer-interop",
-                "project": "epsilon",
-                "peer_id": &peer_id,
-                "role": "worker",
-                "ttl_ms": 60_000,
-            }),
-        )
-        .await
-        .expect("mesh.cert.issue");
-    let cert_from_mesh: SignedJoinCert =
-        serde_json::from_value(issued_mesh["cert"].clone()).expect("deserialize cert");
-    let ca_pk_mesh = issued_mesh["ca_public_key_hex"]
-        .as_str()
-        .expect("ca_public_key_hex")
-        .to_owned();
-
-    let verified_by_legacy = client
-        .call(
-            "bus.cert.verify",
-            json!({
-                "cert": &cert_from_mesh,
-                "transport_peer_id": &peer_id,
-                "swarm_id": "layer-interop",
-                "project": "epsilon",
-                "ca_public_key_hex": &ca_pk_mesh,
-            }),
-        )
-        .await
-        .expect("bus.cert.verify on mesh-issued cert");
-    assert_eq!(verified_by_legacy["valid"], json!(true));
-    assert_eq!(verified_by_legacy["role"], json!("worker"));
-
-    // Direction B: issue via legacy `bus.cert.issue`, verify via canonical `mesh.cert.verify`.
-    let issued_legacy = client
-        .call(
-            "bus.cert.issue",
-            json!({
-                "swarm_id": "layer-interop",
-                "project": "epsilon",
-                "peer_id": &peer_id,
-                "role": "coordinator",
-                "ttl_ms": 60_000,
-            }),
-        )
-        .await
-        .expect("bus.cert.issue");
-    assert_eq!(issued_legacy["ca_public_key_hex"], json!(ca_pk_mesh));
-    let cert_from_legacy: SignedJoinCert =
-        serde_json::from_value(issued_legacy["cert"].clone()).expect("deserialize legacy cert");
-
-    let verified_by_mesh = client
-        .call(
-            "mesh.cert.verify",
-            json!({
-                "cert": &cert_from_legacy,
-                "transport_peer_id": &peer_id,
-                "swarm_id": "layer-interop",
-                "project": "epsilon",
-            }),
-        )
-        .await
-        .expect("mesh.cert.verify on legacy-issued cert");
-    assert_eq!(verified_by_mesh["valid"], json!(true));
-    assert_eq!(verified_by_mesh["role"], json!("coordinator"));
-
-    // Fail-closed parity: invalid TTL rejected identically on both methods (`PR-08`).
-    let bad_params = json!({
-        "swarm_id": "layer-interop",
-        "peer_id": &peer_id,
-        "role": "worker",
-        "ttl_ms": 0,
-    });
-    let err_mesh = expect_rpc_err(
-        client.call("mesh.cert.issue", bad_params.clone()).await,
-        "mesh.cert.issue ttl=0",
-    );
-    let err_legacy = expect_rpc_err(
-        client.call("bus.cert.issue", bad_params).await,
-        "bus.cert.issue ttl=0",
-    );
-    assert_eq!(err_mesh.code, RpcError::INVALID_PARAMS);
-    assert_eq!(err_mesh.code, err_legacy.code);
-    assert_eq!(err_mesh.message, err_legacy.message);
-
-    daemon.shutdown().await;
-}
-
-// -----------------------------------------------------------------------------
-// 3. Layer-1 `mesh.rendezvous.*` <-> `bus.rendezvous.*` Interop
-// -----------------------------------------------------------------------------
-
-#[tokio::test]
-async fn mesh_rendezvous_and_legacy_bus_rendezvous_interoperate_seamlessly() {
-    let server = RendezvousServer::bind_loopback()
-        .await
-        .expect("bind loopback rendezvous server");
-    let url = server.base_url();
-
-    let daemon_a = TestDaemon::start().await;
-    let daemon_b = TestDaemon::start().await;
-    let client_a = daemon_a.connect().await;
-    let client_b = daemon_b.connect().await;
-
-    let peer_a = client_a
-        .call("mesh.bus.id", json!({}))
-        .await
-        .expect("peer A id")["peer_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let peer_b = client_b.call("bus.id", json!({})).await.expect("peer B id")["peer_id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    let swarm_id = "layer1-rendezvous-interop";
-    let expected_hash = hash_swarm_id(&SwarmId::from(swarm_id));
-
-    // Daemon A announces via canonical `mesh.rendezvous.announce`.
-    let ann_a = client_a
-        .call(
-            "mesh.rendezvous.announce",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "direct_addrs": ["127.0.0.1:42001"],
-                "ttl_ms": 60_000,
-            }),
-        )
-        .await
-        .expect("mesh.rendezvous.announce");
-    assert_eq!(ann_a["swarm_id_hash"], json!(expected_hash));
-
-    // Daemon B announces via legacy `bus.rendezvous.announce`.
-    let ann_b = client_b
-        .call(
-            "bus.rendezvous.announce",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "direct_addrs": ["127.0.0.1:42002"],
-                "ttl_ms": 60_000,
-            }),
-        )
-        .await
-        .expect("bus.rendezvous.announce");
-    assert_eq!(ann_b["swarm_id_hash"], json!(expected_hash));
-
-    // Discover via BOTH `mesh.rendezvous.discover` and `bus.rendezvous.discover` and assert parity.
-    let disc_mesh = client_a
-        .call(
-            "mesh.rendezvous.discover",
-            json!({ "url": &url, "swarm_id": swarm_id }),
-        )
-        .await
-        .expect("mesh.rendezvous.discover");
-    let disc_legacy = client_b
-        .call(
-            "bus.rendezvous.discover",
-            json!({ "url": &url, "swarm_id": swarm_id }),
-        )
-        .await
-        .expect("bus.rendezvous.discover");
-    assert_eq!(disc_mesh, disc_legacy);
-
-    let peers = disc_mesh["peers"].as_array().expect("peers array");
-    let discovered_ids: Vec<&str> = peers
-        .iter()
-        .map(|p| p["peer_id"].as_str().expect("peer_id"))
-        .collect();
-    assert!(discovered_ids.contains(&peer_a.as_str()));
-    assert!(discovered_ids.contains(&peer_b.as_str()));
-
-    // Encrypted envelope interop: post via `mesh.rendezvous.post`, poll via `bus.rendezvous.poll`,
-    // and vice versa.
-    let key = SwarmKey::from_bytes([0x5a; 32]);
-    let key_hex = encode_hex_lower(key.as_bytes());
-    let msg_from_a = b"canonical mesh payload";
-    let msg_from_b = b"legacy bus payload";
-
-    let post_a = client_a
-        .call(
-            "mesh.rendezvous.post",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "payload_b64": encode_base64(msg_from_a),
-            }),
-        )
-        .await
-        .expect("mesh.rendezvous.post");
-    let seq_a = post_a["seq"].as_u64().expect("seq_a");
-
-    let post_b = client_b
-        .call(
-            "bus.rendezvous.post",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "payload_b64": encode_base64(msg_from_b),
-            }),
-        )
-        .await
-        .expect("bus.rendezvous.post");
-    let seq_b = post_b["seq"].as_u64().expect("seq_b");
-    assert!(seq_b > seq_a);
-
-    // `bus.rendezvous.poll` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
-    let retired_legacy_poll = expect_rpc_err(
-        client_b
-            .call(
-                "bus.rendezvous.poll",
-                json!({
-                    "url": &url,
-                    "swarm_id": swarm_id,
-                    "key_hex": &key_hex,
-                    "after_seq": 0,
-                }),
-            )
-            .await,
-        "retired bus.rendezvous.poll",
-    );
-    assert_eq!(retired_legacy_poll.code, RpcError::METHOD_NOT_FOUND);
-
-    // Tracked deprecated `mesh.rendezvous.poll` shim (pending Wave 2C CLI removal) still decrypts
-    // both envelopes cleanly AND increments its zero-token atomic usage counter!
-    let poll_via_mesh = client_a
-        .call(
-            "mesh.rendezvous.poll",
-            json!({
-                "url": &url,
-                "swarm_id": swarm_id,
-                "key_hex": &key_hex,
-                "after_seq": 0,
-            }),
-        )
-        .await
-        .expect("mesh.rendezvous.poll");
-
-    let envelopes = poll_via_mesh["envelopes"]
-        .as_array()
-        .expect("envelopes array");
-    assert_eq!(envelopes.len(), 2);
-    assert_eq!(
-        decode_base64(envelopes[0]["payload_b64"].as_str().unwrap()).unwrap(),
-        msg_from_a
-    );
-    assert_eq!(
-        decode_base64(envelopes[1]["payload_b64"].as_str().unwrap()).unwrap(),
-        msg_from_b
-    );
-
-    // Verify zero-token atomic shim counters in `daemon.info` and `layers.info` (ADR 0021 OPP-13).
-    let info_a = client_a
-        .call("daemon.info", json!({}))
-        .await
-        .expect("daemon.info A");
-    assert_eq!(
-        info_a["legacy_shim_usage"]["removal_threshold"],
-        json!("TBD, measure first")
-    );
-    assert_eq!(
-        info_a["legacy_shim_usage"]["counts"]["mesh.rendezvous.poll"],
-        json!(1)
-    );
-    let info_b = client_b
-        .call("daemon.info", json!({}))
-        .await
-        .expect("daemon.info B");
-    assert_eq!(
-        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.post"],
-        json!(1)
-    );
-    assert_eq!(
-        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.announce"],
-        json!(1)
-    );
-    assert_eq!(
-        info_b["legacy_shim_usage"]["counts"]["bus.rendezvous.discover"],
-        json!(1)
-    );
-    let layers_b = client_b
-        .call("layers.info", json!({}))
-        .await
-        .expect("layers.info B");
-    assert_eq!(layers_b["removal_threshold"], json!("TBD, measure first"));
-    assert_eq!(
-        layers_b["legacy_shim_usage"]["counts"]["bus.rendezvous.post"],
-        json!(1)
-    );
-
-    daemon_a.shutdown().await;
-    daemon_b.shutdown().await;
-    server.shutdown().await;
 }
 
 // -----------------------------------------------------------------------------
@@ -755,9 +438,6 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
     );
     assert_eq!(empty_err.code, RpcError::INVALID_PARAMS);
 
-    // Invoke one `bus.*` shim to verify multi-shim zero-token counting.
-    let _ = client.call("bus.id", json!({})).await.expect("bus.id");
-
     let info_after = client
         .call("daemon.info", json!({}))
         .await
@@ -770,11 +450,7 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
         info_after["legacy_shim_usage"]["counts"]["session.set_tools"],
         json!(2)
     );
-    assert_eq!(
-        info_after["legacy_shim_usage"]["counts"]["bus.id"],
-        json!(1)
-    );
-    assert_eq!(info_after["legacy_shim_usage"]["total"], json!(3));
+    assert_eq!(info_after["legacy_shim_usage"]["total"], json!(2));
 
     let layers_info = client
         .call("layers.info", json!({}))
@@ -784,7 +460,7 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
         layers_info["removal_threshold"],
         json!("TBD, measure first")
     );
-    assert_eq!(layers_info["legacy_shim_usage"]["total"], json!(3));
+    assert_eq!(layers_info["legacy_shim_usage"]["total"], json!(2));
     assert_eq!(
         canonical_rpc_alias("session.set_tools"),
         Some("session.set_model")

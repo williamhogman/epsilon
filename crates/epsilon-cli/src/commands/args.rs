@@ -71,7 +71,7 @@ pub struct Cli {
 Command Groups:
   Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
   Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
-  Mesh & Pairing:     bootstrap, pair, mesh, bus, coord, policy, cp, git-sync
+  Mesh & Pairing:     bootstrap, pair, mesh, coord, policy, cp, git-sync
   Daemon & Models:    daemon, models, mcp
   Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
@@ -796,8 +796,7 @@ pub enum Commands {
     Pair(super::pair::PairArgs),
     /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
     Mesh(crate::mesh::MeshArgs),
-    /// Manage zero-trust `epsilon-bus` identities, swarm CA certs, and rendezvous.
-    Bus(crate::bus::BusArgs),
+
     /// Run or interact with trustless global `epsilon-coord` coordinators.
     Coord(super::coord::CoordArgs),
     /// Inspect or configure local-only receiver-side inbound execution policy.

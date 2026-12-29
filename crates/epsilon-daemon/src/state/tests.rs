@@ -1282,7 +1282,7 @@ async fn inbound_dispatch_ack_offloaded_does_not_block_iroh_supervisor() {
     let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
 
     let peer_b = PeerId::from(
-        test_rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+        test_rpc_ok(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
             .as_str()
             .expect("peer_b"),
     );
@@ -1525,7 +1525,7 @@ async fn late_spawn_dispatch_ack_never_resurrects_killed_proxy_or_overwrites_fin
     )
     .await;
     let peer_b = PeerId::from(
-        test_rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+        test_rpc_ok(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
             .as_str()
             .expect("peer_b"),
     );

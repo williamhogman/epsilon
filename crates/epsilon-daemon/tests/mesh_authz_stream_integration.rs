@@ -8,13 +8,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use epsilon_bus::{
-    Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer, RendezvousServerConfig, SwarmKey,
-    sign_contact_card_v1,
-};
+use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer, RendezvousServerConfig};
 use epsilon_core::{
     Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
-    SignatureSigner,
+    SignatureSigner, sign_peer_endpoint_record,
 };
 use epsilon_daemon::{
     DaemonConfig, DaemonServer, DaemonState, MeshControlFrame, RpcClient, RpcClientError,
@@ -176,7 +173,7 @@ async fn pair_node(
 ) -> PeerId {
     let joiner_peer = PeerId::parse(
         joiner_rpc
-            .call("bus.id", json!({}))
+            .call("mesh.bus.id", json!({}))
             .await
             .expect("bus.id joiner")["peer_id"]
             .as_str()
@@ -1005,8 +1002,17 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
     let dev_key =
         Ed25519KeyPair::load_from_file(&dev.home_dir.join("bus.key")).expect("dev bus.key");
     let fresh_epoch = clock.now_ms() + 10_000;
-    let fresh_record = sign_contact_card_v1(&dev_key, fresh_epoch, new_addrs.clone(), None)
-        .expect("sign fresh endpoint record");
+    let fresh_record = sign_peer_endpoint_record(
+        SignedPeerEndpointRecord {
+            peer_id: dev_key.peer_id(),
+            endpoint_epoch_ms: fresh_epoch,
+            direct_addrs: new_addrs.clone(),
+            relay_url: None,
+            signature_hex: String::new(),
+        },
+        &dev_key,
+    )
+    .expect("sign fresh endpoint record");
 
     let announce_bytes = serde_json::to_vec(&MeshControlFrame::EndpointAnnounce {
         endpoint_record: fresh_record,
@@ -1019,11 +1025,15 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
         .expect("fresh EndpointAnnounce applied");
 
     // Stale lower-epoch record pointing to dead address MUST be ignored fail-closed!
-    let stale_record = sign_contact_card_v1(
+    let stale_record = sign_peer_endpoint_record(
+        SignedPeerEndpointRecord {
+            peer_id: dev_key.peer_id(),
+            endpoint_epoch_ms: fresh_epoch - 1,
+            direct_addrs: vec!["127.0.0.1:1".to_owned()],
+            relay_url: None,
+            signature_hex: String::new(),
+        },
         &dev_key,
-        fresh_epoch - 1,
-        vec!["127.0.0.1:1".to_owned()],
-        None,
     )
     .expect("sign stale endpoint record");
     let stale_bytes = serde_json::to_vec(&MeshControlFrame::EndpointAnnounce {
@@ -1046,19 +1056,37 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
     drop(t2);
 
     // =========================================================================
-    // Layer 1: Zero-knowledge Rendezvous `ContactCard` fallback after poisoning stale addr!
+    // Layer 1: Zero-knowledge Rendezvous `/v2` `ContactCard` fallback after poisoning stale addr!
     // =========================================================================
-    let rdv_server = RendezvousServer::bind(RendezvousServerConfig::default())
-        .await
-        .expect("bind loopback rendezvous server");
+    let rdv_server = RendezvousServer::bind(RendezvousServerConfig {
+        clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
+        ..RendezvousServerConfig::default()
+    })
+    .await
+    .expect("bind loopback rendezvous server");
     let rdv_url = rdv_server.base_url().to_owned();
-    let contact_key = SwarmKey::from_bytes([0x5A; 32]);
+    let rdv_key_hex = "5a".repeat(32);
 
     // Restart `dev` a second time for a fresh port AND poison `owner`'s cached endpoint for `dev`
-    // with an unreachable address so ONLY the Rendezvous `ContactCard` can heal it!
+    // with an unreachable address so ONLY the Rendezvous `/v2` `ContactCard` can heal it!
     clock.advance_ms(5_000);
     dev.restart(Arc::clone(&clock)).await;
     let rdv_new_addrs = dev.local_direct_addrs().await;
+    let rpc_dev2 = dev.client().await;
+    for cli in [&rpc_owner, &rpc_dev2] {
+        cli.call(
+            "mesh.rendezvous.configure",
+            json!({
+                "url": rdv_url,
+                "key_hex": rdv_key_hex,
+                "enabled": true,
+            }),
+        )
+        .await
+        .expect("configure /v2 rendezvous");
+    }
+    drop(rpc_dev2);
+
     owner
         .state()
         .iroh_transport()
@@ -1068,24 +1096,21 @@ async fn self_healing_endpoint_refresh_layer0_and_rendezvous_contact_card_after_
         .await
         .expect("poison owner cached endpoint");
 
-    // `dev` publishes its signed encrypted `ContactCard` to loopback Rendezvous.
+    // `dev` publishes its signed encrypted `/v2` `ContactCard` to loopback Rendezvous.
     dev.state()
-        .publish_local_contact_card_to_rendezvous(&rdv_url, &contact_key)
+        .publish_local_contact_card()
         .await
-        .expect("dev publishes encrypted contact card");
+        .expect("dev publishes encrypted /v2 contact card");
 
-    // `owner` fetches & verifies peer `ContactCard`s from Rendezvous and heals `dev`'s address!
-    let applied: Vec<SignedPeerEndpointRecord> = owner
+    // `owner` fetches & verifies `dev`'s `/v2` `ContactCard` from Rendezvous and heals `dev`'s address!
+    let resolved = owner
         .state()
-        .fetch_peer_contact_cards_from_rendezvous(&rdv_url, &contact_key)
+        .resolve_peer_contact_card(&peer_dev)
         .await
-        .expect("owner fetches contact cards from rendezvous");
-    assert!(
-        applied
-            .iter()
-            .any(|c| c.peer_id == peer_dev && c.direct_addrs == rdv_new_addrs),
-        "owner must apply dev's freshly published ContactCard from Rendezvous"
-    );
+        .expect("owner resolves /v2 contact card from rendezvous")
+        .expect("dev /v2 contact card must exist");
+    assert_eq!(resolved.peer_id, peer_dev);
+    assert_eq!(resolved.direct_addrs, rdv_new_addrs);
 
     // Immediately verify live `/epsilon/rpc/1` tunnel succeeds over the healed Rendezvous address!
     let (t3, _) = open_tunnel(&owner.socket_path, "dev-restartable").await;
@@ -1305,7 +1330,7 @@ async fn review_fix_round1_authz_containment_projection_and_antiloop_regressions
     // Pair `unscoped_owner` with explicit capability tags so `node_selector` resolves to it.
     let peer_unscoped_owner = PeerId::parse(
         rpc_unscoped_owner
-            .call("bus.id", json!({}))
+            .call("mesh.bus.id", json!({}))
             .await
             .expect("bus.id unscoped_owner")["peer_id"]
             .as_str()

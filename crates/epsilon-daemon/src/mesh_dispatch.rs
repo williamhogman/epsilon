@@ -9,12 +9,11 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, compiler_fence};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use epsilon_bus::{
-    CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
-    RendezvousClient, SwarmKey,
+    ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
     ApprovalQueueStore, BusTransport, CardTriageStore, CoreError, CoreResult, DispatchDedupLog,
@@ -24,6 +23,7 @@ use epsilon_core::{
     sign_dispatch_ack, sign_dispatch_request, validate_policy_config, verify_dispatch_ack,
     verify_dispatch_request, verify_mobile_approval_decision,
 };
+use epsilon_proto::is_strict_64_lower_hex;
 use epsilon_proto::{
     ALPN_DISPATCH, AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
     BoardPayload, Card, CardKind, CardLifecycleState, CardTriageOp, DEFAULT_MAX_DISPATCH_TTL_MS,
@@ -40,8 +40,8 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio::task::JoinSet;
 
 use crate::mesh_rpc::{
-    ensure_private_dir_created, path_exists_no_symlink, read_private_json,
-    write_private_json_atomic,
+    ZeroizingBytes, ensure_private_dir_created, parse_hex_swarm_key, path_exists_no_symlink,
+    read_private_json, write_private_json_atomic, zeroize_string,
 };
 use crate::state::{
     DaemonState, error_codes, map_core_err, parse_optional_params, parse_params, validate_id_slug,
@@ -292,7 +292,7 @@ impl fmt::Debug for InboxPollRemoteParams {
 
 impl Drop for InboxPollRemoteParams {
     fn drop(&mut self) {
-        zeroize_string_in_place(&mut self.key_hex);
+        zeroize_string(&mut self.key_hex);
     }
 }
 
@@ -316,7 +316,7 @@ impl fmt::Debug for InboxPairingUriParams {
 
 impl Drop for InboxPairingUriParams {
     fn drop(&mut self) {
-        zeroize_string_in_place(&mut self.key_hex);
+        zeroize_string(&mut self.key_hex);
     }
 }
 
@@ -5208,72 +5208,8 @@ pub(crate) fn owner_cert_allows_project(
         })
 }
 
-fn is_strict_64_lower_hex(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-struct ZeroizingBytes(Vec<u8>);
-
-impl Drop for ZeroizingBytes {
-    fn drop(&mut self) {
-        zeroize_bytes_in_place(&mut self.0);
-        self.0.clear();
-    }
-}
-
-fn zeroize_bytes_in_place(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, writable byte inside `buf`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn zeroize_string_in_place(s: &mut String) {
-    // SAFETY: writing `0u8` to every initialized byte preserves valid UTF-8.
-    let bytes = unsafe { s.as_bytes_mut() };
-    zeroize_bytes_in_place(bytes);
-    s.clear();
-}
-
-fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 pub(crate) fn parse_strict_swarm_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
-    let bytes = key_hex.as_bytes();
-    if bytes.len() != CHACHA20_POLY1305_KEY_LEN * 2 {
-        return Err(RpcError::new(
-            RpcError::INVALID_PARAMS,
-            "invalid key_hex: expected exactly 64 lowercase hexadecimal characters",
-        ));
-    }
-    let mut raw = [0u8; CHACHA20_POLY1305_KEY_LEN];
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for (i, pair) in pairs.iter().enumerate() {
-        let Some(hi) = decode_lower_hex_nibble(pair[0]) else {
-            zeroize_bytes_in_place(&mut raw);
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "invalid key_hex: expected 64 lowercase hexadecimal characters",
-            ));
-        };
-        let Some(lo) = decode_lower_hex_nibble(pair[1]) else {
-            zeroize_bytes_in_place(&mut raw);
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "invalid key_hex: expected 64 lowercase hexadecimal characters",
-            ));
-        };
-        raw[i] = (hi << 4) | lo;
-    }
-    let key = SwarmKey::from_bytes(raw);
-    zeroize_bytes_in_place(&mut raw);
-    Ok(key)
+    parse_hex_swarm_key(key_hex, true, "key_hex")
 }
 
 // -----------------------------------------------------------------------------
@@ -6148,7 +6084,7 @@ mod tests {
 
         // Pair B into A so A has an active peer in PeerStore.
         call_daemon_rpc(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
-        let peer_b = call_daemon_rpc(&state_b, "bus.id", json!({})).await["peer_id"]
+        let peer_b = call_daemon_rpc(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
             .as_str()
             .unwrap()
             .to_owned();
@@ -6243,11 +6179,11 @@ mod tests {
         // Pair B (online) and C (offline) into A's Personal Mesh.
         let init_a = call_daemon_rpc(&state_a, "mesh.init", json!({ "label": "laptop" })).await;
         let peer_a = init_a["peer_id"].as_str().unwrap().to_owned();
-        let peer_b = call_daemon_rpc(&state_b, "bus.id", json!({})).await["peer_id"]
+        let peer_b = call_daemon_rpc(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
             .as_str()
             .unwrap()
             .to_owned();
-        let peer_c = call_daemon_rpc(&state_c, "bus.id", json!({})).await["peer_id"]
+        let peer_c = call_daemon_rpc(&state_c, "mesh.bus.id", json!({})).await["peer_id"]
             .as_str()
             .unwrap()
             .to_owned();

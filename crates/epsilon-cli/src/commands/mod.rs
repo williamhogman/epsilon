@@ -344,7 +344,6 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Cp(args)) => run_cp_command(&transport, args, json_out).await,
         Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args, json_out).await,
-        Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args, json_out).await,
         Some(Commands::Bootstrap(args)) => {
             crate::mesh::run_bootstrap(
                 &transport,

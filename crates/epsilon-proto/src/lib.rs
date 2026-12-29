@@ -106,6 +106,7 @@ pub use mesh::{
     StreamScope, TransportPath, TunnelOpenResponse, WebAuthnApprovalAssertion,
     WebAuthnCredentialRecord,
 };
+pub use mesh_wire::is_strict_64_lower_hex;
 pub use model::{
     ModelConfig, ModelProvider, PromptMode, ProviderErrorMeta, StreamWatchdogPhase, ThinkingLevel,
     TokenUsage, provider_for_model,

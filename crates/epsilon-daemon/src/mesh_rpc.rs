@@ -21,8 +21,7 @@ use std::time::Duration;
 use epsilon_bus::{
     AuthorizedNode, CHACHA20_POLY1305_KEY_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
     Ed25519KeyPairExt, Ed25519Verifier, IrohBusConfig, IrohBusTransport, KeySource,
-    PeerTransportTelemetry, RelayConfig, RendezvousClient, SwarmKey, sign_contact_card_v1,
-    validate_http_relay_url,
+    PeerTransportTelemetry, RelayConfig, SwarmKey, validate_http_relay_url,
 };
 use epsilon_core::{
     CoreError, CoreResult, EnvelopeCipher, MeshNodeAuthorizer, MultiScopeAuthorizer, PeerStore,
@@ -1552,6 +1551,26 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh CA lookup worker panicked: {err}")))?
     }
 
+    /// **Layer 1 (Mesh & Transport)** — Load or atomically generate (`0600`) this daemon's
+    /// persistent Ed25519 mesh peer identity (`mesh.bus.id`).
+    pub(crate) async fn rpc_mesh_bus_id(&self, params: Value) -> Result<Value, RpcError> {
+        #[derive(Debug, Default, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct MeshBusIdParams {}
+        let _: MeshBusIdParams = parse_optional_params(params)?;
+        let key_path = self.config().home_dir.join("bus.key");
+        let keypair = self.load_or_generate_bus_identity_key().await?;
+        let peer_id = keypair.peer_id();
+        let public_key_hex = keypair.public_key_hex();
+        drop(keypair);
+
+        Ok(json!({
+            "peer_id": peer_id,
+            "public_key_hex": public_key_hex,
+            "key_path": key_path.to_string_lossy(),
+        }))
+    }
+
     pub(crate) async fn load_or_generate_bus_identity_key(
         &self,
     ) -> Result<Ed25519KeyPair, RpcError> {
@@ -2041,101 +2060,6 @@ impl DaemonState {
         delivered
     }
 
-    /// Optional Layer-1 zero-knowledge Rendezvous `ContactCard` beacon publish helper (`[D52]`,
-    /// ADR 0024). Zero overhead unless explicitly invoked with a configured rendezvous URL.
-    pub async fn publish_local_contact_card_to_rendezvous(
-        &self,
-        rendezvous_url: &str,
-        contact_key: &SwarmKey,
-    ) -> CoreResult<()> {
-        let Some(transport) = self.iroh_transport().await else {
-            return Err(CoreError::InvalidState(
-                "live iroh transport is not active".to_owned(),
-            ));
-        };
-        let ca_hex = self
-            .load_mesh_ca_public_key_hex()
-            .await?
-            .ok_or_else(|| CoreError::InvalidState("mesh CA public key missing".to_owned()))?;
-        let local_key = self
-            .load_or_generate_bus_identity_key()
-            .await
-            .map_err(|e| CoreError::Io(e.message))?;
-        let snap = transport.local_endpoint_snapshot();
-        let card = sign_contact_card_v1(
-            &local_key,
-            self.next_local_endpoint_epoch(),
-            snap.direct_addrs,
-            snap.relay_url,
-        )?;
-        let mut nonce = [0u8; 12];
-        OsRng
-            .try_fill_bytes(&mut nonce)
-            .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
-        let client = RendezvousClient::new(rendezvous_url)?;
-        client
-            .publish_contact_card_v1(&ca_hex, contact_key, &card, &nonce)
-            .await?;
-        Ok(())
-    }
-
-    /// Optional Layer-1 zero-knowledge Rendezvous `ContactCard` fallback fetch helper (`[D52]`,
-    /// ADR 0024), applying freshly verified peer endpoints directly to `IrohBusTransport` and
-    /// `<home>/mesh/peers.json`.
-    pub async fn fetch_peer_contact_cards_from_rendezvous(
-        &self,
-        rendezvous_url: &str,
-        contact_key: &SwarmKey,
-    ) -> CoreResult<Vec<SignedPeerEndpointRecord>> {
-        let ca_hex = self
-            .load_mesh_ca_public_key_hex()
-            .await?
-            .ok_or_else(|| CoreError::InvalidState("mesh CA public key missing".to_owned()))?;
-        let local_peer = self
-            .load_or_generate_bus_identity_key()
-            .await
-            .map_err(|e| CoreError::Io(e.message))?
-            .peer_id();
-        let client = RendezvousClient::new(rendezvous_url)?;
-        let cards = client
-            .fetch_contact_cards_v1(&ca_hex, contact_key, 0)
-            .await?;
-        let transport_opt = self.iroh_transport().await;
-        let peer_store_opt = self.load_persisted_peer_store().await?;
-        let mut applied = Vec::new();
-        for (_seq, card) in cards {
-            if card.peer_id == local_peer {
-                continue;
-            }
-            if let Some(ref store) = peer_store_opt {
-                let Some(rec) = store.peers().get(&card.peer_id) else {
-                    continue;
-                };
-                if rec.revoked || store.is_peer_revoked(&card.peer_id) {
-                    continue;
-                }
-            }
-            if let Some(ref transport) = transport_opt {
-                let _ = transport
-                    .apply_observed_peer_endpoint(
-                        card.peer_id.clone(),
-                        card.direct_addrs.clone(),
-                        card.relay_url.clone(),
-                    )
-                    .await;
-            }
-            self.persist_observed_peer_endpoint(
-                &card.peer_id,
-                &card.direct_addrs,
-                card.relay_url.as_deref(),
-                self.clock().now_ms(),
-            )
-            .await;
-            applied.push(card);
-        }
-        Ok(applied)
-    }
-
     /// Spawn at most one cancellable background inbound `iroh` frame supervisor task for
     /// `transport` whenever `enable_iroh_inbound_supervisor` is enabled and the daemon is not
     /// draining (`[D66]`, `[D71]`, `PR-08`).
@@ -2583,31 +2507,52 @@ pub(crate) fn generate_mesh_cert_id() -> Result<String, RpcError> {
 }
 
 fn parse_recovery_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
+    parse_hex_swarm_key(key_hex, false, "recovery_key_hex")
+}
+
+pub(crate) fn parse_hex_swarm_key(
+    key_hex: &str,
+    strict_lower: bool,
+    label: &str,
+) -> Result<SwarmKey, RpcError> {
     let bytes = key_hex.as_bytes();
-    if bytes.len() != CHACHA20_POLY1305_KEY_LEN * 2 {
+    let expected_len = CHACHA20_POLY1305_KEY_LEN * 2;
+    if bytes.len() != expected_len {
+        let qualifiers = if strict_lower { "lowercase " } else { "" };
         return Err(RpcError::new(
             RpcError::INVALID_PARAMS,
             format!(
-                "invalid recovery_key_hex: expected exactly {} hexadecimal characters",
-                CHACHA20_POLY1305_KEY_LEN * 2
+                "invalid {label}: expected exactly {expected_len} {qualifiers}hexadecimal characters"
             ),
         ));
     }
     let mut raw = [0u8; CHACHA20_POLY1305_KEY_LEN];
     let (pairs, _) = bytes.as_chunks::<2>();
     for (i, pair) in pairs.iter().enumerate() {
-        let Some(hi) = decode_hex_nibble(pair[0]) else {
+        let Some(hi) = decode_hex_nibble(pair[0], strict_lower) else {
             zeroize_bytes(&mut raw);
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "invalid recovery_key_hex: non-hexadecimal character",
+                if strict_lower {
+                    format!(
+                        "invalid {label}: expected {expected_len} lowercase hexadecimal characters"
+                    )
+                } else {
+                    format!("invalid {label}: non-hexadecimal character")
+                },
             ));
         };
-        let Some(lo) = decode_hex_nibble(pair[1]) else {
+        let Some(lo) = decode_hex_nibble(pair[1], strict_lower) else {
             zeroize_bytes(&mut raw);
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "invalid recovery_key_hex: non-hexadecimal character",
+                if strict_lower {
+                    format!(
+                        "invalid {label}: expected {expected_len} lowercase hexadecimal characters"
+                    )
+                } else {
+                    format!("invalid {label}: non-hexadecimal character")
+                },
             ));
         };
         raw[i] = (hi << 4) | lo;
@@ -2617,16 +2562,33 @@ fn parse_recovery_key_hex(key_hex: &str) -> Result<SwarmKey, RpcError> {
     Ok(key)
 }
 
-fn decode_hex_nibble(byte: u8) -> Option<u8> {
+fn decode_hex_nibble(byte: u8, strict_lower: bool) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'A'..=b'F' if !strict_lower => Some(byte - b'A' + 10),
         _ => None,
     }
 }
 
-fn zeroize_bytes(buf: &mut [u8]) {
+pub(crate) struct ZeroizingBytes(pub(crate) Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.0);
+        self.0.clear();
+    }
+}
+
+pub(crate) struct ZeroizingString(pub(crate) String);
+
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.0);
+    }
+}
+
+pub(crate) fn zeroize_bytes(buf: &mut [u8]) {
     for byte in buf.iter_mut() {
         // SAFETY: `byte` is a valid, aligned mutable reference to a `u8` inside `buf`.
         unsafe { std::ptr::write_volatile(byte, 0) };
@@ -2634,7 +2596,7 @@ fn zeroize_bytes(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-fn zeroize_string(s: &mut String) {
+pub(crate) fn zeroize_string(s: &mut String) {
     // SAFETY: zeroing every byte produces valid all-NUL UTF-8 before clearing.
     unsafe { zeroize_bytes(s.as_bytes_mut()) };
     s.clear();

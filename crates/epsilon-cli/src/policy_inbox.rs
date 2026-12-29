@@ -698,9 +698,7 @@ fn strip_trailing_crlf(s: &mut String) {
     }
 }
 
-fn is_strict_64_lower_hex(raw: &str) -> bool {
-    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+use epsilon_proto::is_strict_64_lower_hex;
 
 fn encode_lower_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

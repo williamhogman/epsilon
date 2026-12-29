@@ -1855,7 +1855,7 @@ async fn two_peer_remote_inbox_enforces_pre_count_sealed_and_unclassified_contai
     let running_b = server_b.spawn();
 
     let init_a = rpc_ok(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
-    let peer_b_id = rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+    let peer_b_id = rpc_ok(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -2239,7 +2239,7 @@ async fn remote_inbox_triage_and_respond_reject_all_agent_callers_while_preservi
     let running_b = server_b.spawn();
 
     let init_a = rpc_ok(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
-    let peer_b_id = rpc_ok(&state_b, "bus.id", json!({})).await["peer_id"]
+    let peer_b_id = rpc_ok(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
         .as_str()
         .unwrap()
         .to_owned();

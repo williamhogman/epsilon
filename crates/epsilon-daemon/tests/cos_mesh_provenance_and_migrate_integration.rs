@@ -215,7 +215,7 @@ async fn pair_node(
 ) -> (PeerId, Value, Value) {
     let joiner_peer = PeerId::parse(
         joiner_rpc
-            .call("bus.id", json!({}))
+            .call("mesh.bus.id", json!({}))
             .await
             .expect("bus.id joiner")["peer_id"]
             .as_str()

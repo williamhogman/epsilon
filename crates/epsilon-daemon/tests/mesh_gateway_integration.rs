@@ -269,12 +269,18 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );
     let peer_vm = PeerId::from(
-        rpc_vm.call("bus.id", json!({})).await.expect("bus.id vm")["peer_id"]
+        rpc_vm
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id vm")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1419,7 +1425,10 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
     let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
 
     let peer_b = PeerId::from(
-        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+        rpc_b
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id B")["peer_id"]
             .as_str()
             .unwrap(),
     );

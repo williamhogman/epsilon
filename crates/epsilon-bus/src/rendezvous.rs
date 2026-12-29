@@ -1,19 +1,15 @@
 //! Generic open-source zero-knowledge hosted rendezvous server and client
-//! (`[D40]`, `[D49]`, `[D52]`, `[D59]`, `PR-08`, ADR 0016).
+//! (`[D40]`, `[D49]`, `[D52]`, `[D59]`, `PR-08`, ADR 0016, ADR 0024).
 //!
-//! The rendezvous service serves two strictly zero-knowledge functions:
-//! 1. **Signed peer discovery (`PeerAnnouncement`)**: helps `iroh` peers discover each other's
-//!    relay URLs and direct socket addresses for NAT hole-punching while internal swarm traffic
-//!    flows direct P2P over `iroh` QUIC (`[D49]`). Every announcement is Ed25519-signed by the
-//!    announcing peer and re-verified client-side (`verify_strict`) so the server is untrusted.
-//! 2. **Zero-knowledge encrypted envelope catch-up (`RendezvousEnvelope`)**: stores and relays
-//!    strictly end-to-end encrypted ChaCha20-Poly1305 envelopes indexed ONLY by opaque 64-char
-//!    SHA-256 `swarm_id_hash` and per-swarm monotonic `seq: u64` (`[D52]`). The server holds
-//!    zero decryption keys and observes zero plaintext.
+//! Serves two strictly zero-knowledge functions:
+//! 1. **Zero-knowledge encrypted swarm sync envelopes (`/v1/envelopes`)**: stores and relays
+//!    end-to-end encrypted ChaCha20-Poly1305 envelopes indexed ONLY by opaque 64-char SHA-256
+//!    `swarm_id_hash` and monotonic `seq: u64` (`[D52]`).
+//! 2. **Thin `/v2` contact slots & offline-note mailboxes (`/v2/contacts`, `/v2/notes`)**:
+//!    stores AEAD-sealed `ContactCard` slots and `OfflineNote` mailboxes for sleeping/mobile peers.
 
 #[cfg(feature = "server")]
-use std::collections::VecDeque;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(feature = "server")]
 use std::convert::Infallible;
 #[cfg(feature = "server")]
@@ -22,9 +18,9 @@ use std::fmt;
 use std::future::Future;
 #[cfg(feature = "server")]
 use std::io;
+use std::net::IpAddr;
 #[cfg(feature = "server")]
-use std::net::Ipv4Addr;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 #[cfg(feature = "server")]
 use std::pin::Pin;
 #[cfg(feature = "server")]
@@ -36,9 +32,8 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    BusError, BusResult, EnvelopeCipher, MAX_DIRECT_ADDRS, SignatureSigner, SignatureVerifier,
-    constant_time_eq, decode_base64, encode_base64, hash_swarm_id, open_rendezvous_envelope,
-    rendezvous_aad, seal_rendezvous_envelope, sha256_hex, validate_http_relay_url,
+    BusError, BusResult, constant_time_eq, decode_base64, hash_swarm_id, open_rendezvous_envelope,
+    seal_rendezvous_envelope,
 };
 #[cfg(feature = "server")]
 use crate::{Clock, verify_sealed_contact_write_signature};
@@ -46,7 +41,7 @@ use crate::{Clock, verify_sealed_contact_write_signature};
 use bytes::Bytes;
 use epsilon_proto::{
     MAX_CONTACT_BODY_BYTES, MAX_OFFLINE_NOTE_BODY_BYTES, PeerId, RendezvousEnvelope,
-    SealedContactCard, SealedOfflineNote, SequencedOfflineNote, SignedPeerEndpointRecord, SwarmId,
+    SealedContactCard, SealedOfflineNote, SequencedOfflineNote, SwarmId, is_strict_64_lower_hex,
 };
 #[cfg(feature = "server")]
 use epsilon_proto::{MAX_OFFLINE_NOTES_PER_MAILBOX, MAX_OFFLINE_NOTES_POLL_RESPONSE_BYTES};
@@ -79,496 +74,12 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, warn};
 use url::{Host, Url};
 
-use crate::crypto::{
-    CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, SwarmKey,
-};
+#[cfg(feature = "server")]
+use crate::crypto::Ed25519Verifier;
+use crate::crypto::{CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, SwarmKey};
 
 /// Strict upper bound on any HTTP request body accepted by [`RendezvousServer`] (256 KiB, `PR-08`).
 pub const MAX_RENDEZVOUS_BODY_BYTES: usize = 256 * 1024;
-
-/// Maximum allowed validity window for a signed [`PeerAnnouncement`] (24 hours).
-pub const MAX_PEER_ANNOUNCEMENT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
-
-/// Maximum number of direct socket address hints carried in a [`PeerAnnouncement`].
-pub const MAX_PEER_DIRECT_ADDRS: usize = 16;
-
-/// Maximum string byte length for a `relay_url` or single direct address entry.
-pub const MAX_PEER_ADDR_LEN: usize = 256;
-
-/// Maximum byte length for `OfflineNote::PendingIntent::summary` (`PR-08`, ADR 0024).
-pub const MAX_OFFLINE_NOTE_SUMMARY_BYTES: usize = 4 * 1024;
-
-/// Maximum serialized JSON byte length for `OfflineNote::SignedApprovalDecision::approval_json`
-/// (`PR-08`, ADR 0024).
-pub const MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES: usize = 16 * 1024;
-
-/// Maximum byte length for `OfflineNote` identifier fields (`swarm_id`, `intent_id`,
-/// `target_project`, `PR-08`, ADR 0024).
-pub const MAX_OFFLINE_NOTE_ID_BYTES: usize = 128;
-
-/// Opaque zero-knowledge envelope sender tag used for `ContactCard` and `OfflineNote` envelopes
-/// so ZERO real peer IDs ever appear in plaintext inside [`RendezvousServer`] storage (`[D52]`).
-const ZK_ANON_SENDER_PEER: &str = "zk-anon";
-
-/// Compute the opaque 64-char SHA-256 mesh ContactCard bucket hash (`[D52]`, ADR 0024):
-/// `sha256("epsilon-mesh-contact-v1:" || ca_pubkey_hex)`.
-pub fn mesh_contact_bucket_hash(ca_pubkey_hex: &str) -> String {
-    let mut input = Vec::with_capacity(24 + ca_pubkey_hex.len());
-    input.extend_from_slice(b"epsilon-mesh-contact-v1:");
-    input.extend_from_slice(ca_pubkey_hex.as_bytes());
-    sha256_hex(&input)
-}
-
-/// Compute the opaque 64-char SHA-256 per-peer offline inbox bucket hash (`[D52]`, ADR 0024).
-pub fn mesh_offline_inbox_bucket_hash(ca_pubkey_hex: &str, target_peer: &PeerId) -> String {
-    let mut input = Vec::with_capacity(48 + ca_pubkey_hex.len() + target_peer.as_str().len());
-    input.extend_from_slice(b"epsilon-mesh-offline-inbox-v1:");
-    input.extend_from_slice(&(ca_pubkey_hex.len() as u64).to_be_bytes());
-    input.extend_from_slice(ca_pubkey_hex.as_bytes());
-    input.extend_from_slice(&(target_peer.as_str().len() as u64).to_be_bytes());
-    input.extend_from_slice(target_peer.as_str().as_bytes());
-    sha256_hex(&input)
-}
-
-/// Sign a [`SignedPeerEndpointRecord`] ContactCard with `signer` (`[D52]`, `PR-08`, ADR 0024).
-pub fn sign_contact_card_v1(
-    signer: &Ed25519KeyPair,
-    endpoint_epoch_ms: u64,
-    direct_addrs: Vec<String>,
-    relay_url: Option<String>,
-) -> BusResult<SignedPeerEndpointRecord> {
-    let mut record = SignedPeerEndpointRecord {
-        peer_id: signer.peer_id(),
-        endpoint_epoch_ms,
-        direct_addrs,
-        relay_url,
-        signature_hex: String::new(),
-    };
-    validate_contact_card_fields(&record)?;
-    record.signature_hex = signer.sign(&record.canonical_bytes());
-    Ok(record)
-}
-
-fn validate_contact_card_fields(record: &SignedPeerEndpointRecord) -> BusResult<()> {
-    PeerId::parse(record.peer_id.as_str()).map_err(BusError::InvalidEntry)?;
-    if record.direct_addrs.len() > MAX_DIRECT_ADDRS {
-        return Err(BusError::InvalidEntry(format!(
-            "contact card direct_addrs count {} exceeds limit {MAX_DIRECT_ADDRS}",
-            record.direct_addrs.len()
-        )));
-    }
-    for raw in &record.direct_addrs {
-        let sock: SocketAddr = raw.parse().map_err(|err| {
-            BusError::InvalidEntry(format!("invalid contact card direct_addr '{raw}': {err}"))
-        })?;
-        if sock.ip().is_unspecified() || sock.port() == 0 {
-            return Err(BusError::InvalidEntry(format!(
-                "invalid contact card direct_addr '{raw}': must have non-unspecified IP and non-zero port"
-            )));
-        }
-    }
-    if let Some(ref relay) = record.relay_url {
-        validate_http_relay_url(relay)?;
-    }
-    Ok(())
-}
-
-fn verify_contact_card_signature(record: &SignedPeerEndpointRecord) -> BusResult<()> {
-    validate_contact_card_fields(record)?;
-    if !Ed25519Verifier.verify(
-        record.peer_id.as_str(),
-        &record.canonical_bytes(),
-        &record.signature_hex,
-    ) {
-        return Err(BusError::Unauthorized(format!(
-            "contact card signature verification failed for peer '{}'",
-            record.peer_id
-        )));
-    }
-    Ok(())
-}
-
-fn seal_opaque_bucket_envelope(
-    bucket_hash: &str,
-    created_at_ms: u64,
-    plaintext: &[u8],
-    key: &SwarmKey,
-    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
-) -> BusResult<RendezvousEnvelope> {
-    validate_swarm_id_hash(bucket_hash)?;
-    let sender_peer = PeerId::from(ZK_ANON_SENDER_PEER);
-    let aad = rendezvous_aad(bucket_hash, &sender_peer, created_at_ms);
-    let ciphertext = ChaCha20Poly1305Cipher.encrypt(key.as_bytes(), nonce, &aad, plaintext)?;
-    let env = RendezvousEnvelope {
-        swarm_id_hash: bucket_hash.to_owned(),
-        sender_peer,
-        nonce_b64: encode_base64(nonce),
-        ciphertext_b64: encode_base64(&ciphertext),
-        created_at_ms,
-    };
-    env.validate().map_err(BusError::InvalidEntry)?;
-    Ok(env)
-}
-
-fn open_opaque_bucket_envelope(
-    expected_bucket_hash: &str,
-    env: &RendezvousEnvelope,
-    key: &SwarmKey,
-) -> BusResult<Vec<u8>> {
-    validate_swarm_id_hash(expected_bucket_hash)?;
-    env.validate().map_err(BusError::InvalidEntry)?;
-    if !constant_time_eq(
-        env.swarm_id_hash.as_bytes(),
-        expected_bucket_hash.as_bytes(),
-    ) {
-        return Err(BusError::InvalidState(
-            "rendezvous envelope bucket hash does not match expected mesh bucket".to_owned(),
-        ));
-    }
-    let nonce = decode_base64(&env.nonce_b64)?;
-    let ciphertext = decode_base64(&env.ciphertext_b64)?;
-    let aad = rendezvous_aad(&env.swarm_id_hash, &env.sender_peer, env.created_at_ms);
-    ChaCha20Poly1305Cipher.decrypt(key.as_bytes(), &nonce, &aad, &ciphertext)
-}
-
-/// Seal a verified [`SignedPeerEndpointRecord`] ContactCard into a zero-knowledge AEAD-encrypted
-/// [`RendezvousEnvelope`] addressed to the opaque mesh contact bucket (`[D52]`, ADR 0024).
-///
-/// The rendezvous server sees ZERO plaintext peer IDs, IPs, relay URLs, or CA keys.
-pub fn seal_contact_card_v1(
-    key: &SwarmKey,
-    ca_pubkey_hex: &str,
-    record: &SignedPeerEndpointRecord,
-    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
-) -> BusResult<RendezvousEnvelope> {
-    if ca_pubkey_hex.is_empty() {
-        return Err(BusError::InvalidEntry(
-            "ca_pubkey_hex must not be empty".to_owned(),
-        ));
-    }
-    verify_contact_card_signature(record)?;
-    let bucket_hash = mesh_contact_bucket_hash(ca_pubkey_hex);
-    let plaintext = serde_json::to_vec(record).map_err(|err| {
-        BusError::InvalidEntry(format!("failed to serialize contact card: {err}"))
-    })?;
-    seal_opaque_bucket_envelope(
-        &bucket_hash,
-        record.endpoint_epoch_ms,
-        &plaintext,
-        key,
-        nonce,
-    )
-}
-
-/// Decrypt a zero-knowledge ContactCard [`RendezvousEnvelope`] and strictly verify the inner
-/// [`SignedPeerEndpointRecord`] Ed25519 signature and address bounds fail-closed (`[D52]`, ADR 0024).
-pub fn open_contact_card_v1(
-    key: &SwarmKey,
-    expected_ca_pubkey_hex: &str,
-    env: &RendezvousEnvelope,
-) -> BusResult<SignedPeerEndpointRecord> {
-    if expected_ca_pubkey_hex.is_empty() {
-        return Err(BusError::InvalidEntry(
-            "expected_ca_pubkey_hex must not be empty".to_owned(),
-        ));
-    }
-    let expected_bucket = mesh_contact_bucket_hash(expected_ca_pubkey_hex);
-    let plaintext = open_opaque_bucket_envelope(&expected_bucket, env, key)?;
-    let record: SignedPeerEndpointRecord = serde_json::from_slice(&plaintext).map_err(|err| {
-        BusError::InvalidEntry(format!("invalid decrypted contact card JSON: {err}"))
-    })?;
-    verify_contact_card_signature(&record)?;
-    Ok(record)
-}
-
-/// Small store-and-forward offline notes dropped in a sleeping peer's opaque zero-knowledge
-/// rendezvous inbox bucket and drained on wake before resuming direct iroh QUIC (`[D52]`, ADR 0024).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum OfflineNote {
-    SyncWakeup {
-        swarm_id: String,
-        from_peer: PeerId,
-        ts_ms: u64,
-    },
-    SignedApprovalDecision {
-        approval_json: serde_json::Value,
-        from_peer: PeerId,
-        ts_ms: u64,
-    },
-    PendingIntent {
-        intent_id: String,
-        summary: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        target_project: Option<String>,
-        from_peer: PeerId,
-        ts_ms: u64,
-    },
-}
-
-impl OfflineNote {
-    pub fn from_peer(&self) -> &PeerId {
-        match self {
-            Self::SyncWakeup { from_peer, .. }
-            | Self::SignedApprovalDecision { from_peer, .. }
-            | Self::PendingIntent { from_peer, .. } => from_peer,
-        }
-    }
-
-    pub fn ts_ms(&self) -> u64 {
-        match self {
-            Self::SyncWakeup { ts_ms, .. }
-            | Self::SignedApprovalDecision { ts_ms, .. }
-            | Self::PendingIntent { ts_ms, .. } => *ts_ms,
-        }
-    }
-
-    pub fn validate(&self) -> BusResult<()> {
-        PeerId::parse(self.from_peer().as_str()).map_err(BusError::InvalidEntry)?;
-        match self {
-            Self::SyncWakeup { swarm_id, .. } => {
-                validate_offline_note_id("swarm_id", swarm_id)?;
-            }
-            Self::SignedApprovalDecision { approval_json, .. } => {
-                let mut canonical = Vec::new();
-                write_canonical_json(&mut canonical, approval_json)?;
-                if canonical.len() > MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES {
-                    return Err(BusError::InvalidEntry(format!(
-                        "approval_json size {} exceeds limit {MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES}",
-                        canonical.len()
-                    )));
-                }
-            }
-            Self::PendingIntent {
-                intent_id,
-                summary,
-                target_project,
-                ..
-            } => {
-                validate_offline_note_id("intent_id", intent_id)?;
-                if summary.is_empty() || summary.len() > MAX_OFFLINE_NOTE_SUMMARY_BYTES {
-                    return Err(BusError::InvalidEntry(format!(
-                        "pending intent summary length {} out of bounds (1..={MAX_OFFLINE_NOTE_SUMMARY_BYTES})",
-                        summary.len()
-                    )));
-                }
-                if let Some(proj) = target_project {
-                    validate_offline_note_id("target_project", proj)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Deterministic, domain-separated, length-prefixed canonical signing payload (`PR-08`).
-    pub fn canonical_bytes(&self) -> BusResult<Vec<u8>> {
-        self.validate()?;
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"epsilon-offline-note-v1\0");
-        match self {
-            Self::SyncWakeup {
-                swarm_id,
-                from_peer,
-                ts_ms,
-            } => {
-                buf.push(1);
-                write_len_prefixed(&mut buf, swarm_id.as_bytes());
-                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
-                buf.extend_from_slice(&ts_ms.to_be_bytes());
-            }
-            Self::SignedApprovalDecision {
-                approval_json,
-                from_peer,
-                ts_ms,
-            } => {
-                buf.push(2);
-                let mut json_bytes = Vec::new();
-                write_canonical_json(&mut json_bytes, approval_json)?;
-                write_len_prefixed(&mut buf, &json_bytes);
-                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
-                buf.extend_from_slice(&ts_ms.to_be_bytes());
-            }
-            Self::PendingIntent {
-                intent_id,
-                summary,
-                target_project,
-                from_peer,
-                ts_ms,
-            } => {
-                buf.push(3);
-                write_len_prefixed(&mut buf, intent_id.as_bytes());
-                write_len_prefixed(&mut buf, summary.as_bytes());
-                match target_project {
-                    None => buf.push(0),
-                    Some(proj) => {
-                        buf.push(1);
-                        write_len_prefixed(&mut buf, proj.as_bytes());
-                    }
-                }
-                write_len_prefixed(&mut buf, from_peer.as_str().as_bytes());
-                buf.extend_from_slice(&ts_ms.to_be_bytes());
-            }
-        }
-        Ok(buf)
-    }
-}
-
-/// Ed25519-signed [`OfflineNote`] ready for AEAD sealing into a peer's offline inbox bucket
-/// (`[D52]`, `PR-08`, ADR 0024).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SignedOfflineNote {
-    pub note: OfflineNote,
-    pub signature_hex: String,
-}
-
-impl SignedOfflineNote {
-    /// Sign `note` with `signer`, enforcing `signer.peer_id() == *note.from_peer()`.
-    pub fn sign(note: OfflineNote, signer: &Ed25519KeyPair) -> BusResult<Self> {
-        if signer.peer_id() != *note.from_peer() {
-            return Err(BusError::Unauthorized(format!(
-                "offline note signer '{}' does not match note from_peer '{}'",
-                signer.peer_id(),
-                note.from_peer()
-            )));
-        }
-        let payload = note.canonical_bytes()?;
-        let signature_hex = signer.sign(&payload);
-        Ok(Self {
-            note,
-            signature_hex,
-        })
-    }
-
-    /// Strictly validate structure and verify the Ed25519 signature against `note.from_peer()`.
-    pub fn verify(&self) -> BusResult<()> {
-        let payload = self.note.canonical_bytes()?;
-        if !Ed25519Verifier.verify(
-            self.note.from_peer().as_str(),
-            &payload,
-            &self.signature_hex,
-        ) {
-            return Err(BusError::Unauthorized(format!(
-                "offline note signature verification failed for peer '{}'",
-                self.note.from_peer()
-            )));
-        }
-        Ok(())
-    }
-}
-
-/// Seal a verified [`SignedOfflineNote`] into a zero-knowledge AEAD-encrypted [`RendezvousEnvelope`]
-/// addressed to `target_peer`'s opaque offline inbox bucket (`[D52]`, ADR 0024).
-pub fn seal_offline_note_v1(
-    key: &SwarmKey,
-    ca_pubkey_hex: &str,
-    target_peer: &PeerId,
-    signed_note: &SignedOfflineNote,
-    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
-) -> BusResult<RendezvousEnvelope> {
-    if ca_pubkey_hex.is_empty() {
-        return Err(BusError::InvalidEntry(
-            "ca_pubkey_hex must not be empty".to_owned(),
-        ));
-    }
-    PeerId::parse(target_peer.as_str()).map_err(BusError::InvalidEntry)?;
-    signed_note.verify()?;
-    let bucket_hash = mesh_offline_inbox_bucket_hash(ca_pubkey_hex, target_peer);
-    let plaintext = serde_json::to_vec(signed_note).map_err(|err| {
-        BusError::InvalidEntry(format!("failed to serialize signed offline note: {err}"))
-    })?;
-    seal_opaque_bucket_envelope(
-        &bucket_hash,
-        signed_note.note.ts_ms(),
-        &plaintext,
-        key,
-        nonce,
-    )
-}
-
-/// Decrypt a zero-knowledge [`SignedOfflineNote`] [`RendezvousEnvelope`] and strictly verify the
-/// inner Ed25519 signature fail-closed (`[D52]`, ADR 0024).
-pub fn open_offline_note_v1(
-    key: &SwarmKey,
-    expected_ca_pubkey_hex: &str,
-    expected_target_peer: &PeerId,
-    env: &RendezvousEnvelope,
-) -> BusResult<SignedOfflineNote> {
-    if expected_ca_pubkey_hex.is_empty() {
-        return Err(BusError::InvalidEntry(
-            "expected_ca_pubkey_hex must not be empty".to_owned(),
-        ));
-    }
-    PeerId::parse(expected_target_peer.as_str()).map_err(BusError::InvalidEntry)?;
-    let expected_bucket =
-        mesh_offline_inbox_bucket_hash(expected_ca_pubkey_hex, expected_target_peer);
-    let plaintext = open_opaque_bucket_envelope(&expected_bucket, env, key)?;
-    let signed_note: SignedOfflineNote = serde_json::from_slice(&plaintext).map_err(|err| {
-        BusError::InvalidEntry(format!("invalid decrypted offline note JSON: {err}"))
-    })?;
-    signed_note.verify()?;
-    Ok(signed_note)
-}
-
-fn write_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
-    buf.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
-    buf.extend_from_slice(bytes);
-}
-
-fn validate_offline_note_id(label: &str, value: &str) -> BusResult<()> {
-    if value.is_empty() || value.len() > MAX_OFFLINE_NOTE_ID_BYTES {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid offline note {label}: length {} out of bounds (1..={MAX_OFFLINE_NOTE_ID_BYTES})",
-            value.len()
-        )));
-    }
-    if value.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid offline note {label}: contains control characters"
-        )));
-    }
-    Ok(())
-}
-
-fn write_canonical_json(out: &mut Vec<u8>, value: &serde_json::Value) -> BusResult<()> {
-    match value {
-        serde_json::Value::Object(map) => {
-            let sorted: BTreeMap<&str, &serde_json::Value> =
-                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            out.push(b'{');
-            for (idx, (k, v)) in sorted.into_iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                let encoded_key = serde_json::to_vec(k).map_err(|err| {
-                    BusError::InvalidEntry(format!("canonical JSON key encode failed: {err}"))
-                })?;
-                out.extend_from_slice(&encoded_key);
-                out.push(b':');
-                write_canonical_json(out, v)?;
-            }
-            out.push(b'}');
-            Ok(())
-        }
-        serde_json::Value::Array(items) => {
-            out.push(b'[');
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_canonical_json(out, item)?;
-            }
-            out.push(b']');
-            Ok(())
-        }
-        primitive => {
-            let encoded = serde_json::to_vec(primitive).map_err(|err| {
-                BusError::InvalidEntry(format!("canonical JSON value encode failed: {err}"))
-            })?;
-            out.extend_from_slice(&encoded);
-            Ok(())
-        }
-    }
-}
 
 /// Maximum decoded ciphertext byte length stored in a single [`RendezvousEnvelope`] (192 KiB).
 pub const MAX_ENVELOPE_CIPHERTEXT_BYTES: usize = 192 * 1024;
@@ -581,9 +92,6 @@ pub const DEFAULT_MAX_CONTACT_SLOTS: usize = 4096;
 
 /// Default maximum number of `/v2` offline-note mailboxes tracked simultaneously by [`RendezvousServer`].
 pub const DEFAULT_MAX_NOTE_MAILBOXES: usize = 4096;
-
-/// Default maximum number of active peer announcements retained per swarm.
-pub const DEFAULT_MAX_PEERS_PER_SWARM: usize = 256;
 
 /// Default maximum number of sequenced encrypted envelopes retained in each swarm's FIFO ring.
 pub const DEFAULT_MAX_ENVELOPES_PER_SWARM: usize = 1024;
@@ -643,13 +151,6 @@ pub fn validate_note_mailbox_id(mailbox_id: &str) -> BusResult<()> {
     Ok(())
 }
 
-fn is_strict_64_lower_hex(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn validate_swarm_id(swarm_id: &SwarmId) -> BusResult<()> {
     let raw = swarm_id.as_str();
     if raw.is_empty() || raw.len() > MAX_SWARM_ID_LEN {
@@ -665,201 +166,6 @@ fn validate_swarm_id(swarm_id: &SwarmId) -> BusResult<()> {
     Ok(())
 }
 
-fn validate_relay_url(raw: &str) -> BusResult<()> {
-    if raw.is_empty() || raw.len() > MAX_PEER_ADDR_LEN {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid relay_url: must be 1..={MAX_PEER_ADDR_LEN} bytes"
-        )));
-    }
-    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(BusError::InvalidEntry(
-            "invalid relay_url: contains whitespace or control characters".to_owned(),
-        ));
-    }
-    let parsed = Url::parse(raw)
-        .map_err(|err| BusError::InvalidEntry(format!("invalid relay_url '{raw}': {err}")))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid relay_url scheme '{}': expected http or https",
-            parsed.scheme()
-        )));
-    }
-    if parsed.host().is_none() {
-        return Err(BusError::InvalidEntry(
-            "invalid relay_url: missing host".to_owned(),
-        ));
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(BusError::InvalidEntry(
-            "invalid relay_url: embedded credentials are forbidden".to_owned(),
-        ));
-    }
-    if parsed.fragment().is_some() {
-        return Err(BusError::InvalidEntry(
-            "invalid relay_url: URL fragments are forbidden".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_direct_addr(raw: &str) -> BusResult<()> {
-    if raw.is_empty() || raw.len() > MAX_PEER_ADDR_LEN {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid direct_addr: must be 1..={MAX_PEER_ADDR_LEN} bytes"
-        )));
-    }
-    if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
-        return Err(BusError::InvalidEntry(
-            "invalid direct_addr: contains whitespace or control characters".to_owned(),
-        ));
-    }
-    let parsed: SocketAddr = raw.parse().map_err(|err| {
-        BusError::InvalidEntry(format!(
-            "invalid direct_addr '{raw}': expected valid IP:port socket address ({err})"
-        ))
-    })?;
-    if parsed.port() == 0 {
-        return Err(BusError::InvalidEntry(format!(
-            "invalid direct_addr '{raw}': port must be non-zero"
-        )));
-    }
-    Ok(())
-}
-
-fn write_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
-    buf.extend_from_slice(&(value.len() as u64).to_be_bytes());
-    buf.extend_from_slice(value.as_bytes());
-}
-
-/// Signed peer discovery announcement published to a rendezvous server (`[D49]`, ADR 0016).
-///
-/// Bound cryptographically with Ed25519 (`Ed25519KeyPair` / `Ed25519Verifier::verify_strict`)
-/// over all metadata fields via [`PeerAnnouncement::canonical_bytes`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerAnnouncement {
-    pub swarm_id_hash: String,
-    pub peer_id: PeerId,
-    pub relay_url: Option<String>,
-    pub direct_addrs: Vec<String>,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub signature_hex: String,
-}
-
-impl PeerAnnouncement {
-    /// Construct and sign a [`PeerAnnouncement`] with `keypair`, validating all fields before
-    /// signing so malformed announcements cannot be minted.
-    pub fn sign(
-        swarm_id_hash: impl Into<String>,
-        keypair: &Ed25519KeyPair,
-        relay_url: Option<String>,
-        direct_addrs: Vec<String>,
-        issued_at_ms: u64,
-        expires_at_ms: u64,
-    ) -> BusResult<Self> {
-        let mut announcement = Self {
-            swarm_id_hash: swarm_id_hash.into(),
-            peer_id: keypair.peer_id(),
-            relay_url,
-            direct_addrs,
-            issued_at_ms,
-            expires_at_ms,
-            signature_hex: String::new(),
-        };
-        announcement.validate_structure()?;
-        let payload = announcement.canonical_bytes();
-        announcement.signature_hex = keypair.sign(&payload);
-        Ok(announcement)
-    }
-
-    /// Deterministic, domain-separated, length-prefixed canonical signing payload binding
-    /// ALL fields (`swarm_id_hash`, `peer_id`, `relay_url`, `direct_addrs`, `issued_at_ms`,
-    /// `expires_at_ms`). Excludes `signature_hex`.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"epsilon.bus.rendezvous.peer_announcement.v1\0");
-        write_len_prefixed_str(&mut buf, &self.swarm_id_hash);
-        write_len_prefixed_str(&mut buf, self.peer_id.as_str());
-        match &self.relay_url {
-            None => buf.push(0),
-            Some(url) => {
-                buf.push(1);
-                write_len_prefixed_str(&mut buf, url);
-            }
-        }
-        buf.extend_from_slice(&(self.direct_addrs.len() as u64).to_be_bytes());
-        for addr in &self.direct_addrs {
-            write_len_prefixed_str(&mut buf, addr);
-        }
-        buf.extend_from_slice(&self.issued_at_ms.to_be_bytes());
-        buf.extend_from_slice(&self.expires_at_ms.to_be_bytes());
-        buf
-    }
-
-    /// Validate structural invariants fail-closed (without checking clock or signature).
-    pub fn validate_structure(&self) -> BusResult<()> {
-        validate_swarm_id_hash(&self.swarm_id_hash)?;
-        PeerId::parse(self.peer_id.as_str()).map_err(BusError::InvalidEntry)?;
-        if !is_strict_64_lower_hex(self.peer_id.as_str()) {
-            return Err(BusError::InvalidEntry(
-                "invalid peer_id: expected 64-character lowercase hex Ed25519 public key"
-                    .to_owned(),
-            ));
-        }
-        if let Some(ref relay_url) = self.relay_url {
-            validate_relay_url(relay_url)?;
-        }
-        if self.direct_addrs.len() > MAX_PEER_DIRECT_ADDRS {
-            return Err(BusError::InvalidEntry(format!(
-                "too many direct_addrs: got {}, maximum allowed is {MAX_PEER_DIRECT_ADDRS}",
-                self.direct_addrs.len()
-            )));
-        }
-        for addr in &self.direct_addrs {
-            validate_direct_addr(addr)?;
-        }
-        if self.expires_at_ms <= self.issued_at_ms {
-            return Err(BusError::InvalidEntry(format!(
-                "invalid peer announcement validity window: expires_at_ms ({}) must be greater than issued_at_ms ({})",
-                self.expires_at_ms, self.issued_at_ms
-            )));
-        }
-        let ttl_ms = self.expires_at_ms - self.issued_at_ms;
-        if ttl_ms > MAX_PEER_ANNOUNCEMENT_TTL_MS {
-            return Err(BusError::InvalidEntry(format!(
-                "peer announcement TTL {ttl_ms}ms exceeds maximum {MAX_PEER_ANNOUNCEMENT_TTL_MS}ms"
-            )));
-        }
-        Ok(())
-    }
-
-    /// Strictly verify structure, validity window (`issued_at_ms <= now_ms < expires_at_ms`),
-    /// and Ed25519 signature (`verify_strict`) against `self.peer_id`.
-    pub fn verify(&self, now_ms: u64) -> BusResult<()> {
-        self.validate_structure()?;
-        if now_ms < self.issued_at_ms {
-            return Err(BusError::InvalidEntry(format!(
-                "peer announcement for '{}' is not yet valid at {}ms (issued_at_ms={}ms)",
-                self.peer_id, now_ms, self.issued_at_ms
-            )));
-        }
-        if now_ms >= self.expires_at_ms {
-            return Err(BusError::InvalidEntry(format!(
-                "peer announcement for '{}' expired at {}ms (now={}ms)",
-                self.peer_id, self.expires_at_ms, now_ms
-            )));
-        }
-        let payload = self.canonical_bytes();
-        if !Ed25519Verifier.verify(self.peer_id.as_str(), &payload, &self.signature_hex) {
-            return Err(BusError::InvalidState(format!(
-                "peer announcement for '{}' failed strict Ed25519 signature verification",
-                self.peer_id
-            )));
-        }
-        Ok(())
-    }
-}
-
 /// Monotonically sequenced zero-knowledge [`RendezvousEnvelope`] returned by
 /// `GET /v1/envelopes/{swarm_id_hash}?after_seq=<N>`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -868,16 +174,10 @@ pub struct SequencedRendezvousEnvelope {
     pub envelope: RendezvousEnvelope,
 }
 
-/// Response body for `GET /v1/health` and `POST /v1/peers/announce`.
+/// Response body for `GET /v1/health` and `PUT /v2/contacts/{slot_id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub ok: bool,
-}
-
-/// Response body for `GET /v1/peers/{swarm_id_hash}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerDirectoryResponse {
-    pub peers: Vec<PeerAnnouncement>,
 }
 
 /// Response body for `POST /v1/envelopes`.
@@ -935,7 +235,6 @@ pub struct RendezvousServerConfig {
     pub max_envelope_ciphertext_bytes: usize,
     pub max_poll_response_bytes: usize,
     pub max_swarms: usize,
-    pub max_peers_per_swarm: usize,
     pub max_envelopes_per_swarm: usize,
     pub max_contact_slots: usize,
     pub max_note_mailboxes: usize,
@@ -958,7 +257,6 @@ impl fmt::Debug for RendezvousServerConfig {
             )
             .field("max_poll_response_bytes", &self.max_poll_response_bytes)
             .field("max_swarms", &self.max_swarms)
-            .field("max_peers_per_swarm", &self.max_peers_per_swarm)
             .field("max_envelopes_per_swarm", &self.max_envelopes_per_swarm)
             .field("max_contact_slots", &self.max_contact_slots)
             .field("max_note_mailboxes", &self.max_note_mailboxes)
@@ -986,7 +284,6 @@ impl Default for RendezvousServerConfig {
             max_envelope_ciphertext_bytes: MAX_ENVELOPE_CIPHERTEXT_BYTES,
             max_poll_response_bytes: DEFAULT_MAX_POLL_RESPONSE_BYTES,
             max_swarms: DEFAULT_MAX_SWARMS,
-            max_peers_per_swarm: DEFAULT_MAX_PEERS_PER_SWARM,
             max_envelopes_per_swarm: DEFAULT_MAX_ENVELOPES_PER_SWARM,
             max_contact_slots: DEFAULT_MAX_CONTACT_SLOTS,
             max_note_mailboxes: DEFAULT_MAX_NOTE_MAILBOXES,
@@ -1025,11 +322,6 @@ impl RendezvousServerConfig {
         if self.max_swarms == 0 {
             return Err(BusError::InvalidEntry(
                 "invalid max_swarms: must be at least 1".to_owned(),
-            ));
-        }
-        if self.max_peers_per_swarm == 0 {
-            return Err(BusError::InvalidEntry(
-                "invalid max_peers_per_swarm: must be at least 1".to_owned(),
             ));
         }
         if self.max_envelopes_per_swarm == 0 {
@@ -1074,7 +366,6 @@ impl RendezvousServerConfig {
 #[cfg(feature = "server")]
 #[derive(Debug, Default, Serialize)]
 struct SwarmBucket {
-    peers: BTreeMap<PeerId, PeerAnnouncement>,
     next_seq: u64,
     envelopes: VecDeque<SequencedRendezvousEnvelope>,
 }
@@ -1110,25 +401,6 @@ struct RendezvousStore {
 
 #[cfg(feature = "server")]
 impl RendezvousStore {
-    fn prune_expired_peers_for_swarm(&mut self, swarm_id_hash: &str, now_ms: u64) {
-        let should_remove = if let Some(bucket) = self.swarms.get_mut(swarm_id_hash) {
-            bucket.peers.retain(|_, ann| now_ms < ann.expires_at_ms);
-            bucket.peers.is_empty() && bucket.envelopes.is_empty() && bucket.next_seq == 0
-        } else {
-            false
-        };
-        if should_remove {
-            self.swarms.remove(swarm_id_hash);
-        }
-    }
-
-    fn prune_all_expired_peers(&mut self, now_ms: u64) {
-        self.swarms.retain(|_, bucket| {
-            bucket.peers.retain(|_, ann| now_ms < ann.expires_at_ms);
-            !(bucket.peers.is_empty() && bucket.envelopes.is_empty() && bucket.next_seq == 0)
-        });
-    }
-
     fn prune_expired_contact_slot(&mut self, slot_id: &str, now_ms: u64) {
         if let Some(existing) = self.contact_slots.get(slot_id)
             && now_ms >= existing.expires_at_ms
@@ -1624,26 +896,6 @@ async fn handle_http_request(
         return json_response(StatusCode::OK, &HealthResponse { ok: true });
     }
 
-    if path == "/v1/peers/announce" {
-        if method != Method::POST {
-            return error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        }
-        return match handle_post_peer_announce(req, &shared).await {
-            Ok(()) => json_response(StatusCode::OK, &HealthResponse { ok: true }),
-            Err(err) => error_json_response(err.status, &err.message),
-        };
-    }
-
-    if let Some(swarm_id_hash) = path.strip_prefix("/v1/peers/") {
-        if method != Method::GET {
-            return error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        }
-        return match handle_get_peers(swarm_id_hash, &shared) {
-            Ok(resp) => json_response(StatusCode::OK, &resp),
-            Err(err) => error_json_response(err.status, &err.message),
-        };
-    }
-
     if path == "/v1/envelopes" {
         if method != Method::POST {
             return error_json_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -1720,91 +972,6 @@ async fn read_bounded_request_body(
 }
 
 #[cfg(feature = "server")]
-async fn handle_post_peer_announce(
-    req: Request<Incoming>,
-    shared: &ServerSharedState,
-) -> Result<(), HttpApiError> {
-    let raw = read_bounded_request_body(
-        req,
-        shared.config.max_body_bytes,
-        shared.config.request_timeout,
-    )
-    .await?;
-    let announcement: PeerAnnouncement = serde_json::from_slice(&raw).map_err(|err| {
-        HttpApiError::bad_request(format!("invalid PeerAnnouncement JSON: {err}"))
-    })?;
-
-    let now_ms = shared.now_ms();
-    match announcement.verify(now_ms) {
-        Ok(()) => {}
-        Err(BusError::InvalidState(msg)) => return Err(HttpApiError::unauthorized(msg)),
-        Err(err) => return Err(HttpApiError::bad_request(err.to_string())),
-    }
-
-    // Acquire write lock strictly for the synchronous in-memory update (never across `.await`).
-    let mut store = shared
-        .store
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !store.swarms.contains_key(&announcement.swarm_id_hash)
-        && store.swarms.len() >= shared.config.max_swarms
-    {
-        store.prune_all_expired_peers(now_ms);
-        if store.swarms.len() >= shared.config.max_swarms {
-            return Err(HttpApiError::too_many_requests(
-                "rendezvous server reached maximum swarm capacity",
-            ));
-        }
-    }
-
-    let bucket = store
-        .swarms
-        .entry(announcement.swarm_id_hash.clone())
-        .or_default();
-    bucket
-        .peers
-        .retain(|_, existing| now_ms < existing.expires_at_ms);
-
-    if let Some(existing) = bucket.peers.get(&announcement.peer_id) {
-        if announcement.issued_at_ms < existing.issued_at_ms {
-            return Err(HttpApiError::conflict(
-                "stale peer announcement: issued_at_ms is older than current record",
-            ));
-        }
-    } else if bucket.peers.len() >= shared.config.max_peers_per_swarm {
-        return Err(HttpApiError::too_many_requests(
-            "swarm reached maximum peer directory capacity",
-        ));
-    }
-
-    bucket
-        .peers
-        .insert(announcement.peer_id.clone(), announcement);
-    Ok(())
-}
-
-#[cfg(feature = "server")]
-fn handle_get_peers(
-    swarm_id_hash: &str,
-    shared: &ServerSharedState,
-) -> Result<PeerDirectoryResponse, HttpApiError> {
-    validate_swarm_id_hash(swarm_id_hash)
-        .map_err(|err| HttpApiError::bad_request(err.to_string()))?;
-    let now_ms = shared.now_ms();
-    let mut store = shared
-        .store
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    store.prune_expired_peers_for_swarm(swarm_id_hash, now_ms);
-    let peers = store
-        .swarms
-        .get(swarm_id_hash)
-        .map(|bucket| bucket.peers.values().cloned().collect())
-        .unwrap_or_default();
-    Ok(PeerDirectoryResponse { peers })
-}
-
-#[cfg(feature = "server")]
 fn validate_server_envelope(
     envelope: &RendezvousEnvelope,
     max_ciphertext_bytes: usize,
@@ -1856,7 +1023,6 @@ async fn handle_post_envelope(
     })?;
     validate_server_envelope(&envelope, shared.config.max_envelope_ciphertext_bytes)?;
 
-    let now_ms = shared.now_ms();
     let mut store = shared
         .store
         .write()
@@ -1864,12 +1030,9 @@ async fn handle_post_envelope(
     if !store.swarms.contains_key(&envelope.swarm_id_hash)
         && store.swarms.len() >= shared.config.max_swarms
     {
-        store.prune_all_expired_peers(now_ms);
-        if store.swarms.len() >= shared.config.max_swarms {
-            return Err(HttpApiError::too_many_requests(
-                "rendezvous server reached maximum swarm capacity",
-            ));
-        }
+        return Err(HttpApiError::too_many_requests(
+            "rendezvous server reached maximum swarm capacity",
+        ));
     }
 
     let bucket = store
@@ -2315,8 +1478,6 @@ fn validate_and_normalize_base_url(
 /// Zero-knowledge HTTP client for [`RendezvousServer`] (`[D49]`, `[D52]`, `PR-08`, ADR 0016).
 ///
 /// Treats the rendezvous server as strictly untrusted:
-/// - Re-verifies every discovered [`PeerAnnouncement`] Ed25519 signature, swarm tag, and validity
-///   window locally (`verify_strict`).
 /// - Seals every outbound envelope with [`seal_rendezvous_envelope`] + [`ChaCha20Poly1305Cipher`]
 ///   before transmission.
 /// - Opens every inbound envelope locally with [`open_rendezvous_envelope`] +
@@ -2395,82 +1556,6 @@ impl RendezvousClient {
             BusError::InvalidState(format!("invalid rendezvous health JSON: {err}"))
         })?;
         Ok(parsed.ok)
-    }
-
-    /// Publish a signed [`PeerAnnouncement`] to `POST /v1/peers/announce`.
-    pub async fn announce_peer(&self, announcement: &PeerAnnouncement) -> BusResult<()> {
-        announcement.validate_structure()?;
-        let body = serde_json::to_vec(announcement).map_err(|err| {
-            BusError::InvalidEntry(format!("failed to serialize PeerAnnouncement: {err}"))
-        })?;
-        if body.len() > MAX_RENDEZVOUS_BODY_BYTES {
-            return Err(BusError::InvalidEntry(format!(
-                "serialized PeerAnnouncement ({} bytes) exceeds maximum {MAX_RENDEZVOUS_BODY_BYTES} bytes",
-                body.len()
-            )));
-        }
-        let url = format!("{}/v1/peers/announce", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                BusError::Io(format!("rendezvous announce_peer request failed: {err}"))
-            })?;
-        let status = resp.status();
-        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
-        ensure_success_status(status, &bytes, "announce_peer")?;
-        let parsed: HealthResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            BusError::InvalidState(format!("invalid announce_peer response JSON: {err}"))
-        })?;
-        if !parsed.ok {
-            return Err(BusError::InvalidState(
-                "rendezvous server returned ok=false for announce_peer".to_owned(),
-            ));
-        }
-        Ok(())
-    }
-
-    /// Fetch peers from `GET /v1/peers/{swarm_id_hash}` and strictly re-verify every
-    /// returned announcement's `swarm_id_hash`, validity window (`now_ms`), and Ed25519
-    /// signature (`verify_strict`) locally. Fails closed if any peer record is invalid.
-    pub async fn discover_peers(
-        &self,
-        swarm_id_hash: &str,
-        now_ms: u64,
-    ) -> BusResult<Vec<PeerAnnouncement>> {
-        validate_swarm_id_hash(swarm_id_hash)?;
-        let url = format!("{}/v1/peers/{swarm_id_hash}", self.base_url);
-        let resp = self.http.get(&url).send().await.map_err(|err| {
-            BusError::Io(format!("rendezvous discover_peers request failed: {err}"))
-        })?;
-        let status = resp.status();
-        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
-        ensure_success_status(status, &bytes, "discover_peers")?;
-        let parsed: PeerDirectoryResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            BusError::InvalidState(format!("invalid discover_peers response JSON: {err}"))
-        })?;
-
-        let mut seen_peers = BTreeSet::new();
-        for ann in &parsed.peers {
-            if !constant_time_eq(ann.swarm_id_hash.as_bytes(), swarm_id_hash.as_bytes()) {
-                return Err(BusError::InvalidState(
-                    "rendezvous server returned PeerAnnouncement for mismatched swarm_id_hash"
-                        .to_owned(),
-                ));
-            }
-            ann.verify(now_ms)?;
-            if !seen_peers.insert(ann.peer_id.clone()) {
-                return Err(BusError::InvalidState(format!(
-                    "rendezvous server returned duplicate peer announcement for '{}'",
-                    ann.peer_id
-                )));
-            }
-        }
-        Ok(parsed.peers)
     }
 
     /// Seal `plaintext` locally with ChaCha20-Poly1305 AEAD (`seal_rendezvous_envelope`) and
@@ -2591,43 +1676,6 @@ impl RendezvousClient {
             out.push((item.seq, item.envelope.sender_peer, plaintext));
         }
         Ok(out)
-    }
-
-    async fn post_raw_envelope(&self, envelope: &RendezvousEnvelope) -> BusResult<u64> {
-        envelope.validate().map_err(BusError::InvalidEntry)?;
-        validate_swarm_id_hash(&envelope.swarm_id_hash)?;
-        let body = serde_json::to_vec(envelope).map_err(|err| {
-            BusError::InvalidEntry(format!("failed to serialize RendezvousEnvelope: {err}"))
-        })?;
-        if body.len() > MAX_RENDEZVOUS_BODY_BYTES {
-            return Err(BusError::InvalidEntry(format!(
-                "serialized RendezvousEnvelope ({} bytes) exceeds maximum {MAX_RENDEZVOUS_BODY_BYTES} bytes",
-                body.len()
-            )));
-        }
-        let url = format!("{}/v1/envelopes", self.base_url);
-        let resp = self
-            .http
-            .post(&url)
-            .header(CONTENT_TYPE, "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(|err| {
-                BusError::Io(format!("rendezvous post envelope request failed: {err}"))
-            })?;
-        let status = resp.status();
-        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
-        ensure_success_status(status, &bytes, "post_envelope")?;
-        let parsed: PostEnvelopeResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            BusError::InvalidState(format!("invalid post_envelope response JSON: {err}"))
-        })?;
-        if parsed.seq == 0 {
-            return Err(BusError::InvalidState(
-                "rendezvous server returned invalid sequence number 0".to_owned(),
-            ));
-        }
-        Ok(parsed.seq)
     }
 
     /// Return the base URL for `/v2/...` requests, stripping any redundant trailing `/v2`
@@ -2774,114 +1822,6 @@ impl RendezvousClient {
         Ok(parsed.seq)
     }
 
-    async fn poll_bucket_envelopes(
-        &self,
-        bucket_hash: &str,
-        after_seq: u64,
-    ) -> BusResult<Vec<SequencedRendezvousEnvelope>> {
-        validate_swarm_id_hash(bucket_hash)?;
-        let url = format!(
-            "{}/v1/envelopes/{bucket_hash}?after_seq={after_seq}",
-            self.base_url
-        );
-        let resp =
-            self.http.get(&url).send().await.map_err(|err| {
-                BusError::Io(format!("rendezvous poll_bucket request failed: {err}"))
-            })?;
-        let status = resp.status();
-        let bytes = read_bounded_response(resp, self.max_response_bytes).await?;
-        ensure_success_status(status, &bytes, "poll_bucket")?;
-        let parsed: EnvelopePollResponse = serde_json::from_slice(&bytes).map_err(|err| {
-            BusError::InvalidState(format!("invalid poll_bucket response JSON: {err}"))
-        })?;
-        let mut prev_seq = after_seq;
-        for item in &parsed.envelopes {
-            if item.seq <= prev_seq {
-                return Err(BusError::InvalidState(format!(
-                    "rendezvous server returned non-ascending envelope seq {} (previous={prev_seq})",
-                    item.seq
-                )));
-            }
-            prev_seq = item.seq;
-        }
-        Ok(parsed.envelopes)
-    }
-
-    /// Seal and publish a signed ContactCard beacon into the opaque mesh contact bucket
-    /// (`[D52]`, ADR 0024).
-    pub async fn publish_contact_card_v1(
-        &self,
-        ca_pubkey_hex: &str,
-        key: &SwarmKey,
-        record: &SignedPeerEndpointRecord,
-        nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
-    ) -> BusResult<u64> {
-        let env = seal_contact_card_v1(key, ca_pubkey_hex, record, nonce)?;
-        self.post_raw_envelope(&env).await
-    }
-
-    /// Fetch, AEAD-open, and Ed25519-verify ContactCard beacons from the opaque mesh contact
-    /// bucket (`[D52]`, ADR 0024).
-    pub async fn fetch_contact_cards_v1(
-        &self,
-        ca_pubkey_hex: &str,
-        key: &SwarmKey,
-        after_seq: u64,
-    ) -> BusResult<Vec<(u64, SignedPeerEndpointRecord)>> {
-        if ca_pubkey_hex.is_empty() {
-            return Err(BusError::InvalidEntry(
-                "ca_pubkey_hex must not be empty".to_owned(),
-            ));
-        }
-        let bucket_hash = mesh_contact_bucket_hash(ca_pubkey_hex);
-        let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
-        let mut out = Vec::with_capacity(envelopes.len());
-        for item in envelopes {
-            let record = open_contact_card_v1(key, ca_pubkey_hex, &item.envelope)?;
-            out.push((item.seq, record));
-        }
-        Ok(out)
-    }
-
-    /// Seal and drop a signed [`SignedOfflineNote`] into `target_peer`'s opaque offline inbox
-    /// bucket (`[D52]`, ADR 0024).
-    pub async fn drop_offline_note_v1(
-        &self,
-        ca_pubkey_hex: &str,
-        target_peer: &PeerId,
-        key: &SwarmKey,
-        signed_note: &SignedOfflineNote,
-        nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
-    ) -> BusResult<u64> {
-        let env = seal_offline_note_v1(key, ca_pubkey_hex, target_peer, signed_note, nonce)?;
-        self.post_raw_envelope(&env).await
-    }
-
-    /// Drain, AEAD-open, and Ed25519-verify [`SignedOfflineNote`]s from `target_peer`'s opaque
-    /// offline inbox bucket (`[D52]`, ADR 0024).
-    pub async fn drain_offline_notes_v1(
-        &self,
-        ca_pubkey_hex: &str,
-        target_peer: &PeerId,
-        key: &SwarmKey,
-        after_seq: u64,
-    ) -> BusResult<Vec<(u64, SignedOfflineNote)>> {
-        if ca_pubkey_hex.is_empty() {
-            return Err(BusError::InvalidEntry(
-                "ca_pubkey_hex must not be empty".to_owned(),
-            ));
-        }
-        PeerId::parse(target_peer.as_str()).map_err(BusError::InvalidEntry)?;
-        let bucket_hash = mesh_offline_inbox_bucket_hash(ca_pubkey_hex, target_peer);
-        let envelopes = self.poll_bucket_envelopes(&bucket_hash, after_seq).await?;
-        let mut out = Vec::with_capacity(envelopes.len());
-        for item in envelopes {
-            let note = open_offline_note_v1(key, ca_pubkey_hex, target_peer, &item.envelope)?;
-            out.push((item.seq, note));
-        }
-        Ok(out)
-    }
-
     /// Poll `GET /v2/notes/{mailbox_id}?after_seq={after_seq}` and return sequenced opaque
     /// [`SequencedOfflineNote`]s after strictly verifying `seq > after_seq`, strictly ascending
     /// `seq`, matching `mailbox_id`, and structural envelope validity.
@@ -2978,149 +1918,8 @@ fn ensure_success_status(status: StatusCode, body: &[u8], op: &str) -> BusResult
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn peer_announcement_canonical_bytes_are_injective_and_bind_all_fields() {
-        let kp = Ed25519KeyPair::generate();
-        let hash = hash_swarm_id(&SwarmId::from("swarm-alpha"));
-        let base = PeerAnnouncement::sign(
-            hash.clone(),
-            &kp,
-            Some("https://relay.example.invalid".to_owned()),
-            vec!["192.0.2.10:4433".to_owned()],
-            1_000,
-            61_000,
-        )
-        .expect("valid announcement");
-
-        // Changing signature_hex does not change canonical_bytes.
-        let mut diff_sig = base.clone();
-        diff_sig.signature_hex = "00".repeat(64);
-        assert_eq!(base.canonical_bytes(), diff_sig.canonical_bytes());
-
-        // Changing any signed field changes canonical_bytes and invalidates signature.
-        let mut diff_hash = base.clone();
-        diff_hash.swarm_id_hash = hash_swarm_id(&SwarmId::from("swarm-beta"));
-        assert_ne!(base.canonical_bytes(), diff_hash.canonical_bytes());
-        assert!(diff_hash.verify(2_000).is_err());
-
-        let mut diff_relay = base.clone();
-        diff_relay.relay_url = None;
-        assert_ne!(base.canonical_bytes(), diff_relay.canonical_bytes());
-        assert!(diff_relay.verify(2_000).is_err());
-
-        let mut diff_addrs = base.clone();
-        diff_addrs.direct_addrs.push("192.0.2.11:4433".to_owned());
-        assert_ne!(base.canonical_bytes(), diff_addrs.canonical_bytes());
-        assert!(diff_addrs.verify(2_000).is_err());
-
-        let mut diff_issued = base.clone();
-        diff_issued.issued_at_ms = 1_001;
-        assert_ne!(base.canonical_bytes(), diff_issued.canonical_bytes());
-        assert!(diff_issued.verify(2_000).is_err());
-
-        let mut diff_expires = base.clone();
-        diff_expires.expires_at_ms = 61_001;
-        assert_ne!(base.canonical_bytes(), diff_expires.canonical_bytes());
-        assert!(diff_expires.verify(2_000).is_err());
-
-        // Valid within [issued_at_ms, expires_at_ms).
-        assert!(base.verify(1_000).is_ok());
-        assert!(base.verify(60_999).is_ok());
-        assert!(base.verify(999).is_err());
-        assert!(base.verify(61_000).is_err());
-    }
-
-    #[test]
-    fn peer_announcement_rejects_invalid_hash_ttl_and_direct_addr_bounds() {
-        let kp = Ed25519KeyPair::generate();
-        let hash = hash_swarm_id(&SwarmId::from("swarm-bounds"));
-
-        // Invalid swarm_id_hash (uppercase, short, non-hex)
-        assert!(PeerAnnouncement::sign("A".repeat(64), &kp, None, vec![], 100, 200).is_err());
-        assert!(PeerAnnouncement::sign("a".repeat(63), &kp, None, vec![], 100, 200).is_err());
-        assert!(PeerAnnouncement::sign("z".repeat(64), &kp, None, vec![], 100, 200).is_err());
-
-        // Inverted or zero TTL
-        assert!(PeerAnnouncement::sign(hash.clone(), &kp, None, vec![], 100, 100).is_err());
-        assert!(PeerAnnouncement::sign(hash.clone(), &kp, None, vec![], 200, 100).is_err());
-
-        // TTL > 24h
-        assert!(
-            PeerAnnouncement::sign(
-                hash.clone(),
-                &kp,
-                None,
-                vec![],
-                100,
-                100 + MAX_PEER_ANNOUNCEMENT_TTL_MS + 1
-            )
-            .is_err()
-        );
-        assert!(
-            PeerAnnouncement::sign(
-                hash.clone(),
-                &kp,
-                None,
-                vec![],
-                100,
-                100 + MAX_PEER_ANNOUNCEMENT_TTL_MS
-            )
-            .is_ok()
-        );
-
-        // direct_addrs > 16
-        let too_many: Vec<String> = (1..=17).map(|i| format!("192.0.2.{i}:4433")).collect();
-        assert!(PeerAnnouncement::sign(hash.clone(), &kp, None, too_many, 100, 200).is_err());
-
-        // Port 0 and malformed direct_addr rejected
-        assert!(
-            PeerAnnouncement::sign(
-                hash.clone(),
-                &kp,
-                None,
-                vec!["192.0.2.1:0".to_owned()],
-                100,
-                200
-            )
-            .is_err()
-        );
-        assert!(
-            PeerAnnouncement::sign(
-                hash.clone(),
-                &kp,
-                None,
-                vec!["not-a-socket".to_owned()],
-                100,
-                200
-            )
-            .is_err()
-        );
-
-        // Relay URL with embedded credentials or invalid scheme rejected
-        assert!(
-            PeerAnnouncement::sign(
-                hash.clone(),
-                &kp,
-                Some("https://user:pass@relay.example.invalid".to_owned()),
-                vec![],
-                100,
-                200
-            )
-            .is_err()
-        );
-        assert!(
-            PeerAnnouncement::sign(
-                hash,
-                &kp,
-                Some("ftp://relay.example.invalid".to_owned()),
-                vec![],
-                100,
-                200
-            )
-            .is_err()
-        );
-    }
+    #[cfg(feature = "server")]
+    use crate::crypto::Ed25519KeyPair;
 
     #[test]
     fn client_base_url_validation_enforces_tls_on_non_loopback_and_rejects_bad_urls() {
