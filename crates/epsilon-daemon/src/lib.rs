@@ -25,6 +25,7 @@ pub mod mesh_sync;
 pub mod noise_tunnel;
 pub mod os_seams;
 pub mod pairing_service;
+pub mod private_io;
 pub mod provider;
 pub mod reflection;
 pub mod relay_tunnel;

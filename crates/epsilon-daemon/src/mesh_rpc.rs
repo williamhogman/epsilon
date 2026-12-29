@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -38,7 +38,6 @@ use epsilon_proto::{
 };
 use rand::TryRngCore;
 use rand::rngs::OsRng;
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
@@ -2562,235 +2561,11 @@ fn validate_direct_addrs_rpc(addrs: &[String]) -> Result<(), RpcError> {
     Ok(())
 }
 
-pub(crate) fn ensure_non_symlink_dir(path: &Path) -> CoreResult<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing to traverse symlink directory '{}'",
-                    path.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::InvalidState(format!(
-                    "expected directory at '{}'",
-                    path.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(CoreError::Io(format!(
-            "failed to inspect directory '{}': {err}",
-            path.display()
-        ))),
-    }
-}
-
-pub(crate) fn ensure_private_dir_created(dir: &Path) -> CoreResult<()> {
-    ensure_non_symlink_dir(dir)?;
-    if dir.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(dir).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to create mesh directory '{}': {err}",
-            dir.display()
-        ))
-    })?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
-            CoreError::Io(format!(
-                "failed to set 0700 permissions on '{}': {err}",
-                dir.display()
-            ))
-        })?;
-    }
-    Ok(())
-}
-
-pub(crate) fn path_exists_no_symlink(path: &Path) -> CoreResult<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing symlink at '{}'",
-                    path.display()
-                )));
-            }
-            if !meta.is_file() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing non-regular file at '{}'",
-                    path.display()
-                )));
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CoreError::Io(format!(
-            "failed to inspect '{}': {err}",
-            path.display()
-        ))),
-    }
-}
-
-pub(crate) fn write_private_json_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    value: &T,
-) -> CoreResult<()> {
-    ensure_private_dir_created(dir)?;
-    let _ = path_exists_no_symlink(path)?;
-
-    let body = serde_json::to_vec_pretty(value)
-        .map_err(|err| CoreError::InvalidEntry(format!("serialize mesh JSON failed: {err}")))?;
-
-    let mut rand_bytes = [0u8; 8];
-    OsRng
-        .try_fill_bytes(&mut rand_bytes)
-        .map_err(|err| CoreError::Io(format!("OS CSPRNG failed: {err}")))?;
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-        .unwrap_or("mesh");
-    let mut suffix = String::with_capacity(16);
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for b in rand_bytes {
-        suffix.push(HEX[(b >> 4) as usize] as char);
-        suffix.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    let tmp_path = dir.join(format!(".{base}.tmp.{}.{suffix}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to create temp mesh file '{}': {err}",
-            tmp_path.display()
-        ))
-    })?;
-
-    if let Err(err) = file
-        .write_all(&body)
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CoreError::Io(format!(
-            "failed to write temp mesh file '{}': {err}",
-            tmp_path.display()
-        )));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CoreError::Io(format!(
-            "failed to commit mesh file '{}': {err}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn read_private_json<T: DeserializeOwned>(
-    dir: &Path,
-    path: &Path,
-    max_bytes: u64,
-) -> CoreResult<Option<T>> {
-    ensure_non_symlink_dir(dir)?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-
-    let file = match opts.open(path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        #[cfg(unix)]
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(CoreError::InvalidState(format!(
-                "refusing symlink mesh file '{}'",
-                path.display()
-            )));
-        }
-        Err(err) => {
-            return Err(CoreError::Io(format!(
-                "failed to open mesh file '{}': {err}",
-                path.display()
-            )));
-        }
-    };
-
-    let meta = file.metadata().map_err(|err| {
-        CoreError::Io(format!(
-            "failed to stat mesh file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(CoreError::InvalidState(format!(
-            "refusing non-regular mesh file '{}'",
-            path.display()
-        )));
-    }
-    if meta.len() > max_bytes {
-        return Err(CoreError::InvalidState(format!(
-            "mesh file '{}' size {} exceeds limit {max_bytes}",
-            path.display(),
-            meta.len()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
-            return Err(CoreError::InvalidState(format!(
-                "refusing mesh file '{}' with insecure permissions {:04o} (expected 0600)",
-                path.display(),
-                mode
-            )));
-        }
-    }
-
-    let mut raw = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut raw)
-        .map_err(|err| {
-            CoreError::Io(format!(
-                "failed to read mesh file '{}': {err}",
-                path.display()
-            ))
-        })?;
-    if raw.len() as u64 > max_bytes {
-        return Err(CoreError::InvalidState(format!(
-            "mesh file '{}' exceeded {max_bytes} byte limit",
-            path.display()
-        )));
-    }
-
-    let parsed: T = serde_json::from_slice(&raw).map_err(|err| {
-        CoreError::InvalidState(format!(
-            "corrupt JSON in mesh file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    Ok(Some(parsed))
-}
+pub(crate) use crate::private_io::{
+    ensure_non_symlink_dir, ensure_private_dir as ensure_private_dir_created,
+    ensure_regular_or_missing_no_symlink as path_exists_no_symlink, read_private_json,
+    write_private_json_atomic,
+};
 
 pub(crate) fn generate_mesh_cert_id() -> Result<String, RpcError> {
     let mut raw = [0u8; 16];
