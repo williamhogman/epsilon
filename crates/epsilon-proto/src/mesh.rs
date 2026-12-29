@@ -9,156 +9,32 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub use mesh_wire::cert::{
+    DEFAULT_NODE_CERT_DOMAIN, NodeTrustTier, WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
+};
+pub use mesh_wire::identity::{
+    DEFAULT_PEER_ENDPOINT_DOMAIN, MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshErrorKind,
+    NodeCapabilities, NodeHealthState, SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse,
+};
+
 use crate::bus::PeerId;
 use crate::project::{CosBoundaryPolicy, ProjectRecord, ProjectSlug, ReplicationScope};
 use crate::scope::ScopeId;
 use crate::session::SessionId;
 use crate::swarm::{SwarmId, SwarmRoster};
 
-/// Current wire schema version for [`MeshInviteToken`].
-pub const MESH_INVITE_TOKEN_VERSION: u32 = 1;
+/// Claims embedded in a Personal Mesh node certificate (`[D66]`, `[D67]`, ADR 0019),
+/// specialized to [`ProjectSlug`] scopes.
+pub type NodeCertClaims = mesh_wire::NodeCertClaims<ProjectSlug>;
 
-/// Maximum length in bytes for a validated node label (`PR-08`).
-pub const MAX_NODE_LABEL_LEN: usize = 128;
+/// Signed Personal Mesh node certificate specialized to [`ProjectSlug`] scopes.
+pub type SignedNodeCert = mesh_wire::SignedNodeCert<ProjectSlug>;
 
-/// Trust tier attested for a node inside a Personal Mesh (`[D66]`, `[D67]`, ADR 0019).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeTrustTier {
-    OwnerDevice,
-    DevServer,
-    EphemeralVm,
-}
+/// Persisted peer membership record specialized to [`ProjectSlug`] certificate scopes.
+pub type PeerRecord = mesh_wire::PeerRecord<ProjectSlug>;
 
-impl NodeTrustTier {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::OwnerDevice => "owner_device",
-            Self::DevServer => "dev_server",
-            Self::EphemeralVm => "ephemeral_vm",
-        }
-    }
-
-    fn canonical_tag(&self) -> u8 {
-        match self {
-            Self::OwnerDevice => 1,
-            Self::DevServer => 2,
-            Self::EphemeralVm => 3,
-        }
-    }
-}
-
-impl fmt::Display for NodeTrustTier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Descriptive host capabilities advertised by a mesh node (`[D66]`, ADR 0019).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeCapabilities {
-    #[serde(default)]
-    pub os: String,
-    #[serde(default)]
-    pub arch: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub has_gui: bool,
-    #[serde(default)]
-    pub has_gpu: bool,
-    #[serde(default)]
-    pub can_enroll_ephemeral: bool,
-}
-
-/// Claims embedded in a Personal Mesh node certificate (`[D66]`, `[D67]`, ADR 0019).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeCertClaims {
-    pub cert_id: String,
-    pub peer_id: PeerId,
-    pub label: String,
-    pub trust_tier: NodeTrustTier,
-    #[serde(default)]
-    pub can_enroll_ephemeral: bool,
-    #[serde(default)]
-    pub allowed_projects: Vec<ProjectSlug>,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    #[serde(default)]
-    pub delegation_depth: u8,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issuer_cert_id: Option<String>,
-}
-
-impl NodeCertClaims {
-    /// Deterministic, domain-separated, length-prefixed canonical signing payload bound to
-    /// `issuer_public_key_hex`.
-    ///
-    /// Uses a distinct domain tag (`epsilon-mesh-node-cert-v1\0`) so payloads can never collide
-    /// with `JoinCertClaims` or `SyncEnvelope` signatures (`PR-08`).
-    pub fn canonical_bytes_for_issuer(&self, issuer_public_key_hex: &str) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"epsilon-mesh-node-cert-v1\0");
-        write_len_prefixed_str(&mut buf, issuer_public_key_hex);
-        write_len_prefixed_str(&mut buf, &self.cert_id);
-        write_len_prefixed_str(&mut buf, self.peer_id.as_str());
-        write_len_prefixed_str(&mut buf, &self.label);
-        buf.push(self.trust_tier.canonical_tag());
-        buf.push(u8::from(self.can_enroll_ephemeral));
-        buf.extend_from_slice(&(self.allowed_projects.len() as u64).to_be_bytes());
-        for slug in &self.allowed_projects {
-            write_len_prefixed_str(&mut buf, slug.as_str());
-        }
-        buf.extend_from_slice(&self.issued_at_ms.to_be_bytes());
-        buf.extend_from_slice(&self.expires_at_ms.to_be_bytes());
-        buf.push(self.delegation_depth);
-        match &self.issuer_cert_id {
-            None => buf.push(0),
-            Some(issuer_cert_id) => {
-                buf.push(1);
-                write_len_prefixed_str(&mut buf, issuer_cert_id);
-            }
-        }
-        buf
-    }
-}
-
-/// Signed Personal Mesh node certificate supporting root issuance (depth 0) and constrained
-/// `DevServer -> EphemeralVm` delegated enrollment (depth 1) (`[D67]`, ADR 0019).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedNodeCert {
-    pub claims: NodeCertClaims,
-    pub issuer_public_key_hex: String,
-    pub signature_hex: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegation_chain: Option<Box<SignedNodeCert>>,
-}
-
-impl SignedNodeCert {
-    /// Deterministic canonical signing payload covering `issuer_public_key_hex` and all `claims`.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        self.claims
-            .canonical_bytes_for_issuer(&self.issuer_public_key_hex)
-    }
-
-    /// Return the root Mesh CA public key hex anchoring this certificate chain, if structurally
-    /// well-formed (depth 0 uses `issuer_public_key_hex`; depth 1 uses the delegate's
-    /// `issuer_public_key_hex`).
-    pub fn root_ca_public_key_hex(&self) -> Option<&str> {
-        match (
-            self.claims.delegation_depth,
-            self.delegation_chain.as_deref(),
-        ) {
-            (0, None) => Some(self.issuer_public_key_hex.as_str()),
-            (1, Some(delegate))
-                if delegate.claims.delegation_depth == 0 && delegate.delegation_chain.is_none() =>
-            {
-                Some(delegate.issuer_public_key_hex.as_str())
-            }
-            _ => None,
-        }
-    }
-}
+/// Out-of-band onboarding token specialized to [`ProjectSlug`] certificate scopes.
+pub type MeshInviteToken = mesh_wire::MeshInviteToken<ProjectSlug>;
 
 /// Logical authorization scope carried on multiplexed `iroh` QUIC bus streams (`[D66]`, ADR 0019).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -170,89 +46,6 @@ pub enum StreamScope {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project: Option<ProjectSlug>,
     },
-}
-
-/// Enrolled WebAuthn `ES256` (`P-256`) passkey record persisted on a browser `PeerRecord`
-/// for mandatory `UV=1` hardware approval enforcement (`[D68]`, `[D70]`, `PR-08`, ADR 0027).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebAuthnCredentialRecord {
-    /// Unpadded RFC 4648 base64url-encoded WebAuthn credential ID.
-    pub credential_id_b64url: String,
-    /// Expected Relying Party ID (lowercase hostname, e.g. `"app.example.com"`).
-    pub rp_id: String,
-    /// Exact bound browser origin (e.g. `"https://app.example.com"`).
-    pub origin: String,
-    /// 64-character lowercase hex-encoded P-256 affine X coordinate (32 bytes).
-    pub cose_x_hex: String,
-    /// 64-character lowercase hex-encoded P-256 affine Y coordinate (32 bytes).
-    pub cose_y_hex: String,
-    /// Last verified authenticator monotonic signature counter.
-    #[serde(default)]
-    pub sign_count: u32,
-    /// Timestamp (ms since epoch) when the credential was enrolled.
-    pub enrolled_at_ms: u64,
-}
-
-/// WebAuthn `ES256` (`P-256`) `webauthn.get` assertion attached to a browser peer's
-/// `card.respond` approval request (`[D68]`, `[D70]`, `PR-08`, ADR 0027).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WebAuthnApprovalAssertion {
-    /// Unpadded base64url-encoded credential ID matching the enrolled `WebAuthnCredentialRecord`.
-    pub credential_id_b64url: String,
-    /// Unpadded base64url-encoded raw `authenticatorData` bytes (min 37 bytes).
-    pub authenticator_data_b64url: String,
-    /// Unpadded base64url-encoded raw UTF-8 `clientDataJSON` bytes.
-    pub client_data_json_b64url: String,
-    /// Unpadded base64url-encoded ASN.1 DER `ES256` (`P-256`) ECDSA signature bytes.
-    pub signature_der_b64url: String,
-}
-
-/// Persisted peer membership record inside a node's Personal Mesh peer directory (`[D66]`, `[D67]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerRecord {
-    pub peer_id: PeerId,
-    pub label: String,
-    pub trust_tier: NodeTrustTier,
-    #[serde(default)]
-    pub can_enroll_ephemeral: bool,
-    pub cert: SignedNodeCert,
-    #[serde(default)]
-    pub direct_addrs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    #[serde(default)]
-    pub capabilities: NodeCapabilities,
-    #[serde(default)]
-    pub revoked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enrolled_by_cert_id: Option<String>,
-    pub paired_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_seen_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bound_origin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tunnel_x25519_pubkey_hex: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub webauthn_credential: Option<WebAuthnCredentialRecord>,
-}
-
-/// Out-of-band onboarding token bootstrapping a new peer into a Personal Mesh (`[D66]`, `[D67]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MeshInviteToken {
-    pub version: u32,
-    pub mesh_ca_public_key_hex: String,
-    pub inviter_peer_id: PeerId,
-    pub inviter_label: String,
-    #[serde(default)]
-    pub inviter_direct_addrs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inviter_relay_url: Option<String>,
-    pub inviter_cert: SignedNodeCert,
-    pub issued_cert: SignedNodeCert,
-    pub expires_at_ms: u64,
 }
 
 fn is_zero_u8(v: &u8) -> bool {
@@ -1871,189 +1664,6 @@ impl FromStr for DaemonRpcMethod {
     }
 }
 
-/// Active transport path observed for a mesh peer connection (ADR 0024).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum TransportPath {
-    Local,
-    DirectQuic,
-    Relay,
-    Unreachable,
-    #[default]
-    Unknown,
-}
-
-impl TransportPath {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Local => "local",
-            Self::DirectQuic => "direct_quic",
-            Self::Relay => "relay",
-            Self::Unreachable => "unreachable",
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl fmt::Display for TransportPath {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Fine-grained reachability and compatibility state for a mesh node (ADR 0024).
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum NodeHealthState {
-    Online,
-    Degraded,
-    #[default]
-    Offline,
-    Revoked,
-    VersionSkew,
-    AuthDenied,
-}
-
-impl NodeHealthState {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Online => "online",
-            Self::Degraded => "degraded",
-            Self::Offline => "offline",
-            Self::Revoked => "revoked",
-            Self::VersionSkew => "version_skew",
-            Self::AuthDenied => "auth_denied",
-        }
-    }
-}
-
-impl fmt::Display for NodeHealthState {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Structured machine-readable mesh transport and authorization error code (ADR 0024).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MeshErrorKind {
-    PeerUnknown,
-    PeerAmbiguous,
-    PeerOffline,
-    PeerRevoked,
-    VersionSkew,
-    AuthDenied,
-    PolicyDenied,
-    LocalMeshDisabled,
-    ProxyHopLimit,
-    CertExpired,
-}
-
-impl MeshErrorKind {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::PeerUnknown => "peer_unknown",
-            Self::PeerAmbiguous => "peer_ambiguous",
-            Self::PeerOffline => "peer_offline",
-            Self::PeerRevoked => "peer_revoked",
-            Self::VersionSkew => "version_skew",
-            Self::AuthDenied => "auth_denied",
-            Self::PolicyDenied => "policy_denied",
-            Self::LocalMeshDisabled => "local_mesh_disabled",
-            Self::ProxyHopLimit => "proxy_hop_limit",
-            Self::CertExpired => "cert_expired",
-        }
-    }
-
-    /// Structured JSON-RPC server error code (`-32040..-32049`, ADR 0024).
-    pub const fn rpc_error_code(&self) -> i32 {
-        match self {
-            Self::PeerUnknown => -32040,
-            Self::PeerAmbiguous => -32041,
-            Self::PeerOffline => -32042,
-            Self::PeerRevoked => -32043,
-            Self::VersionSkew => -32044,
-            Self::AuthDenied => -32045,
-            Self::PolicyDenied => -32046,
-            Self::LocalMeshDisabled => -32047,
-            Self::ProxyHopLimit => -32048,
-            Self::CertExpired => -32049,
-        }
-    }
-}
-
-impl fmt::Display for MeshErrorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Upgrade response returned by local-only `mesh.tunnel.open` before splicing raw NDJSON frames
-/// onto the authenticated `/epsilon/rpc/1` QUIC stream (ADR 0024).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TunnelOpenResponse {
-    pub attached: bool,
-    pub mode: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub peer_id: Option<PeerId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default)]
-    pub transport_path: TransportPath,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rtt_ms: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_addr: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub daemon_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<u32>,
-    #[serde(default)]
-    pub writable: bool,
-}
-
-/// Cryptographically signed peer endpoint announcement for Layer-C self-healing address gossip
-/// (`ALPN_MESH_CTRL`, ADR 0024, `PR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedPeerEndpointRecord {
-    pub peer_id: PeerId,
-    pub endpoint_epoch_ms: u64,
-    #[serde(default)]
-    pub direct_addrs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    pub signature_hex: String,
-}
-
-impl SignedPeerEndpointRecord {
-    /// Deterministic, domain-separated, length-prefixed canonical signing payload (`PR-08`).
-    ///
-    /// Uses domain tag `epsilon-peer-endpoint-v1\0` so signatures can never collide with
-    /// certificates, proxy requests, or sync envelopes.
-    pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(b"epsilon-peer-endpoint-v1\0");
-        write_len_prefixed_str(&mut buf, self.peer_id.as_str());
-        buf.extend_from_slice(&self.endpoint_epoch_ms.to_be_bytes());
-        buf.extend_from_slice(&(self.direct_addrs.len() as u64).to_be_bytes());
-        for addr in &self.direct_addrs {
-            write_len_prefixed_str(&mut buf, addr);
-        }
-        match &self.relay_url {
-            None => buf.push(0),
-            Some(url) => {
-                buf.push(1);
-                write_len_prefixed_str(&mut buf, url);
-            }
-        }
-        buf
-    }
-}
-
 fn default_cos_summary_enabled() -> bool {
     true
 }
@@ -2644,5 +2254,84 @@ mod tests {
         let round_trip: PeerRecord =
             serde_json::from_str(&wire).expect("deserialize web PeerRecord");
         assert_eq!(round_trip, web_peer);
+    }
+
+    #[test]
+    fn golden_vector_node_cert_claims_canonical_bytes_byte_identical_to_pre_split() {
+        let claims = NodeCertClaims {
+            cert_id: "nc-1".to_owned(),
+            peer_id: PeerId::from("peer-1"),
+            label: "orcrist".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: true,
+            allowed_projects: vec![ProjectSlug::from("epsilon"), ProjectSlug::from("alpha")],
+            issued_at_ms: 0x0102_0304_0506_0708,
+            expires_at_ms: 0x1112_1314_1516_1718,
+            delegation_depth: 1,
+            issuer_cert_id: Some("root-0".to_owned()),
+        };
+        let issuer = "aa01";
+        let actual = claims.canonical_bytes_for_issuer(issuer);
+
+        // Exact pre-split wire format:
+        // domain || len+issuer || len+cert_id || len+peer_id || len+label
+        // || trust_tier(2) || can_enroll(1) || len(allowed_projects=2)
+        // || len+"epsilon" || len+"alpha" || issued_at_be || expires_at_be
+        // || delegation_depth(1) || Some(1) || len+"root-0"
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"epsilon-mesh-node-cert-v1\0");
+        for s in ["aa01", "nc-1", "peer-1", "orcrist"] {
+            expected.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            expected.extend_from_slice(s.as_bytes());
+        }
+        expected.push(2); // NodeTrustTier::DevServer
+        expected.push(1); // can_enroll_ephemeral = true
+        expected.extend_from_slice(&2u64.to_be_bytes());
+        for s in ["epsilon", "alpha"] {
+            expected.extend_from_slice(&(s.len() as u64).to_be_bytes());
+            expected.extend_from_slice(s.as_bytes());
+        }
+        expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
+        expected.extend_from_slice(&0x1112_1314_1516_1718u64.to_be_bytes());
+        expected.push(1); // delegation_depth
+        expected.push(1); // issuer_cert_id = Some
+        expected.extend_from_slice(&6u64.to_be_bytes());
+        expected.extend_from_slice(b"root-0");
+
+        assert_eq!(actual, expected);
+
+        let signed = SignedNodeCert {
+            claims,
+            issuer_public_key_hex: issuer.to_owned(),
+            signature_hex: "ff".to_owned(),
+            delegation_chain: None,
+        };
+        assert_eq!(signed.canonical_bytes(), expected);
+    }
+
+    #[test]
+    fn golden_vector_signed_peer_endpoint_record_canonical_bytes_byte_identical_to_pre_split() {
+        let rec = SignedPeerEndpointRecord {
+            peer_id: PeerId::from("peer-a"),
+            endpoint_epoch_ms: 0x0000_018b_cfb0_0000,
+            direct_addrs: vec!["10.0.0.1:4433".to_owned()],
+            relay_url: Some("https://relay.example".to_owned()),
+            signature_hex: "deadbeef".to_owned(),
+        };
+        let actual = rec.canonical_bytes();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"epsilon-peer-endpoint-v1\0");
+        expected.extend_from_slice(&6u64.to_be_bytes());
+        expected.extend_from_slice(b"peer-a");
+        expected.extend_from_slice(&0x0000_018b_cfb0_0000u64.to_be_bytes());
+        expected.extend_from_slice(&1u64.to_be_bytes());
+        expected.extend_from_slice(&13u64.to_be_bytes());
+        expected.extend_from_slice(b"10.0.0.1:4433");
+        expected.push(1);
+        expected.extend_from_slice(&21u64.to_be_bytes());
+        expected.extend_from_slice(b"https://relay.example");
+
+        assert_eq!(actual, expected);
     }
 }
