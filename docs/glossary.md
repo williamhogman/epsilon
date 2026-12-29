@@ -1,16 +1,25 @@
 # Glossary
 
-Status: Draft v3 (2026-12-15). Canonical vocabulary for `epsilon`. Use these
+Status: Draft v4 (2026-12-26). Canonical vocabulary for `epsilon`. Use these
 terms with their exact meanings; do not coin synonyms.
 
 - **Agent loop**: One turn cycle of projecting the active session branch to a
   configured `ModelClient` provider (Gemini or OpenAI), streaming
   text/thoughts/tool calls, executing `bash` or `view_image`, and appending
   entries to the JSONL tree (ADR 0004, ADR 0013).
+- **AgentNode / AgentTree**: Single recursive agent primitive (`AgentId == ScopeId`,
+  `parent_id`, `slug`, `session_id`) unifying Root Chief of Staff, Project Chief
+  of Staff, Swarm Coordinator, Swarm Worker, and Free-Floating Session via
+  orthogonal fields (`project`, `privacy`, `replication`, `single_voice`,
+  `policy`, `workspace_mode`, `has_memory`, `boot_skills`, `board`,
+  `disposition`, `pinned_node`, `lease_epoch`) `[D86]` (ADR 0028).
 - **Attention Inbox**: Unified Layer-5 owner triage queue projected by
   `InboxProjection` into five priority tiers (`NeedsApproval`, `Questions`,
   `AlertsAndUpdates`, `Snoozed`, `Resolved`) across CLI, TUI, WebUI, and iOS
   companion `[D83]` (ADR 0021).
+- **BoardBinding**: Optional lazy Board attachment on an `AgentNode` granting a
+  shared causal Board and `@mention` wake-ups without a separate Swarm entity
+  `[D86]` (ADR 0028).
 - **Card**: First-class structured Board entry (`Question`, `Approval`,
   `Handoff`, `Review`, `Artifact`, `Alert`, or `Custom`) with lifecycle states,
   causal responses, and reactive wake-ups via `epsilon card` `[D78]` (ADR 0020,
@@ -18,10 +27,11 @@ terms with their exact meanings; do not coin synonyms.
 - **CardTriage**: Durable causal `ScopeSyncLog` operation recording user snooze
   and triage state on a Board `Card` with wake-on-activity across surfaces
   `[D83]` `[D85]` (ADR 0021).
-- **Chief of Staff**: Persistent unified `Agent` (`UserAgent` role) serving as
-  the calm, outcome-first personal coordinator over swarms and Attention Inbox
-  cards using the narrow two-tool CLI model `[D56]` `[D57]` `[D83]` (ADR 0014,
-  ADR 0021).
+- **Chief of Staff**: Persistent `AgentNode` configuration (Root or Project
+  node with `chief-of-staff` boot skill, `single_voice`, and private outside-repo
+  `MEMORY.md`) serving as the calm, outcome-first coordinator over subtrees and
+  Attention Inbox cards using the narrow two-tool CLI model `[D56]` `[D57]`
+  `[D83]` `[D86]` (ADR 0014, ADR 0021, ADR 0028).
 - **Compaction node**: An append-only JSONL entry storing a summary checkpoint
   and boundary pointer so raw history stays lossless on disk `[D16]` (ADR 0004).
 - **Core tool**: One of the two built-in LLM tools shipped by `epsilon`
@@ -53,9 +63,13 @@ terms with their exact meanings; do not coin synonyms.
   `OwnerDevice`, `DevServer`, and `EphemeralVm` nodes over `iroh` QUIC and
   mTLS certificates with receiver-side inbound policy `[D66]` `[D67]` `[D68]`
   (ADR 0019).
+- **PrivacyBoundary**: Monotonic visibility tier inherited and strictly
+  narrowed down an `AgentTree`, enforcing uniform anti-oracle `NOT_FOUND` on
+  `Sealed` nodes across local and mesh reads `[D86]` (ADR 0028).
 - **Project**: First-class isolation boundary (`ProjectSlug`,
-  `~/.epsilon/projects/<slug>/`) scoping swarms, memory, token budgets, and
-  cross-node git remote auto-linking `[D58]` `[D69]` (ADR 0014, ADR 0019).
+  `~/.epsilon/projects/<slug>/`) monotonically inherited down an `AgentTree`
+  to scope subtrees, memory, token budgets, and cross-node git remote
+  auto-linking `[D58]` `[D69]` `[D86]` (ADR 0014, ADR 0019, ADR 0028).
 - **Protected verification set**: Files that define or enforce correctness;
   never modified in the same commit as a change they judge.
 - **Quorum**: Historical three-reviewer acceptance process from superseded
@@ -68,9 +82,10 @@ terms with their exact meanings; do not coin synonyms.
   via `epsilon ssh <host>` `[D11]` `[D31]` (ADR 0005).
 - **RPC transport**: Sequenced newline-delimited JSON-RPC protocol over local
   Unix socket or SSH stdio bridge supporting reconnect replay `[D18]` (ADR 0005).
-- **ScopeNode**: Recursive hierarchy node (`Mesh -> Project -> Swarm -> Agent`)
-  owning an optional `ScopeSyncLog`, inheritable policy, `memory/` directory,
-  and workspace `[D80]` `[D85]` (ADR 0021).
+- **ScopeNode**: Recursive hierarchy node unified onto `AgentNode` (`AgentId == ScopeId`),
+  owning an optional `ScopeSyncLog`, monotonically narrowed policy and privacy
+  boundaries, private outside-repo `memory/MEMORY.md`, and workspace `[D80]`
+  `[D85]` `[D86]` (ADR 0021, ADR 0028).
 - **ScopeSyncLog**: Scope-generalized causal append-only sync substrate
   replicating `BoardEntry`, `SessionAppend`, content-addressed `MemoryWrite`,
   `CardTriage`, and `LeaseGrant` ops with offline convergence `[D40]` `[D80]`
@@ -83,8 +98,10 @@ terms with their exact meanings; do not coin synonyms.
   zero-token telemetry with gated post-session reflector subscriptions that
   propose `memory/MEMORY.md` updates or emit `NothingNotable` `[D79]` `[D82]`
   (ADR 0021).
-- **Session tree**: Append-only JSONL file where every entry carries `id` and
-  `parent_id`, supporting `/tree` branching and lossless history `[D15]` (ADR 0004).
+- **Session tree**: Append-only intra-session JSONL file where every entry
+  carries `id` and `parent_id`, named `branches` in CLI and UI (distinct from
+  inter-agent `AgentTree`) for `/tree` branching and lossless history `[D15]`
+  `[D86]` (ADR 0004, ADR 0028).
 - **Skill**: A declarative `SKILL.md` directory whose metadata is injected into
   the system prompt and whose body is read on demand `[D25]` `[D28]` (ADR 0006).
 - **Slice**: A narrowly scoped implementation change assigned to one Maker in an
@@ -92,9 +109,12 @@ terms with their exact meanings; do not coin synonyms.
 - **Steer queue**: Urgent messages injected immediately after the currently
   running tool finishes, skipping remaining unstarted tool calls in that batch
   `[D14]` (ADR 0004).
-- **Swarm**: A coordinated roster (`coordinator` plus named workers) sharing a
-  durable JSONL message board, `@mention` wake-ups, and isolated worktrees
-  `[D12]` `[D21]` (ADR 0007).
+- **Swarm**: A coordinated `AgentTree` subtree whose members share a
+  `BoardBinding` durable JSONL Board, `@mention` wake-ups, and isolated
+  worktrees `[D12]` `[D21]` `[D86]` (ADR 0007, ADR 0028).
+- **Tree path**: Slash-delimited addressing syntax (`/` for root, `/<project>`,
+  `/<project>/<node>/<child>`, relative `..`, `./<child>`, `@<sibling>`,
+  `id:<id>`) used by `epsilon send` and `agent.*` commands `[D87]` (ADR 0028).
 - **WorkspaceMode**: Five-value workspace isolation setting (`none`,
   `isolated`, `inherit`, `worktree`, `fork`) governing how a `ScopeNode` or
   `Agent` mounts repository files via `WorkspaceBackend` `[D80]` `[D85]`

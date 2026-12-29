@@ -1,6 +1,6 @@
 # epsilon documentation
 
-Status: Draft v7 (2026-12-17). Owner decisions `[D1]` through `[D85]` are Decided, and ADRs 0001 through 0023 are Accepted (ADR 0002 is superseded by ADR 0015). Remaining operational items are Proposed.
+Status: Draft v8 (2026-12-26). Owner decisions `[D1]` through `[D88]` are Decided, and ADRs 0001..0023 and 0025..0028 are Accepted (ADR 0002 superseded by ADR 0015; ADR 0024 Proposed). Remaining operational items are Proposed.
 
 ## Track A: User and operator guides
 
@@ -34,12 +34,13 @@ Read in order when changing architecture or semantics: `docs/interviews/` -> `01
 | [2026-12-13-personal-mesh-interview.md](interviews/2026-12-13-personal-mesh-interview.md) | Personal Mesh decisions `[D66]`..`[D72]` |
 | [2026-12-14-primitives-and-hyperrepo-interview.md](interviews/2026-12-14-primitives-and-hyperrepo-interview.md) | Primitives, Board v2, `hyperrepo`, Card, reflection `[D73]`..`[D79]` |
 | [2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | Five-primitive consolidation, mobile, flywheel, inbox `[D80]`..`[D85]` |
+| [2026-12-26-agent-tree-unification-interview.md](interviews/2026-12-26-agent-tree-unification-interview.md) | Unified `AgentTree` primitive and `epsilon send` CLI `[D86]`..`[D88]` |
 | [01-vision.md](north-star/01-vision.md) / [02-values.md](north-star/02-values.md) | Problem, goals, non-goals, ranked values |
 | [03-semantics.md](north-star/03-semantics.md) / [04-architecture.md](north-star/04-architecture.md) | System contract (`PR-01`..`PR-10`), crate seams, trust boundaries |
 | [05-tools-and-sessions.md](north-star/05-tools-and-sessions.md) / [06-rpc-ssh-and-mcp.md](north-star/06-rpc-ssh-and-mcp.md) | Two-tool loop, JSONL trees, daemon RPC, SSH, MCP, TUI |
 | [07-swarms-and-gemini.md](north-star/07-swarms-and-gemini.md) / [08-verification.md](north-star/08-verification.md) | Swarms, `hyperrepo`, Gemini client, verification pillars |
 | [09-agent-workflow.md](north-star/09-agent-workflow.md) / [10-roadmap.md](north-star/10-roadmap.md) | Risk-tiered workflow, gates, milestones |
-| [docs/adr/README.md](adr/README.md) / [template.md](adr/template.md) | ADR rules, index (ADRs 0001..0023), template; verdicts in `docs/adr/verdicts/` |
+| [docs/adr/README.md](adr/README.md) / [template.md](adr/template.md) | ADR rules, index (ADRs 0001..0028), template; verdicts in `docs/adr/verdicts/` |
 | [2026-12-11-hyperrepo-worktrees.md](research/2026-12-11-hyperrepo-worktrees.md) | Read-only digest of `hyperrepo` mounted worktrees |
 | [2026-12-15-attention-inbox-and-cos.md](research/2026-12-15-attention-inbox-and-cos.md) | Survey of attention inboxes and Chief-of-Staff agents |
 | [2026-12-15-layered-orthogonality-audit.md](research/2026-12-15-layered-orthogonality-audit.md) | Five-layer orthogonality audit and simplifications |
