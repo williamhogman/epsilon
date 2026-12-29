@@ -6,7 +6,7 @@ mod config;
 mod drain;
 mod driver;
 pub(crate) mod params;
-mod rpc_gemini;
+mod rpc_models;
 mod rpc_project;
 mod rpc_session;
 mod rpc_swarm;
@@ -225,9 +225,6 @@ pub const DEFAULT_MODEL_NAME: &str = "gemini-4-neon";
 
 /// Proposed default scheduler evaluation tick interval in milliseconds.
 pub const DEFAULT_SCHEDULER_TICK_MS: u64 = 250;
-
-/// Proposed maximum local file size accepted by `gemini.file.upload` (50 MiB, bounded read `[D29]`).
-pub const MAX_GEMINI_FILE_UPLOAD_BYTES: usize = 50 * 1024 * 1024;
 
 /// Proposed default timeout for `daemon.drain` waiting for in-flight turns and tasks (`[D63]`).
 pub const DEFAULT_DRAIN_TIMEOUT_MS: u64 = 30_000;
@@ -4639,24 +4636,6 @@ impl DaemonState {
                 | DaemonRpcMethod::CosBackupExport
                 | DaemonRpcMethod::CosBackupApply
                 | DaemonRpcMethod::ModelsList
-                | DaemonRpcMethod::ModelsCacheCreate
-                | DaemonRpcMethod::ModelsCacheGet
-                | DaemonRpcMethod::ModelsCacheList
-                | DaemonRpcMethod::ModelsCacheUpdateTtl
-                | DaemonRpcMethod::ModelsCacheDelete
-                | DaemonRpcMethod::ModelsFilesUpload
-                | DaemonRpcMethod::ModelsFilesGet
-                | DaemonRpcMethod::ModelsFilesList
-                | DaemonRpcMethod::ModelsFilesDelete
-                | DaemonRpcMethod::GeminiCacheCreate
-                | DaemonRpcMethod::GeminiCacheGet
-                | DaemonRpcMethod::GeminiCacheList
-                | DaemonRpcMethod::GeminiCacheUpdateTtl
-                | DaemonRpcMethod::GeminiCacheDelete
-                | DaemonRpcMethod::GeminiFileUpload
-                | DaemonRpcMethod::GeminiFileGet
-                | DaemonRpcMethod::GeminiFileList
-                | DaemonRpcMethod::GeminiFileDelete
                 | DaemonRpcMethod::McpServers
                 | DaemonRpcMethod::McpTools
                 | DaemonRpcMethod::McpCall
@@ -4883,24 +4862,6 @@ impl DaemonState {
             "wait.resume" => Box::pin(self.rpc_wait_resume_rpc(params)).await,
             "wait.cancel" => Box::pin(self.rpc_wait_cancel_rpc(params)).await,
             "models.list" => self.rpc_models_list(params).await,
-            "models.cache.create" => self.rpc_models_cache_create(params).await,
-            "models.cache.get" => self.rpc_models_cache_get(params).await,
-            "models.cache.list" => self.rpc_models_cache_list(params).await,
-            "models.cache.update_ttl" => self.rpc_models_cache_update_ttl(params).await,
-            "models.cache.delete" => self.rpc_models_cache_delete(params).await,
-            "models.files.upload" => self.rpc_models_files_upload(params).await,
-            "models.files.get" => self.rpc_models_files_get(params).await,
-            "models.files.list" => self.rpc_models_files_list(params).await,
-            "models.files.delete" => self.rpc_models_files_delete(params).await,
-            "gemini.cache.create" => self.rpc_gemini_cache_create(params).await,
-            "gemini.cache.get" => self.rpc_gemini_cache_get(params).await,
-            "gemini.cache.list" => self.rpc_gemini_cache_list(params).await,
-            "gemini.cache.update_ttl" => self.rpc_gemini_cache_update_ttl(params).await,
-            "gemini.cache.delete" => self.rpc_gemini_cache_delete(params).await,
-            "gemini.file.upload" => self.rpc_gemini_file_upload(params).await,
-            "gemini.file.get" => self.rpc_gemini_file_get(params).await,
-            "gemini.file.list" => self.rpc_gemini_file_list(params).await,
-            "gemini.file.delete" => self.rpc_gemini_file_delete(params).await,
             "task.list" => self.rpc_task_list(params).await,
             "task.status" => self.rpc_task_status(params).await,
             "task.input" => self.rpc_task_input(params).await,

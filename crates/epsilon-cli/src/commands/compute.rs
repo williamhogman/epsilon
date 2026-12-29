@@ -190,9 +190,9 @@ pub async fn run_compute_command(
     client: &RpcClient,
     endpoints: &DaemonEndpoints,
     args: ComputeArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let home_dir = endpoints.home_dir.as_path();
-    let json_out = args.json;
     match args.command {
         ComputeCommands::Init { path, force } => {
             run_compute_init_command(endpoints, path, force, json_out)?;
@@ -569,10 +569,10 @@ mod tests {
     fn cli_parses_compute_subcommands_and_swarm_add_provider_flags() {
         let parsed = Cli::try_parse_from(["epsilon", "compute", "providers", "--json"])
             .expect("parse compute providers");
+        assert!(parsed.json);
         assert!(matches!(
             parsed.command,
-            Some(Commands::Compute(ref args))
-                if args.json && matches!(args.command, ComputeCommands::Providers)
+            Some(Commands::Compute(ref args)) if matches!(args.command, ComputeCommands::Providers)
         ));
 
         let parsed = Cli::try_parse_from([
@@ -688,11 +688,11 @@ mod tests {
             "--json",
         ])
         .expect("parse compute init");
+        assert!(parsed.json);
         assert!(matches!(
             parsed.command,
             Some(Commands::Compute(ref args))
-                if args.json
-                    && matches!(
+                if matches!(
                         args.command,
                         ComputeCommands::Init {
                             path: Some(ref p),

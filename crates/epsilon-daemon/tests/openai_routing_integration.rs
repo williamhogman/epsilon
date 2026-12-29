@@ -927,17 +927,16 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
         assert!(!models_arr.is_empty());
         assert!(models_arr.iter().all(|m| m["provider"] == json!("openai")));
 
-        // Native Gemini-specific REST RPCs still fail closed cleanly.
+        // Retired Gemini file/cache RPCs fail closed with METHOD_NOT_FOUND (`[D92]`).
         let rest_err = client
             .call("gemini.file.list", json!({}))
             .await
-            .expect_err("gemini.file.list without gemini must fail closed");
+            .expect_err("gemini.file.list must be retired ([D92])");
         match rest_err {
-            RpcClientError::Rpc { code, message, .. } => {
-                assert_eq!(code, error_codes::MODEL_ERROR);
-                assert!(message.contains("Gemini REST API unavailable"));
+            RpcClientError::Rpc { code, .. } => {
+                assert_eq!(code, epsilon_proto::RpcError::METHOD_NOT_FOUND);
             }
-            other => panic!("expected Rpc MODEL_ERROR, got {other:?}"),
+            other => panic!("expected Rpc METHOD_NOT_FOUND, got {other:?}"),
         }
 
         daemon.shutdown().await.expect("shutdown");

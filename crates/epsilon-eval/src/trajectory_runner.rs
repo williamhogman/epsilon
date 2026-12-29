@@ -3930,8 +3930,8 @@ mod tests {
                 .into_iter()
                 .chain(fix_post_args("test", "@worker", prompt));
             let cli = parse_cli_from(args).unwrap();
+            assert!(cli.json);
             let Some(Commands::Board(BoardArgs {
-                json: true,
                 command:
                     BoardCommands::Post {
                         message,

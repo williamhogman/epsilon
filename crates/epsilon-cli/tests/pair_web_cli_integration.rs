@@ -60,7 +60,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
                     Some("https://app.epsilon.example")
                 );
                 assert_eq!(w.confirm_sas.as_deref(), Some("123-456"));
-                assert!(w.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Web, got {other:?}"),
         },
@@ -102,7 +102,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
                 assert!(s.can_enroll_ephemeral);
                 assert_eq!(s.ttl.as_deref(), Some("14d"));
                 assert!(s.no_verify);
-                assert!(s.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Ssh, got {other:?}"),
         },
@@ -164,7 +164,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
                 assert_eq!(d.ttl.as_deref(), Some("90s"));
                 assert!(d.no_qr);
                 assert!(!d.offline);
-                assert!(d.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Device, got {other:?}"),
         },
@@ -216,7 +216,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
             PairAction::Join(j) => {
                 assert_eq!(j.uri, "epsilon-pair://v3#payload");
                 assert_eq!(j.label.as_deref(), Some("ipad"));
-                assert!(j.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Join, got {other:?}"),
         },
@@ -252,7 +252,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
                     Some("https://app.epsilon.example")
                 );
                 assert_eq!(c.label.as_deref(), Some("mac-browser"));
-                assert!(c.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Confirm, got {other:?}"),
         },
@@ -266,7 +266,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
         Some(Commands::Pair(pair_args)) => match pair_args.action {
             PairAction::Cancel(c) => {
                 assert_eq!(c.session_id, "sess-123");
-                assert!(c.json);
+                assert!(cli.json);
             }
             other => panic!("expected PairAction::Cancel, got {other:?}"),
         },
@@ -281,7 +281,7 @@ fn cli_parses_pair_umbrella_subcommands_and_rejects_blind_confirm() {
             MeshCommands::Pair(p) => {
                 assert!(p.qr);
                 assert!(p.no_qr);
-                assert!(p.json);
+                assert!(cli.json);
             }
             other => panic!("expected MeshCommands::Pair, got {other:?}"),
         },
@@ -333,11 +333,10 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             confirm_origin: Some("https://app.epsilon.example".to_owned()),
             confirm_sas: None,
             poll_interval_ms: 20,
-            json: false,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut out = Vec::<u8>::new();
-        let err = run_pair_web_with_io(&rpc, args, false, &mut input, &mut out)
+        let err = run_pair_web_with_io(&rpc, args, false, false, &mut input, &mut out)
             .await
             .expect_err("half-specified confirm flags must fail closed");
         assert!(
@@ -362,7 +361,6 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
-            json: false,
         };
 
         // Run CLI in background task with simulated TTY `y\n` confirmation.
@@ -370,7 +368,8 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             let mut input = Cursor::new(b"y\n".to_vec());
             let mut out = Vec::<u8>::new();
             let res =
-                run_pair_web_with_io(&rpc_for_cli, cli_args, true, &mut input, &mut out).await;
+                run_pair_web_with_io(&rpc_for_cli, cli_args, false, true, &mut input, &mut out)
+                    .await;
             (res, String::from_utf8(out).unwrap())
         });
 
@@ -431,13 +430,12 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
-            json: false,
         };
 
         let cli_task = tokio::spawn(async move {
             let mut input = Cursor::new(b"y\n".to_vec());
             let mut out = shared_out;
-            run_pair_web_with_io(&rpc_for_cli, cli_args, true, &mut input, &mut out).await
+            run_pair_web_with_io(&rpc_for_cli, cli_args, false, true, &mut input, &mut out).await
         });
 
         // Parse PIN and Slot ID directly from the human-readable CLI output!
@@ -518,11 +516,10 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
-            json: true,
         };
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut out = Vec::<u8>::new();
-        run_pair_web_with_io(&rpc, cli_args, false, &mut input, &mut out)
+        run_pair_web_with_io(&rpc, cli_args, true, false, &mut input, &mut out)
             .await
             .expect("pair web --json start-only must return immediately");
         let parsed: Value =
@@ -575,7 +572,6 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             confirm_origin: None,
             confirm_sas: None,
             poll_interval_ms: 20,
-            json: false,
         };
         let cli_task = tokio::spawn(async move {
             let mut input = Cursor::new(Vec::<u8>::new());
@@ -583,6 +579,7 @@ async fn pair_web_cli_interactive_origin_sas_and_json_confirmation_end_to_end() 
             let res = run_pair_web_with_io_and_cancel(
                 &rpc_for_cli,
                 cli_args,
+                false,
                 true,
                 &mut input,
                 &mut out,

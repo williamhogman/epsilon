@@ -17,7 +17,7 @@ use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig};
 use serde_json::{Value, json};
 
 use super::{
-    AttachArgs, CliError, CliResult, ENV_EPSILON_SESSION, GeminiToolFlags, RunArgs, SetupArgs,
+    AttachArgs, CliError, CliResult, ENV_EPSILON_SESSION, RunArgs, ServerToolFlags, SetupArgs,
     SshArgs, TuiArgs, WebArgs, non_empty_env_string, resolve_local_workspace,
 };
 use crate::connect::{DaemonEndpoints, attach_stdio};
@@ -154,7 +154,11 @@ fn open_url_in_browser(url: &str) {
     }
 }
 
-pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) -> CliResult<()> {
+pub(super) async fn run_web_command(
+    transport: &DaemonTransport,
+    args: WebArgs,
+    json_out: bool,
+) -> CliResult<()> {
     if let DaemonTransport::SshFallback {
         ref host,
         ref identity_key,
@@ -209,13 +213,13 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
     if !wasm_loaded {
         eprintln!("hint: epsilon_web_ui.wasm not found; build it with: {WEB_WASM_BUILD_HINT}");
     }
-    if probe_is_remote && !args.json {
+    if probe_is_remote && !json_out {
         eprintln!("target: {probe_target}");
     }
 
     {
         let mut out = io::stdout().lock();
-        if args.json {
+        if json_out {
             let payload = json!({
                 "url": url,
                 "port": port,
@@ -233,7 +237,7 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
     if should_open_browser(
         args.open,
         args.no_open,
-        args.json,
+        json_out,
         io::stdout().is_terminal(),
     ) {
         open_url_in_browser(&url);
@@ -341,7 +345,7 @@ pub(super) async fn run_tui_command(
         if let Ok(read_bytes) = io::stdin().lock().read_line(&mut line)
             && should_run_inline_setup_from_read(read_bytes, &line)
             && let Err(err) =
-                super::setup::run_setup_command(&endpoints, SetupArgs::default()).await
+                super::setup::run_setup_command(&endpoints, SetupArgs::default(), false).await
         {
             eprintln!("setup did not complete: {err}\nLaunching TUI...");
         }
@@ -362,7 +366,7 @@ pub(super) async fn run_tui_command(
         args.session.as_deref(),
         args.swarm.as_deref(),
         args.model.as_deref(),
-        &args.gemini_tools,
+        &args.tools,
         args.persistent,
         args.direnv,
     )
@@ -381,7 +385,7 @@ pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -
         session: args.session,
         swarm: None,
         model: args.model,
-        gemini_tools: args.gemini_tools,
+        tools: args.tools,
         persistent: args.persistent,
         direnv: args.direnv,
     };
@@ -396,7 +400,7 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
     workspace_path: Option<String>,
     explicit_session: Option<&str>,
     model: Option<&str>,
-    gemini_tools: &GeminiToolFlags,
+    tools: &ServerToolFlags,
     persistent: bool,
     direnv_mode: Option<DirenvMode>,
 ) -> CliResult<AppState> {
@@ -407,7 +411,7 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
         explicit_session,
         None,
         model,
-        gemini_tools,
+        tools,
         persistent,
         direnv_mode,
     )
@@ -422,7 +426,7 @@ pub(super) async fn hydrate_tui_state_with_swarm<T: TuiTransport>(
     explicit_session: Option<&str>,
     explicit_swarm: Option<&str>,
     model: Option<&str>,
-    gemini_tools: &GeminiToolFlags,
+    tools: &ServerToolFlags,
     persistent: bool,
     direnv_mode: Option<DirenvMode>,
 ) -> CliResult<AppState> {
@@ -474,15 +478,8 @@ pub(super) async fn hydrate_tui_state_with_swarm<T: TuiTransport>(
         match existing {
             Some(id) => (id, false),
             None => (
-                create_session_via_transport(
-                    transport,
-                    ws,
-                    model,
-                    gemini_tools,
-                    persistent,
-                    direnv_mode,
-                )
-                .await?,
+                create_session_via_transport(transport, ws, model, tools, persistent, direnv_mode)
+                    .await?,
                 true,
             ),
         }
@@ -504,7 +501,7 @@ pub(super) async fn hydrate_tui_state_with_swarm<T: TuiTransport>(
                 transport,
                 &remote_ws,
                 model,
-                gemini_tools,
+                tools,
                 persistent,
                 direnv_mode,
             )
@@ -513,10 +510,10 @@ pub(super) async fn hydrate_tui_state_with_swarm<T: TuiTransport>(
         )
     };
 
-    if !created_fresh && (gemini_tools.any_set() || persistent || direnv_mode.is_some()) {
+    if !created_fresh && (tools.has_any() || persistent || direnv_mode.is_some()) {
         let mut tool_params = json!({ "session_id": chosen_session_id });
         if let Some(obj) = tool_params.as_object_mut() {
-            gemini_tools.insert_enabled_into(obj, true);
+            tools.apply_to_params(obj);
             if persistent {
                 obj.insert("persistent_mode".to_owned(), json!(true));
             }
@@ -573,7 +570,7 @@ async fn create_session_via_transport<T: TuiTransport>(
     transport: &T,
     workspace_path: &str,
     model: Option<&str>,
-    gemini_tools: &GeminiToolFlags,
+    tools: &ServerToolFlags,
     persistent: bool,
     direnv_mode: Option<DirenvMode>,
 ) -> CliResult<SessionId> {
@@ -582,7 +579,7 @@ async fn create_session_via_transport<T: TuiTransport>(
         if let Some(m) = model {
             obj.insert("model".to_owned(), Value::String(m.to_owned()));
         }
-        gemini_tools.insert_enabled_into(obj, true);
+        tools.apply_to_params(obj);
         if persistent {
             obj.insert("persistent_mode".to_owned(), json!(true));
         }
@@ -624,7 +621,7 @@ fn run_create_params(args: &RunArgs, cwd: &str) -> Value {
         if let Some(model) = args.model.as_deref() {
             obj.insert("model".to_owned(), Value::String(model.to_owned()));
         }
-        args.gemini_tools.insert_enabled_into(obj, true);
+        args.tools.apply_to_params(obj);
         if args.persistent {
             obj.insert("persistent_mode".to_owned(), json!(true));
         }
@@ -638,6 +635,7 @@ fn run_create_params(args: &RunArgs, cwd: &str) -> Value {
 pub(super) async fn run_prompt_command(
     transport: &DaemonTransport,
     args: RunArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     if args.prompt.trim().is_empty() {
         return Err(CliError::Usage("prompt must not be empty".to_owned()));
@@ -649,7 +647,7 @@ pub(super) async fn run_prompt_command(
     let session_id = match target {
         Some(sid) => {
             if args.model.is_some()
-                || args.gemini_tools.any_set()
+                || args.tools.has_any()
                 || args.persistent
                 || args.direnv.is_some()
             {
@@ -658,7 +656,7 @@ pub(super) async fn run_prompt_command(
                     if let Some(ref model) = args.model {
                         obj.insert("model".to_owned(), Value::String(model.clone()));
                     }
-                    args.gemini_tools.insert_enabled_into(obj, true);
+                    args.tools.apply_to_params(obj);
                     if args.persistent {
                         obj.insert("persistent_mode".to_owned(), json!(true));
                     }
@@ -717,7 +715,7 @@ pub(super) async fn run_prompt_command(
     );
     tokio::pin!(prompt_fut);
 
-    let mut renderer = RunEventRenderer::new(args.json, prompt_id);
+    let mut renderer = RunEventRenderer::new(json_out, prompt_id);
 
     let response = loop {
         tokio::select! {
@@ -743,7 +741,7 @@ pub(super) async fn run_prompt_command(
             return Err(err.into());
         }
     };
-    if !args.json && !renderer.turn_errors.is_empty() {
+    if !json_out && !renderer.turn_errors.is_empty() {
         let mut stderr = io::stderr().lock();
         for msg in &renderer.turn_errors {
             let _ = writeln!(stderr, "turn error: {msg}");
@@ -783,7 +781,7 @@ pub(super) async fn run_prompt_command(
         }
     }
 
-    if args.json {
+    if json_out {
         println!("{}", serde_json::to_string(&result)?);
     } else if renderer.printed_text && !renderer.ends_with_newline {
         println!();
@@ -792,7 +790,7 @@ pub(super) async fn run_prompt_command(
 
     if cancelled {
         let msg = "prompt cancelled".to_owned();
-        return Err(if args.json {
+        return Err(if json_out {
             CliError::ReportedJson(msg)
         } else {
             CliError::Cancelled(msg)
@@ -1020,7 +1018,8 @@ mod run_skill_tests {
             "repo:lint",
             "--model",
             "test-model",
-            "--google-search",
+            "--tool",
+            "web-search",
             "--persistent",
             "--direnv",
             "off",

@@ -24,9 +24,6 @@ pub struct StatusArgs {
     /// Refresh remote paired nodes over the Personal Mesh before rendering status.
     #[arg(long)]
     pub all_nodes: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 /// Resolved execution target for a node selector against a [`MeshGatewaySnapshot`].
@@ -1037,7 +1034,11 @@ pub fn format_status_report_with_target(
 
 /// Execute `epsilon status [--all-nodes] [--json]` over the unified [`ConnectedDaemon`]
 /// transport (local UDS, spliced `/epsilon/rpc/1` QUIC, or SSH fallback, ADR 0024).
-pub async fn run_status_command(conn: &ConnectedDaemon, args: StatusArgs) -> CliResult<()> {
+pub async fn run_status_command(
+    conn: &ConnectedDaemon,
+    args: StatusArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let client = conn.client();
     let refresh_remote = args.all_nodes && !conn.is_remote();
     let snapshot = fetch_gateway_snapshot(client, refresh_remote).await?;
@@ -1110,7 +1111,7 @@ pub async fn run_status_command(conn: &ConnectedDaemon, args: StatusArgs) -> Cli
         local_flywheel.as_ref(),
         remote_flywheel,
     );
-    if args.json {
+    if json_out {
         print_json(&serde_json::to_value(&report)?)?;
     } else {
         print!(

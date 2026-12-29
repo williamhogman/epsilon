@@ -3,7 +3,7 @@
 //! - `mesh.bus.id` <-> `bus.id` identity parity
 //! - `mesh.cert.{issue,verify}` <-> `bus.cert.{issue,verify}` bidirectional interop
 //! - `mesh.rendezvous.{announce,discover,post,poll}` <-> `bus.rendezvous.*` bidirectional interop
-//! - `models.cache.*` & `models.files.*` <-> `gemini.cache.*` & `gemini.file.*` parity
+//! - `session.set_tools` <-> `session.set_model` parity (and retired cache/file RPCs `[D92]`)
 //! - `inbox.list` backwards-compatible `"approvals"` + `"pending_count"` alongside additive
 //!   `"items"`, `"open_decisions_count"`, `"open_alerts_count"`, and fail-closed `kind` filtering.
 //!
@@ -486,82 +486,22 @@ async fn mesh_rendezvous_and_legacy_bus_rendezvous_interoperate_seamlessly() {
 }
 
 // -----------------------------------------------------------------------------
-// 4. Layer-2 `models.cache.*` & `models.files.*` <-> `gemini.*` Exact Parity
+// 4. Layer-2 `session.set_model` <-> `session.set_tools` Exact Parity
 // -----------------------------------------------------------------------------
 
 #[tokio::test]
-async fn models_cache_and_files_rpcs_match_gemini_shims_fail_closed() {
+async fn layer2_execution_shims_match_canonical_rpcs_fail_closed() {
     let daemon = TestDaemon::start().await;
     let client = daemon.connect().await;
 
     // Cover EVERY Layer-2 mapping in `LAYER_NAMESPACE_MAP` with both valid-shaped params
-    // (failing closed on unconfigured provider) and malformed params (failing closed on schema).
-    let layer2_cases: &[(&str, &str, Value, Value)] = &[
-        (
-            "models.cache.create",
-            "gemini.cache.create",
-            json!({
-                "model": "gemini-2.5-pro",
-                "system_prompt": "test",
-                "ttl_seconds": 300,
-            }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.cache.get",
-            "gemini.cache.get",
-            json!({ "name": "cachedContents/abc123" }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.cache.list",
-            "gemini.cache.list",
-            json!({}),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.cache.update_ttl",
-            "gemini.cache.update_ttl",
-            json!({ "name": "cachedContents/abc123", "ttl_seconds": 600 }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.cache.delete",
-            "gemini.cache.delete",
-            json!({ "name": "cachedContents/abc123" }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.files.upload",
-            "gemini.file.upload",
-            json!({ "path": "/nonexistent/example.txt", "mime_type": "text/plain" }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.files.get",
-            "gemini.file.get",
-            json!({ "name": "files/abc123" }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.files.list",
-            "gemini.file.list",
-            json!({}),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "models.files.delete",
-            "gemini.file.delete",
-            json!({ "name": "files/abc123" }),
-            json!({ "unknown_field": true }),
-        ),
-        (
-            "session.set_model",
-            "session.set_tools",
-            json!({ "session_id": "nonexistent-session", "google_search": true }),
-            json!({ "unknown_field": true }),
-        ),
-    ];
+    // and malformed params (failing closed on schema).
+    let layer2_cases: &[(&str, &str, Value, Value)] = &[(
+        "session.set_model",
+        "session.set_tools",
+        json!({ "session_id": "nonexistent-session", "google_search": true }),
+        json!({ "unknown_field": true }),
+    )];
 
     let mapped_layer2_count = LAYER_NAMESPACE_MAP
         .iter()
@@ -815,9 +755,8 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
     );
     assert_eq!(empty_err.code, RpcError::INVALID_PARAMS);
 
-    // Invoke one `bus.*` and one `gemini.*` shim to verify multi-shim zero-token counting.
+    // Invoke one `bus.*` shim to verify multi-shim zero-token counting.
     let _ = client.call("bus.id", json!({})).await.expect("bus.id");
-    let _ = client.call("gemini.cache.list", json!({})).await;
 
     let info_after = client
         .call("daemon.info", json!({}))
@@ -835,11 +774,7 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
         info_after["legacy_shim_usage"]["counts"]["bus.id"],
         json!(1)
     );
-    assert_eq!(
-        info_after["legacy_shim_usage"]["counts"]["gemini.cache.list"],
-        json!(1)
-    );
-    assert_eq!(info_after["legacy_shim_usage"]["total"], json!(4));
+    assert_eq!(info_after["legacy_shim_usage"]["total"], json!(3));
 
     let layers_info = client
         .call("layers.info", json!({}))
@@ -849,7 +784,7 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
         layers_info["removal_threshold"],
         json!("TBD, measure first")
     );
-    assert_eq!(layers_info["legacy_shim_usage"]["total"], json!(4));
+    assert_eq!(layers_info["legacy_shim_usage"]["total"], json!(3));
     assert_eq!(
         canonical_rpc_alias("session.set_tools"),
         Some("session.set_model")

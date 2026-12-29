@@ -93,13 +93,13 @@ epsilon card ask --swarm <id> --from cos/<slug> --to coordinator \
   "Confirm whether slice B is ready to start once slice A merges."
 
 # Attach an advisory pre-triage recommendation (<= 280 chars) without changing card state
-epsilon card triage recommend <card_id> --from cos/<slug> \
+epsilon card recommend <card_id> --from cos/<slug> \
   --recommendation "Approve Option A — CI green and diff is minimal."
 ```
 
 - **Owner-only `Approval` hard lock (`[D68]`, `[D70]`)**: NEVER attempt to
   approve, deny, respond to, or resolve a `CardKind::Approval` card. Use
-  `epsilon card triage recommend` to attach a concise advisory recommendation
+  `epsilon card recommend` to attach a concise advisory recommendation
   for the owner instead.
 - **Upward escalation (strictly downward cascade DAG)**: NEVER call
   `epsilon cos ask` upward to Global CoS or laterally to another `cos.<other>`

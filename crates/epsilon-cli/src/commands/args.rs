@@ -51,6 +51,9 @@ pub struct Cli {
     /// Disable automatic local daemon start when the socket is absent.
     pub no_autostart: bool,
 
+    /// Emit machine-readable JSON output.
+    pub json: bool,
+
     /// Attach the interactive TUI directly to a swarm's coordinator session.
     pub swarm: Option<String>,
 
@@ -69,7 +72,7 @@ Command Groups:
   Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
   Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
   Mesh & Pairing:     bootstrap, pair, mesh, bus, coord, policy, cp, git-sync
-  Daemon & Models:    daemon, models, cache, file, mcp
+  Daemon & Models:    daemon, models, mcp
   Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
 struct RawCli {
@@ -101,6 +104,10 @@ struct RawCli {
     #[arg(long, global = true)]
     no_autostart: bool,
 
+    /// Emit machine-readable JSON output.
+    #[arg(long, global = true)]
+    json: bool,
+
     /// Attach the interactive TUI directly to a swarm's coordinator session.
     #[arg(long, value_name = "ID")]
     swarm: Option<String>,
@@ -119,6 +126,7 @@ impl From<RawCli> for Cli {
             sock: raw.sock,
             home: raw.home,
             no_autostart: raw.no_autostart,
+            json: raw.json,
             swarm: raw.swarm,
             command: raw.command,
         }
@@ -135,6 +143,7 @@ impl Cli {
             sock: self.sock.take(),
             home: self.home.take(),
             no_autostart: self.no_autostart,
+            json: self.json,
             swarm: self.swarm.take(),
             command: self.command.take(),
         }
@@ -148,14 +157,15 @@ impl Cli {
         self.sock = raw.sock;
         self.home = raw.home;
         self.no_autostart = raw.no_autostart;
+        self.json = raw.json;
         self.swarm = raw.swarm;
         self.command = raw.command;
     }
 }
 
 /// Parse CLI arguments with targeted normalization for `epsilon board post`
-/// Markdown/hyphen-prefixed message bodies and backwards-compatible `swarm add --node` worker
-/// placement while keeping unknown flags fail-closed (`PR-08`, ADR 0024).
+/// Markdown/hyphen-prefixed message bodies and backwards-compatible `mcp call --json <ARGS>`
+/// payload rewriting while keeping unknown flags fail-closed (`PR-08`, ADR 0024).
 pub fn parse_cli_from<I, T>(args: I) -> Result<Cli, clap::Error>
 where
     I: IntoIterator<Item = T>,
@@ -163,6 +173,7 @@ where
 {
     let mut normalized = normalize_board_post_args(args);
     rewrite_swarm_add_subcommand_node_flag(&mut normalized);
+    rewrite_mcp_call_legacy_json_flag(&mut normalized);
     let (saw_global_node, saw_subcommand_node) = classify_subcommand_node_flags(&normalized);
     let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
     let subcommand_node = match cli.command {
@@ -260,6 +271,103 @@ fn rewrite_swarm_add_subcommand_node_flag(tokens: &mut [OsString]) {
             tokens[j] = unsafe { OsString::from_encoded_bytes_unchecked(rewritten) };
             j += 1;
             continue;
+        }
+        j += 1;
+    }
+}
+
+/// Rewrite legacy `epsilon mcp call <server> <tool> --json <JSON|->` into `--args <JSON|->`
+/// so global boolean `--json` never collides with legacy callers passing tool arguments.
+fn rewrite_mcp_call_legacy_json_flag(tokens: &mut [OsString]) {
+    let mut i = 1;
+    let mcp_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return;
+        }
+        if is_cli_global_value_flag(tok) {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return;
+        }
+        if os_str_eq_ascii(tok, "mcp") {
+            break i;
+        }
+        return;
+    };
+
+    i = mcp_idx + 1;
+    let call_idx = loop {
+        let Some(tok) = tokens.get(i) else {
+            return;
+        };
+        if os_str_eq_ascii(tok, "--") {
+            return;
+        }
+        if is_cli_global_value_flag(tok) || os_str_eq_ascii(tok, "--cwd") {
+            i = i.saturating_add(2);
+            continue;
+        }
+        if is_cli_global_inline_flag(tok) || os_str_starts_with_ascii(tok, "--cwd=") {
+            i += 1;
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "-") {
+            return;
+        }
+        if os_str_eq_ascii(tok, "call") {
+            break i;
+        }
+        return;
+    };
+
+    let mut j = call_idx + 1;
+    let mut positionals = 0usize;
+    while j < tokens.len() {
+        let tok = &tokens[j];
+        if os_str_eq_ascii(tok, "--") {
+            break;
+        }
+        if is_cli_global_value_flag(tok)
+            || os_str_eq_ascii(tok, "--cwd")
+            || os_str_eq_ascii(tok, "--args")
+        {
+            j = j.saturating_add(2);
+            continue;
+        }
+        if os_str_starts_with_ascii(tok, "--json=") {
+            if let Some(s) = tok.to_str() {
+                let suffix = &s["--json=".len()..];
+                tokens[j] = OsString::from(format!("--args={suffix}"));
+            }
+            j += 1;
+            continue;
+        }
+        if os_str_eq_ascii(tok, "--json") {
+            if let Some(next) = tokens.get(j + 1) {
+                let looks_like_payload = os_str_eq_ascii(next, "-")
+                    || os_str_starts_with_ascii(next, "{")
+                    || os_str_starts_with_ascii(next, "[")
+                    || (positionals >= 2 && !os_str_starts_with_ascii(next, "-"));
+                if looks_like_payload {
+                    tokens[j] = OsString::from("--args");
+                    j = j.saturating_add(2);
+                    continue;
+                }
+            }
+            j += 1;
+            continue;
+        }
+        if !os_str_starts_with_ascii(tok, "-") {
+            positionals += 1;
         }
         j += 1;
     }
@@ -466,6 +574,7 @@ fn is_cli_global_value_flag(tok: &OsStr) -> bool {
 fn is_cli_global_inline_flag(tok: &OsStr) -> bool {
     os_str_eq_ascii(tok, "--no-autostart")
         || os_str_eq_ascii(tok, "--local")
+        || os_str_eq_ascii(tok, "--json")
         || os_str_starts_with_ascii(tok, "--ssh=")
         || os_str_starts_with_ascii(tok, "--node=")
         || os_str_starts_with_ascii(tok, "--ssh-key=")
@@ -704,10 +813,6 @@ pub enum Commands {
     Daemon(DaemonArgs),
     /// Discover available models from the configured provider endpoint.
     Models(ModelsArgs),
-    /// Manage explicit Gemini `CachedContent` prefix caches.
-    Cache(CacheArgs),
-    /// Upload and manage multimodal files via the Gemini File API.
-    File(FileArgs),
     /// Inspect or invoke daemon-managed MCP servers and tools.
     Mcp(McpArgs),
     /// Provision, inspect, and destroy vendor-neutral remote/local compute sandboxes (`epsilon-compute-v1`).
@@ -757,17 +862,10 @@ pub struct SetupArgs {
     /// Skip live `models.list` verification after configuring credentials.
     #[arg(long)]
     pub skip_verify: bool,
-    /// Emit machine-readable JSON output (never prints secret values).
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args, Default)]
-pub struct DoctorArgs {
-    /// Emit machine-readable JSON diagnostics report.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct DoctorArgs {}
 
 #[derive(Debug, Args, Default)]
 pub struct InitArgs {
@@ -780,53 +878,130 @@ pub struct InitArgs {
     /// Skip registering the repository with the local daemon (for offline/CI scaffolding).
     #[arg(long)]
     pub no_register: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
-/// Native Gemini server-side tool and explicit prefix-cache flags.
-#[derive(Debug, Args, Default, Clone)]
-pub struct GeminiToolFlags {
-    /// Enable native Gemini Google Search grounding.
-    #[arg(long)]
-    pub google_search: bool,
-    /// Enable native Gemini URL Context server-side tool.
-    #[arg(long)]
-    pub url_context: bool,
-    /// Enable native Gemini Code Execution server-side tool.
-    #[arg(long)]
-    pub code_execution: bool,
-    /// Explicit Gemini `CachedContent` resource name (e.g. `cachedContents/...`).
-    #[arg(long, value_name = "NAME")]
-    pub cached_content: Option<String>,
+/// Provider-neutral server-side tool identifiers (`[D92]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ServerTool {
+    /// Web search grounding (`web-search`, alias `google-search`).
+    #[value(name = "web-search", alias = "google-search")]
+    WebSearch,
+    /// URL context retrieval (`url-context`).
+    #[value(name = "url-context")]
+    UrlContext,
+    /// Server-side code execution sandbox (`code-execution`).
+    #[value(name = "code-execution")]
+    CodeExecution,
 }
 
-impl GeminiToolFlags {
-    pub(super) fn any_set(&self) -> bool {
-        self.google_search
-            || self.url_context
-            || self.code_execution
-            || self.cached_content.is_some()
+impl ServerTool {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::WebSearch => "web-search",
+            Self::UrlContext => "url-context",
+            Self::CodeExecution => "code-execution",
+        }
+    }
+}
+
+/// Provider-neutral server-side tool flags (`--tool <TOOL>`, `[D92]`).
+#[derive(Debug, Clone, Default, Args)]
+pub struct ServerToolFlags {
+    /// Enable a provider server-side tool (`web-search`, `url-context`, `code-execution`).
+    #[arg(long = "tool", value_enum, value_name = "TOOL")]
+    pub tools: Vec<ServerTool>,
+}
+
+impl ServerToolFlags {
+    pub fn has_any(&self) -> bool {
+        !self.tools.is_empty()
     }
 
-    pub(super) fn insert_enabled_into(
-        &self,
-        obj: &mut serde_json::Map<String, Value>,
-        include_cache: bool,
-    ) {
-        if self.google_search {
+    pub fn has(&self, tool: ServerTool) -> bool {
+        self.tools.contains(&tool)
+    }
+
+    pub fn apply_to_params(&self, obj: &mut serde_json::Map<String, Value>) {
+        if self.has(ServerTool::WebSearch) {
             obj.insert("google_search".to_owned(), json!(true));
         }
-        if self.url_context {
+        if self.has(ServerTool::UrlContext) {
             obj.insert("url_context".to_owned(), json!(true));
         }
-        if self.code_execution {
+        if self.has(ServerTool::CodeExecution) {
             obj.insert("code_execution".to_owned(), json!(true));
         }
-        if include_cache && let Some(ref name) = self.cached_content {
-            obj.insert("cached_content".to_owned(), Value::String(name.clone()));
+    }
+}
+
+/// Resolved server-side tool enable/disable toggles.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ResolvedServerToolToggles {
+    pub google_search: Option<bool>,
+    pub url_context: Option<bool>,
+    pub code_execution: Option<bool>,
+}
+
+impl ResolvedServerToolToggles {
+    pub fn has_any(&self) -> bool {
+        self.google_search.is_some() || self.url_context.is_some() || self.code_execution.is_some()
+    }
+
+    pub fn apply_to_params(&self, obj: &mut serde_json::Map<String, Value>) {
+        if let Some(v) = self.google_search {
+            obj.insert("google_search".to_owned(), json!(v));
         }
+        if let Some(v) = self.url_context {
+            obj.insert("url_context".to_owned(), json!(v));
+        }
+        if let Some(v) = self.code_execution {
+            obj.insert("code_execution".to_owned(), json!(v));
+        }
+    }
+}
+
+/// Provider-neutral server-side tool toggle flags (`--tool <TOOL>` / `--no-tool <TOOL>`, `[D92]`).
+#[derive(Debug, Clone, Default, Args)]
+pub struct ServerToolToggleFlags {
+    /// Enable a provider server-side tool (`web-search`, `url-context`, `code-execution`).
+    #[arg(long = "tool", value_enum, value_name = "TOOL")]
+    pub enable: Vec<ServerTool>,
+    /// Disable a provider server-side tool (`web-search`, `url-context`, `code-execution`).
+    #[arg(long = "no-tool", value_enum, value_name = "TOOL")]
+    pub disable: Vec<ServerTool>,
+}
+
+impl ServerToolToggleFlags {
+    pub fn resolve(&self) -> Result<ResolvedServerToolToggles, String> {
+        let mut out = ResolvedServerToolToggles::default();
+        for tool in [
+            ServerTool::WebSearch,
+            ServerTool::UrlContext,
+            ServerTool::CodeExecution,
+        ] {
+            let on = self.enable.contains(&tool);
+            let off = self.disable.contains(&tool);
+            if on && off {
+                return Err(format!(
+                    "conflicting flags: `--tool {}` cannot be combined with `--no-tool {}`",
+                    tool.display_name(),
+                    tool.display_name()
+                ));
+            }
+            let val = if on {
+                Some(true)
+            } else if off {
+                Some(false)
+            } else {
+                None
+            };
+            match tool {
+                ServerTool::WebSearch => out.google_search = val,
+                ServerTool::UrlContext => out.url_context = val,
+                ServerTool::CodeExecution => out.code_execution = val,
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -850,9 +1025,6 @@ pub struct WebArgs {
     /// Allow binding the HTTP/WS bridge even when `epsilon_web_ui.wasm` is missing (headless API mode).
     #[arg(long = "allow-missing-wasm")]
     pub allow_missing_wasm: bool,
-    /// Emit launch metadata as a single JSON object on stdout.
-    #[arg(long)]
-    pub json: bool,
     /// Additional explicitly allowed `https://` or `wss://` relay origin emitted in CSP
     /// `connect-src` (enables local `epsilon web` in Blind-Relay-Only mode). Repeatable.
     #[arg(long = "allow-relay", value_name = "ORIGIN")]
@@ -876,7 +1048,7 @@ pub struct TuiArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
     #[command(flatten)]
-    pub gemini_tools: GeminiToolFlags,
+    pub tools: ServerToolFlags,
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
@@ -1007,10 +1179,6 @@ pub struct DaemonInstallArgs {
     /// Render the systemd unit and print planned paths without modifying disk or invoking `systemctl`.
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1026,18 +1194,10 @@ pub struct DaemonUninstallArgs {
     /// Show planned uninstall actions without modifying disk or invoking `systemctl`.
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args, Default)]
-pub struct DaemonStatusArgs {
-    /// Emit machine-readable JSON daemon status.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct DaemonStatusArgs {}
 
 #[derive(Debug, Args, Default)]
 pub struct DaemonStopArgs {
@@ -1087,9 +1247,6 @@ pub struct DaemonUpgradeArgs {
     /// Optional extra message appended to the post-upgrade wake-up prompt.
     #[arg(long, value_name = "TEXT", conflicts_with = "no_revive")]
     pub revive_message: Option<String>,
-    /// Emit machine-readable JSON upgrade summary.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1150,7 +1307,7 @@ pub struct SshArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
     #[command(flatten)]
-    pub gemini_tools: GeminiToolFlags,
+    pub tools: ServerToolFlags,
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
@@ -1196,7 +1353,7 @@ pub struct RunArgs {
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
     #[command(flatten)]
-    pub gemini_tools: GeminiToolFlags,
+    pub tools: ServerToolFlags,
     /// Enable persistent mode on this session.
     #[arg(long)]
     pub persistent: bool,
@@ -1206,19 +1363,12 @@ pub struct RunArgs {
     /// Turn submission mode (`normal`, `steer`, or `follow-up`).
     #[arg(long, value_enum, default_value_t = CliPromptMode::Normal)]
     pub mode: CliPromptMode,
-    /// Emit machine-readable JSON frames and summary.
-    #[arg(long)]
-    pub json: bool,
 }
 
 /// Top-level CLI arguments for `epsilon session` supporting both read-only inspection (`list`,
 /// `open`, `tree`, `OPP-12`) and session mutations (`tools`, `compact`, `promote`).
 #[derive(Debug, Args)]
 pub struct SessionCliArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: SessionCliCommands,
 }
@@ -1252,35 +1402,13 @@ pub enum SessionCliCommands {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         session_id: Option<String>,
     },
-    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session.
+    /// Inspect or toggle provider server-side tools on a session.
     Tools {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         #[arg(long, value_name = "ID")]
         session: Option<String>,
-        /// Enable Google Search grounding.
-        #[arg(long, conflicts_with = "no_google_search")]
-        google_search: bool,
-        /// Disable Google Search grounding.
-        #[arg(long)]
-        no_google_search: bool,
-        /// Enable URL Context tool.
-        #[arg(long, conflicts_with = "no_url_context")]
-        url_context: bool,
-        /// Disable URL Context tool.
-        #[arg(long)]
-        no_url_context: bool,
-        /// Enable Code Execution tool.
-        #[arg(long, conflicts_with = "no_code_execution")]
-        code_execution: bool,
-        /// Disable Code Execution tool.
-        #[arg(long)]
-        no_code_execution: bool,
-        /// Set explicit `CachedContent` resource name.
-        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
-        cached_content: Option<String>,
-        /// Clear explicit `CachedContent` prefix from this session.
-        #[arg(long)]
-        clear_cached_content: bool,
+        #[command(flatten)]
+        tools: ServerToolToggleFlags,
         /// Enable persistent mode on this session.
         #[arg(long, conflicts_with = "no_persistent")]
         persistent: bool,
@@ -1322,45 +1450,19 @@ pub enum SessionCliCommands {
 
 #[derive(Debug, Args)]
 pub struct SessionArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: SessionCommands,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SessionCommands {
-    /// Inspect or toggle Gemini server-side tools and explicit prefix caching on a session.
+    /// Inspect or toggle provider server-side tools on a session.
     Tools {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         #[arg(long, value_name = "ID")]
         session: Option<String>,
-        /// Enable Google Search grounding.
-        #[arg(long, conflicts_with = "no_google_search")]
-        google_search: bool,
-        /// Disable Google Search grounding.
-        #[arg(long)]
-        no_google_search: bool,
-        /// Enable URL Context tool.
-        #[arg(long, conflicts_with = "no_url_context")]
-        url_context: bool,
-        /// Disable URL Context tool.
-        #[arg(long)]
-        no_url_context: bool,
-        /// Enable Code Execution tool.
-        #[arg(long, conflicts_with = "no_code_execution")]
-        code_execution: bool,
-        /// Disable Code Execution tool.
-        #[arg(long)]
-        no_code_execution: bool,
-        /// Set explicit `CachedContent` resource name.
-        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
-        cached_content: Option<String>,
-        /// Clear explicit `CachedContent` prefix from this session.
-        #[arg(long)]
-        clear_cached_content: bool,
+        #[command(flatten)]
+        tools: ServerToolToggleFlags,
         /// Enable persistent mode on this session.
         #[arg(long, conflicts_with = "no_persistent")]
         persistent: bool,
@@ -1423,10 +1525,6 @@ impl From<CliWorkspaceMode> for WorkspaceMode {
 
 #[derive(Debug, Args)]
 pub struct SwarmArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: SwarmCommands,
 }
@@ -1450,7 +1548,7 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
         #[command(flatten)]
-        gemini_tools: GeminiToolFlags,
+        tools: ServerToolFlags,
         /// Enable persistent mode on the swarm coordinator session.
         #[arg(long)]
         persistent: bool,
@@ -1512,10 +1610,7 @@ pub enum SwarmCommands {
         #[arg(long, value_name = "MODEL")]
         model: Option<String>,
         #[command(flatten)]
-        gemini_tools: GeminiToolFlags,
-        /// Explicitly opt this worker out of inheriting the swarm's shared `CachedContent` prefix.
-        #[arg(long, conflicts_with = "cached_content")]
-        no_cached_content: bool,
+        tools: ServerToolFlags,
         /// Enable persistent mode on the spawned worker session(s).
         #[arg(long, conflicts_with = "no_persistent")]
         persistent: bool,
@@ -1540,7 +1635,7 @@ pub enum SwarmCommands {
         /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
         #[arg(long, value_name = "NAME")]
         requester: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId` (legacy `--node` after `swarm add` also accepted).
+        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId`.
         #[arg(
             id = "worker_node",
             long = "on",
@@ -1565,36 +1660,14 @@ pub enum SwarmCommands {
         #[arg(long, requires = "provider")]
         approve_budget: bool,
     },
-    /// Switch the model, server-side tools, or `CachedContent` prefix for a swarm member.
+    /// Switch the model or server-side tools for a swarm member.
     Model {
         /// Target swarm member name.
         name: String,
-        /// Optional new Gemini model identifier (preserves current model if omitted when toggling tools/cache).
+        /// Optional new model identifier (preserves current model if omitted when toggling tools).
         model: Option<String>,
-        /// Enable Google Search grounding on this member.
-        #[arg(long, conflicts_with = "no_google_search")]
-        google_search: bool,
-        /// Disable Google Search grounding on this member.
-        #[arg(long)]
-        no_google_search: bool,
-        /// Enable URL Context tool on this member.
-        #[arg(long, conflicts_with = "no_url_context")]
-        url_context: bool,
-        /// Disable URL Context tool on this member.
-        #[arg(long)]
-        no_url_context: bool,
-        /// Enable Code Execution tool on this member.
-        #[arg(long, conflicts_with = "no_code_execution")]
-        code_execution: bool,
-        /// Disable Code Execution tool on this member.
-        #[arg(long)]
-        no_code_execution: bool,
-        /// Set explicit `CachedContent` resource name on this member.
-        #[arg(long, value_name = "NAME", conflicts_with = "clear_cached_content")]
-        cached_content: Option<String>,
-        /// Clear explicit `CachedContent` prefix from this member.
-        #[arg(long)]
-        clear_cached_content: bool,
+        #[command(flatten)]
+        tools: ServerToolToggleFlags,
         /// Enable persistent mode on this member.
         #[arg(long, conflicts_with = "no_persistent")]
         persistent: bool,
@@ -1660,16 +1733,14 @@ pub enum SwarmCommands {
 
 #[derive(Debug, Args)]
 pub struct ProjectArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: ProjectCommands,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommands {
+    /// Initialize `epsilon.toml` and register a local project repository (canonical form of `epsilon init`).
+    Init(InitArgs),
     /// Register a local repository (defaults to `.`), auto-detecting git root, slug, remote, and `epsilon.toml`.
     Add {
         /// Path inside the repository to register (defaults to current working directory).
@@ -1829,10 +1900,6 @@ pub enum ProjectCommands {
 
 #[derive(Debug, Args)]
 pub struct UserAgentArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: UserAgentCommands,
 }
@@ -1939,10 +2006,6 @@ pub enum UserAgentCommands {
 
 #[derive(Debug, Args)]
 pub struct BoardArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: BoardCommands,
 }
@@ -2075,10 +2138,6 @@ pub enum BoardCommands {
 
 #[derive(Debug, Args)]
 pub struct TaskArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: TaskCommands,
 }
@@ -2119,10 +2178,6 @@ pub enum TaskCommands {
 
 #[derive(Debug, Args)]
 pub struct ScheduleArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: ScheduleCommands,
 }
@@ -2192,10 +2247,6 @@ impl CliAttachmentMode {
 
 #[derive(Debug, Args)]
 pub struct ComputeArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: ComputeCommands,
 }
@@ -2291,20 +2342,13 @@ pub struct McpArgs {
 #[derive(Debug, Subcommand)]
 pub enum McpCommands {
     /// List configured MCP servers and their health status.
-    Servers {
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
-    },
+    Servers,
     /// List tools exposed by a configured MCP server.
     Tools {
         /// Configured MCP server name.
         server: String,
         /// Optional substring filter over tool names/descriptions.
         filter: Option<String>,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Invoke a tool on a persistent daemon-managed MCP server.
     Call {
@@ -2314,135 +2358,17 @@ pub enum McpCommands {
         tool: String,
         /// JSON arguments string, or `-` to read JSON arguments from stdin.
         #[arg(long, value_name = "JSON|-")]
-        json: Option<String>,
+        args: Option<String>,
     },
     /// Restart an unhealthy or stopped MCP server.
     Restart {
         /// Configured MCP server name.
         server: String,
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
 }
 
-#[derive(Debug, Args)]
-pub struct CacheArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
-    #[command(subcommand)]
-    pub command: CacheCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum CacheCommands {
-    /// Create a new explicit Gemini `CachedContent` prefix cache.
-    Create {
-        /// Target Gemini model identifier (defaults to the daemon's default model).
-        #[arg(long, value_name = "MODEL")]
-        model: Option<String>,
-        /// Cache TTL duration in Gemini protobuf format (for example `3600s`).
-        #[arg(long, value_name = "DURATION", conflicts_with = "expire_time")]
-        ttl: Option<String>,
-        /// Explicit RFC3339 expiration timestamp (mutually exclusive with `--ttl`).
-        #[arg(long, value_name = "RFC3339")]
-        expire_time: Option<String>,
-        /// Optional human-readable cache display name.
-        #[arg(long, value_name = "NAME")]
-        display_name: Option<String>,
-        /// Read system instruction text from a file path, or `-` for stdin.
-        #[arg(long, value_name = "PATH|-", conflicts_with = "system")]
-        system_file: Option<String>,
-        /// Inline system instruction text.
-        #[arg(long, value_name = "TEXT")]
-        system: Option<String>,
-        /// Local text file(s) whose contents are added to the cached prefix (repeatable).
-        #[arg(long = "file", value_name = "PATH")]
-        files: Vec<PathBuf>,
-        /// Inline text content block(s) added to the cached prefix (repeatable).
-        #[arg(long = "text", value_name = "TEXT")]
-        texts: Vec<String>,
-    },
-    /// Retrieve metadata for an existing `CachedContent` resource.
-    Get {
-        /// Resource name (for example `cachedContents/abc123`).
-        name: String,
-    },
-    /// List `CachedContent` resources.
-    List {
-        /// Optional maximum items per page.
-        #[arg(long, value_name = "N")]
-        page_size: Option<u32>,
-        /// Optional pagination token from a previous listing.
-        #[arg(long, value_name = "TOKEN")]
-        page_token: Option<String>,
-    },
-    /// Update the TTL of an existing `CachedContent` resource.
-    Ttl {
-        /// Resource name (for example `cachedContents/abc123`).
-        name: String,
-        /// New TTL duration (for example `7200s`).
-        ttl: String,
-    },
-    /// Delete an existing `CachedContent` resource.
-    Delete {
-        /// Resource name (for example `cachedContents/abc123`).
-        name: String,
-    },
-}
-
-#[derive(Debug, Args)]
-pub struct FileArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
-    #[command(subcommand)]
-    pub command: FileCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum FileCommands {
-    /// Upload a local multimodal file via Gemini's resumable File API.
-    Upload {
-        /// Local path to upload (or remote path when invoked with `--ssh`).
-        path: PathBuf,
-        /// Explicit MIME type (auto-detected by magic bytes / extension if omitted).
-        #[arg(long, value_name = "MIME")]
-        mime_type: Option<String>,
-        /// Optional human-readable display name.
-        #[arg(long, value_name = "NAME")]
-        display_name: Option<String>,
-    },
-    /// Retrieve metadata for an uploaded Gemini File API resource.
-    Get {
-        /// Resource name (for example `files/abc123`).
-        name: String,
-    },
-    /// List uploaded Gemini File API resources.
-    List {
-        /// Optional maximum items per page.
-        #[arg(long, value_name = "N")]
-        page_size: Option<u32>,
-        /// Optional pagination token from a previous listing.
-        #[arg(long, value_name = "TOKEN")]
-        page_token: Option<String>,
-    },
-    /// Delete an uploaded Gemini File API resource.
-    Delete {
-        /// Resource name (for example `files/abc123`).
-        name: String,
-    },
-}
-
-#[derive(Debug, Args)]
-pub struct ModelsArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
+#[derive(Debug, Args, Default)]
+pub struct ModelsArgs {}
 
 const PATCH_AFTER_HELP: &str = "\
 Examples:
@@ -2523,9 +2449,6 @@ pub struct PatchArgs {
     /// Validate all hunks and print the patch report without modifying any files on disk.
     #[arg(long)]
     pub dry_run: bool,
-    /// Emit machine-readable JSON report.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2545,10 +2468,6 @@ pub struct CpArgs {
     /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
     #[arg(long, value_name = "BYTES")]
     pub chunk_size: Option<usize>,
-
-    /// Emit machine-readable JSON result.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -2580,10 +2499,6 @@ pub enum GitSyncCommands {
         /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
         #[arg(long, value_name = "BYTES")]
         chunk_size: Option<usize>,
-
-        /// Emit machine-readable JSON report.
-        #[arg(long)]
-        json: bool,
     },
     /// Create a git bundle on the target daemon workspace, download via chunked transfer, verify, and fetch locally.
     Pull {
@@ -2606,10 +2521,6 @@ pub enum GitSyncCommands {
         /// Transfer chunk size in bytes (1..=1048576; defaults to 524288).
         #[arg(long, value_name = "BYTES")]
         chunk_size: Option<usize>,
-
-        /// Emit machine-readable JSON report.
-        #[arg(long)]
-        json: bool,
     },
 }
 
@@ -2643,10 +2554,6 @@ pub enum ReleaseCommands {
         /// Optional output directory for `release-manifest.json` and `.sig` (defaults to `--dir`).
         #[arg(long, value_name = "DIR")]
         out_dir: Option<PathBuf>,
-
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
     /// Verify `release-manifest.json`, its Ed25519 signature, anti-downgrade epoch, and every asset SHA-256.
     VerifyPwa {
@@ -2661,10 +2568,6 @@ pub enum ReleaseCommands {
         /// Minimum required anti-downgrade epoch (defaults to `1`).
         #[arg(long, default_value_t = 1, value_name = "N")]
         min_epoch: u64,
-
-        /// Emit machine-readable JSON output.
-        #[arg(long)]
-        json: bool,
     },
 }
 

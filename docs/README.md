@@ -1,6 +1,6 @@
 # epsilon documentation
 
-Status: Draft v9 (2026-12-29). Owner decisions `[D1]` through `[D91]` are Decided, and ADRs 0001..0023 and 0025..0029 are Accepted (ADR 0002 superseded by ADR 0015; ADR 0024 Proposed). Remaining operational items are Proposed.
+Status: Draft v10 (2026-12-29). Owner decisions `[D1]` through `[D92]` are Decided, and ADRs 0001..0023 and 0025..0029 are Accepted (ADR 0002 superseded by ADR 0015; ADR 0024 Proposed). Remaining operational items are Proposed.
 
 ## Track A: User and operator guides
 
@@ -36,6 +36,7 @@ Read in order when changing architecture or semantics: `docs/interviews/` -> `01
 | [2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md](interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md) | Five-primitive consolidation, mobile, flywheel, inbox `[D80]`..`[D85]` |
 | [2026-12-26-agent-tree-unification-interview.md](interviews/2026-12-26-agent-tree-unification-interview.md) | Unified `AgentTree` primitive and `epsilon send` CLI `[D86]`..`[D88]` |
 | [2026-12-29-first-party-relay-ux-interview.md](interviews/2026-12-29-first-party-relay-ux-interview.md) | 1st-party zero-trust relay UX, push, offline approvals `[D89]`..`[D91]` |
+| [2026-12-29-simplification-wave-interview.md](interviews/2026-12-29-simplification-wave-interview.md) | Simplification portfolio O1-O7 and `[D29]` relaxation `[D92]` |
 | [01-vision.md](north-star/01-vision.md) / [02-values.md](north-star/02-values.md) | Problem, goals, non-goals, ranked values |
 | [03-semantics.md](north-star/03-semantics.md) / [04-architecture.md](north-star/04-architecture.md) | System contract (`PR-01`..`PR-10`), crate seams, trust boundaries |
 | [05-tools-and-sessions.md](north-star/05-tools-and-sessions.md) / [06-rpc-ssh-and-mcp.md](north-star/06-rpc-ssh-and-mcp.md) | Two-tool loop, JSONL trees, daemon RPC, SSH, MCP, TUI |

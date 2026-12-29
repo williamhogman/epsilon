@@ -20,7 +20,7 @@ const MAX_RELEASE_KEY_FILE_BYTES: usize = 4096;
 const MAX_RELEASE_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
 const MAX_RELEASE_ASSET_BYTES: usize = 32 * 1024 * 1024;
 
-pub(super) fn run_release_command(args: ReleaseArgs) -> CliResult<()> {
+pub(super) fn run_release_command(args: ReleaseArgs, json_out: bool) -> CliResult<()> {
     match args.command {
         ReleaseCommands::SignPwa {
             dir,
@@ -28,13 +28,11 @@ pub(super) fn run_release_command(args: ReleaseArgs) -> CliResult<()> {
             version,
             epoch,
             out_dir,
-            json: json_out,
         } => run_sign_pwa(&dir, &key, &version, epoch, out_dir.as_deref(), json_out),
         ReleaseCommands::VerifyPwa {
             dir,
             pubkey,
             min_epoch,
-            json: json_out,
         } => run_verify_pwa(&dir, &pubkey, min_epoch, json_out),
     }
 }

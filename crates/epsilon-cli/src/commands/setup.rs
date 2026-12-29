@@ -712,9 +712,10 @@ async fn register_repo_with_daemon(
 pub(super) async fn run_setup_command(
     endpoints: &DaemonEndpoints,
     args: SetupArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let interactive = !args.non_interactive
-        && !args.json
+        && !json_out
         && io::stdin().is_terminal()
         && io::stdout().is_terminal();
 
@@ -850,7 +851,7 @@ pub(super) async fn run_setup_command(
     let have_auth = has_effective_provider_auth(&detected, &env_updates, args.provider);
     if !have_auth && (args.non_interactive || !interactive) {
         let env_path = endpoints.home_dir.join("daemon.env");
-        if args.json {
+        if json_out {
             let report = json!({
                 "ok": false,
                 "configured": false,
@@ -904,7 +905,7 @@ pub(super) async fn run_setup_command(
             Ok(resp) => (client, true, Some(resp)),
             Err(err) => {
                 let reload_err = err.to_string();
-                if args.json {
+                if json_out {
                     let payload = json!({
                         "ok": false,
                         "configured": false,
@@ -1033,7 +1034,7 @@ pub(super) async fn run_setup_command(
         None
     };
 
-    if args.json {
+    if json_out {
         let payload = json!({
             "ok": setup_ok,
             "configured": model_configured,
@@ -1181,7 +1182,8 @@ pub struct DoctorCheck {
 /// Strictly read-only diagnostic command: NEVER auto-starts the daemon or mutates any files.
 pub(super) async fn run_doctor_command(
     endpoints: &DaemonEndpoints,
-    args: DoctorArgs,
+    _args: DoctorArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let mut checks: Vec<DoctorCheck> = Vec::with_capacity(6);
 
@@ -1272,7 +1274,7 @@ pub(super) async fn run_doctor_command(
         .count();
     let ok = fail_count == 0;
 
-    if args.json {
+    if json_out {
         let payload = json!({
             "ok": ok,
             "summary": {
@@ -1681,6 +1683,7 @@ pub(super) async fn run_init_command(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     args: InitArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let target_dir = match args.path.as_deref() {
         Some(p) => {
@@ -1733,7 +1736,7 @@ pub(super) async fn run_init_command(
         }
     }
 
-    if args.json {
+    if json_out {
         print_json(&json!({
             "path": config_path.display().to_string(),
             "slug": slug,
@@ -2033,8 +2036,8 @@ mod tests {
                 path: Some(tmp.path().to_path_buf()),
                 force: false,
                 no_register: true,
-                json: false,
             },
+            false,
         )
         .await
         .expect("init fresh dir");
@@ -2054,8 +2057,8 @@ mod tests {
                 path: Some(tmp.path().to_path_buf()),
                 force: false,
                 no_register: true,
-                json: false,
             },
+            false,
         )
         .await
         .expect_err("must refuse overwrite without --force");
@@ -2069,8 +2072,8 @@ mod tests {
                 path: Some(tmp.path().to_path_buf()),
                 force: true,
                 no_register: false,
-                json: false,
             },
+            false,
         )
         .await
         .expect("init --force with stopped daemon and --no-autostart");

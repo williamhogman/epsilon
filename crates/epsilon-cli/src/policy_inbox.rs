@@ -30,10 +30,6 @@ use crate::transport::DaemonTransport;
 
 #[derive(Debug, Args)]
 pub struct PolicyArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: PolicyCommands,
 }
@@ -106,10 +102,6 @@ pub struct PolicySetArgs {
 
 #[derive(Debug, Args)]
 pub struct InboxArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: InboxCommands,
 }
@@ -190,8 +182,11 @@ impl fmt::Debug for PairMobileArgs {
 // Command Execution
 // -----------------------------------------------------------------------------
 
-pub async fn run_policy_command(transport: &DaemonTransport, args: PolicyArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub async fn run_policy_command(
+    transport: &DaemonTransport,
+    args: PolicyArgs,
+    json_out: bool,
+) -> CliResult<()> {
     if matches!(args.command, PolicyCommands::Set(_)) {
         transport.reject_mesh_for_policy_set()?;
     }
@@ -220,8 +215,11 @@ pub async fn run_policy_command(transport: &DaemonTransport, args: PolicyArgs) -
     Ok(())
 }
 
-pub async fn run_inbox_command(transport: &DaemonTransport, args: InboxArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub async fn run_inbox_command(
+    transport: &DaemonTransport,
+    args: InboxArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let connected = transport.connect().await?;
     let client = connected.client();
     let remote_label = connected.remote_label();
@@ -862,9 +860,9 @@ mod tests {
     #[test]
     fn cli_parses_policy_inbox_and_remote_swarm_add_flags() {
         let c1 = Cli::try_parse_from(["epsilon", "policy", "show", "--json"]).expect("policy show");
+        assert!(c1.json);
         match c1.command {
             Some(Commands::Policy(p)) => {
-                assert!(p.json);
                 assert!(matches!(p.command, PolicyCommands::Show));
             }
             other => panic!("unexpected: {other:?}"),
@@ -917,9 +915,9 @@ mod tests {
             "--json",
         ])
         .expect("inbox approve");
+        assert!(c3.json);
         match c3.command {
             Some(Commands::Inbox(i)) => {
-                assert!(i.json);
                 assert!(matches!(
                     i.command,
                     InboxCommands::Approve {
@@ -978,9 +976,9 @@ mod tests {
             "--json",
         ])
         .expect("inbox pair-mobile");
+        assert!(parsed.json);
         match parsed.command {
             Some(Commands::Inbox(InboxArgs {
-                json: true,
                 command: InboxCommands::PairMobile(mut args),
             })) => {
                 assert_eq!(args.url, "https://rendezvous.example.invalid");

@@ -1,7 +1,7 @@
 //! End-to-end CLI tests for Slice A2:
 //! - `epsilon cos {list,init,enable,disable,status,digest,ask}` with `--project <slug> --json`
 //!   and `--no-wait`
-//! - `epsilon card triage recommend` with `$EPSILON_CALLER_TOKEN` auto-forwarding
+//! - `epsilon card recommend` with `$EPSILON_CALLER_TOKEN` auto-forwarding
 //! - `$EPSILON_CALLER_TOKEN` auto-forwarding enforcing Single-Voice on `epsilon board post`
 //! - 100% backward compatibility of legacy `epsilon user-agent` commands (`PR-02`).
 
@@ -335,7 +335,7 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
             "Global CoS CLI board post must fail closed when cos.alpha is enabled"
         );
 
-        // - Project CoS calling `epsilon card triage recommend` with `$EPSILON_CALLER_TOKEN` succeeds!
+        // - Project CoS calling `epsilon card recommend` with `$EPSILON_CALLER_TOKEN` succeeds!
         let alpha_tok = state_c.mint_caller_token(CallerIdentity {
             session_id: SessionId::from(alpha_sid.as_str()),
             scope_id: ScopeId::from("cos.alpha"),
@@ -348,7 +348,6 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
             &sock_c,
             &[
                 "card",
-                "triage",
                 "recommend",
                 &card_id_c,
                 "--swarm",

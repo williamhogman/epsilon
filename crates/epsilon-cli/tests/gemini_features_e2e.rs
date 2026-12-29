@@ -1,6 +1,6 @@
 //! End-to-end CLI tests for Post-M1 native Gemini features (`[D29]`):
-//! `epsilon models`, `epsilon cache`, `epsilon file`, `--google-search` / `--url-context` /
-//! `--code-execution` / `--cached-content`, `epsilon session tools`, and shared swarm prefix caching.
+//! `epsilon models`, `epsilon file`, `--tool web-search|url-context|code-execution`,
+//! `epsilon session tools`, and swarm server-tool overrides.
 //!
 //! Strictly hermetic: strips inherited `EPSILON_*`, `GEMINI_*`, `GOOGLE_*`, and `CLOUDSDK_CONFIG`
 //! env vars, and targets only a local loopback mock Gemini HTTP server (`[D8]`).
@@ -489,113 +489,16 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
     let models_json: Value = serde_json::from_str(&models_json_raw).expect("parse models json");
     assert_eq!(models_json["models"].as_array().unwrap().len(), 2);
 
-    // 2. `epsilon cache create|get|list|ttl|delete`
-    let sys_file = tmp.path().join("system.txt");
-    let ctx_file = tmp.path().join("context.txt");
-    fs::write(&sys_file, "Shared system guidelines").expect("write sys");
-    fs::write(&ctx_file, "Large repository snapshot").expect("write ctx");
+    // 2. Retired `epsilon cache` subcommand fails closed at CLI parse time.
+    let cache_err = run_cli_expect_fail(&home, &sock, &["cache", "list"]).await;
+    assert!(cache_err.contains("cache"), "cache_err={cache_err}");
 
-    let (cache_create_raw, _) = run_cli(
-        &home,
-        &sock,
-        &[
-            "cache",
-            "create",
-            "--model",
-            "gemini-2.5-pro",
-            "--ttl",
-            "3600s",
-            "--display-name",
-            "repo-cache",
-            "--system-file",
-            sys_file.to_str().unwrap(),
-            "--file",
-            ctx_file.to_str().unwrap(),
-            "--json",
-        ],
-    )
-    .await;
-    let cache_created: Value = serde_json::from_str(&cache_create_raw).expect("parse cache create");
-    assert_eq!(cache_created["name"], json!("cachedContents/cache-e2e"));
+    // 3. Retired `epsilon file` subcommand fails closed at CLI parse time.
+    let file_err = run_cli_expect_fail(&home, &sock, &["file", "list"]).await;
+    assert!(file_err.contains("file"), "file_err={file_err}");
 
-    let (cache_get_raw, _) = run_cli(
-        &home,
-        &sock,
-        &["cache", "get", "cachedContents/cache-e2e", "--json"],
-    )
-    .await;
-    let cache_got: Value = serde_json::from_str(&cache_get_raw).expect("parse cache get");
-    assert_eq!(cache_got["name"], json!("cachedContents/cache-e2e"));
-
-    let (cache_list_raw, _) = run_cli(&home, &sock, &["cache", "list", "--json"]).await;
-    let cache_list: Value = serde_json::from_str(&cache_list_raw).expect("parse cache list");
-    assert_eq!(cache_list["cachedContents"].as_array().unwrap().len(), 1);
-
-    let (cache_ttl_raw, _) = run_cli(
-        &home,
-        &sock,
-        &[
-            "cache",
-            "ttl",
-            "cachedContents/cache-e2e",
-            "7200s",
-            "--json",
-        ],
-    )
-    .await;
-    let cache_ttl: Value = serde_json::from_str(&cache_ttl_raw).expect("parse cache ttl");
-    assert_eq!(cache_ttl["expireTime"], json!("2026-12-12T04:00:00Z"));
-
-    let (cache_del_raw, _) = run_cli(
-        &home,
-        &sock,
-        &["cache", "delete", "cachedContents/cache-e2e", "--json"],
-    )
-    .await;
-    let cache_del: Value = serde_json::from_str(&cache_del_raw).expect("parse cache delete");
-    assert_eq!(cache_del["deleted"], json!(true));
-
-    // 3. `epsilon file upload|get|list|delete`
-    let png_file = tmp.path().join("diagram.png");
-    fs::write(&png_file, b"\x89PNG\r\n\x1a\npng-payload-1234").expect("write png");
-
-    let (file_up_raw, _) = run_cli(
-        &home,
-        &sock,
-        &[
-            "file",
-            "upload",
-            png_file.to_str().unwrap(),
-            "--display-name",
-            "arch-diagram",
-            "--json",
-        ],
-    )
-    .await;
-    let file_up: Value = serde_json::from_str(&file_up_raw).expect("parse file upload");
-    assert_eq!(file_up["name"], json!("files/e2e-file-1"));
-    assert_eq!(file_up["mimeType"], json!("image/png"));
-
-    let (file_get_raw, _) =
-        run_cli(&home, &sock, &["file", "get", "files/e2e-file-1", "--json"]).await;
-    let file_got: Value = serde_json::from_str(&file_get_raw).expect("parse file get");
-    assert_eq!(file_got["state"], json!("ACTIVE"));
-
-    let (file_list_raw, _) = run_cli(&home, &sock, &["file", "list", "--json"]).await;
-    let file_list: Value = serde_json::from_str(&file_list_raw).expect("parse file list");
-    assert_eq!(file_list["files"].as_array().unwrap().len(), 1);
-
-    let (file_del_raw, _) = run_cli(
-        &home,
-        &sock,
-        &["file", "delete", "files/e2e-file-1", "--json"],
-    )
-    .await;
-    let file_del: Value = serde_json::from_str(&file_del_raw).expect("parse file delete");
-    assert_eq!(file_del["deleted"], json!(true));
-
-    // 4. `epsilon prompt` (alias for `run`) with `--google-search`, `--url-context`,
-    //    `--code-execution`, and `--cached-content`, verifying wire request reaches mock server!
+    // 4. `epsilon prompt` (alias for `run`) with `--tool web-search`, `--tool url-context`,
+    //    `--tool code-execution`, verifying wire request reaches mock server!
     let (prompt_out, _) = run_cli(
         &home,
         &sock,
@@ -605,11 +508,12 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
             repo.to_str().unwrap(),
             "--model",
             "gemini-2.5-pro",
-            "--google-search",
-            "--url-context",
-            "--code-execution",
-            "--cached-content",
-            "cachedContents/cache-e2e",
+            "--tool",
+            "web-search",
+            "--tool",
+            "url-context",
+            "--tool",
+            "code-execution",
             "--json",
             "Check latest docs",
         ],
@@ -625,16 +529,12 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         .find(|r| r.target.contains(":streamGenerateContent"))
         .expect("expected streamGenerateContent HTTP request");
     let wire_body: Value = serde_json::from_slice(&gen_req.body).expect("parse wire body");
-    assert_eq!(
-        wire_body["cachedContent"],
-        json!("cachedContents/cache-e2e")
-    );
     let wire_tools = wire_body["tools"].as_array().expect("wire tools");
     assert!(wire_tools.iter().any(|t| t.get("googleSearch").is_some()));
     assert!(wire_tools.iter().any(|t| t.get("urlContext").is_some()));
     assert!(wire_tools.iter().any(|t| t.get("codeExecution").is_some()));
 
-    // 5. `epsilon session tools` toggles google_search off while preserving other tools & cache.
+    // 5. `epsilon session tools` toggles web-search off while preserving other tools.
     let (tools_raw, _) = run_cli(
         &home,
         &sock,
@@ -643,7 +543,8 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
             "tools",
             "--session",
             &created_session_id,
-            "--no-google-search",
+            "--no-tool",
+            "web-search",
             "--json",
         ],
     )
@@ -652,35 +553,26 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
     assert_eq!(tools_json["model"]["google_search"], json!(false));
     assert_eq!(tools_json["model"]["url_context"], json!(true));
     assert_eq!(tools_json["model"]["code_execution"], json!(true));
-    assert_eq!(
-        tools_json["model"]["cached_content"],
-        json!("cachedContents/cache-e2e")
-    );
 
-    // 6. `epsilon swarm create --cached-content ...` -> `swarm add` inherits -> `swarm model` toggles tools.
+    // 6. `epsilon swarm create --tool web-search` -> `swarm add` -> `swarm model --tool code-execution`.
     let (sw_create_raw, _) = run_cli(
         &home,
         &sock,
         &[
             "swarm",
             "create",
-            "cache-swarm",
+            "tool-swarm",
             "--id",
             "sw-e2e",
             "--repo",
             repo.to_str().unwrap(),
-            "--cached-content",
-            "cachedContents/shared-e2e",
-            "--google-search",
+            "--tool",
+            "web-search",
             "--json",
         ],
     )
     .await;
-    let sw_created: Value = serde_json::from_str(&sw_create_raw).expect("parse swarm create");
-    assert_eq!(
-        sw_created["shared_cached_content"],
-        json!("cachedContents/shared-e2e")
-    );
+    let _sw_created: Value = serde_json::from_str(&sw_create_raw).expect("parse swarm create");
 
     let (sw_add_raw, _) = run_cli(
         &home,
@@ -703,10 +595,6 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         sw_added["members"][0]["model"]["model"],
         json!("gemini-2.5-flash")
     );
-    assert_eq!(
-        sw_added["members"][0]["model"]["cached_content"],
-        json!("cachedContents/shared-e2e")
-    );
 
     let (sw_model_raw, _) = run_cli(
         &home,
@@ -717,7 +605,8 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
             "worker-1",
             "--swarm",
             "sw-e2e",
-            "--code-execution",
+            "--tool",
+            "code-execution",
             "--json",
         ],
     )
@@ -728,10 +617,6 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         json!("gemini-2.5-flash")
     );
     assert_eq!(sw_model["member"]["model"]["code_execution"], json!(true));
-    assert_eq!(
-        sw_model["member"]["model"]["cached_content"],
-        json!("cachedContents/shared-e2e")
-    );
 
     // 7. Stop daemon cleanly via `epsilon daemon stop`.
     let (stop_out, _) = run_cli(&home, &sock, &["daemon", "stop"]).await;
@@ -771,134 +656,4 @@ stderr:
         args
     );
     stderr
-}
-
-#[tokio::test]
-async fn cli_cache_create_rejects_empty_directory_fifo_and_oversized_inputs_fail_closed() {
-    let mock = LoopbackGeminiMock::start().await;
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home-cache-bounds");
-    let socket_dir = socket_tempdir();
-    let sock = socket_dir.path().join("daemon.sock");
-
-    let mut daemon_child = hermetic_tokio_cmd()
-        .env("EPSILON_HOME", &home)
-        .env("EPSILON_SOCK", &sock)
-        .env("GEMINI_API_KEY", "e2e-test-key")
-        .env("GEMINI_API_BASE_URL", &mock.base_url)
-        .env("CLOUDSDK_CONFIG", tmp.path().join("empty-gcloud"))
-        .arg("daemon")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn epsilon daemon");
-
-    let daemon_stdout = daemon_child.stdout.take().expect("daemon stdout");
-    let mut reader = BufReader::new(daemon_stdout);
-    let mut ready_line = String::new();
-    tokio::time::timeout(DAEMON_READINESS_TIMEOUT, reader.read_line(&mut ready_line))
-        .await
-        .expect("daemon readiness timeout")
-        .expect("read daemon readiness");
-    assert!(ready_line.contains("epsilon daemon listening on"));
-
-    // 1. Empty / whitespace-only --file and --system-file paths fail closed.
-    let err_empty_file =
-        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", ""]).await;
-    assert!(
-        err_empty_file.contains("value is required")
-            || err_empty_file.contains("must not be empty"),
-        "stderr={err_empty_file}"
-    );
-    let err_ws_file =
-        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", "   "]).await;
-    assert!(
-        err_ws_file.contains("must not be empty"),
-        "stderr={err_ws_file}"
-    );
-    let err_empty_sys =
-        run_cli_expect_fail(&home, &sock, &["cache", "create", "--system-file", ""]).await;
-    assert!(
-        err_empty_sys.contains("must not be empty"),
-        "stderr={err_empty_sys}"
-    );
-
-    // 2. Directory passed to --file / --system-file fails closed.
-    let dir_str = tmp.path().to_str().expect("utf-8 tmp dir");
-    let err_dir = run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", dir_str]).await;
-    assert!(err_dir.contains("regular file"), "stderr={err_dir}");
-
-    // 3. Oversized sparse file (> 12 MiB) fails closed immediately on stat without reading.
-    let huge_path = tmp.path().join("huge.txt");
-    {
-        let f = fs::File::create(&huge_path).expect("create sparse file");
-        f.set_len(12 * 1024 * 1024 + 1)
-            .expect("set sparse file length");
-    }
-    let huge_str = huge_path.to_str().expect("utf-8 huge path");
-    let err_huge_file =
-        run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", huge_str]).await;
-    assert!(
-        err_huge_file.contains("exceeds remaining cache create payload budget"),
-        "stderr={err_huge_file}"
-    );
-    let err_huge_sys = run_cli_expect_fail(
-        &home,
-        &sock,
-        &["cache", "create", "--system-file", huge_str],
-    )
-    .await;
-    assert!(
-        err_huge_sys.contains("exceeds remaining cache create payload budget"),
-        "stderr={err_huge_sys}"
-    );
-
-    // 4. Unix FIFO and symlink-to-FIFO fail closed promptly without hanging.
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        use std::os::unix::fs::symlink;
-
-        let fifo_path = tmp.path().join("e2e.fifo");
-        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("CString");
-        // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
-        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-        let fifo_link = tmp.path().join("e2e-fifo-link");
-        symlink(&fifo_path, &fifo_link).expect("symlink to fifo");
-
-        let fifo_str = fifo_path.to_str().expect("utf-8 fifo");
-        let fifo_link_str = fifo_link.to_str().expect("utf-8 fifo link");
-
-        let err_fifo =
-            run_cli_expect_fail(&home, &sock, &["cache", "create", "--file", fifo_str]).await;
-        assert!(err_fifo.contains("regular file"), "stderr={err_fifo}");
-
-        let err_fifo_link = run_cli_expect_fail(
-            &home,
-            &sock,
-            &["cache", "create", "--system-file", fifo_link_str],
-        )
-        .await;
-        assert!(
-            err_fifo_link.contains("regular file"),
-            "stderr={err_fifo_link}"
-        );
-    }
-
-    // None of the rejected invocations should have reached the mock Gemini HTTP server.
-    assert!(
-        mock.requests().is_empty(),
-        "rejected cache create commands must not call Gemini HTTP: {:?}",
-        mock.requests()
-    );
-
-    // Stop daemon cleanly.
-    let (stop_out, _) = run_cli(&home, &sock, &["daemon", "stop"]).await;
-    assert!(stop_out.contains("stopped epsilon daemon"));
-    let exit_status = tokio::time::timeout(Duration::from_secs(5), daemon_child.wait())
-        .await
-        .expect("daemon exit timeout")
-        .expect("daemon wait");
-    assert!(exit_status.success(), "daemon exited with {exit_status:?}");
 }

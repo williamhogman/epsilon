@@ -356,7 +356,7 @@ epsilon session compact --session <session-id> --keep-recent 12 --focus "auth bu
 You can also toggle native Gemini server-side tools on an existing session.
 
 ```bash
-epsilon session tools --session <session-id> --google-search --url-context
+epsilon session tools --session <session-id> --tool web-search --tool url-context
 epsilon session tools --session <session-id> --code-execution
 ```
 

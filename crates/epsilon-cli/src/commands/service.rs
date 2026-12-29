@@ -2458,8 +2458,8 @@ pub(super) async fn run_daemon_install(
     endpoints: &DaemonEndpoints,
     explicit_sock: Option<&Path>,
     args: DaemonInstallArgs,
+    json_output: bool,
 ) -> CliResult<()> {
-    let json_output = args.json;
     let manager = current_service_manager()?.as_str();
     let report = install_daemon_service(endpoints, explicit_sock, args).await?;
     if json_output {
@@ -2715,8 +2715,8 @@ async fn uninstall_systemd_service(
 pub(super) async fn run_daemon_uninstall(
     endpoints: &DaemonEndpoints,
     args: DaemonUninstallArgs,
+    json_output: bool,
 ) -> CliResult<()> {
-    let json_output = args.json;
     let manager = current_service_manager()?.as_str();
     let report = uninstall_daemon_service(endpoints, args).await?;
     if json_output {
@@ -3047,7 +3047,6 @@ mod tests {
                 user: None,
                 group: None,
                 dry_run: true,
-                json: true,
             },
         )
         .await

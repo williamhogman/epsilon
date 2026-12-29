@@ -69,8 +69,8 @@ async fn cli_mesh_relay_set_requires_confirmation_and_updates_daemon_and_show_an
         MeshRelaySetArgs {
             domain: "coord.example.com".to_owned(),
             yes: false,
-            json: false,
         },
+        false,
         false,
         &mut empty_in,
         &mut out,
@@ -87,8 +87,8 @@ async fn cli_mesh_relay_set_requires_confirmation_and_updates_daemon_and_show_an
         MeshRelaySetArgs {
             domain: "coord.example.com".to_owned(),
             yes: true,
-            json: false,
         },
+        false,
         false,
         &mut empty_in,
         &mut out_set,
@@ -101,7 +101,7 @@ async fn cli_mesh_relay_set_requires_confirmation_and_updates_daemon_and_show_an
 
     // 3. `epsilon mesh relay show` surfaces active domain, coords, and tunnel status.
     let mut out_show = Vec::new();
-    run_mesh_relay_show_with_io(&client, MeshRelayShowArgs { json: false }, &mut out_show)
+    run_mesh_relay_show_with_io(&client, MeshRelayShowArgs {}, false, &mut out_show)
         .await
         .expect("relay show");
     let show_text = String::from_utf8(out_show).unwrap();
@@ -112,10 +112,8 @@ async fn cli_mesh_relay_set_requires_confirmation_and_updates_daemon_and_show_an
     let mut out_clear = Vec::new();
     run_mesh_relay_clear_with_io(
         &client,
-        MeshRelayClearArgs {
-            yes: true,
-            json: false,
-        },
+        MeshRelayClearArgs { yes: true },
+        false,
         false,
         &mut empty_in,
         &mut out_clear,

@@ -74,10 +74,6 @@ pub struct ReadArgs {
     /// Print raw unmodified lines (no line numbers, no per-line truncation, no progressive cap).
     #[arg(long = "raw")]
     pub raw: bool,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long = "json")]
-    pub json: bool,
 }
 
 /// Deterministic fail-closed error surface for `epsilon read`.
@@ -186,8 +182,8 @@ struct FileReadResult {
 }
 
 /// Run `epsilon read` and write formatted output directly to stdout.
-pub fn run_read_command(args: ReadArgs) -> Result<(), ReadError> {
-    let rendered = execute_read(&args)?;
+pub fn run_read_command(args: ReadArgs, json_out: bool) -> Result<(), ReadError> {
+    let rendered = execute_read_with_json(&args, json_out)?;
     let mut stdout = io::stdout().lock();
     if let Err(err) = stdout.write_all(rendered.as_bytes()) {
         if err.kind() == io::ErrorKind::BrokenPipe {
@@ -200,6 +196,10 @@ pub fn run_read_command(args: ReadArgs) -> Result<(), ReadError> {
 
 /// Execute `epsilon read` and return the complete rendered output (text or JSON).
 pub fn execute_read(args: &ReadArgs) -> Result<String, ReadError> {
+    execute_read_with_json(args, false)
+}
+
+pub fn execute_read_with_json(args: &ReadArgs, json_out: bool) -> Result<String, ReadError> {
     validate_args(args)?;
 
     let cli_ranges = parse_all_line_specs(&args.lines)?;
@@ -214,7 +214,7 @@ pub fn execute_read(args: &ReadArgs) -> Result<String, ReadError> {
         results.push(res);
     }
 
-    if args.json {
+    if json_out {
         let payload = ReadJsonOutput {
             files: results.into_iter().map(|r| r.json).collect(),
         };
@@ -898,7 +898,6 @@ mod tests {
             max_lines: None,
             max_bytes: None,
             raw: false,
-            json: false,
         }
     }
 
@@ -1124,8 +1123,7 @@ mod tests {
 
         let mut args = make_args(vec![file.display().to_string()]);
         args.lines = vec!["1:2".to_string()];
-        args.json = true;
-        let out = execute_read(&args).unwrap();
+        let out = execute_read_with_json(&args, true).unwrap();
         let parsed: ReadJsonOutput = serde_json::from_str(&out).expect("valid JSON");
         assert_eq!(parsed.files.len(), 1);
         let f = &parsed.files[0];

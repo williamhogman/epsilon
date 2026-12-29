@@ -46,16 +46,23 @@ fn select(value: &Value, seq: u64, json_out: bool) -> CliResult<BoardGetOutput> 
 
 #[test]
 fn board_get_parses_one_positive_sequence_and_board_flags() {
-    let args = get_args(&[
+    let cli = parse_cli_from([
         "epsilon", "board", "get", "9", "--swarm", "sw-synth", "--json",
-    ]);
-    assert!(args.json);
+    ])
+    .expect("board get --json");
+    assert!(cli.json);
+    let Some(Commands::Board(args)) = cli.command else {
+        panic!("expected Board");
+    };
     assert!(
         matches!(args.command, BoardCommands::Get { swarm: Some(swarm), seq }
         if swarm == "sw-synth" && seq.get() == 9)
     );
-    let args = get_args(&["epsilon", "board", "get", "1"]);
-    assert!(!args.json);
+    let cli = parse_cli_from(["epsilon", "board", "get", "1"]).expect("board get");
+    assert!(!cli.json);
+    let Some(Commands::Board(args)) = cli.command else {
+        panic!("expected Board");
+    };
     assert!(matches!(args.command, BoardCommands::Get { swarm: None, seq } if seq.get() == 1));
     for suffix in ["", "0", "-1", "abc", "9 10", "9 --since 8", "9 --limit 1"] {
         let argv = ["epsilon", "board", "get"]
@@ -156,14 +163,13 @@ fn board_get_rejects_duplicate_malformed_or_mismatched_results() {
 #[tokio::test]
 async fn board_get_only_calls_board_list_with_the_exact_lower_bound() {
     for json_out in [false, true] {
-        let mut args = get_args(&["epsilon", "board", "get", "9", "--swarm", "sw-synth"]);
-        args.json = json_out;
+        let args = get_args(&["epsilon", "board", "get", "9", "--swarm", "sw-synth"]);
         let (client, server) = tokio::io::duplex(1024);
         let (reader, writer) = tokio::io::split(client);
         let rpc =
             RpcClient::connect_io(reader, writer).with_default_caller_token(Some("fixture".into()));
         let (result, ()) = tokio::join!(
-            async move { run_board_v2_command(&rpc, args).await },
+            async move { run_board_v2_command(&rpc, args, json_out).await },
             async move {
                 let (reader, mut writer) = tokio::io::split(server);
                 let mut lines = BufReader::new(reader).lines();

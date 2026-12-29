@@ -239,26 +239,16 @@ pub struct MeshRelaySetArgs {
     /// Skip interactive confirmation prompt (required when stdin is not a TTY).
     #[arg(long)]
     pub yes: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct MeshRelayShowArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct MeshRelayShowArgs {}
 
 #[derive(Debug, Args)]
 pub struct MeshRelayClearArgs {
     /// Skip interactive confirmation prompt (required when stdin is not a TTY).
     #[arg(long)]
     pub yes: bool,
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -402,10 +392,6 @@ pub struct MeshBootstrapArgs {
     /// Render planned systemd unit without modifying disk or invoking `systemctl` (`--local` mode only).
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -437,18 +423,10 @@ pub struct MeshInitArgs {
     /// Validity window for this node's self-certificate (default: `365d`).
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct MeshStatusArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct MeshStatusArgs {}
 
 #[derive(Debug, Args)]
 pub struct MeshInviteArgs {
@@ -503,10 +481,6 @@ pub struct MeshInviteArgs {
     /// Atomically write the serialized invite token JSON (or `--pairing-uri-v2` URI) (`0600`) to this file path.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -523,10 +497,6 @@ pub struct MeshJoinArgs {
     /// Path to a `MeshInviteToken` JSON file (or `-` to read from stdin).
     #[arg(long, value_name = "PATH")]
     pub token_file: Option<String>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Default, Args)]
@@ -634,18 +604,10 @@ pub struct MeshPairArgs {
     /// Atomically write (`0600`) the `--offline` v2 pairing URI to this path without echoing it.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct MeshListArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct MeshListArgs {}
 
 #[derive(Debug, Args)]
 #[command(group(
@@ -662,10 +624,6 @@ pub struct MeshRevokeArgs {
     /// Certificate ID to revoke (cascades to all delegated `ephemeral-vm` certs enrolled by it).
     #[arg(long = "cert-id", value_name = "ID")]
     pub cert_id: Option<String>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -679,6 +637,7 @@ pub async fn run_bootstrap(
     autostart: bool,
     global_ssh_key: Option<&Path>,
     cmd: MeshBootstrapArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     if cmd.host.is_some() && matches!(transport, DaemonTransport::SshFallback { .. }) {
         return Err(CliError::Usage(
@@ -693,7 +652,7 @@ pub async fn run_bootstrap(
                 "`--ssh-key` cannot be used with `epsilon bootstrap --local`".to_owned(),
             ));
         }
-        return run_mesh_bootstrap_local(endpoints, cmd).await;
+        return run_mesh_bootstrap_local(endpoints, cmd, json_out).await;
     }
     if let Some(host) = cmd.host.clone() {
         let effective_key = cmd.key.as_deref().or(global_ssh_key).map(Path::to_path_buf);
@@ -703,6 +662,7 @@ pub async fn run_bootstrap(
             endpoints,
             autostart,
             cmd,
+            json_out,
         )
         .await;
     }
@@ -718,28 +678,37 @@ pub async fn run_mesh(
     autostart: bool,
     global_ssh_key: Option<&Path>,
     args: MeshArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     if let MeshCommands::Pair(cmd) = args.command {
-        return route_mesh_pair(transport, endpoints, autostart, cmd).await;
+        return route_mesh_pair(transport, endpoints, autostart, cmd, json_out).await;
     }
     if let MeshCommands::Bootstrap(cmd) = args.command {
-        return route_mesh_bootstrap(transport, endpoints, autostart, global_ssh_key, cmd).await;
+        return route_mesh_bootstrap(
+            transport,
+            endpoints,
+            autostart,
+            global_ssh_key,
+            cmd,
+            json_out,
+        )
+        .await;
     }
     if let MeshCommands::Relay(cmd) = args.command {
-        return route_mesh_relay(transport, endpoints, autostart, cmd).await;
+        return route_mesh_relay(transport, endpoints, autostart, cmd, json_out).await;
     }
 
     let conn = transport.connect().await?;
     let client = conn.client();
 
     match args.command {
-        MeshCommands::Init(cmd) => run_mesh_init(client, cmd).await,
-        MeshCommands::Status(cmd) => run_mesh_status(client, cmd).await,
-        MeshCommands::Invite(cmd) => run_mesh_invite(client, cmd).await,
-        MeshCommands::Join(cmd) => run_mesh_join(client, cmd).await,
+        MeshCommands::Init(cmd) => run_mesh_init(client, cmd, json_out).await,
+        MeshCommands::Status(cmd) => run_mesh_status(client, cmd, json_out).await,
+        MeshCommands::Invite(cmd) => run_mesh_invite(client, cmd, json_out).await,
+        MeshCommands::Join(cmd) => run_mesh_join(client, cmd, json_out).await,
         MeshCommands::Pair(_) => unreachable!("handled above"),
-        MeshCommands::List(cmd) => run_mesh_list(client, cmd).await,
-        MeshCommands::Revoke(cmd) => run_mesh_revoke(client, cmd).await,
+        MeshCommands::List(cmd) => run_mesh_list(client, cmd, json_out).await,
+        MeshCommands::Revoke(cmd) => run_mesh_revoke(client, cmd, json_out).await,
         MeshCommands::Bootstrap(_) => unreachable!("handled above"),
         MeshCommands::Relay(_) => unreachable!("handled above"),
     }
@@ -750,12 +719,13 @@ async fn route_mesh_relay(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     cmd: MeshRelayArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     match cmd.action {
         MeshRelayAction::Show(show_args) => {
             let conn = transport.connect().await?;
             let mut stdout = io::stdout();
-            run_mesh_relay_show_with_io(conn.client(), show_args, &mut stdout).await
+            run_mesh_relay_show_with_io(conn.client(), show_args, json_out, &mut stdout).await
         }
         MeshRelayAction::Set(set_args) => {
             transport.require_local("mesh relay set")?;
@@ -769,6 +739,7 @@ async fn route_mesh_relay(
                 &client,
                 &discovery_cfg,
                 set_args,
+                json_out,
                 is_tty,
                 &mut input,
                 &mut stdout,
@@ -782,7 +753,15 @@ async fn route_mesh_relay(
             let is_tty = stdin.is_terminal();
             let mut input = stdin.lock();
             let mut stdout = io::stdout();
-            run_mesh_relay_clear_with_io(&client, clear_args, is_tty, &mut input, &mut stdout).await
+            run_mesh_relay_clear_with_io(
+                &client,
+                clear_args,
+                json_out,
+                is_tty,
+                &mut input,
+                &mut stdout,
+            )
+            .await
         }
     }
 }
@@ -799,6 +778,7 @@ pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
     client: &epsilon_daemon::RpcClient,
     discovery_cfg: &epsilon_coord::DiscoveryConfig,
     args: MeshRelaySetArgs,
+    json_out: bool,
     stdin_is_tty: bool,
     input: &mut R,
     out: &mut W,
@@ -807,7 +787,7 @@ pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
         .await
         .map_err(|e| CliError::Mesh(format!("coordinator discovery failed: {e}")))?;
 
-    if !args.json {
+    if !json_out {
         writeln!(out, "Discovered coordinator infrastructure:")?;
         writeln!(out, "  Domain:         {}", discovered.domain)?;
         writeln!(
@@ -855,7 +835,7 @@ pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
     };
 
     if !confirmed {
-        if args.json {
+        if json_out {
             let payload = json!({
                 "configured": false,
                 "cancelled": true,
@@ -885,7 +865,7 @@ pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
         .await
         .map_err(|e| CliError::Mesh(e.to_string()))?;
 
-    if args.json {
+    if json_out {
         let payload = json!({
             "discovered": discovered,
             "relay": updated,
@@ -909,7 +889,8 @@ pub async fn run_mesh_relay_set_with_io<R: io::BufRead, W: Write>(
 
 pub async fn run_mesh_relay_show_with_io<W: Write>(
     client: &epsilon_daemon::RpcClient,
-    args: MeshRelayShowArgs,
+    _args: MeshRelayShowArgs,
+    json_out: bool,
     out: &mut W,
 ) -> CliResult<()> {
     let status = client
@@ -917,7 +898,7 @@ pub async fn run_mesh_relay_show_with_io<W: Write>(
         .await
         .map_err(|e| CliError::Mesh(e.to_string()))?;
 
-    if args.json {
+    if json_out {
         writeln!(out, "{}", serde_json::to_string_pretty(&status)?)?;
         return Ok(());
     }
@@ -968,6 +949,7 @@ pub async fn run_mesh_relay_show_with_io<W: Write>(
 pub async fn run_mesh_relay_clear_with_io<R: io::BufRead, W: Write>(
     client: &epsilon_daemon::RpcClient,
     args: MeshRelayClearArgs,
+    json_out: bool,
     stdin_is_tty: bool,
     input: &mut R,
     out: &mut W,
@@ -994,7 +976,7 @@ pub async fn run_mesh_relay_clear_with_io<R: io::BufRead, W: Write>(
     };
 
     if !confirmed {
-        if args.json {
+        if json_out {
             writeln!(
                 out,
                 "{}",
@@ -1015,7 +997,7 @@ pub async fn run_mesh_relay_clear_with_io<R: io::BufRead, W: Write>(
         .call("mesh.relay.clear", json!({}))
         .await
         .map_err(|e| CliError::Mesh(e.to_string()))?;
-    if args.json {
+    if json_out {
         writeln!(out, "{}", serde_json::to_string_pretty(&result)?)?;
     } else {
         writeln!(out, "Cleared daemon blind-relay configuration.")?;
@@ -1028,17 +1010,25 @@ async fn route_mesh_pair(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     cmd: MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     if cmd.cert.is_some() || cmd.cert_file.is_some() {
         reject_ssh_pairing_only_flags(&cmd)?;
         let conn = transport.connect().await?;
-        return run_mesh_pair(conn.client(), cmd).await;
+        return run_mesh_pair(conn.client(), cmd, json_out).await;
     }
 
     match transport {
         DaemonTransport::SshFallback { host, identity_key } => {
-            return run_mesh_pair_ssh(host, identity_key.as_deref(), endpoints, autostart, cmd)
-                .await;
+            return run_mesh_pair_ssh(
+                host,
+                identity_key.as_deref(),
+                endpoints,
+                autostart,
+                cmd,
+                json_out,
+            )
+            .await;
         }
         DaemonTransport::IrohMesh { .. } => {
             transport.require_local("mesh pair")?;
@@ -1049,22 +1039,22 @@ async fn route_mesh_pair(
     if let Some(ref raw_uri) = cmd.uri {
         reject_if_pairing_uri_v1(raw_uri).map_err(CliError::Usage)?;
         let conn = transport.connect().await?;
-        return run_mesh_pair_v3_join(conn.client(), &cmd).await;
+        return run_mesh_pair_v3_join(conn.client(), &cmd, json_out).await;
     }
 
     if cmd.cancel {
         let conn = transport.connect().await?;
-        return run_mesh_pair_v3_cancel(conn.client(), &cmd).await;
+        return run_mesh_pair_v3_cancel(conn.client(), &cmd, json_out).await;
     }
 
     if cmd.session_id.is_some() && (cmd.confirm_sas || cmd.sas.is_some()) {
         let conn = transport.connect().await?;
-        return run_mesh_pair_v3_confirm(conn.client(), &cmd).await;
+        return run_mesh_pair_v3_confirm(conn.client(), &cmd, json_out).await;
     }
 
     if cmd.offline {
         let conn = transport.connect().await?;
-        return run_mesh_pair_offline_v2(conn.client(), &cmd).await;
+        return run_mesh_pair_offline_v2(conn.client(), &cmd, json_out).await;
     }
 
     let wants_v3_host = cmd.qr
@@ -1072,12 +1062,12 @@ async fn route_mesh_pair(
         || cmd.qr_svg.is_some()
         || cmd.pair_ttl.is_some()
         || cmd.confirm_sas
-        || cmd.json
+        || json_out
         || (io::stdin().is_terminal() && io::stdout().is_terminal());
 
     if wants_v3_host {
         let conn = transport.connect().await?;
-        return run_mesh_pair_v3_host(conn.client(), &cmd).await;
+        return run_mesh_pair_v3_host(conn.client(), &cmd, json_out).await;
     }
 
     Err(CliError::Usage(
@@ -1121,7 +1111,11 @@ fn reject_ssh_pairing_only_flags(cmd: &MeshPairArgs) -> CliResult<()> {
     Ok(())
 }
 
-async fn run_mesh_init(client: &epsilon_daemon::RpcClient, args: MeshInitArgs) -> CliResult<()> {
+async fn run_mesh_init(
+    client: &epsilon_daemon::RpcClient,
+    args: MeshInitArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let label = match args.label {
         Some(raw) => raw,
         None => default_node_label(),
@@ -1141,7 +1135,7 @@ async fn run_mesh_init(client: &epsilon_daemon::RpcClient, args: MeshInitArgs) -
         )
         .await?;
 
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -1156,10 +1150,11 @@ async fn run_mesh_init(client: &epsilon_daemon::RpcClient, args: MeshInitArgs) -
 
 async fn run_mesh_status(
     client: &epsilon_daemon::RpcClient,
-    args: MeshStatusArgs,
+    _args: MeshStatusArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let result = client.call("mesh.status", json!({})).await?;
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -1307,6 +1302,7 @@ fn format_cert_expiry(expires_at_ms: Option<u64>, now_ms: u64) -> String {
 async fn run_mesh_invite(
     client: &epsilon_daemon::RpcClient,
     args: MeshInviteArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     PeerId::parse(&args.peer).map_err(CliError::Usage)?;
     for slug in &args.projects {
@@ -1380,8 +1376,8 @@ async fn run_mesh_invite(
             res?;
         }
         let mut rendered =
-            write_and_render_pairing_uri_v2(&uri, &meta, args.out.as_deref(), args.json)?;
-        if args.qr && args.out.is_none() && !args.json {
+            write_and_render_pairing_uri_v2(&uri, &meta, args.out.as_deref(), json_out)?;
+        if args.qr && args.out.is_none() && !json_out {
             let qr = QrCode::encode_auto(uri.as_str().as_bytes())
                 .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
             println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
@@ -1397,7 +1393,7 @@ async fn run_mesh_invite(
         write_private_file_atomic(out_path, format!("{token_pretty}\n").as_bytes())?;
     }
 
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -1968,7 +1964,11 @@ fn zeroize_string(s: &mut String) {
     s.clear();
 }
 
-async fn run_mesh_join(client: &epsilon_daemon::RpcClient, args: MeshJoinArgs) -> CliResult<()> {
+async fn run_mesh_join(
+    client: &epsilon_daemon::RpcClient,
+    args: MeshJoinArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let raw = read_bounded_inline_or_file(
         args.token,
         args.token_file.as_deref(),
@@ -1988,7 +1988,7 @@ async fn run_mesh_join(client: &epsilon_daemon::RpcClient, args: MeshJoinArgs) -
         )
         .await?;
 
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -2001,7 +2001,11 @@ async fn run_mesh_join(client: &epsilon_daemon::RpcClient, args: MeshJoinArgs) -
     Ok(())
 }
 
-async fn run_mesh_pair(client: &epsilon_daemon::RpcClient, args: MeshPairArgs) -> CliResult<()> {
+async fn run_mesh_pair(
+    client: &epsilon_daemon::RpcClient,
+    args: MeshPairArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let raw = read_bounded_inline_or_file(
         args.cert,
         args.cert_file.as_deref(),
@@ -2019,7 +2023,7 @@ async fn run_mesh_pair(client: &epsilon_daemon::RpcClient, args: MeshPairArgs) -
     }
 
     let result = client.call("mesh.pair", Value::Object(payload)).await?;
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -2117,6 +2121,7 @@ pub(crate) fn emit_auto_ca_notice<W: Write>(
 pub(crate) async fn run_mesh_pair_v3_host(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let ttl_ms = match cmd.pair_ttl.as_deref() {
         Some(raw) => parse_pair_v3_ttl_ms(raw)?,
@@ -2141,7 +2146,7 @@ pub(crate) async fn run_mesh_pair_v3_host(
     let auto_ca_label = ensure_local_mesh_ca_initialized(client).await?;
     if let Some(ref label) = auto_ca_label {
         let mut stdout = io::stdout();
-        emit_auto_ca_notice(label, cmd.json, &mut stdout)?;
+        emit_auto_ca_notice(label, json_out, &mut stdout)?;
     }
 
     let mut payload = Map::new();
@@ -2186,7 +2191,7 @@ pub(crate) async fn run_mesh_pair_v3_host(
 
     // Non-interactive JSON mode returns the session immediately so scripts/tests can drive
     // `mesh.pair.status` + `mesh.pair.confirm` asynchronously.
-    if cmd.json && !cmd.confirm_sas {
+    if json_out && !cmd.confirm_sas {
         let mut out = started.clone();
         out["auto_initialized_ca"] = json!(auto_ca_label.is_some());
         if let Some(ref svg_path) = cmd.qr_svg {
@@ -2280,7 +2285,7 @@ pub(crate) async fn run_mesh_pair_v3_host(
                 )));
             }
             PairV3SessionState::Confirmed | PairV3SessionState::Completed => {
-                if cmd.json {
+                if json_out {
                     return print_json(&json!({ "status": status }));
                 }
                 println!("Pairing session {session_id} already completed.");
@@ -2327,7 +2332,7 @@ pub(crate) async fn run_mesh_pair_v3_host(
     let result = client
         .call("mesh.pair.confirm", Value::Object(confirm_payload))
         .await?;
-    if cmd.json {
+    if json_out {
         return print_json(&result);
     }
     if confirmed {
@@ -2344,6 +2349,7 @@ pub(crate) async fn run_mesh_pair_v3_host(
 async fn run_mesh_pair_v3_confirm(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let session_id = cmd.session_id.as_deref().ok_or_else(|| {
         CliError::Usage(
@@ -2362,7 +2368,7 @@ async fn run_mesh_pair_v3_confirm(
     let result = client
         .call("mesh.pair.confirm", Value::Object(payload))
         .await?;
-    if cmd.json {
+    if json_out {
         return print_json(&result);
     }
     println!(
@@ -2375,6 +2381,7 @@ async fn run_mesh_pair_v3_confirm(
 async fn run_mesh_pair_v3_cancel(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let session_id = cmd
         .session_id
@@ -2383,7 +2390,7 @@ async fn run_mesh_pair_v3_cancel(
     let result = client
         .call("mesh.pair.cancel", json!({ "session_id": session_id }))
         .await?;
-    if cmd.json {
+    if json_out {
         return print_json(&result);
     }
     println!("Cancelled pairing session {session_id}.");
@@ -2393,6 +2400,7 @@ async fn run_mesh_pair_v3_cancel(
 pub(crate) async fn run_mesh_pair_v3_join(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let uri = cmd
         .uri
@@ -2409,7 +2417,7 @@ pub(crate) async fn run_mesh_pair_v3_join(
     let result = client
         .call("mesh.pair.join", Value::Object(payload))
         .await?;
-    if cmd.json {
+    if json_out {
         return print_json(&result);
     }
     println!(
@@ -2424,6 +2432,7 @@ pub(crate) async fn run_mesh_pair_v3_join(
 pub(crate) async fn run_mesh_pair_offline_v2(
     client: &epsilon_daemon::RpcClient,
     cmd: &MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let peer = cmd.peer.as_deref().ok_or_else(|| {
         CliError::Usage("`--offline` v2 fallback requires `--peer <PEER_ID>`".to_owned())
@@ -2451,7 +2460,7 @@ pub(crate) async fn run_mesh_pair_offline_v2(
 
     if let Some(auto_label) = ensure_local_mesh_ca_initialized(client).await? {
         let mut stdout = io::stdout();
-        emit_auto_ca_notice(&auto_label, cmd.json, &mut stdout)?;
+        emit_auto_ca_notice(&auto_label, json_out, &mut stdout)?;
     }
 
     let mut payload = Map::new();
@@ -2497,8 +2506,8 @@ pub(crate) async fn run_mesh_pair_offline_v2(
         res?;
     }
 
-    let mut rendered = write_and_render_pairing_uri_v2(&uri, &meta, cmd.out.as_deref(), cmd.json)?;
-    if cmd.out.is_none() && !cmd.json && !cmd.no_qr {
+    let mut rendered = write_and_render_pairing_uri_v2(&uri, &meta, cmd.out.as_deref(), json_out)?;
+    if cmd.out.is_none() && !json_out && !cmd.no_qr {
         let qr = QrCode::encode_auto(uri.as_str().as_bytes())
             .map_err(|err| CliError::Usage(format!("failed encoding v2 QR code: {err}")))?;
         println!("{}", qr.to_terminal_utf8(DEFAULT_QR_QUIET_ZONE));
@@ -2784,6 +2793,7 @@ pub(crate) async fn run_mesh_pair_ssh(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     args: MeshPairArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     // 0. Fail-closed preflight validation before opening any daemon or SSH connection.
     validate_ssh_host(host)?;
@@ -2841,7 +2851,7 @@ pub(crate) async fn run_mesh_pair_ssh(
     let local_client = connect_local_daemon(endpoints, autostart).await?;
     if let Some(auto_label) = ensure_local_mesh_ca_initialized(&local_client).await? {
         let mut stdout = io::stdout();
-        emit_auto_ca_notice(&auto_label, args.json, &mut stdout)?;
+        emit_auto_ca_notice(&auto_label, json_out, &mut stdout)?;
     }
     let local_auth = verify_local_mesh_enrollment_authority(&local_client, tier).await?;
     let req = MeshPairSshRequest {
@@ -2862,7 +2872,7 @@ pub(crate) async fn run_mesh_pair_ssh(
     };
     let summary_val = perform_mesh_pair_ssh(&local_client, local_auth, &req).await?;
 
-    if args.json {
+    if json_out {
         return print_json(&summary_val);
     }
 
@@ -3496,6 +3506,7 @@ async fn route_mesh_bootstrap(
     autostart: bool,
     global_ssh_key: Option<&Path>,
     cmd: MeshBootstrapArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     match transport {
         DaemonTransport::SshFallback { host, identity_key } => {
@@ -3522,6 +3533,7 @@ async fn route_mesh_bootstrap(
                 endpoints,
                 autostart,
                 cmd,
+                json_out,
             )
             .await;
         }
@@ -3536,7 +3548,7 @@ async fn route_mesh_bootstrap(
                 "`--ssh-key` cannot be used with `mesh bootstrap --local`".to_owned(),
             ));
         }
-        return run_mesh_bootstrap_local(endpoints, cmd).await;
+        return run_mesh_bootstrap_local(endpoints, cmd, json_out).await;
     }
     if let Some(host) = cmd.host.clone() {
         let effective_key = cmd.key.as_deref().or(global_ssh_key).map(Path::to_path_buf);
@@ -3546,6 +3558,7 @@ async fn route_mesh_bootstrap(
             endpoints,
             autostart,
             cmd,
+            json_out,
         )
         .await;
     }
@@ -3628,6 +3641,7 @@ fn reject_local_only_bootstrap_flags(cmd: &MeshBootstrapArgs) -> CliResult<()> {
 async fn run_mesh_bootstrap_local(
     endpoints: &DaemonEndpoints,
     cmd: MeshBootstrapArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     reject_remote_only_bootstrap_flags(&cmd)?;
     validate_local_bootstrap_stdin_sources(
@@ -3693,7 +3707,6 @@ async fn run_mesh_bootstrap_local(
         user: None,
         group: None,
         dry_run: cmd.dry_run,
-        json: cmd.json,
     };
 
     let report = install_daemon_service(endpoints, explicit_sock, install_args).await?;
@@ -3710,7 +3723,7 @@ async fn run_mesh_bootstrap_local(
             "pair_command": pair_command,
             "inbound_policy_note": inbound_policy_note,
         });
-        if cmd.json {
+        if json_out {
             return print_json(&val);
         }
         println!(
@@ -3784,7 +3797,7 @@ async fn run_mesh_bootstrap_local(
     out.insert("pair_command".to_owned(), json!(pair_command));
     out.insert("inbound_policy_note".to_owned(), json!(inbound_policy_note));
 
-    if cmd.json {
+    if json_out {
         return print_json(&Value::Object(out));
     }
 
@@ -3819,6 +3832,7 @@ async fn run_mesh_bootstrap_remote(
     endpoints: &DaemonEndpoints,
     autostart: bool,
     cmd: MeshBootstrapArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     // 0. Strict local fail-closed preflight BEFORE any remote SSH invocation (`PR-08`).
     reject_local_only_bootstrap_flags(&cmd)?;
@@ -3928,7 +3942,7 @@ async fn run_mesh_bootstrap_remote(
     let local_peer_id = local_auth.local_peer_id.clone();
 
     // Step 1: Fast constant POSIX remote probe (zero shell interpolation, zero secrets).
-    if !cmd.json {
+    if !json_out {
         emit_stderr_line(&format!("[1/4] Checking remote host '{host}'..."));
     }
     let probe_args = vec![OsString::from("sh -s")];
@@ -3976,7 +3990,7 @@ async fn run_mesh_bootstrap_remote(
     )?;
     match &install_plan {
         BootstrapInstallPlan::Flake(flake_ref) => {
-            if !cmd.json {
+            if !json_out {
                 emit_stderr_line(&format!(
                     "[2/4] Installing epsilon on '{host}' from Nix flake '{flake_ref}'..."
                 ));
@@ -4009,7 +4023,7 @@ async fn run_mesh_bootstrap_remote(
         }
         BootstrapInstallPlan::Binary { sha256 } => {
             let (bytes, _) = binary_payload.as_ref().expect("validated binary payload");
-            if !cmd.json {
+            if !json_out {
                 let short_sha = &sha256[..12];
                 emit_stderr_line(&format!(
                     "[2/4] Installing epsilon on '{host}' via binary upload (sha256: {short_sha}...)..."
@@ -4042,7 +4056,7 @@ async fn run_mesh_bootstrap_remote(
             }
         }
         BootstrapInstallPlan::ReuseExisting(existing_bin) => {
-            if !cmd.json {
+            if !json_out {
                 emit_stderr_line(&format!(
                     "[2/4] Installing epsilon on '{host}' (reusing existing {existing_bin})..."
                 ));
@@ -4087,7 +4101,7 @@ async fn run_mesh_bootstrap_remote(
         cmd.force_env,
     )?;
 
-    if !cmd.json {
+    if !json_out {
         emit_stderr_line(&format!(
             "[3/4] Installing and starting daemon service on '{host}'..."
         ));
@@ -4150,7 +4164,7 @@ async fn run_mesh_bootstrap_remote(
     })?;
 
     // Step 4: Mutual Personal Mesh enrollment + live mTLS QUIC verification (`ca.key` stays local!).
-    if !cmd.json {
+    if !json_out {
         if cmd.no_verify {
             emit_stderr_line(&format!(
                 "[4/4] Pairing and verifying QUIC mTLS with '{host}' (skipping live verify: --no-verify)..."
@@ -4239,7 +4253,7 @@ async fn run_mesh_bootstrap_remote(
     }
     let summary_val = Value::Object(summary);
 
-    if cmd.json {
+    if json_out {
         print_json(&summary_val)?;
     } else {
         let install_detail = match &install_plan {
@@ -4309,9 +4323,13 @@ async fn verify_mutual_mtls_connectivity(
     }
 }
 
-async fn run_mesh_list(client: &epsilon_daemon::RpcClient, args: MeshListArgs) -> CliResult<()> {
+async fn run_mesh_list(
+    client: &epsilon_daemon::RpcClient,
+    _args: MeshListArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let result = client.call("mesh.list", json!({})).await?;
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -4349,6 +4367,7 @@ async fn run_mesh_list(client: &epsilon_daemon::RpcClient, args: MeshListArgs) -
 async fn run_mesh_revoke(
     client: &epsilon_daemon::RpcClient,
     args: MeshRevokeArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let mut payload = Map::new();
     if let Some(ref peer) = args.peer {
@@ -4363,7 +4382,7 @@ async fn run_mesh_revoke(
     }
 
     let result = client.call("mesh.revoke", Value::Object(payload)).await?;
-    if args.json {
+    if json_out {
         return print_json(&result);
     }
 
@@ -5329,8 +5348,8 @@ mod tests {
             Some(crate::commands::Commands::Mesh(MeshArgs {
                 command: MeshCommands::Invite(invite),
             })) => {
+                assert!(cli.json);
                 assert!(invite.pairing_uri_v2);
-                assert!(invite.json);
                 assert_eq!(invite.peer, peer_id.as_str());
                 assert_eq!(invite.label, "iphone");
                 assert_eq!(NodeTrustTier::from(invite.tier), NodeTrustTier::OwnerDevice);

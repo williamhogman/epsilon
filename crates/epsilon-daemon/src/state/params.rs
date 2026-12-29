@@ -1,7 +1,7 @@
 //! Fail-closed JSON-RPC parameter structs, validation helpers, and error code mappings (`PR-08`, `PR-09`).
 
 use epsilon_core::CoreError;
-use epsilon_gemini::{WireContent, WirePart, WireTool};
+
 use epsilon_proto::{
     CausalProvenance, CosBoundaryPolicy, DirenvMode, DrainPolicy, EntryId, EpochFenceNotice,
     FileTransferChunk, FileTransferHeader, MeshErrorKind, ModelConfig, PeerId, ProjectCosConfig,
@@ -871,76 +871,6 @@ pub(super) struct McpRestartParams {
     pub(super) server: String,
     #[serde(default)]
     pub(super) workspace_path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum CacheTextOrContent {
-    Text(String),
-    Content(WireContent),
-}
-
-impl CacheTextOrContent {
-    pub(super) fn into_wire_content(self, default_role: Option<&str>) -> WireContent {
-        match self {
-            Self::Text(text) => WireContent {
-                role: default_role.map(ToOwned::to_owned),
-                parts: vec![WirePart::text(text)],
-            },
-            Self::Content(content) => content,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeminiCacheCreateParams {
-    #[serde(default)]
-    pub(super) model: Option<String>,
-    #[serde(default)]
-    pub(super) display_name: Option<String>,
-    #[serde(default)]
-    pub(super) system_instruction: Option<CacheTextOrContent>,
-    #[serde(default)]
-    pub(super) contents: Vec<CacheTextOrContent>,
-    #[serde(default)]
-    pub(super) tools: Vec<WireTool>,
-    #[serde(default)]
-    pub(super) ttl: Option<String>,
-    #[serde(default)]
-    pub(super) expire_time: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeminiResourceNameParams {
-    pub(super) name: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeminiListParams {
-    #[serde(default)]
-    pub(super) page_size: Option<u32>,
-    #[serde(default)]
-    pub(super) page_token: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeminiCacheUpdateTtlParams {
-    pub(super) name: String,
-    pub(super) ttl: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct GeminiFileUploadParams {
-    pub(super) path: String,
-    #[serde(default)]
-    pub(super) mime_type: Option<String>,
-    #[serde(default)]
-    pub(super) display_name: Option<String>,
 }
 
 pub(super) fn deserialize_double_option<'de, T, D>(
