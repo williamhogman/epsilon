@@ -48,6 +48,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-patch"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1002,6 +1013,7 @@ dependencies = [
 name = "epsilon-cli"
 version = "0.1.0"
 dependencies = [
+ "agent-patch",
  "async-trait",
  "base64 0.22.1",
  "bytes",
@@ -1077,6 +1089,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "ssrf-http",
  "subtle",
  "tempfile",
  "thiserror 2.0.21",
@@ -1085,7 +1098,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "webpki-roots",
  "zeroize",
 ]
 
@@ -1184,6 +1196,7 @@ name = "epsilon-iui"
 version = "0.1.0"
 dependencies = [
  "epsilon-proto",
+ "iui",
  "serde",
  "serde_json",
 ]
@@ -1246,6 +1259,7 @@ dependencies = [
 name = "epsilon-proto"
 version = "0.1.0"
 dependencies = [
+ "qr-pure",
  "serde",
  "serde_json",
 ]
@@ -2239,6 +2253,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
+name = "iui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "jni"
 version = "0.21.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3165,6 +3187,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qr-pure"
+version = "0.1.0"
+
+[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3980,6 +4006,18 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
+
+[[package]]
+name = "ssrf-http"
+version = "0.1.0"
+dependencies = [
+ "reqwest 0.12.28",
+ "rustls",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "webpki-roots",
+]
 
 [[package]]
 name = "stable_deref_trait"

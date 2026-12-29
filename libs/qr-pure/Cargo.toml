@@ -1,0 +1,12 @@
+[package]
+name = "qr-pure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust, zero-dependency, no_std + alloc ISO/IEC 18004 QR Code encoder"
+
+[dependencies]
+
+[lints.clippy]
+disallowed_types = "forbid"
+disallowed_methods = "forbid"

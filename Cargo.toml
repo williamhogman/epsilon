@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
+    "libs/qr-pure",
+    "libs/ssrf-http",
+    "libs/agent-patch",
+    "libs/iui",
     "crates/epsilon-proto",
     "crates/epsilon-iui",
     "crates/epsilon-crypto",
@@ -28,6 +32,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+qr-pure = { path = "libs/qr-pure" }
+ssrf-http = { path = "libs/ssrf-http" }
+agent-patch = { path = "libs/agent-patch" }
+iui = { path = "libs/iui" }
 epsilon-proto = { path = "crates/epsilon-proto" }
 epsilon-iui = { path = "crates/epsilon-iui" }
 epsilon-crypto = { path = "crates/epsilon-crypto" }
