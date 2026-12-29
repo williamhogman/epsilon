@@ -5,33 +5,20 @@
 //! 0 API cost) and `--live --model <m> --max-tokens <cap>` (opt-in live LLM) modes.
 
 use std::collections::BTreeMap;
-use std::convert::Infallible;
 use std::fs;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use epsilon_proto::{ProjectKind, ProjectRecord, TokenBudget};
-use http::header::{CONTENT_TYPE, RETRY_AFTER};
-use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 
-use super::mock_server::LoopbackMockServer;
+use super::mock_server::{ExtendedMockMetrics, LoopbackMockServer, classify_swarm_member_role};
 use super::sandbox::{CmdResult, EvalSandbox, ProviderEnv};
 use super::schema::{
     CaseAccounting, CaseReport, CaseResult, CaseStatus, DiffHygiene, EvalSuite, LoadedCase,
-    MockReplySpec, RoleAccounting, RunMode, TrajectorySpec, UsageStatus, UsdCapStatus,
-    estimate_cost_usd, evaluate_usd_cap, round4,
+    RoleAccounting, RunMode, TrajectorySpec, UsageStatus, UsdCapStatus, estimate_cost_usd,
+    evaluate_usd_cap, round4,
 };
 
 #[derive(Debug, Clone)]
@@ -887,34 +874,6 @@ fn session_open_page_is_incomplete(open_json: &Value, entries_len: usize) -> boo
     false
 }
 
-enum ActiveMockServer {
-    Standard(LoopbackMockServer),
-    Extended(ExtendedTrajectoryMockServer),
-}
-
-impl ActiveMockServer {
-    fn base_url(&self) -> String {
-        match self {
-            Self::Standard(s) => s.base_url(),
-            Self::Extended(e) => e.base_url(),
-        }
-    }
-
-    fn extended_metrics(&self) -> Option<ExtendedMockMetrics> {
-        match self {
-            Self::Standard(_) => None,
-            Self::Extended(e) => Some(e.metrics()),
-        }
-    }
-
-    async fn shutdown(self) {
-        match self {
-            Self::Standard(s) => s.shutdown().await,
-            Self::Extended(e) => e.shutdown().await,
-        }
-    }
-}
-
 pub async fn run_trajectory_case(
     case: &LoadedCase,
     epsilon_bin: &Path,
@@ -1044,22 +1003,11 @@ async fn execute_trajectory(
             (None, ProviderEnv::live(model.clone()), model)
         }
         RunMode::Mock | RunMode::Deterministic => {
-            let server = if traj
-                .mock_replies
-                .iter()
-                .any(MockReplySpec::uses_extended_accounting)
-            {
-                let ext = ExtendedTrajectoryMockServer::start(traj)
-                    .await
-                    .map_err(|e| (ExtractedTelemetry::default(), e))?;
-                ActiveMockServer::Extended(ext)
-            } else {
-                let rules = LoopbackMockServer::from_mock_replies(&traj.mock_replies);
-                let std_srv = LoopbackMockServer::start(rules)
-                    .await
-                    .map_err(|e| (ExtractedTelemetry::default(), e))?;
-                ActiveMockServer::Standard(std_srv)
-            };
+            let rules =
+                LoopbackMockServer::from_trajectory_replies(&traj.workflow, &traj.mock_replies);
+            let server = LoopbackMockServer::start(rules)
+                .await
+                .map_err(|e| (ExtractedTelemetry::default(), e))?;
             let env = ProviderEnv::mock_openai(server.base_url());
             (Some(server), env, "gpt-5".to_owned())
         }
@@ -1175,10 +1123,8 @@ async fn execute_trajectory(
 
     // Failures also incur retries and cache writes. Snapshot both sources before teardown.
     telemetry.absorb_daemon_log_retries(&sb.daemon_log_contents());
-    if let Some(ref ms) = mock_server
-        && let Some(wire_metrics) = ms.extended_metrics()
-    {
-        telemetry.absorb_mock_wire_metrics(&wire_metrics);
+    if let Some(ref ms) = mock_server {
+        telemetry.absorb_mock_wire_metrics(&ms.extended_metrics());
     }
 
     let mut swarm_overhead = match workflow {
@@ -1392,7 +1338,7 @@ fn rejected_for_total_cap(output: &CmdResult, slug: &str, budget: &TokenBudget) 
     // the whole diagnostic from the same types used by the Daemon and CLI.
     let error = epsilon_core::CoreError::InvalidState(format!("project '{slug}' {reason}"));
     let rpc = epsilon_daemon::RpcClientError::from(epsilon_daemon::state::map_core_err(error));
-    let formatted = crate::transport::format_rpc_client_error(&rpc);
+    let formatted = epsilon_cli::transport::format_rpc_client_error(&rpc);
     output.exit_code == 1
         && output.stdout.is_empty()
         && output.stderr == format!("error: {formatted}\n")
@@ -1823,7 +1769,7 @@ fn validate_swarm_wait(
 ) -> Result<(), String> {
     use epsilon_proto::MemberState;
 
-    let result: crate::commands::SwarmWaitResult =
+    let result: epsilon_cli::commands::SwarmWaitResult =
         serde_json::from_str(stdout).map_err(|e| format!("invalid wait result: {e}"))?;
     if result.swarm_id.as_str() != swarm_id || !result.settled || result.timed_out {
         return Err("wrong Swarm or unsettled wait".to_owned());
@@ -2572,512 +2518,6 @@ fn extract_tool_commands_from_session(open_json: &Value, out: &mut Vec<String>) 
     }
 }
 
-// ============================================================================
-// Eval-only Extended Loopback Mock Server (cache / reasoning / retries / omit_usage)
-// ============================================================================
-
-#[derive(Debug, Default, Clone)]
-struct ExtendedMockMetrics {
-    retries_by_role: BTreeMap<String, u64>,
-    cache_write_by_role: BTreeMap<String, u64>,
-}
-
-impl ExtendedMockMetrics {
-    fn record_cache_write(&mut self, role: String, tokens: u64) {
-        let total = self.cache_write_by_role.entry(role).or_default();
-        *total = total.saturating_add(tokens);
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ExtendedMockRule {
-    call_id: String,
-    match_contains: Option<String>,
-    bash_command: Option<String>,
-    bash_background: bool,
-    text: String,
-    delay_ms: u64,
-    prompt_tokens: u64,
-    output_tokens: u64,
-    cached_input_tokens: Option<u64>,
-    cache_write_tokens: Option<u64>,
-    reasoning_tokens: Option<u64>,
-    omit_usage: bool,
-    remaining_retries: u64,
-    role: Option<String>,
-}
-
-struct ExtendedMockState {
-    rules: Vec<ExtendedMockRule>,
-    call_seq: u64,
-    metrics: ExtendedMockMetrics,
-}
-
-struct ExtendedTrajectoryMockServer {
-    addr: SocketAddr,
-    state: Arc<Mutex<ExtendedMockState>>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    join_handle: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl ExtendedTrajectoryMockServer {
-    fn rules(traj: &TrajectorySpec) -> Vec<ExtendedMockRule> {
-        // A single worker can mention other roles in its prompt.
-        let default_role = match traj.workflow.as_str() {
-            "single" | "compaction" | "background" | "budget" | "steer" => Some("worker"),
-            _ => None,
-        };
-        traj.mock_replies
-            .iter()
-            .enumerate()
-            .map(|(idx, spec)| ExtendedMockRule {
-                call_id: format!("call_eval_{}", idx + 1),
-                match_contains: spec.match_contains.clone(),
-                bash_command: spec.bash_command.clone(),
-                bash_background: spec.bash_background,
-                text: spec
-                    .text
-                    .clone()
-                    .unwrap_or_else(|| "Task completed.".to_owned()),
-                delay_ms: spec.delay_ms.unwrap_or(0),
-                prompt_tokens: spec.prompt_tokens,
-                output_tokens: spec.output_tokens,
-                cached_input_tokens: spec.cached_input_tokens,
-                cache_write_tokens: spec.cache_write_tokens,
-                reasoning_tokens: spec.reasoning_tokens,
-                omit_usage: spec.omit_usage,
-                remaining_retries: spec.retry_before_success,
-                role: spec.role.as_deref().or(default_role).map(str::to_owned),
-            })
-            .collect()
-    }
-
-    async fn start(traj: &TrajectorySpec) -> Result<Self, String> {
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| format!("bind extended mock server: {e}"))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| format!("extended mock server local_addr: {e}"))?;
-
-        let state = Arc::new(Mutex::new(ExtendedMockState {
-            rules: Self::rules(traj),
-            call_seq: 0,
-            metrics: ExtendedMockMetrics::default(),
-        }));
-
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        let accept_state = Arc::clone(&state);
-
-        let join_handle = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => break,
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            break;
-                        };
-                        let conn_state = Arc::clone(&accept_state);
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req: Request<Incoming>| {
-                                let req_state = Arc::clone(&conn_state);
-                                async move { Ok::<_, Infallible>(handle_extended_request(req, req_state).await) }
-                            });
-                            let _ = http1::Builder::new().serve_connection(io, svc).await;
-                        });
-                    }
-                }
-            }
-        });
-
-        Ok(Self {
-            addr,
-            state,
-            shutdown_tx: Some(shutdown_tx),
-            join_handle: Some(join_handle),
-        })
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
-    }
-
-    fn metrics(&self) -> ExtendedMockMetrics {
-        self.state.lock().unwrap().metrics.clone()
-    }
-
-    async fn shutdown(mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = self.join_handle.take() {
-            let _ = handle.await;
-        }
-    }
-}
-
-impl Drop for ExtendedTrajectoryMockServer {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        if let Some(handle) = self.join_handle.take() {
-            handle.abort();
-        }
-    }
-}
-
-fn classify_swarm_member_role(member_name: &str) -> &'static str {
-    let lower = member_name.trim().to_ascii_lowercase();
-    if lower == "coordinator"
-        || lower.starts_with("coordinator-")
-        || lower.ends_with("-coordinator")
-    {
-        "coordinator"
-    } else if lower == "reviewer"
-        || lower.starts_with("reviewer-")
-        || lower.ends_with("-reviewer")
-        || lower.contains("review")
-    {
-        "reviewer"
-    } else {
-        "worker"
-    }
-}
-
-fn infer_role_from_body(explicit: Option<&str>, body: &str) -> String {
-    if let Some(r) = explicit {
-        return classify_swarm_member_role(r).to_owned();
-    }
-    if body.contains("FRESH_REVIEW") || body.contains("reviewer") {
-        "reviewer".to_owned()
-    } else if body.contains("COORD_") || body.contains("coordinator") {
-        "coordinator".to_owned()
-    } else {
-        "worker".to_owned()
-    }
-}
-
-enum ExtendedDispatch {
-    Transient503,
-    Rule(Box<ExtendedMockRule>),
-}
-
-async fn handle_extended_request(
-    req: Request<Incoming>,
-    state: Arc<Mutex<ExtendedMockState>>,
-) -> Response<Full<Bytes>> {
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let body_bytes = req
-        .into_body()
-        .collect()
-        .await
-        .map(|c| c.to_bytes())
-        .unwrap_or_default();
-    let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
-    let parsed_json = serde_json::from_str::<Value>(&body_str).ok();
-
-    if method == Method::GET && path == "/v1/models" {
-        return ext_json_response(
-            StatusCode::OK,
-            json!({
-                "object": "list",
-                "data": [{ "id": "gpt-5", "object": "model" }]
-            }),
-        );
-    }
-
-    if method != Method::POST || path != "/v1/responses" {
-        return ext_error_response(
-            StatusCode::NOT_FOUND,
-            &format!("extended mock unhandled route {method} {path}"),
-            None,
-        );
-    }
-
-    let is_background = parsed_json
-        .as_ref()
-        .and_then(|v| v.get("background"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    let (dispatch, resp_id) = {
-        let mut guard = state.lock().unwrap();
-        let pos = guard
-            .rules
-            .iter()
-            .position(|r| {
-                r.match_contains
-                    .as_deref()
-                    .is_some_and(|needle| body_str.contains(needle))
-            })
-            .or_else(|| guard.rules.iter().position(|r| r.match_contains.is_none()));
-
-        if let Some(idx) = pos {
-            let role = infer_role_from_body(guard.rules[idx].role.as_deref(), &body_str);
-            if guard.rules[idx].remaining_retries > 0 {
-                guard.rules[idx].remaining_retries -= 1;
-                *guard.metrics.retries_by_role.entry(role).or_insert(0) += 1;
-                (ExtendedDispatch::Transient503, String::new())
-            } else {
-                let rule = guard.rules.remove(idx);
-                if let Some(cw) = rule.cache_write_tokens {
-                    guard.metrics.record_cache_write(role, cw);
-                }
-                guard.call_seq += 1;
-                let id = format!("resp_eval_{}", guard.call_seq);
-                (ExtendedDispatch::Rule(Box::new(rule)), id)
-            }
-        } else {
-            guard.call_seq += 1;
-            let id = format!("resp_eval_{}", guard.call_seq);
-            (
-                ExtendedDispatch::Rule(Box::new(ExtendedMockRule {
-                    call_id: format!("call_eval_fb_{}", guard.call_seq),
-                    match_contains: None,
-                    bash_command: None,
-                    bash_background: false,
-                    text: "Mock turn completed.".to_owned(),
-                    delay_ms: 0,
-                    prompt_tokens: 60,
-                    output_tokens: 20,
-                    cached_input_tokens: None,
-                    cache_write_tokens: None,
-                    reasoning_tokens: None,
-                    omit_usage: false,
-                    remaining_retries: 0,
-                    role: None,
-                })),
-                id,
-            )
-        }
-    };
-
-    match dispatch {
-        ExtendedDispatch::Transient503 => ext_error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "simulated transient 503 for retry accounting",
-            Some(0),
-        ),
-        ExtendedDispatch::Rule(rule) => {
-            if rule.delay_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(rule.delay_ms)).await;
-            }
-            if let Some(ref command) = rule.bash_command {
-                let mut args_obj = serde_json::Map::new();
-                args_obj.insert("command".to_owned(), Value::String(command.clone()));
-                if rule.bash_background {
-                    args_obj.insert("background".to_owned(), Value::Bool(true));
-                }
-                let args_str = Value::Object(args_obj).to_string();
-                let completed_obj = ext_build_completed_response(
-                    &resp_id,
-                    "",
-                    Some((&rule.call_id, "bash", &args_str)),
-                    &rule,
-                );
-                if is_background {
-                    return ext_json_response(StatusCode::OK, completed_obj);
-                }
-                ext_sse_response(ext_build_tool_call_sse(
-                    &resp_id,
-                    &rule.call_id,
-                    "bash",
-                    &args_str,
-                    completed_obj,
-                ))
-            } else {
-                let completed_obj = ext_build_completed_response(&resp_id, &rule.text, None, &rule);
-                if is_background {
-                    return ext_json_response(StatusCode::OK, completed_obj);
-                }
-                ext_sse_response(ext_build_text_sse(&resp_id, &rule.text, completed_obj))
-            }
-        }
-    }
-}
-
-fn ext_build_completed_response(
-    resp_id: &str,
-    text: &str,
-    tool_call: Option<(&str, &str, &str)>,
-    rule: &ExtendedMockRule,
-) -> Value {
-    let mut output = Vec::new();
-    if !text.is_empty() {
-        output.push(json!({
-            "type": "message",
-            "id": format!("msg_{resp_id}"),
-            "role": "assistant",
-            "status": "completed",
-            "content": [{
-                "type": "output_text",
-                "text": text
-            }]
-        }));
-    }
-    if let Some((call_id, name, arguments)) = tool_call {
-        output.push(json!({
-            "type": "function_call",
-            "id": format!("fc_{resp_id}"),
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-            "status": "completed"
-        }));
-    }
-    let mut obj = serde_json::Map::new();
-    obj.insert("id".to_owned(), json!(resp_id));
-    obj.insert("object".to_owned(), json!("response"));
-    obj.insert("status".to_owned(), json!("completed"));
-    obj.insert("output".to_owned(), Value::Array(output));
-
-    if !rule.omit_usage {
-        let mut usage = serde_json::Map::new();
-        usage.insert("input_tokens".to_owned(), json!(rule.prompt_tokens));
-        usage.insert("output_tokens".to_owned(), json!(rule.output_tokens));
-        usage.insert(
-            "total_tokens".to_owned(),
-            json!(rule.prompt_tokens.saturating_add(rule.output_tokens)),
-        );
-        if let Some(cached) = rule.cached_input_tokens {
-            usage.insert(
-                "input_tokens_details".to_owned(),
-                json!({ "cached_tokens": cached }),
-            );
-        }
-        if let Some(reasoning) = rule.reasoning_tokens {
-            usage.insert(
-                "output_tokens_details".to_owned(),
-                json!({ "reasoning_tokens": reasoning }),
-            );
-        }
-        obj.insert("usage".to_owned(), Value::Object(usage));
-    }
-    Value::Object(obj)
-}
-
-fn ext_build_text_sse(resp_id: &str, text: &str, completed_response: Value) -> String {
-    let created = json!({
-        "type": "response.created",
-        "response": { "id": resp_id, "status": "in_progress" }
-    });
-    let delta = json!({
-        "type": "response.output_text.delta",
-        "item_id": format!("msg_{resp_id}"),
-        "output_index": 0,
-        "delta": text
-    });
-    let completed = json!({
-        "type": "response.completed",
-        "response": completed_response
-    });
-    format!(
-        "event: response.created\ndata: {created}\n\n\
-         event: response.output_text.delta\ndata: {delta}\n\n\
-         event: response.completed\ndata: {completed}\n\n\
-         data: [DONE]\n\n"
-    )
-}
-
-fn ext_build_tool_call_sse(
-    resp_id: &str,
-    call_id: &str,
-    name: &str,
-    arguments: &str,
-    completed_response: Value,
-) -> String {
-    let created = json!({
-        "type": "response.created",
-        "response": { "id": resp_id, "status": "in_progress" }
-    });
-    let item_added = json!({
-        "type": "response.output_item.added",
-        "output_index": 0,
-        "item": {
-            "type": "function_call",
-            "id": format!("fc_{resp_id}"),
-            "call_id": call_id,
-            "name": name,
-            "arguments": "",
-            "status": "in_progress"
-        }
-    });
-    let args_done = json!({
-        "type": "response.function_call_arguments.done",
-        "item_id": format!("fc_{resp_id}"),
-        "output_index": 0,
-        "arguments": arguments
-    });
-    let item_done = json!({
-        "type": "response.output_item.done",
-        "output_index": 0,
-        "item": {
-            "type": "function_call",
-            "id": format!("fc_{resp_id}"),
-            "call_id": call_id,
-            "name": name,
-            "arguments": arguments,
-            "status": "completed"
-        }
-    });
-    let completed = json!({
-        "type": "response.completed",
-        "response": completed_response
-    });
-    format!(
-        "event: response.created\ndata: {created}\n\n\
-         event: response.output_item.added\ndata: {item_added}\n\n\
-         event: response.function_call_arguments.done\ndata: {args_done}\n\n\
-         event: response.output_item.done\ndata: {item_done}\n\n\
-         event: response.completed\ndata: {completed}\n\n\
-         data: [DONE]\n\n"
-    )
-}
-
-fn ext_sse_response(body: String) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/event-stream; charset=utf-8"),
-    );
-    resp
-}
-
-fn ext_json_response(status: StatusCode, body: Value) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body.to_string())));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
-}
-
-fn ext_error_response(
-    status: StatusCode,
-    message: &str,
-    retry_after: Option<u64>,
-) -> Response<Full<Bytes>> {
-    let mut resp = ext_json_response(
-        status,
-        json!({
-            "error": {
-                "message": message,
-                "type": "server_error",
-                "code": status.as_u16().to_string()
-            }
-        }),
-    );
-    if let Some(secs) = retry_after
-        && let Ok(hv) = HeaderValue::from_str(&secs.to_string())
-    {
-        resp.headers_mut().insert(RETRY_AFTER, hv);
-    }
-    resp
-}
-
 #[cfg(test)]
 mod budget_probe_tests {
     use super::*;
@@ -3394,6 +2834,7 @@ mod budget_probe_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mock_server::infer_role_from_body;
 
     #[test]
     fn diff_hygiene_counts_untracked_files_even_when_hidden_or_grouped() {
@@ -3682,8 +3123,8 @@ mod tests {
         }
     }
 
-    fn extended_mock_rules(workflow: &str) -> Vec<ExtendedMockRule> {
-        let traj = serde_json::from_value(json!({
+    fn extended_mock_rules(workflow: &str) -> Vec<crate::mock_server::ScriptedRule> {
+        let traj: TrajectorySpec = serde_json::from_value(json!({
             "workflow": workflow,
             "mock_replies": [
                 {"retry_before_success": 1, "cache_write_tokens": 20},
@@ -3693,7 +3134,7 @@ mod tests {
             ]
         }))
         .unwrap();
-        ExtendedTrajectoryMockServer::rules(&traj)
+        LoopbackMockServer::from_trajectory_replies(&traj.workflow, &traj.mock_replies)
     }
 
     #[test]
@@ -4482,7 +3923,7 @@ mod tests {
 
     #[test]
     fn swarm_fix_prompt_is_one_literal_board_argument() {
-        use crate::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
+        use epsilon_cli::commands::{BoardArgs, BoardCommands, Commands, parse_cli_from};
 
         for prompt in ["--help", "--urgent", "--", "-h", "", "  ", "fix\n@peer"] {
             let args = ["epsilon", "--local", "--no-autostart"]

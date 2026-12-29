@@ -21,7 +21,7 @@ bin_dir="$target_dir/$profile"
 eval_bin="${EPSILON_EVAL_BIN:-$bin_dir/epsilon-eval}"
 eps_bin="${EPSILON_BIN:-$bin_dir/epsilon}"
 
-build_flags=(--manifest-path "$root/Cargo.toml" -p epsilon-cli --bin epsilon --bin epsilon-eval --quiet)
+build_flags=(--manifest-path "$root/Cargo.toml" -p epsilon-cli --bin epsilon -p epsilon-eval --bin epsilon-eval --quiet)
 if [ "$profile" = "release" ]; then
   build_flags+=(--release)
 fi

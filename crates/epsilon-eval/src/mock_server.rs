@@ -68,10 +68,65 @@ pub enum MockAction {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct OpenAiUsageExtras {
+    pub cached_input_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub omit_usage: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ExtendedMockMetrics {
+    pub retries_by_role: BTreeMap<String, u64>,
+    pub cache_write_by_role: BTreeMap<String, u64>,
+}
+
+impl ExtendedMockMetrics {
+    pub fn record_cache_write(&mut self, role: String, tokens: u64) {
+        let total = self.cache_write_by_role.entry(role).or_default();
+        *total = total.saturating_add(tokens);
+    }
+}
+
+pub fn classify_swarm_member_role(member_name: &str) -> &'static str {
+    let lower = member_name.trim().to_ascii_lowercase();
+    if lower == "coordinator"
+        || lower.starts_with("coordinator-")
+        || lower.ends_with("-coordinator")
+    {
+        "coordinator"
+    } else if lower == "reviewer"
+        || lower.starts_with("reviewer-")
+        || lower.ends_with("-reviewer")
+        || lower.contains("review")
+    {
+        "reviewer"
+    } else {
+        "worker"
+    }
+}
+
+pub fn infer_role_from_body(explicit: Option<&str>, body: &str) -> String {
+    if let Some(r) = explicit {
+        return classify_swarm_member_role(r).to_owned();
+    }
+    if body.contains("FRESH_REVIEW") || body.contains("reviewer") {
+        "reviewer".to_owned()
+    } else if body.contains("COORD_") || body.contains("coordinator") {
+        "coordinator".to_owned()
+    } else {
+        "worker".to_owned()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ScriptedRule {
     pub match_contains: Option<String>,
     pub action: MockAction,
+    pub usage_extras: OpenAiUsageExtras,
+    pub remaining_retries: u64,
+    pub role: Option<String>,
 }
 
 impl ScriptedRule {
@@ -79,6 +134,9 @@ impl ScriptedRule {
         Self {
             match_contains: None,
             action,
+            usage_extras: OpenAiUsageExtras::default(),
+            remaining_retries: 0,
+            role: None,
         }
     }
 
@@ -86,6 +144,9 @@ impl ScriptedRule {
         Self {
             match_contains: Some(needle.into()),
             action,
+            usage_extras: OpenAiUsageExtras::default(),
+            remaining_retries: 0,
+            role: None,
         }
     }
 }
@@ -106,6 +167,7 @@ struct SharedMockState {
     persistent_jobs: BTreeMap<String, PersistentJob>,
     call_seq: u64,
     default_fallback_text: String,
+    metrics: ExtendedMockMetrics,
 }
 
 pub struct LoopbackMockServer {
@@ -130,6 +192,7 @@ impl LoopbackMockServer {
             persistent_jobs: BTreeMap::new(),
             call_seq: 0,
             default_fallback_text: "Mock turn completed.".to_owned(),
+            metrics: ExtendedMockMetrics::default(),
         }));
 
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -166,6 +229,15 @@ impl LoopbackMockServer {
     }
 
     pub fn from_mock_replies(replies: &[MockReplySpec]) -> Vec<ScriptedRule> {
+        Self::from_trajectory_replies("", replies)
+    }
+
+    pub fn from_trajectory_replies(workflow: &str, replies: &[MockReplySpec]) -> Vec<ScriptedRule> {
+        // A single worker can mention other roles in its prompt.
+        let default_role = match workflow {
+            "single" | "compaction" | "background" | "budget" | "steer" => Some("worker"),
+            _ => None,
+        };
         let mut rules = Vec::with_capacity(replies.len());
         for (idx, spec) in replies.iter().enumerate() {
             let action = if let Some(cmd) = &spec.bash_command {
@@ -191,6 +263,14 @@ impl LoopbackMockServer {
             rules.push(ScriptedRule {
                 match_contains: spec.match_contains.clone(),
                 action,
+                usage_extras: OpenAiUsageExtras {
+                    cached_input_tokens: spec.cached_input_tokens,
+                    cache_write_tokens: spec.cache_write_tokens,
+                    reasoning_tokens: spec.reasoning_tokens,
+                    omit_usage: spec.omit_usage,
+                },
+                remaining_retries: spec.retry_before_success,
+                role: spec.role.as_deref().or(default_role).map(str::to_owned),
             });
         }
         rules
@@ -202,6 +282,10 @@ impl LoopbackMockServer {
 
     pub fn recorded_requests(&self) -> Vec<RecordedRequest> {
         self.state.lock().unwrap().requests.clone()
+    }
+
+    pub fn extended_metrics(&self) -> ExtendedMockMetrics {
+        self.state.lock().unwrap().metrics.clone()
     }
 
     pub fn push_rule(&self, rule: ScriptedRule) {
@@ -298,6 +382,7 @@ async fn handle_request(
                         None,
                         job.prompt_tokens,
                         job.output_tokens,
+                        &OpenAiUsageExtras::default(),
                     )))
                 }
             } else {
@@ -317,7 +402,7 @@ async fn handle_request(
 
     // Handle Gemini streamGenerateContent
     if method == Method::POST && path.contains(":streamGenerateContent") {
-        let action = pop_matching_action(&state, &body_str);
+        let (action, _) = pop_matching_action(&state, &body_str);
         return match action {
             MockAction::HttpError {
                 status,
@@ -375,7 +460,8 @@ async fn handle_request(
         // If this looks like a compaction summary request and no explicit rule matches "compact",
         // synthesize a faithful deterministic summary preserving all structured tokens/markers.
         let is_compaction = is_compaction_request(&body_str);
-        let action = pop_matching_action_with_compaction(&state, &body_str, is_compaction);
+        let (action, extras) =
+            pop_matching_action_with_compaction(&state, &body_str, is_compaction);
 
         match action {
             MockAction::HttpError {
@@ -437,6 +523,7 @@ async fn handle_request(
                             None,
                             prompt_tokens,
                             output_tokens,
+                            &extras,
                         ),
                     );
                 }
@@ -445,6 +532,7 @@ async fn handle_request(
                     &text,
                     prompt_tokens,
                     output_tokens,
+                    &extras,
                 ))
             }
             MockAction::OpenAiBashCall {
@@ -474,6 +562,7 @@ async fn handle_request(
                             Some((&call_id, "bash", &args_str)),
                             prompt_tokens,
                             output_tokens,
+                            &extras,
                         ),
                     );
                 }
@@ -484,6 +573,7 @@ async fn handle_request(
                     &args_str,
                     prompt_tokens,
                     output_tokens,
+                    &extras,
                 ))
             }
             MockAction::GeminiText {
@@ -497,6 +587,7 @@ async fn handle_request(
                     &text,
                     prompt_tokens,
                     output_tokens,
+                    &extras,
                 ))
             }
         }
@@ -560,7 +651,35 @@ fn synthesize_compaction_summary(body: &str) -> String {
     }
 }
 
-fn pop_matching_action(state: &Arc<Mutex<SharedMockState>>, body: &str) -> MockAction {
+fn dispatch_rule_at(
+    guard: &mut SharedMockState,
+    pos: usize,
+    body: &str,
+) -> (MockAction, OpenAiUsageExtras) {
+    let role = infer_role_from_body(guard.rules[pos].role.as_deref(), body);
+    if guard.rules[pos].remaining_retries > 0 {
+        guard.rules[pos].remaining_retries -= 1;
+        *guard.metrics.retries_by_role.entry(role).or_insert(0) += 1;
+        return (
+            MockAction::HttpError {
+                status: 503,
+                message: "simulated transient 503 for retry accounting".to_owned(),
+                retry_after: Some(0),
+            },
+            OpenAiUsageExtras::default(),
+        );
+    }
+    let rule = guard.rules.remove(pos);
+    if let Some(cw) = rule.usage_extras.cache_write_tokens {
+        guard.metrics.record_cache_write(role, cw);
+    }
+    (rule.action, rule.usage_extras)
+}
+
+fn pop_matching_action(
+    state: &Arc<Mutex<SharedMockState>>,
+    body: &str,
+) -> (MockAction, OpenAiUsageExtras) {
     pop_matching_action_with_compaction(state, body, false)
 }
 
@@ -568,7 +687,7 @@ fn pop_matching_action_with_compaction(
     state: &Arc<Mutex<SharedMockState>>,
     body: &str,
     is_compaction: bool,
-) -> MockAction {
+) -> (MockAction, OpenAiUsageExtras) {
     let mut guard = state.lock().unwrap();
     // First prefer an explicit match_contains rule whose needle is present in body.
     if let Some(pos) = guard.rules.iter().position(|r| {
@@ -576,28 +695,34 @@ fn pop_matching_action_with_compaction(
             .as_deref()
             .is_some_and(|needle| body.contains(needle))
     }) {
-        return guard.rules.remove(pos).action;
+        return dispatch_rule_at(&mut guard, pos, body);
     }
     // If this is a daemon compaction turn without an explicit compaction rule, synthesize
     // a summary without consuming the session's next normal turn rule.
     if is_compaction {
-        return MockAction::OpenAiText {
-            text: synthesize_compaction_summary(body),
-            delay_ms: 0,
-            prompt_tokens: 90,
-            output_tokens: 40,
-        };
+        return (
+            MockAction::OpenAiText {
+                text: synthesize_compaction_summary(body),
+                delay_ms: 0,
+                prompt_tokens: 90,
+                output_tokens: 40,
+            },
+            OpenAiUsageExtras::default(),
+        );
     }
     // Otherwise pop the first unconditioned rule (`match_contains == None`).
     if let Some(pos) = guard.rules.iter().position(|r| r.match_contains.is_none()) {
-        return guard.rules.remove(pos).action;
+        return dispatch_rule_at(&mut guard, pos, body);
     }
-    MockAction::OpenAiText {
-        text: guard.default_fallback_text.clone(),
-        delay_ms: 0,
-        prompt_tokens: 60,
-        output_tokens: 20,
-    }
+    (
+        MockAction::OpenAiText {
+            text: guard.default_fallback_text.clone(),
+            delay_ms: 0,
+            prompt_tokens: 60,
+            output_tokens: 20,
+        },
+        OpenAiUsageExtras::default(),
+    )
 }
 
 fn build_openai_completed_response_obj(
@@ -606,6 +731,7 @@ fn build_openai_completed_response_obj(
     tool_call: Option<(&str, &str, &str)>,
     prompt_tokens: u64,
     output_tokens: u64,
+    extras: &OpenAiUsageExtras,
 ) -> Value {
     let mut output = Vec::new();
     if !text.is_empty() {
@@ -630,17 +756,35 @@ fn build_openai_completed_response_obj(
             "status": "completed"
         }));
     }
-    json!({
-        "id": resp_id,
-        "object": "response",
-        "status": "completed",
-        "output": output,
-        "usage": {
-            "input_tokens": prompt_tokens,
-            "output_tokens": output_tokens,
-            "total_tokens": prompt_tokens + output_tokens
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_owned(), json!(resp_id));
+    obj.insert("object".to_owned(), json!("response"));
+    obj.insert("status".to_owned(), json!("completed"));
+    obj.insert("output".to_owned(), Value::Array(output));
+
+    if !extras.omit_usage {
+        let mut usage = serde_json::Map::new();
+        usage.insert("input_tokens".to_owned(), json!(prompt_tokens));
+        usage.insert("output_tokens".to_owned(), json!(output_tokens));
+        usage.insert(
+            "total_tokens".to_owned(),
+            json!(prompt_tokens.saturating_add(output_tokens)),
+        );
+        if let Some(cached) = extras.cached_input_tokens {
+            usage.insert(
+                "input_tokens_details".to_owned(),
+                json!({ "cached_tokens": cached }),
+            );
         }
-    })
+        if let Some(reasoning) = extras.reasoning_tokens {
+            usage.insert(
+                "output_tokens_details".to_owned(),
+                json!({ "reasoning_tokens": reasoning }),
+            );
+        }
+        obj.insert("usage".to_owned(), Value::Object(usage));
+    }
+    Value::Object(obj)
 }
 
 fn build_openai_text_sse(
@@ -648,6 +792,7 @@ fn build_openai_text_sse(
     text: &str,
     prompt_tokens: u64,
     output_tokens: u64,
+    extras: &OpenAiUsageExtras,
 ) -> String {
     let created = json!({
         "type": "response.created",
@@ -666,7 +811,8 @@ fn build_openai_text_sse(
             text,
             None,
             prompt_tokens,
-            output_tokens
+            output_tokens,
+            extras
         )
     });
     format!(
@@ -684,6 +830,7 @@ fn build_openai_tool_call_sse(
     arguments: &str,
     prompt_tokens: u64,
     output_tokens: u64,
+    extras: &OpenAiUsageExtras,
 ) -> String {
     let created = json!({
         "type": "response.created",
@@ -726,7 +873,8 @@ fn build_openai_tool_call_sse(
             "",
             Some((call_id, name, arguments)),
             prompt_tokens,
-            output_tokens
+            output_tokens,
+            extras
         )
     });
     format!(

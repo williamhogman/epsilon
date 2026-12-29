@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::toml_lite::parse_toml;
-
 pub const REPORT_SCHEMA_VERSION: &str = "epsilon-eval-report/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -1369,10 +1367,8 @@ pub fn discover_cases(evals_root: &Path) -> Result<Vec<LoadedCase>, String> {
 
             let raw = fs::read_to_string(&case_file)
                 .map_err(|e| format!("read {}: {e}", case_file.display()))?;
-            let val =
-                parse_toml(&raw).map_err(|e| format!("parse {}: {e}", case_file.display()))?;
-            let spec: CaseSpec = serde_json::from_value(val)
-                .map_err(|e| format!("validate {}: {e}", case_file.display()))?;
+            let spec: CaseSpec =
+                toml::from_str(&raw).map_err(|e| format!("parse {}: {e}", case_file.display()))?;
 
             if spec.suite != expected_suite {
                 return Err(format!(
@@ -1712,5 +1708,17 @@ mod tests {
             evaluate_usd_cap(Some(0.05), None, None),
             (None, Some(UsdCapStatus::Unknown))
         );
+    }
+
+    #[test]
+    fn toml_case_spec_parsing_discovers_repo_cases_and_fails_closed() {
+        let evals_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../evals");
+        let cases = discover_cases(&evals_dir).expect("all repo eval case.toml files parse");
+        assert!(!cases.is_empty(), "expected non-empty eval catalog");
+
+        // Fail closed on duplicate keys, unterminated strings, and unclosed table headers.
+        assert!(toml::from_str::<CaseSpec>("id = \"a\"\nid = \"b\"\n").is_err());
+        assert!(toml::from_str::<CaseSpec>("id = \"unterminated\n").is_err());
+        assert!(toml::from_str::<CaseSpec>("[unclosed\nid = \"a\"\n").is_err());
     }
 }

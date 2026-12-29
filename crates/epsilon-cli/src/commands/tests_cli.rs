@@ -3602,8 +3602,6 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
         Some(Commands::Read(args)) => {
             assert_eq!(args.lines, vec!["1:10", "-20:"]);
             assert!(args.hashline);
-            assert!(!args.outline);
-            assert_eq!(args.around, None);
             assert_eq!(args.max_lines, Some(150));
             assert_eq!(args.max_bytes, Some(8192));
             assert!(!args.raw);
@@ -3613,35 +3611,7 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
         other => panic!("expected Commands::Read, got {other:?}"),
     }
 
-    // 2. `-O` / `--outline`
-    let cli = parse_cli_from(["epsilon", "read", "-O", "src/lib.rs"]).expect("parse -O");
-    match cli.command {
-        Some(Commands::Read(args)) => {
-            assert!(args.outline);
-            assert_eq!(args.paths, vec!["src/lib.rs"]);
-        }
-        other => panic!("expected Commands::Read, got {other:?}"),
-    }
-
-    // 3. `--around <LINE>` + `--hashline`
-    let cli = parse_cli_from([
-        "epsilon",
-        "read",
-        "--around",
-        "42",
-        "--hashline",
-        "src/lib.rs",
-    ])
-    .expect("parse --around");
-    match cli.command {
-        Some(Commands::Read(args)) => {
-            assert_eq!(args.around, Some(42));
-            assert!(args.hashline);
-        }
-        other => panic!("expected Commands::Read, got {other:?}"),
-    }
-
-    // 4. `--raw`
+    // 2. `--raw`
     let cli = parse_cli_from(["epsilon", "read", "--raw", "data.json"]).expect("parse --raw");
     match cli.command {
         Some(Commands::Read(args)) => {
@@ -3651,23 +3621,16 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
         other => panic!("expected Commands::Read, got {other:?}"),
     }
 
-    // 5. Missing paths fails clap validation.
+    // 3. Missing paths fails clap validation.
     assert!(parse_cli_from(["epsilon", "read"]).is_err());
 
-    // 6. Help text advertises key modes.
+    // 4. Help text advertises key modes.
     let mut root = Cli::command();
     let read_cmd = root
         .find_subcommand_mut("read")
         .expect("read subcommand must exist");
     let help = read_cmd.render_long_help().to_string();
-    for expected in [
-        "--lines",
-        "--hashline",
-        "--outline",
-        "--around",
-        "--raw",
-        "--json",
-    ] {
+    for expected in ["--lines", "--hashline", "--raw", "--json"] {
         assert!(
             help.contains(expected),
             "epsilon read help missing '{expected}':\n{help}"

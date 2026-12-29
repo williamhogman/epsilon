@@ -73,5 +73,5 @@ contract.
    - `case.toml`: metadata, prompts, optional `retention_markers`, and deterministic `mock_replies` so `--mock` verifies all plumbing at zero cost.
    - `seed/`: minimal self-contained project files initialized into a fresh temp git repo per run.
    - `grade.sh`: executable bash script returning `0` on pass and non-zero on failure using only deterministic assertions (`EVAL_WORKSPACE`, `EVAL_HOME`, `EVAL_TRACE` env vars are provided).
-2. For a **contract** or **visual** case, add `<case-id>.toml` in the matching suite directory and register its `scenario` handler in `crates/epsilon-cli/src/eval/contract_runner.rs` or `visual_runner.rs`.
+2. For a **contract** or **visual** case, add `<case-id>.toml` in the matching suite directory and register its `scenario` handler in `crates/epsilon-eval/src/contract_runner.rs` or `visual_runner.rs`.
 3. Verify discovery and execution with `./tools/eval list` and `./tools/eval run <case-id>`.

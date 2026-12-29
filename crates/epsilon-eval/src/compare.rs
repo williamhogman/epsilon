@@ -1005,7 +1005,7 @@ fn fmt_opt_f2_delta(v: Option<f64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::eval::schema::{CaseResult, EvalSuite, RoleAccounting, RunMode};
+    use crate::schema::{CaseResult, EvalSuite, RoleAccounting, RunMode};
 
     fn sample_case(id: &str, status: CaseStatus, tokens: u64, dur: u64) -> CaseReport {
         CaseReport::from_result(CaseResult {
@@ -1536,7 +1536,7 @@ mod tests {
 
     #[test]
     fn compare_warns_explicitly_when_usd_cap_is_unknown_and_tracks_usd_cap_exceeded() {
-        use crate::eval::schema::UsdCapStatus;
+        use crate::schema::UsdCapStatus;
 
         let mut base_case = sample_case("c-usd", CaseStatus::Pass, 500, 200);
         base_case.accounting.usd_cap = Some(0.01);
