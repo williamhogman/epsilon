@@ -2653,6 +2653,7 @@ async fn cross_swarm_open_card_dedup_and_reresolve_resets_recurrence_count() {
     let clock = Arc::new(ManualClock::new(500_000));
     let config = DaemonConfig::for_home_dir(&home_dir)
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::new(ScriptedModelClient::new(vec![])))
         .with_enable_iroh_inbound_supervisor(false);
     let server = DaemonServer::bind(config).await.expect("bind daemon");
     let sock = server.socket_path().to_path_buf();

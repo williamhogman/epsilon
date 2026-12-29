@@ -572,8 +572,8 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     let tail_json: Value = serde_json::from_slice(&tail_out.stdout).expect("tail json");
     let messages = tail_json["messages"].as_array().expect("messages array");
     assert!(
-        !messages.is_empty() && messages.len() <= 2,
-        "expected coordinator post (and at most 1 P0.4 fault alert from unconfigured worker-a), got {messages:?}"
+        !messages.is_empty() && messages.len() <= 3,
+        "expected coordinator post (plus at most 1 P0.4 worker fault alert and 1 @user coordinator fault Alert Card), got {messages:?}"
     );
     assert_eq!(messages[0]["body"], json!("hello over ssh"));
     assert_eq!(messages[0]["from"], json!("coordinator"));
@@ -584,6 +584,16 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
                 .unwrap_or("")
                 .contains("[daemon fault alert]"),
             "unexpected extra board message: {alert}"
+        );
+    }
+    if let Some(coord_card) = messages.get(2) {
+        assert!(
+            coord_card["body"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[card:alert] Coordinator faulted in swarm 'sw-remote'")
+                && coord_card["mentions"] == json!(["user"]),
+            "unexpected third board entry: {coord_card}"
         );
     }
 
@@ -2145,7 +2155,9 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
         )
         .with_kill_grace_ms(120),
     );
-    let cfg = DaemonConfig::for_home_dir(&home).with_os_process(Arc::clone(&os_runner));
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::new(UnconfiguredTestModel))
+        .with_os_process(Arc::clone(&os_runner));
     let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
     let sock = daemon.socket_path().to_path_buf();
 

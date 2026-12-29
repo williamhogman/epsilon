@@ -4358,3 +4358,43 @@ fn telemetry_contrast_cli_parses_rejects_remote_and_evaluates_offline() {
     .expect("missing baseline cost renders JSON");
     assert_eq!(mc_err.expect("missing baseline cost exit 2").exit_code(), 2);
 }
+
+#[test]
+fn resolve_requester_for_swarm_handles_same_cross_no_env_and_explicit() {
+    let target = SwarmId::from("sw-target");
+
+    // 1. Explicit `--requester` always wins.
+    assert_eq!(
+        resolve_requester_for_swarm(
+            Some("worker-explicit".to_owned()),
+            &target,
+            Some("sw-other"),
+            Some("cos/epsilon"),
+        ),
+        "worker-explicit"
+    );
+
+    // 2. Same swarm (`EPSILON_SWARM == target`) uses `$EPSILON_AGENT`.
+    assert_eq!(
+        resolve_requester_for_swarm(None, &target, Some("sw-target"), Some("worker-1")),
+        "worker-1"
+    );
+
+    // 3. Cross-swarm with different `$EPSILON_SWARM` falls back to `coordinator`.
+    assert_eq!(
+        resolve_requester_for_swarm(None, &target, Some("sw-other"), Some("cos/epsilon")),
+        "coordinator"
+    );
+
+    // 4. Cross-swarm with unset `$EPSILON_SWARM` (e.g. CoS or solo shell) falls back to `coordinator`.
+    assert_eq!(
+        resolve_requester_for_swarm(None, &target, None, Some("cos/epsilon")),
+        "coordinator"
+    );
+
+    // 5. No env at all defaults to `coordinator`.
+    assert_eq!(
+        resolve_requester_for_swarm(None, &target, None, None),
+        "coordinator"
+    );
+}

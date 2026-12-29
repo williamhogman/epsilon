@@ -5906,6 +5906,23 @@ mod tests {
         }
     }
 
+    struct StubTestModel;
+
+    #[async_trait::async_trait]
+    impl epsilon_core::ModelClient for StubTestModel {
+        async fn stream_turn(
+            &self,
+            _req: epsilon_core::ModelRequest,
+        ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                epsilon_core::ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            )])))
+        }
+    }
+
     #[tokio::test]
     async fn inbox_list_projection_triage_durability_wake_on_activity_and_respond() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -5917,6 +5934,7 @@ mod tests {
         let clock = Arc::new(AtomicTestClock::new(10_000));
         let cfg = crate::DaemonConfig::for_home_dir(&home_dir)
             .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
 
@@ -6032,6 +6050,7 @@ mod tests {
         drop(state);
         let cfg2 = crate::DaemonConfig::for_home_dir(&home_dir)
             .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let (state2, _rx2) = DaemonState::initialize(cfg2).await.expect("re-init daemon");
 
@@ -6206,12 +6225,15 @@ mod tests {
         // Enable inbound iroh supervisors on A and B so live RPC proxy calls succeed over loopback!
         let cfg_a = crate::DaemonConfig::for_home_dir(&home_a)
             .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(true);
         let cfg_b = crate::DaemonConfig::for_home_dir(&home_b)
             .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(true);
         let cfg_c = crate::DaemonConfig::for_home_dir(&home_c)
             .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
 
         let (state_a, _rx_a) = DaemonState::initialize(cfg_a).await.expect("init A");

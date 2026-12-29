@@ -123,7 +123,7 @@ pub(crate) fn parse_optional_params<T: for<'de> Deserialize<'de>>(
 // Typed fail-closed RPC parameter structs (`#[serde(deny_unknown_fields)]`)
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ModelConfigInput {
     pub(super) model: String,
@@ -167,7 +167,7 @@ impl ModelConfigInput {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 pub(super) enum ModelInput {
     Name(String),

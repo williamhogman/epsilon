@@ -255,7 +255,7 @@ pub(super) async fn run_swarm_command(
             approve_budget,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let brief_text = read_optional_text_or_file(brief, brief_file.as_deref())?;
             let ws_mode: WorkspaceMode = workspace.into();
             let resolved_workspace_dir = match workspace_dir {
@@ -368,7 +368,7 @@ pub(super) async fn run_swarm_command(
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let gs = bool_toggle_pair(google_search, no_google_search);
             let uc = bool_toggle_pair(url_context, no_url_context);
             let ce = bool_toggle_pair(code_execution, no_code_execution);
@@ -442,7 +442,7 @@ pub(super) async fn run_swarm_command(
             requester,
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
-            let requester_name = resolve_requester(requester);
+            let requester_name = resolve_requester(requester, &swarm_id);
             let mut params = json!({
                 "swarm_id": swarm_id,
                 "requester": requester_name,
@@ -2557,8 +2557,26 @@ mod tests {
         run_git(&["config", "user.name", "Test"]);
         run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
 
+        struct StubTestModel;
+
+        #[async_trait::async_trait]
+        impl epsilon_core::ModelClient for StubTestModel {
+            async fn stream_turn(
+                &self,
+                _req: epsilon_core::ModelRequest,
+            ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+                Ok(Box::pin(futures::stream::iter(vec![Ok(
+                    epsilon_core::ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                )])))
+            }
+        }
+
         let daemon = epsilon_daemon::DaemonServer::bind(
-            epsilon_daemon::DaemonConfig::for_home_dir(tmp.path().join("home")),
+            epsilon_daemon::DaemonConfig::for_home_dir(tmp.path().join("home"))
+                .with_model(std::sync::Arc::new(StubTestModel)),
         )
         .await
         .expect("bind")

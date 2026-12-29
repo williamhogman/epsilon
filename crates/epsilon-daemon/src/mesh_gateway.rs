@@ -2066,8 +2066,26 @@ mod tests {
         init_git_repo(&repo_a);
         init_git_repo(&repo_b);
 
-        let config =
-            DaemonConfig::for_home_dir(&home_dir).with_enable_iroh_inbound_supervisor(false);
+        struct StubTestModel;
+
+        #[async_trait::async_trait]
+        impl epsilon_core::ModelClient for StubTestModel {
+            async fn stream_turn(
+                &self,
+                _req: epsilon_core::ModelRequest,
+            ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+                Ok(Box::pin(futures::stream::iter(vec![Ok(
+                    epsilon_core::ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                )])))
+            }
+        }
+
+        let config = DaemonConfig::for_home_dir(&home_dir)
+            .with_model(std::sync::Arc::new(StubTestModel))
+            .with_enable_iroh_inbound_supervisor(false);
         fs::create_dir_all(&home_dir).unwrap();
         let (state, _rx) = DaemonState::initialize(config).await.expect("daemon state");
 

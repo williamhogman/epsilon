@@ -56,6 +56,23 @@ fn init_git_repo(dir: &std::path::Path) {
     }
 }
 
+struct StubTestModel;
+
+#[async_trait::async_trait]
+impl epsilon_core::ModelClient for StubTestModel {
+    async fn stream_turn(
+        &self,
+        _req: epsilon_core::ModelRequest,
+    ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            epsilon_core::ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )])))
+    }
+}
+
 struct TestNode {
     _tmp: TempDir,
     home_dir: PathBuf,
@@ -83,6 +100,7 @@ impl TestNode {
         let socket_path = home_dir.join("daemon.sock");
         let cfg = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("bind daemon");
         let running = server.spawn();
@@ -101,6 +119,7 @@ impl TestNode {
         }
         let cfg = DaemonConfig::for_home_dir(&self.home_dir)
             .with_clock(clock)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(cfg).await.expect("rebind daemon");
         self.running = Some(server.spawn());

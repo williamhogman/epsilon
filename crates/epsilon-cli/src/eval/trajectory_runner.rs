@@ -1392,7 +1392,10 @@ fn rejected_for_total_cap(output: &CmdResult, slug: &str, budget: &TokenBudget) 
     // the whole diagnostic from the same types used by the Daemon and CLI.
     let error = epsilon_core::CoreError::InvalidState(format!("project '{slug}' {reason}"));
     let rpc = epsilon_daemon::RpcClientError::from(epsilon_daemon::state::map_core_err(error));
-    output.exit_code == 1 && output.stdout.is_empty() && output.stderr == format!("error: {rpc}\n")
+    let formatted = crate::transport::format_rpc_client_error(&rpc);
+    output.exit_code == 1
+        && output.stdout.is_empty()
+        && output.stderr == format!("error: {formatted}\n")
 }
 
 fn run_budget_followup(
@@ -3094,7 +3097,7 @@ mod budget_probe_tests {
         let mut out = CmdResult {
             exit_code: 1,
             stdout: String::new(),
-            stderr: "error: RPC server returned error -32010: invalid state transition: project 'eval' total token budget exceeded (365 >= 350)\n".into(),
+            stderr: "error: project 'eval' total token budget exceeded (365 >= 350)\n".into(),
         };
         assert!(rejected_for_total_cap(&out, "eval", &spent(350)));
         assert!(!rejected_for_total_cap(&out, "other", &spent(350)));
@@ -3102,7 +3105,10 @@ mod budget_probe_tests {
         assert!(!rejected_for_total_cap(&out, "eval", &spent(400)));
         for error in [
             "error: prompt must not be empty\n".to_owned(),
-            out.stderr.replace("-32010", "-32004"),
+            format!(
+                "error: not found: {}",
+                out.stderr.trim_start_matches("error: ")
+            ),
             out.stderr.replace("365", "364"),
             out.stderr.replace("total token", "prompt token"),
             out.stderr.repeat(2),

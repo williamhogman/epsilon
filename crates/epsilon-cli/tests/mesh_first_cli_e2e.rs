@@ -89,6 +89,14 @@ impl IsolatedNode {
     async fn spawn(root: &Path, name: &str) -> Self {
         let home = root.join(name);
         fs::create_dir_all(&home).expect("create node home");
+        let env_path = home.join("daemon.env");
+        fs::write(&env_path, "GEMINI_API_KEY=test-key\n").expect("write test daemon.env");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 test daemon.env");
+        }
         let sock = home.join("daemon.sock");
 
         let mut cmd = TokioCommand::new(epsilon_bin());

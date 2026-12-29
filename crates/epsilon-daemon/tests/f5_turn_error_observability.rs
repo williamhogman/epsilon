@@ -1693,3 +1693,203 @@ async fn control_6_unrelated_control_waiter_and_a_fail_b_steer_fail() {
         running.shutdown().await.expect("shutdown 6C");
     }
 }
+
+/// Slice 1 (P0): Coordinator unrecoverable `TurnError` MUST NOT post a board message to
+/// `@coordinator` or trigger a recursive self-wake loop, and MUST emit strictly 1 deduplicated
+/// `@user` `coordinator_turn_fault` Alert Card visible in both `card.list` and `inbox.list`.
+#[tokio::test]
+async fn coordinator_turn_error_emits_deduplicated_user_alert_card_without_self_wake() {
+    let home = TempDir::new().expect("home tempdir");
+    let repo = TempDir::new().expect("repo tempdir");
+    init_git_repo(repo.path());
+
+    let model = Arc::new(BarrierModelClient::new());
+    model.push_script(
+        "coord-crash-1",
+        Err(CoreError::Model(
+            "OpenAI API error (HTTP 401): invalid_api_key".to_owned(),
+        )),
+    );
+    model.push_script(
+        "coord-crash-2",
+        Err(CoreError::Model(
+            "OpenAI API error (HTTP 401): invalid_api_key again".to_owned(),
+        )),
+    );
+
+    let cfg = DaemonConfig::for_home_dir(home.path()).with_model(model.clone());
+    let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
+    let client = RpcClient::connect_unix(running.socket_path())
+        .await
+        .expect("connect");
+
+    let created = client
+        .call(
+            "swarm.create",
+            json!({
+                "title": "Coordinator Fault Alert Test",
+                "swarm_id": "sw-coord-fault",
+                "base_repo_path": repo.path().to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+    let coord_sid = created["roster"]["members"]["coordinator"]["session_id"]
+        .as_str()
+        .expect("coord sid")
+        .to_owned();
+
+    // Subscribe to Scope events BEFORE triggering so we observe CardUpserted deterministically
+    // without sleeping.
+    let (_ack, mut scope_rx) = client
+        .subscribe(
+            EventScope::Scope(epsilon_proto::ScopeId::from("sw-coord-fault")),
+            Some(0),
+        )
+        .await
+        .expect("subscribe scope");
+
+    // 1. Trigger first coordinator unrecoverable turn error.
+    let err1 = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": coord_sid,
+                "text": "coord-crash-1",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect_err("first coordinator turn must fail");
+    assert!(
+        err1.to_string().contains("invalid_api_key"),
+        "unexpected err1: {err1}"
+    );
+
+    // Wait deterministically for CardUpserted event.
+    let card_event = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let env = scope_rx.recv().await.expect("scope stream open");
+            if let DaemonEvent::CardUpserted { card, .. } = env.event {
+                return card;
+            }
+        }
+    })
+    .await
+    .expect("coordinator_turn_fault CardUpserted event");
+
+    assert_eq!(card_event.to, vec!["user".to_owned()]);
+    assert_eq!(card_event.reply_to_member.as_deref(), Some("coordinator"));
+    assert_eq!(
+        card_event.dedup_key.as_deref(),
+        Some("coordinator_fault:sw-coord-fault")
+    );
+    assert_eq!(
+        card_event.title.as_deref(),
+        Some("Coordinator faulted in swarm 'sw-coord-fault'")
+    );
+    match &card_event.kind {
+        epsilon_proto::CardKind::Alert {
+            severity,
+            code,
+            summary,
+            details,
+        } => {
+            assert_eq!(*severity, epsilon_proto::AlertSeverity::Error);
+            assert_eq!(code, "coordinator_turn_fault");
+            assert!(
+                summary.contains("invalid_api_key"),
+                "summary missing error text: {summary}"
+            );
+            assert_eq!(
+                details.get("swarm_id").map(String::as_str),
+                Some("sw-coord-fault")
+            );
+            assert_eq!(
+                details.get("member").map(String::as_str),
+                Some("coordinator")
+            );
+            assert_eq!(
+                details.get("session_id").map(String::as_str),
+                Some(coord_sid.as_str())
+            );
+        }
+        other => panic!("expected Alert card, got {other:?}"),
+    }
+
+    // Must appear in BOTH `card.list` and `inbox.list`, with ZERO `@coordinator` fault board posts
+    // and ZERO coordinator self-wakes (strictly 1 model invocation).
+    let cards_resp = client
+        .call("card.list", json!({ "swarm_id": "sw-coord-fault" }))
+        .await
+        .expect("card.list");
+    let cards = cards_resp["cards"].as_array().expect("cards array");
+    assert_eq!(cards.len(), 1, "expected 1 open alert card: {cards:?}");
+
+    let inbox_resp = client
+        .call("inbox.list", json!({}))
+        .await
+        .expect("inbox.list");
+    let inbox_open_cards = inbox_resp["open_cards"]
+        .as_array()
+        .expect("inbox open_cards array");
+    assert!(
+        inbox_open_cards.iter().any(|card| {
+            card["kind"]["code"] == json!("coordinator_turn_fault")
+                && card["swarm_id"] == json!("sw-coord-fault")
+                && card["reply_to_member"] == json!("coordinator")
+        }),
+        "coordinator_turn_fault card must appear in inbox.list open_cards: {inbox_resp}"
+    );
+    let proj_items = inbox_resp["projection"]["items"]
+        .as_array()
+        .expect("inbox projection items");
+    assert!(
+        proj_items.iter().any(|item| {
+            item["metadata"]["code"] == json!("coordinator_turn_fault")
+                && item["swarm_id"] == json!("sw-coord-fault")
+        }),
+        "coordinator_turn_fault card must appear in inbox.list projection.items: {inbox_resp}"
+    );
+    assert_eq!(
+        board_fault_alerts(&client, "sw-coord-fault").await.len(),
+        0,
+        "coordinator must NEVER post a [daemon fault alert] to @coordinator"
+    );
+    assert_eq!(
+        model.recorded.lock().unwrap().len(),
+        1,
+        "coordinator must NOT self-wake after fault card"
+    );
+
+    // 2. Trigger second consecutive coordinator turn error -> MUST deduplicate to 1 open card!
+    let _ = client
+        .call(
+            "session.prompt",
+            json!({
+                "session_id": coord_sid,
+                "text": "coord-crash-2",
+                "wait": true,
+            }),
+        )
+        .await
+        .expect_err("second coordinator turn must fail");
+
+    let cards_after = client
+        .call("card.list", json!({ "swarm_id": "sw-coord-fault" }))
+        .await
+        .expect("card.list after second fault");
+    assert_eq!(
+        cards_after["cards"].as_array().expect("cards array").len(),
+        1,
+        "second consecutive coordinator fault MUST deduplicate to 1 open card"
+    );
+    assert_eq!(
+        model.recorded.lock().unwrap().len(),
+        2,
+        "still zero self-wake after second fault"
+    );
+
+    drop(client);
+    running.shutdown().await.expect("shutdown coord fault test");
+}

@@ -762,6 +762,7 @@ impl DaemonState {
                     default_model: config.default_model.clone(),
                     model_auth_error: None,
                     env_file_loaded: false,
+                    custom_model_override: true,
                 }
             }
             (None, None, None) => {
@@ -815,6 +816,7 @@ impl DaemonState {
                     default_model: readiness.default_model,
                     model_auth_error: readiness.model_auth_error,
                     env_file_loaded,
+                    custom_model_override: false,
                 }
             }
             (None, g, o) => {
@@ -861,6 +863,7 @@ impl DaemonState {
                     default_model: readiness.default_model,
                     model_auth_error: readiness.model_auth_error,
                     env_file_loaded: false,
+                    custom_model_override: false,
                 }
             }
         };
@@ -3771,6 +3774,64 @@ impl DaemonState {
             .clone()
     }
 
+    /// Fail closed if the model's provider is not configured on this daemon.
+    ///
+    /// Preserves unit and simulation tests that inject a custom/mock `ModelClient` via
+    /// `DaemonConfig::with_model(...)` (`custom_model_override == true`).
+    pub(crate) fn ensure_provider_configured_for_model(
+        &self,
+        model: &ModelConfig,
+    ) -> Result<(), RpcError> {
+        let runtime = self.provider_runtime_snapshot();
+        if runtime.custom_model_override {
+            return Ok(());
+        }
+        match provider_for_model(&model.model) {
+            ModelProvider::Gemini => {
+                if runtime.gemini_configured {
+                    return Ok(());
+                }
+                let detail = runtime
+                    .gemini_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains("GEMINI_API_KEY"));
+                let auth_detail = match detail {
+                    Some(d) => format!("GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC ({d})"),
+                    None => "GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC".to_owned(),
+                };
+                Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "model '{}' requires Gemini credentials ({auth_detail} is not configured); run 'epsilon setup'",
+                        model.model
+                    ),
+                ))
+            }
+            ModelProvider::OpenAi => {
+                if runtime.openai_configured {
+                    return Ok(());
+                }
+                let detail = runtime
+                    .openai_error
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains("OPENAI_API_KEY"));
+                let auth_detail = match detail {
+                    Some(d) => format!("OPENAI_API_KEY ({d})"),
+                    None => "OPENAI_API_KEY".to_owned(),
+                };
+                Err(RpcError::new(
+                    error_codes::INVALID_STATE,
+                    format!(
+                        "model '{}' requires OpenAI credentials ({auth_detail} is not configured); run 'epsilon setup --provider openai'",
+                        model.model
+                    ),
+                ))
+            }
+        }
+    }
+
     /// Validate and hot-reload `<home_dir>/daemon.env`, rebuilding native Gemini/OpenAI clients
     /// and recomputing effective `default_model` & readiness atomically.
     ///
@@ -3846,6 +3907,7 @@ impl DaemonState {
             default_model: readiness.default_model,
             model_auth_error: readiness.model_auth_error,
             env_file_loaded,
+            custom_model_override: false,
         };
 
         let mut guard = self

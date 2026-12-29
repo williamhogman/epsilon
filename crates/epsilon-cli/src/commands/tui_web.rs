@@ -600,7 +600,21 @@ pub(super) async fn run_prompt_command(
         renderer.handle_event_stdio(&env);
     }
 
-    let result = response?;
+    let result = match response {
+        Ok(res) => res,
+        Err(err) => {
+            // `session.prompt` returned the authoritative RPC error; do not duplicate
+            // buffered `TurnError` frames already surfaced by the CLI error handler.
+            return Err(err.into());
+        }
+    };
+    if !args.json && !renderer.turn_errors.is_empty() {
+        let mut stderr = io::stderr().lock();
+        for msg in &renderer.turn_errors {
+            let _ = writeln!(stderr, "turn error: {msg}");
+        }
+        let _ = stderr.flush();
+    }
     let cancelled = result
         .get("summary")
         .and_then(|s| s.get("cancelled"))
@@ -681,6 +695,7 @@ pub(super) struct RunEventRenderer {
     pub(super) ends_with_newline: bool,
     my_completed_turns: usize,
     seen_idle_since_last_turn: bool,
+    pub(super) turn_errors: Vec<String>,
 }
 
 impl RunEventRenderer {
@@ -695,6 +710,7 @@ impl RunEventRenderer {
             ends_with_newline: true,
             my_completed_turns: 0,
             seen_idle_since_last_turn: false,
+            turn_errors: Vec::new(),
         }
     }
 
@@ -834,8 +850,9 @@ impl RunEventRenderer {
             },
             DaemonEvent::TurnError { message, .. } => {
                 self.pending_draft.clear();
-                let _ = writeln!(err, "turn error: {message}");
-                let _ = err.flush();
+                if self.turn_errors.last().map(String::as_str) != Some(message.as_str()) {
+                    self.turn_errors.push(message.clone());
+                }
             }
             _ => {}
         }
@@ -965,5 +982,55 @@ mod run_skill_tests {
             resolve_run_session(&explicit, Some("inherited")).unwrap(),
             Some(SessionId::from("explicit"))
         );
+    }
+
+    #[test]
+    fn run_event_renderer_buffers_and_deduplicates_turn_errors_without_eager_stderr() {
+        let sid = SessionId::from("sess-run-err");
+        let mut renderer = RunEventRenderer::new(false, "run-p1");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+
+        let user_entry = epsilon_proto::SessionEntry {
+            id: epsilon_proto::EntryId::from("e1"),
+            parent_id: None,
+            ts_ms: 1,
+            idempotency_key: Some("run-p1".to_owned()),
+            kind: EntryKind::UserMessage {
+                text: "hi".to_owned(),
+                mode: PromptMode::Normal,
+                from: None,
+                delegated_by: None,
+            },
+        };
+        let env_user = EventEnvelope {
+            seq: 1,
+            scope: EventScope::Session(sid.clone()),
+            event: DaemonEvent::SessionEntryAppended {
+                session_id: sid.clone(),
+                entry: user_entry,
+            },
+        };
+        renderer.handle_event(&env_user, &mut out, &mut err);
+
+        for seq in [2u64, 3u64] {
+            let env_err = EventEnvelope {
+                seq,
+                scope: EventScope::Session(sid.clone()),
+                event: DaemonEvent::TurnError {
+                    session_id: sid.clone(),
+                    message: "Gemini model client is not configured; run 'epsilon setup'"
+                        .to_owned(),
+                },
+            };
+            renderer.handle_event(&env_err, &mut out, &mut err);
+        }
+
+        assert!(
+            err.is_empty(),
+            "TurnError must be buffered rather than eagerly duplicated on stderr"
+        );
+        assert_eq!(renderer.turn_errors.len(), 1);
+        assert!(renderer.turn_errors[0].contains("epsilon setup"));
     }
 }

@@ -80,6 +80,23 @@ fn init_git_repo(dir: &Path) -> String {
     String::from_utf8(out.stdout).unwrap().trim().to_owned()
 }
 
+struct StubTestModel;
+
+#[async_trait::async_trait]
+impl epsilon_core::ModelClient for StubTestModel {
+    async fn stream_turn(
+        &self,
+        _req: epsilon_core::ModelRequest,
+    ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            epsilon_core::ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )])))
+    }
+}
+
 struct TestHarness {
     _tmp: TempDir,
     home_dir: PathBuf,
@@ -105,6 +122,7 @@ impl TestHarness {
         let clock_dyn: Arc<dyn Clock> = clock.clone();
         let cfg = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock_dyn)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let (state, _rx) = DaemonState::initialize(cfg)
             .await

@@ -773,8 +773,8 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
         );
         let gemini_count_before = gemini_mock.requests().len();
 
-        // Mid-session switch to gpt-6.3-astra (Max + persistent_mode).
-        client
+        // Mid-session switch to gpt-6.3-astra fails closed immediately at `session.set_model`.
+        let err = client
             .call(
                 "session.set_model",
                 json!({
@@ -787,28 +787,18 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
                 }),
             )
             .await
-            .expect("set_model to gpt-6.3-astra");
-
-        let err = client
-            .call(
-                "session.prompt",
-                json!({
-                    "session_id": "sess-fail-openai",
-                    "text": "should fail closed",
-                    "wait": true,
-                }),
-            )
-            .await
-            .expect_err("missing OpenAI client must fail closed");
+            .expect_err("missing OpenAI client must fail closed at session.set_model");
         match err {
             RpcClientError::Rpc { code, message, .. } => {
-                assert_eq!(code, error_codes::MODEL_ERROR);
+                assert_eq!(code, error_codes::INVALID_STATE);
                 assert!(
-                    message.contains("not configured") && message.contains("OPENAI_API_KEY"),
+                    message.contains("not configured")
+                        && message.contains("OPENAI_API_KEY")
+                        && message.contains("epsilon setup --provider openai"),
                     "unexpected error message: {message}"
                 );
             }
-            other => panic!("expected Rpc MODEL_ERROR, got {other:?}"),
+            other => panic!("expected Rpc INVALID_STATE, got {other:?}"),
         }
         assert_eq!(
             gemini_mock.requests().len(),
@@ -899,8 +889,9 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
             .expect("default turn on openai-only daemon must succeed");
         assert_eq!(default_turn["summary"]["model_turns"], json!(1));
 
-        // Explicit Gemini session fails closed naming GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC.
-        client
+        // Explicit Gemini session fails closed immediately at `session.create` naming
+        // GEMINI_API_KEY / GOOGLE_API_KEY / gcloud ADC.
+        let err = client
             .call(
                 "session.create",
                 json!({
@@ -910,26 +901,16 @@ async fn multi_provider_fails_closed_when_openai_or_gemini_unconfigured() {
                 }),
             )
             .await
-            .expect("create explicit gemini session");
-        let err = client
-            .call(
-                "session.prompt",
-                json!({
-                    "session_id": "sess-fail-gemini",
-                    "text": "should fail closed",
-                    "wait": true,
-                }),
-            )
-            .await
-            .expect_err("missing Gemini client must fail closed");
+            .expect_err("missing Gemini client must fail closed at session.create");
         match err {
             RpcClientError::Rpc { code, message, .. } => {
-                assert_eq!(code, error_codes::MODEL_ERROR);
+                assert_eq!(code, error_codes::INVALID_STATE);
                 assert!(
                     message.contains("not configured")
                         && message.contains("GEMINI_API_KEY")
                         && message.contains("GOOGLE_API_KEY")
-                        && message.contains("gcloud ADC"),
+                        && message.contains("gcloud ADC")
+                        && message.contains("epsilon setup"),
                     "unexpected error message: {message}"
                 );
             }

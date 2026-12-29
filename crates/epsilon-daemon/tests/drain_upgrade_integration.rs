@@ -1165,10 +1165,35 @@ async fn p04_worker_turn_error_posts_fault_alert_to_coordinator() {
         )
         .await
         .expect("board.tail after coord err");
+    let fault_alerts: Vec<&Value> = tail_after["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| {
+            m["body"]
+                .as_str()
+                .is_some_and(|b| b.contains("[daemon fault alert]"))
+        })
+        .collect();
     assert_eq!(
-        tail_after["messages"].as_array().unwrap().len(),
+        fault_alerts.len(),
         1,
-        "coordinator TurnError must NOT recursively post another board alert"
+        "coordinator TurnError must NOT recursively post another [daemon fault alert] to @coordinator"
+    );
+    let cards_after = client
+        .call("card.list", json!({ "swarm_id": "fault-swarm" }))
+        .await
+        .expect("card.list after coord err");
+    let coord_alerts: Vec<&Value> = cards_after["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["kind"]["code"] == json!("coordinator_turn_fault"))
+        .collect();
+    assert_eq!(
+        coord_alerts.len(),
+        1,
+        "coordinator TurnError must emit 1 deduplicated @user coordinator_turn_fault Alert Card"
     );
 
     drop(client);
