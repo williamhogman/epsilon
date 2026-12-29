@@ -1,17 +1,14 @@
-//! Pure Layer-1 Interactive UI (IUI) AST, streaming parser, Tier-1 deterministic
-//! reactive runtime, and bounded Host Bridge for `epsilon` (ADR 0026 + ADR 0011).
+//! Epsilon Interactive UI (IUI) adapter over the standalone [`iui`] crate (ADR 0026 + ADR 0011).
 //!
-//! This crate enforces `#![forbid(unsafe_code)]`, ADR 0011 compile-time
-//! determinism lints (`BTreeMap`/`BTreeSet` only, zero wall-clock or thread
-//! RNG calls), and zero I/O or platform UI dependencies so it compiles cleanly
-//! on both native targets and `wasm32-unknown-unknown`.
+//! Re-exports the pure AST and streaming parser from [`iui`], wraps [`runtime::IuiRuntime`]
+//! with Epsilon's strict `epsilon://` URI validator and card limits, and wires [`host`]
+//! validation and `CardKind::Interactive` construction to `epsilon-proto`.
 
 #![forbid(unsafe_code)]
 
-pub mod ast;
 pub mod host;
-pub mod parser;
 pub mod runtime;
+pub use iui::{ast, parser};
 
 pub use ast::{
     DEFAULT_HTML_SANDBOX_ATTR, DEFAULT_HTML_SANDBOX_OPT_IN_LABEL, DEFAULT_MAX_DEPTH,
@@ -21,9 +18,10 @@ pub use ast::{
     MAX_PENDING_TAG_BYTES, MAX_SOURCE_IUI_BYTES, PrimitiveKind, StateDecl, StateSlotKey,
 };
 pub use host::{
-    HostAction, HostBridgeError, HostBridgeValidator, MAX_CARD_ID_BYTES, MAX_CLIPBOARD_BYTES,
-    MAX_PREFILL_PROMPT_BYTES, MAX_RESPOND_ACTION_BYTES, build_interactive_card,
-    generate_fallback_markdown, infer_interactive_tier,
+    HostAction, HostBridgeError, HostBridgeValidator, HostCardLimits, MAX_CARD_ID_BYTES,
+    MAX_CLIPBOARD_BYTES, MAX_PREFILL_PROMPT_BYTES, MAX_RESPOND_ACTION_BYTES,
+    build_interactive_card, generate_fallback_markdown, generate_fallback_markdown_with_limit,
+    infer_interactive_tier,
 };
 pub use parser::{
     StreamingIuiParser, escape_markdown, parse_iui_oneshot, parse_iui_oneshot_with_limits,

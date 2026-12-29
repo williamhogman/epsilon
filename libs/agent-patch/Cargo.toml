@@ -1,0 +1,15 @@
+[package]
+name = "agent-patch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic atomic lossless multi-tier patch engine with FNV-1a hashline anchors"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
