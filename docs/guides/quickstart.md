@@ -145,24 +145,22 @@ The fastest path from install to a working session is the built-in onboarding tr
 
 ```bash
 # 1. Detect or save provider auth into mode-0600 ~/.epsilon/daemon.env and hot-reload the daemon
+#    (pass --init inside a git repo to scaffold epsilon.toml and register the repo in one command)
 epsilon setup
 
-# Non-interactive CI / script mode (uses exported GEMINI_API_KEY / OPENAI_API_KEY / gcloud ADC):
+# Non-interactive CI / script mode (uses GEMINI_API_KEY / GOOGLE_API_KEY / OPENAI_API_KEY / Vertex ADC + GOOGLE_CLOUD_PROJECT):
 export GEMINI_API_KEY="your-api-key"
 epsilon setup --non-interactive --model gemini-2.5-pro
 
-# 2. Scaffold a canonical checked-in epsilon.toml in your repository (no starter token cap)
+# 2. Scaffold a canonical checked-in epsilon.toml and auto-register the repository (idempotent; --no-register for offline/CI)
 cd /path/to/your/repo
 epsilon init
 
-# 3. Auto-detect git root, slug, origin remote, and epsilon.toml to register the project
-epsilon project add
-
-# 4. Run strictly read-only diagnostics across daemon, env permissions, auth, git, mesh, and WebUI
+# 3. Run strictly read-only diagnostics across daemon, env permissions, auth, git, mesh, and WebUI
 epsilon doctor
 ```
 
-`epsilon setup` stores credentials atomically in `~/.epsilon/daemon.env` (mode `0600`, never echoing secret values) and invokes `daemon.reload_config` so a running daemon picks up changes immediately with zero restart.
+`epsilon setup` stores credentials atomically in `~/.epsilon/daemon.env` (mode `0600`, never echoing secret values), invokes `daemon.reload_config` so a running daemon picks up changes with zero restart, and fails closed if credentials or live `models.list` verification fail (use `--skip-verify` when offline). Re-running `epsilon setup` interactively shows currently configured providers and lets you add or update a second provider.
 
 ### Checked-in `epsilon.toml`
 
@@ -278,7 +276,7 @@ Key global flags and daemon controls:
 - `--home <DIR>` (or `EPSILON_HOME`): override `~/.epsilon` state directory.
 - `--sock <PATH>` (alias `--socket`, or `EPSILON_SOCK`): override the Unix socket path.
 - `--no-autostart`: fail closed instead of spawning a daemon when the socket is missing.
-- `epsilon daemon install [--service user|system]`: install and start a persistent daemon service (`systemd` on Linux; `launchd` LaunchAgent `~/Library/LaunchAgents/io.epsilon.daemon.plist` or LaunchDaemon on macOS).
+- `epsilon daemon install [--service user|system]`: install and start a persistent daemon service (`systemd` on Linux; `launchd` LaunchAgent `~/Library/LaunchAgents/io.epsilon.daemon.plist` or LaunchDaemon on macOS), cleanly draining and handing off any detached daemon holding `daemon.sock` before starting the OS service.
 - `epsilon daemon uninstall [--purge-env]`: stop and remove the background service (preserving `~/.epsilon/daemon.env` unless `--purge-env`).
 - `epsilon daemon status`: inspect running daemon info, active default model, provider auth status, and counts.
 - `epsilon daemon stop [--drain]`: stop the daemon cleanly (add `--drain` to wait for in-flight turns and tasks).

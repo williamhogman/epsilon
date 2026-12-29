@@ -129,8 +129,9 @@ async fn hydrate_tui_state_sets_warning_when_model_is_unconfigured() {
         .as_deref()
         .expect("expected startup warning when model_configured is false");
     assert!(msg.contains("Warning:"), "got: {msg}");
-    assert!(msg.contains("GEMINI_API_KEY"), "got: {msg}");
-    assert!(msg.contains("epsilon daemon stop"), "got: {msg}");
+    assert!(msg.contains("epsilon setup"), "got: {msg}");
+    assert!(msg.contains("hot-reloads automatically"), "got: {msg}");
+    assert!(!msg.contains("epsilon daemon stop"), "got: {msg}");
 
     let configured = run_hydration(true, None).await;
     assert!(

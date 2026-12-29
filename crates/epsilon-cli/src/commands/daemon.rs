@@ -791,8 +791,24 @@ pub(super) fn format_daemon_status_human(info: &Value) -> String {
     )
 }
 
+pub(super) fn format_daemon_stopped_message(socket_path: &Path) -> String {
+    format!(
+        "local daemon is not running at '{}' (run `epsilon setup` or `epsilon daemon` to start it)",
+        socket_path.display()
+    )
+}
+
 async fn run_daemon_status(endpoints: &DaemonEndpoints, args: DaemonStatusArgs) -> CliResult<()> {
-    let client = connect_local_daemon(endpoints, false).await?;
+    let client = match connect_local_daemon(endpoints, false).await {
+        Ok(client) => client,
+        Err(crate::connect::ConnectError::DaemonNotRunning { socket_path }) => {
+            return Err(CliError::ExitCode {
+                code: 1,
+                message: format_daemon_stopped_message(&socket_path),
+            });
+        }
+        Err(err) => return Err(CliError::Connect(err)),
+    };
     let info = client.call("daemon.info", json!({})).await?;
     if args.json {
         print_json(&info)?;
@@ -1521,7 +1537,7 @@ async fn query_daemon_info_pid(
 }
 
 #[cfg(unix)]
-fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
+pub(super) fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
     use std::os::unix::io::AsRawFd;
 
     // SAFETY: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
@@ -1546,7 +1562,7 @@ fn probe_fd_lock_held(file: &fs::File) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
+pub(super) fn process_is_alive(pid: u32) -> bool {
     // SAFETY: `kill(pid, 0)` probes process existence without sending a signal.
     let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
     if rc == 0 {

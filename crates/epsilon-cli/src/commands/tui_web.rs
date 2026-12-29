@@ -2,7 +2,7 @@
 //! and headless `epsilon run` prompt execution (ADRs 0003, 0009, 0010, 0017).
 
 use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +17,8 @@ use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig};
 use serde_json::{Value, json};
 
 use super::{
-    AttachArgs, CliError, CliResult, ENV_EPSILON_SESSION, GeminiToolFlags, RunArgs, SshArgs,
-    TuiArgs, WebArgs, non_empty_env_string, resolve_local_workspace,
+    AttachArgs, CliError, CliResult, ENV_EPSILON_SESSION, GeminiToolFlags, RunArgs, SetupArgs,
+    SshArgs, TuiArgs, WebArgs, non_empty_env_string, resolve_local_workspace,
 };
 use crate::connect::{DaemonEndpoints, attach_stdio};
 use crate::ssh::{
@@ -220,6 +220,19 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
 // Interactive TUI (local, iroh mesh, and SSH fallback via unified DaemonTransport)
 // -----------------------------------------------------------------------------
 
+pub(super) const UNCONFIGURED_AUTH_TUI_BANNER: &str = "No model provider configured — run 'epsilon setup' to configure Gemini, OpenAI, or Vertex AI (hot-reloads automatically)";
+
+pub(super) fn should_run_inline_setup(response: &str) -> bool {
+    matches!(
+        response.trim().to_ascii_lowercase().as_str(),
+        "" | "y" | "yes"
+    )
+}
+
+pub(super) fn should_run_inline_setup_from_read(read_bytes: usize, response: &str) -> bool {
+    read_bytes > 0 && should_run_inline_setup(response)
+}
+
 pub(super) fn check_tui_tty_available(stdin_tty: bool, stdout_tty: bool) -> CliResult<()> {
     if !stdin_tty || !stdout_tty {
         return Err(CliError::Usage(
@@ -230,7 +243,11 @@ pub(super) fn check_tui_tty_available(stdin_tty: bool, stdout_tty: bool) -> CliR
     Ok(())
 }
 
-pub(super) async fn run_tui_command(transport: DaemonTransport, args: TuiArgs) -> CliResult<()> {
+pub(super) async fn run_tui_command(
+    transport: DaemonTransport,
+    args: TuiArgs,
+    offer_inline_setup: bool,
+) -> CliResult<()> {
     check_tui_tty_available(io::stdin().is_terminal(), io::stdout().is_terminal())?;
 
     if let DaemonTransport::SshFallback {
@@ -244,6 +261,15 @@ pub(super) async fn run_tui_command(transport: DaemonTransport, args: TuiArgs) -
         }
     }
 
+    let local_endpoints_for_setup = match &transport {
+        DaemonTransport::LocalSocket { endpoints, .. }
+            if offer_inline_setup && args.session.is_none() =>
+        {
+            Some(endpoints.clone())
+        }
+        _ => None,
+    };
+
     let is_remote = transport.is_remote_target();
     let workspace_path = if is_remote {
         args.path.map(|p| p.to_string_lossy().into_owned())
@@ -254,6 +280,26 @@ pub(super) async fn run_tui_command(transport: DaemonTransport, args: TuiArgs) -
     let connector = DaemonTransportConnector::new(transport);
     let (tui_transport, _bridge) =
         ReconnectingTransport::connect(connector, ReconnectPolicy::default()).await?;
+
+    // On bare interactive `epsilon` with an unconfigured local daemon, offer a crisp 1-prompt
+    // inline `epsilon setup` before entering raw TUI mode (falling back cleanly to the TUI with
+    // the warning banner if declined or setup does not complete).
+    if let Some(endpoints) = local_endpoints_for_setup
+        && let Ok(info) = tui_transport.call("daemon.info", json!({})).await
+        && info.get("model_configured").and_then(Value::as_bool) == Some(false)
+    {
+        print!("No model provider configured yet. Run 'epsilon setup' now? [Y/n] ");
+        let _ = io::stdout().flush();
+        let mut line = String::new();
+        if let Ok(read_bytes) = io::stdin().lock().read_line(&mut line)
+            && should_run_inline_setup_from_read(read_bytes, &line)
+            && let Err(err) =
+                super::setup::run_setup_command(&endpoints, SetupArgs::default()).await
+        {
+            eprintln!("setup did not complete: {err}\nLaunching TUI...");
+        }
+    }
+
     let resolved_target = tui_transport.status().target().clone();
     let effective_workspace =
         if matches!(resolved_target, ConnectionTarget::Local) && workspace_path.is_none() {
@@ -290,7 +336,7 @@ pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -
         persistent: args.persistent,
         direnv: args.direnv,
     };
-    run_tui_command(transport, tui_args).await
+    run_tui_command(transport, tui_args, false).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -422,13 +468,7 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
     if let Some(info) = daemon_info.as_ref()
         && info.get("model_configured").and_then(Value::as_bool) == Some(false)
     {
-        let reason = info
-            .get("model_auth_error")
-            .and_then(Value::as_str)
-            .unwrap_or("Gemini authentication is not configured");
-        state.set_status_message(format!(
-            "Warning: {reason} — set GEMINI_API_KEY and run `epsilon daemon stop` to restart"
-        ));
+        state.set_status_message(format!("Warning: {UNCONFIGURED_AUTH_TUI_BANNER}"));
     }
 
     Ok(state)

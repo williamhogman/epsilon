@@ -3717,6 +3717,7 @@ fn onboarding_and_project_update_cli_args_parse_cleanly() {
         "--model",
         "gpt-5",
         "--no-register-project",
+        "--init",
         "--skip-verify",
         "--json",
     ])
@@ -3727,6 +3728,7 @@ fn onboarding_and_project_update_cli_args_parse_cleanly() {
             assert_eq!(args.provider, Some(SetupProvider::Openai));
             assert_eq!(args.model.as_deref(), Some("gpt-5"));
             assert!(args.no_register_project);
+            assert!(args.init);
             assert!(args.skip_verify);
             assert!(args.json);
         }
@@ -3739,12 +3741,20 @@ fn onboarding_and_project_update_cli_args_parse_cleanly() {
         Some(Commands::Doctor(DoctorArgs { json: true }))
     ));
 
-    let init =
-        Cli::try_parse_from(["epsilon", "init", "/tmp/demo", "--force", "--json"]).expect("init");
+    let init = Cli::try_parse_from([
+        "epsilon",
+        "init",
+        "/tmp/demo",
+        "--force",
+        "--no-register",
+        "--json",
+    ])
+    .expect("init");
     assert!(matches!(
         init.command,
         Some(Commands::Init(InitArgs {
             force: true,
+            no_register: true,
             json: true,
             ..
         }))
@@ -3816,6 +3826,27 @@ fn non_tty_tui_guard_and_daemon_not_running_error_are_actionable_without_phantom
         "must not suggest phantom --autostart flag: {connect_err}"
     );
     assert!(connect_err.contains("epsilon daemon"), "err={connect_err}");
+
+    let stopped_msg =
+        super::daemon::format_daemon_stopped_message(std::path::Path::new("/tmp/daemon.sock"));
+    assert!(
+        !stopped_msg.contains("no-autostart"),
+        "daemon status stopped message must not mention --no-autostart: {stopped_msg}"
+    );
+    assert!(stopped_msg.contains("epsilon setup"), "msg={stopped_msg}");
+    assert!(stopped_msg.contains("epsilon daemon"), "msg={stopped_msg}");
+
+    assert!(super::tui_web::should_run_inline_setup(""));
+    assert!(super::tui_web::should_run_inline_setup("y"));
+    assert!(super::tui_web::should_run_inline_setup("YES"));
+    assert!(!super::tui_web::should_run_inline_setup("n"));
+    assert!(!super::tui_web::should_run_inline_setup("no"));
+    assert!(super::tui_web::should_run_inline_setup_from_read(1, "\n"));
+    assert!(super::tui_web::should_run_inline_setup_from_read(2, "y\n"));
+    assert!(
+        !super::tui_web::should_run_inline_setup_from_read(0, ""),
+        "EOF (0 bytes / Ctrl-D) must decline inline setup"
+    );
 }
 
 #[test]

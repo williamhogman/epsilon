@@ -46,13 +46,13 @@ Written from scratch in Rust (edition 2024, 15 crates, `MIT OR Apache-2.0`), `ep
 ## 60-second quickstart
 
 ```bash
-# 1. Configure provider auth (Gemini, Vertex ADC, or OpenAI) into mode-0600 ~/.epsilon/daemon.env
+# 1. Configure provider auth (Gemini, Vertex ADC + project, or OpenAI) into mode-0600 ~/.epsilon/daemon.env
+#    (pass --init inside a git repo to scaffold epsilon.toml and register the repo in one step)
 epsilon setup
 
-# 2. Create a checked-in epsilon.toml (worktree-first, zero secrets) and register your repo
+# 2. Scaffold a checked-in epsilon.toml (worktree-first, zero secrets) and register your repo
 cd /path/to/your/repo
 epsilon init
-epsilon project add
 
 # 3. Launch the interactive TUI, talk to Chief of Staff, or verify local health
 epsilon
@@ -60,7 +60,7 @@ epsilon cos ask "Summarize active work across my projects"
 epsilon doctor
 ```
 
-Install the persistent background daemon service on Linux (`systemd`) or macOS (`launchd`) with one command:
+Install the persistent background daemon service on Linux (`systemd`) or macOS (`launchd`) with one command (cleanly handing off any auto-started detached daemon):
 
 ```bash
 epsilon daemon install
