@@ -39,6 +39,7 @@ pub use keys::{
     ChaCha20Poly1305Cipher, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519KeyPair,
     Ed25519Verifier, EnvelopeCipher, SignatureSigner, SignatureVerifier, SwarmKey,
 };
+pub use mesh_crypto::{Clock, ProtocolDomain, Zeroize, Zeroizing, domain};
 pub use noise_ik::{
     CipherState, DEFAULT_FLIGHT1_SKEW_MS, DEFAULT_REPLAY_WINDOW_MS, Flight1ReplayCache,
     HkdfNoise3Outputs, MAX_FLIGHT1_BYTES, MAX_NOISE_MUX_PAYLOAD_BYTES, MIN_FLIGHT1_BYTES,
@@ -92,13 +93,6 @@ pub use webauthn::{
     sign_webauthn_approval_assertion_es256, verify_webauthn_approval_assertion,
 };
 pub use x25519::{X25519_KEY_LEN, X25519KeyPair};
-pub use zeroize::{Zeroize, Zeroizing};
-
-/// Deterministic or wall-clock time source (`PR-01`, ADR 0021).
-pub trait Clock: Send + Sync {
-    /// Current timestamp in milliseconds since Unix epoch (or virtual epoch in simulation).
-    fn now_ms(&self) -> u64;
-}
 
 #[cfg(test)]
 mod tests {

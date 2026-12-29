@@ -1,22 +1,31 @@
 //! Pure L1 certificate issuance, verification, and fail-closed authorization
 //! (`[D39]`, `[D50]`, `[D58]`, `[D66]`, `[D67]`, `PR-08`, ADR 0016, ADR 0019, ADR 0021).
 //!
-//! Performs zero ambient OS or network I/O and strictly uses `BTreeMap`/`BTreeSet` (ADR 0011).
+//! Node certificate issuance and authorization delegate to [`mesh_crypto::authz`] while
+//! strictly enforcing Epsilon's [`ProjectSlug`] syntax rules; swarm join-certificate
+//! authorization ([`JoinCertAuthorizer`]) and multi-scope multiplexing
+//! ([`MultiScopeAuthorizer`]) live here.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use epsilon_proto::{
-    JoinCertClaims, MAX_NODE_LABEL_LEN, NodeCertClaims, NodeTrustTier, PeerId, PeerRole,
-    ProjectSlug, SignedJoinCert, SignedNodeCert, SwarmId,
+    JoinCertClaims, NodeCertClaims, PeerId, PeerRole, ProjectSlug, SignedJoinCert, SignedNodeCert,
+    SwarmId,
 };
+use mesh_crypto::ProtocolDomain;
 
 use crate::encoding::constant_time_eq;
 use crate::error::{CryptoError, CryptoResult};
 use crate::keys::{SignatureSigner, SignatureVerifier};
 use crate::rendezvous::validate_non_empty_id;
 
-const MAX_CERT_ID_LEN: usize = 128;
-const MAX_ALLOWED_PROJECTS: usize = 256;
+/// Verified identity and authorization attributes extracted from a [`SignedNodeCert`],
+/// specialized to Epsilon [`ProjectSlug`] scopes.
+pub type AuthorizedNode = mesh_crypto::authz::AuthorizedNode<ProjectSlug>;
+
+fn validate_project_slug(slug: &ProjectSlug) -> Result<(), String> {
+    ProjectSlug::parse(slug.as_str()).map(|_| ())
+}
 
 /// Compute the deterministic canonical signing payload for a [`SignedJoinCert`].
 pub fn canonical_join_cert_payload(cert: &SignedJoinCert) -> Vec<u8> {
@@ -25,7 +34,7 @@ pub fn canonical_join_cert_payload(cert: &SignedJoinCert) -> Vec<u8> {
 
 /// Compute the deterministic canonical signing payload for a [`SignedNodeCert`].
 pub fn canonical_node_cert_payload(cert: &SignedNodeCert) -> Vec<u8> {
-    cert.canonical_bytes()
+    mesh_crypto::authz::canonical_node_cert_payload(cert)
 }
 
 /// Issue a signed join certificate using `ca_signer`, validating all claim invariants first.
@@ -135,16 +144,6 @@ impl JoinCertAuthorizer {
     }
 
     /// Authorize `cert` presented by an authenticated transport peer `transport_peer_id` at `now_ms`.
-    ///
-    /// Fails closed (`CryptoError`) on ANY violation:
-    /// 1. Untrusted or mismatched `ca_public_key_hex` (constant-time comparison).
-    /// 2. Mismatched `cert.claims.peer_id != transport_peer_id` (prevents stolen cert replay).
-    /// 3. Mismatched `swarm_id`.
-    /// 4. Mismatched `project` scope boundary (`[D58]`).
-    /// 5. Invalid validity window (`issued_at_ms > expires_at_ms`, `now_ms < issued_at_ms`,
-    ///    or `now_ms >= expires_at_ms`).
-    /// 6. Revoked `cert_id`.
-    /// 7. Invalid cryptographic signature over `canonical_join_cert_payload(cert)`.
     pub fn authorize(
         &self,
         cert: &SignedJoinCert,
@@ -248,72 +247,18 @@ impl JoinCertAuthorizer {
     }
 }
 
-/// Verified identity and authorization attributes extracted from a [`SignedNodeCert`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthorizedNode {
-    pub cert_id: String,
-    pub peer_id: PeerId,
-    pub label: String,
-    pub trust_tier: NodeTrustTier,
-    pub can_enroll_ephemeral: bool,
-    pub allowed_projects: Vec<ProjectSlug>,
-    pub issued_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub delegation_depth: u8,
-    pub enrolled_by_cert_id: Option<String>,
-    pub enrolled_by_peer_id: Option<PeerId>,
-}
-
-/// Issue a depth-0 root-signed Personal Mesh node certificate using `root_signer` (`[D67]`, `PR-08`).
+/// Issue a depth-0 root-signed Personal Mesh node certificate using `root_signer` (`[D67]`, `PR-08`),
+/// strictly validating [`ProjectSlug`] scopes.
 pub fn issue_root_node_cert(
     claims: NodeCertClaims,
     root_signer: &dyn SignatureSigner,
 ) -> CryptoResult<SignedNodeCert> {
-    validate_cert_id(&claims.cert_id)?;
-    validate_node_label(&claims.label)?;
-    PeerId::parse(claims.peer_id.as_str()).map_err(CryptoError::InvalidEntry)?;
-    validate_allowed_projects(&claims.allowed_projects)?;
-
-    if claims.delegation_depth != 0 {
-        return Err(CryptoError::InvalidEntry(format!(
-            "root node cert '{}' must have delegation_depth == 0 (got {})",
-            claims.cert_id, claims.delegation_depth
-        )));
-    }
-    if claims.issuer_cert_id.is_some() {
-        return Err(CryptoError::InvalidEntry(format!(
-            "root node cert '{}' must not set issuer_cert_id",
-            claims.cert_id
-        )));
-    }
-    if claims.issued_at_ms >= claims.expires_at_ms {
-        return Err(CryptoError::InvalidEntry(format!(
-            "node cert '{}' must have issued_at_ms ({}) < expires_at_ms ({})",
-            claims.cert_id, claims.issued_at_ms, claims.expires_at_ms
-        )));
-    }
-    validate_tier_invariants(&claims)?;
-
-    let issuer_public_key_hex = root_signer.public_key_hex();
-    if issuer_public_key_hex.is_empty() {
-        return Err(CryptoError::InvalidEntry(
-            "mesh root CA public key hex must not be empty".to_owned(),
-        ));
-    }
-    let payload = claims.canonical_bytes_for_issuer(&issuer_public_key_hex);
-    let signature_hex = root_signer.sign(&payload);
-    if signature_hex.is_empty() {
-        return Err(CryptoError::InvalidEntry(
-            "mesh root CA signature hex must not be empty".to_owned(),
-        ));
-    }
-
-    Ok(SignedNodeCert {
+    mesh_crypto::authz::issue_root_node_cert_with_domain_and_scope_validator(
         claims,
-        issuer_public_key_hex,
-        signature_hex,
-        delegation_chain: None,
-    })
+        root_signer,
+        ProtocolDomain::EPSILON_DEFAULT,
+        validate_project_slug,
+    )
 }
 
 /// Alias for [`issue_root_node_cert`] issuing a depth-0 root-signed Personal Mesh node certificate.
@@ -325,7 +270,8 @@ pub fn issue_node_cert(
 }
 
 /// Issue a constrained depth-1 delegated `EphemeralVm` certificate signed by an authorized
-/// `DevServer` holding `--can-enroll-ephemeral` (`[D67]`, `PR-08`, ADR 0019).
+/// `DevServer` holding `--can-enroll-ephemeral` (`[D67]`, `PR-08`, ADR 0019), strictly
+/// validating [`ProjectSlug`] scopes.
 pub fn issue_delegated_ephemeral_cert(
     claims: NodeCertClaims,
     delegate_cert: &SignedNodeCert,
@@ -334,139 +280,16 @@ pub fn issue_delegated_ephemeral_cert(
     now_ms: u64,
     verifier: &dyn SignatureVerifier,
 ) -> CryptoResult<SignedNodeCert> {
-    // (1) Verify delegate_cert under the Personal Mesh Root CA at now_ms.
-    let root_authz = MeshNodeAuthorizer::new(mesh_ca_public_key_hex);
-    let authorized_delegate = root_authz.authorize(
+    mesh_crypto::authz::issue_delegated_ephemeral_cert_with_domain_and_scope_validator(
+        claims,
         delegate_cert,
-        &delegate_cert.claims.peer_id,
+        delegate_signer,
+        mesh_ca_public_key_hex,
         now_ms,
         verifier,
-    )?;
-
-    // (2) Delegate must be depth-0 DevServer with explicit --can-enroll-ephemeral opt-in ([D67]).
-    if authorized_delegate.delegation_depth != 0 || delegate_cert.delegation_chain.is_some() {
-        return Err(CryptoError::Unauthorized(
-            "delegated enrollment requires a depth-0 delegate certificate (depth-3 re-delegation forbidden)"
-                .to_owned(),
-        ));
-    }
-    if authorized_delegate.trust_tier != NodeTrustTier::DevServer {
-        return Err(CryptoError::Unauthorized(format!(
-            "only dev_server nodes may perform delegated enrollment (got {})",
-            authorized_delegate.trust_tier
-        )));
-    }
-    if !authorized_delegate.can_enroll_ephemeral {
-        return Err(CryptoError::Unauthorized(format!(
-            "delegate '{}' does not have can_enroll_ephemeral enabled",
-            delegate_cert.claims.peer_id
-        )));
-    }
-
-    // (3) Constant-time binding between delegate_signer and delegate_cert.claims.peer_id.
-    let delegate_public_key_hex = delegate_signer.public_key_hex();
-    if delegate_public_key_hex.is_empty() {
-        return Err(CryptoError::InvalidEntry(
-            "delegate signer public key hex must not be empty".to_owned(),
-        ));
-    }
-    if !constant_time_eq(
-        delegate_public_key_hex.as_bytes(),
-        delegate_cert.claims.peer_id.as_str().as_bytes(),
-    ) {
-        return Err(CryptoError::Unauthorized(
-            "delegate signer public key does not match delegate certificate peer_id".to_owned(),
-        ));
-    }
-
-    // (4) Validate leaf claims strictly for depth-1 EphemeralVm.
-    validate_cert_id(&claims.cert_id)?;
-    validate_node_label(&claims.label)?;
-    PeerId::parse(claims.peer_id.as_str()).map_err(CryptoError::InvalidEntry)?;
-    validate_allowed_projects(&claims.allowed_projects)?;
-
-    if claims.cert_id == delegate_cert.claims.cert_id {
-        return Err(CryptoError::InvalidEntry(
-            "delegated ephemeral cert_id must not equal delegate cert_id".to_owned(),
-        ));
-    }
-    if claims.peer_id == delegate_cert.claims.peer_id {
-        return Err(CryptoError::InvalidEntry(
-            "delegated ephemeral peer_id must not equal delegate peer_id".to_owned(),
-        ));
-    }
-    if claims.trust_tier != NodeTrustTier::EphemeralVm {
-        return Err(CryptoError::InvalidState(format!(
-            "delegated enrollment may only mint ephemeral_vm certificates (got {})",
-            claims.trust_tier
-        )));
-    }
-    if claims.can_enroll_ephemeral {
-        return Err(CryptoError::InvalidState(
-            "delegated ephemeral_vm certificates must have can_enroll_ephemeral == false"
-                .to_owned(),
-        ));
-    }
-    if claims.delegation_depth != 1 {
-        return Err(CryptoError::InvalidEntry(format!(
-            "delegated ephemeral cert '{}' must have delegation_depth == 1 (got {})",
-            claims.cert_id, claims.delegation_depth
-        )));
-    }
-    if claims.issuer_cert_id.as_deref() != Some(delegate_cert.claims.cert_id.as_str()) {
-        return Err(CryptoError::InvalidEntry(format!(
-            "delegated ephemeral cert '{}' issuer_cert_id must match delegate cert_id '{}'",
-            claims.cert_id, delegate_cert.claims.cert_id
-        )));
-    }
-
-    // (5) Project scoping: leaf must be non-empty and subset of delegate's projects (when delegate is scoped).
-    if claims.allowed_projects.is_empty() {
-        return Err(CryptoError::InvalidEntry(format!(
-            "ephemeral_vm cert '{}' must specify at least one allowed project",
-            claims.cert_id
-        )));
-    }
-    enforce_project_subset(
-        &claims.allowed_projects,
-        &delegate_cert.claims.allowed_projects,
-    )?;
-
-    // (6) Strict TTL window & delegate lifetime clamping.
-    if claims.issued_at_ms >= claims.expires_at_ms {
-        return Err(CryptoError::InvalidEntry(format!(
-            "delegated cert '{}' must have issued_at_ms ({}) < expires_at_ms ({})",
-            claims.cert_id, claims.issued_at_ms, claims.expires_at_ms
-        )));
-    }
-    if claims.issued_at_ms < delegate_cert.claims.issued_at_ms {
-        return Err(CryptoError::InvalidState(format!(
-            "delegated cert '{}' issued_at_ms ({}) precedes delegate issued_at_ms ({})",
-            claims.cert_id, claims.issued_at_ms, delegate_cert.claims.issued_at_ms
-        )));
-    }
-    if claims.expires_at_ms > delegate_cert.claims.expires_at_ms {
-        return Err(CryptoError::InvalidState(format!(
-            "delegated cert '{}' expires_at_ms ({}) exceeds delegate expires_at_ms ({})",
-            claims.cert_id, claims.expires_at_ms, delegate_cert.claims.expires_at_ms
-        )));
-    }
-
-    // (7) Sign leaf claims with delegate's key and attach verified delegate chain.
-    let payload = claims.canonical_bytes_for_issuer(&delegate_public_key_hex);
-    let signature_hex = delegate_signer.sign(&payload);
-    if signature_hex.is_empty() {
-        return Err(CryptoError::InvalidEntry(
-            "delegate signature hex must not be empty".to_owned(),
-        ));
-    }
-
-    Ok(SignedNodeCert {
-        claims,
-        issuer_public_key_hex: delegate_public_key_hex,
-        signature_hex,
-        delegation_chain: Some(Box::new(delegate_cert.clone())),
-    })
+        ProtocolDomain::EPSILON_DEFAULT,
+        validate_project_slug,
+    )
 }
 
 /// Verify a [`SignedNodeCert`] (depth-0 root or depth-1 delegated) against a Personal Mesh Root CA.
@@ -482,61 +305,67 @@ pub fn verify_node_cert(
 }
 
 /// Fail-closed Personal Mesh node certificate authorizer supporting depth-0 root certificates,
-/// depth-1 delegated `DevServer -> EphemeralVm` chains, and cascading revocation
-/// (`[D66]`, `[D67]`, `PR-08`, ADR 0019).
+/// depth-1 delegated `DevServer -> EphemeralVm` chains, cascading revocation, and strict
+/// [`ProjectSlug`] validation (`[D66]`, `[D67]`, `PR-08`, ADR 0019).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshNodeAuthorizer {
-    mesh_ca_public_key_hex: String,
-    revoked_cert_ids: BTreeSet<String>,
-    revoked_peers: BTreeSet<PeerId>,
+    inner: mesh_crypto::authz::MeshNodeAuthorizer<ProjectSlug>,
 }
 
 impl MeshNodeAuthorizer {
     pub fn new(mesh_ca_public_key_hex: impl Into<String>) -> Self {
         Self {
-            mesh_ca_public_key_hex: mesh_ca_public_key_hex.into(),
-            revoked_cert_ids: BTreeSet::new(),
-            revoked_peers: BTreeSet::new(),
+            inner: mesh_crypto::authz::MeshNodeAuthorizer::new(mesh_ca_public_key_hex),
         }
     }
 
+    pub fn with_domain(mut self, domain: ProtocolDomain) -> Self {
+        self.inner = self.inner.with_domain(domain);
+        self
+    }
+
+    pub fn domain(&self) -> ProtocolDomain {
+        self.inner.domain()
+    }
+
     pub fn mesh_ca_public_key_hex(&self) -> &str {
-        &self.mesh_ca_public_key_hex
+        self.inner.mesh_ca_public_key_hex()
     }
 
     pub fn revoked_cert_ids(&self) -> &BTreeSet<String> {
-        &self.revoked_cert_ids
+        self.inner.revoked_cert_ids()
     }
 
     pub fn revoked_peers(&self) -> &BTreeSet<PeerId> {
-        &self.revoked_peers
+        self.inner.revoked_peers()
     }
 
     pub fn revoke_cert(&mut self, cert_id: impl Into<String>) {
-        self.revoked_cert_ids.insert(cert_id.into());
+        self.inner.revoke_cert(cert_id);
     }
 
     pub fn revoke_certs(&mut self, cert_ids: impl IntoIterator<Item = String>) {
-        self.revoked_cert_ids.extend(cert_ids);
+        self.inner.revoke_certs(cert_ids);
     }
 
     pub fn revoke_peer(&mut self, peer_id: PeerId) {
-        self.revoked_peers.insert(peer_id);
+        self.inner.revoke_peer(peer_id);
     }
 
     pub fn revoke_peers(&mut self, peers: impl IntoIterator<Item = PeerId>) {
-        self.revoked_peers.extend(peers);
+        self.inner.revoke_peers(peers);
     }
 
     pub fn is_cert_revoked(&self, cert_id: &str) -> bool {
-        self.revoked_cert_ids.contains(cert_id)
+        self.inner.is_cert_revoked(cert_id)
     }
 
     pub fn is_peer_revoked(&self, peer_id: &PeerId) -> bool {
-        self.revoked_peers.contains(peer_id)
+        self.inner.is_peer_revoked(peer_id)
     }
 
-    /// Authorize `cert` presented by TLS-authenticated `transport_peer_id` at `now_ms`.
+    /// Authorize `cert` presented by TLS/Noise-authenticated `transport_peer_id` at `now_ms`,
+    /// enforcing strict [`ProjectSlug`] syntax rules.
     pub fn authorize(
         &self,
         cert: &SignedNodeCert,
@@ -544,239 +373,13 @@ impl MeshNodeAuthorizer {
         now_ms: u64,
         verifier: &dyn SignatureVerifier,
     ) -> CryptoResult<AuthorizedNode> {
-        if self.mesh_ca_public_key_hex.is_empty() || cert.issuer_public_key_hex.is_empty() {
-            return Err(CryptoError::InvalidState(
-                "missing mesh CA or issuer public key for node cert authorization".to_owned(),
-            ));
-        }
-        if cert.signature_hex.is_empty() {
-            return Err(CryptoError::InvalidState(
-                "missing signature on node cert".to_owned(),
-            ));
-        }
-
-        validate_cert_id(&cert.claims.cert_id)?;
-        validate_node_label(&cert.claims.label)?;
-        PeerId::parse(transport_peer_id.as_str()).map_err(CryptoError::InvalidEntry)?;
-        PeerId::parse(cert.claims.peer_id.as_str()).map_err(CryptoError::InvalidEntry)?;
-        validate_allowed_projects(&cert.claims.allowed_projects)?;
-
-        // Transport peer binding (constant-time).
-        if !constant_time_eq(
-            cert.claims.peer_id.as_str().as_bytes(),
-            transport_peer_id.as_str().as_bytes(),
-        ) {
-            return Err(CryptoError::Unauthorized(format!(
-                "node cert peer_id '{}' does not match transport peer '{}'",
-                cert.claims.peer_id, transport_peer_id
-            )));
-        }
-
-        // Strict validity window [issued_at_ms, expires_at_ms) — no clock skew bypass.
-        validate_time_window(&cert.claims, now_ms)?;
-
-        // Leaf revocation checks.
-        if self.revoked_cert_ids.contains(&cert.claims.cert_id) {
-            return Err(CryptoError::Unauthorized(format!(
-                "node cert '{}' has been revoked",
-                cert.claims.cert_id
-            )));
-        }
-        if self.revoked_peers.contains(&cert.claims.peer_id) {
-            return Err(CryptoError::Unauthorized(format!(
-                "peer '{}' has been revoked",
-                cert.claims.peer_id
-            )));
-        }
-
-        match cert.claims.delegation_depth {
-            0 => self.authorize_depth_0(cert, verifier),
-            1 => self.authorize_depth_1(cert, now_ms, verifier),
-            depth => Err(CryptoError::InvalidState(format!(
-                "node cert '{}' delegation_depth {depth} exceeds maximum allowed depth of 1",
-                cert.claims.cert_id
-            ))),
-        }
-    }
-
-    fn authorize_depth_0(
-        &self,
-        cert: &SignedNodeCert,
-        verifier: &dyn SignatureVerifier,
-    ) -> CryptoResult<AuthorizedNode> {
-        if cert.delegation_chain.is_some() {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-0 node cert '{}' must not carry a delegation_chain",
-                cert.claims.cert_id
-            )));
-        }
-        if cert.claims.issuer_cert_id.is_some() {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-0 node cert '{}' must not set issuer_cert_id",
-                cert.claims.cert_id
-            )));
-        }
-        validate_tier_invariants(&cert.claims)?;
-
-        if !constant_time_eq(
-            cert.issuer_public_key_hex.as_bytes(),
-            self.mesh_ca_public_key_hex.as_bytes(),
-        ) {
-            return Err(CryptoError::Unauthorized(
-                "depth-0 node cert issuer_public_key_hex does not match trusted mesh Root CA"
-                    .to_owned(),
-            ));
-        }
-
-        let payload = canonical_node_cert_payload(cert);
-        if !verifier.verify(&self.mesh_ca_public_key_hex, &payload, &cert.signature_hex) {
-            return Err(CryptoError::Unauthorized(format!(
-                "invalid Root CA signature on node cert '{}'",
-                cert.claims.cert_id
-            )));
-        }
-
-        Ok(AuthorizedNode {
-            cert_id: cert.claims.cert_id.clone(),
-            peer_id: cert.claims.peer_id.clone(),
-            label: cert.claims.label.clone(),
-            trust_tier: cert.claims.trust_tier,
-            can_enroll_ephemeral: cert.claims.can_enroll_ephemeral,
-            allowed_projects: cert.claims.allowed_projects.clone(),
-            issued_at_ms: cert.claims.issued_at_ms,
-            expires_at_ms: cert.claims.expires_at_ms,
-            delegation_depth: 0,
-            enrolled_by_cert_id: None,
-            enrolled_by_peer_id: None,
-        })
-    }
-
-    fn authorize_depth_1(
-        &self,
-        cert: &SignedNodeCert,
-        now_ms: u64,
-        verifier: &dyn SignatureVerifier,
-    ) -> CryptoResult<AuthorizedNode> {
-        if cert.claims.trust_tier != NodeTrustTier::EphemeralVm {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 node cert '{}' must have trust_tier == ephemeral_vm (got {})",
-                cert.claims.cert_id, cert.claims.trust_tier
-            )));
-        }
-        if cert.claims.can_enroll_ephemeral {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 node cert '{}' must have can_enroll_ephemeral == false",
-                cert.claims.cert_id
-            )));
-        }
-        if cert.claims.allowed_projects.is_empty() {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 node cert '{}' must specify at least one allowed project",
-                cert.claims.cert_id
-            )));
-        }
-
-        let Some(delegate) = cert.delegation_chain.as_deref() else {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 node cert '{}' is missing its delegation_chain",
-                cert.claims.cert_id
-            )));
-        };
-
-        if delegate.claims.delegation_depth != 0 || delegate.delegation_chain.is_some() {
-            return Err(CryptoError::InvalidState(format!(
-                "delegate cert '{}' for '{}' must be a depth-0 root-issued certificate",
-                delegate.claims.cert_id, cert.claims.cert_id
-            )));
-        }
-
-        // Verify delegate cert under the trusted Mesh Root CA, including strict validity window
-        // AND cascading revocation of BOTH delegate cert_id and delegate peer_id.
-        let verified_delegate =
-            self.authorize(delegate, &delegate.claims.peer_id, now_ms, verifier)?;
-
-        if verified_delegate.trust_tier != NodeTrustTier::DevServer {
-            return Err(CryptoError::Unauthorized(format!(
-                "delegate '{}' must have trust_tier == dev_server (got {})",
-                verified_delegate.peer_id, verified_delegate.trust_tier
-            )));
-        }
-        if !verified_delegate.can_enroll_ephemeral {
-            return Err(CryptoError::Unauthorized(format!(
-                "delegate '{}' does not have can_enroll_ephemeral enabled",
-                verified_delegate.peer_id
-            )));
-        }
-
-        // Chain linkage & scoping checks.
-        if cert.claims.issuer_cert_id.as_deref() != Some(delegate.claims.cert_id.as_str()) {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 cert '{}' issuer_cert_id does not match delegate cert_id '{}'",
-                cert.claims.cert_id, delegate.claims.cert_id
-            )));
-        }
-        if cert.claims.cert_id == delegate.claims.cert_id {
-            return Err(CryptoError::InvalidState(
-                "depth-1 cert_id must not equal delegate cert_id".to_owned(),
-            ));
-        }
-        if cert.claims.peer_id == delegate.claims.peer_id {
-            return Err(CryptoError::InvalidState(
-                "depth-1 peer_id must not equal delegate peer_id".to_owned(),
-            ));
-        }
-        if !constant_time_eq(
-            cert.issuer_public_key_hex.as_bytes(),
-            delegate.claims.peer_id.as_str().as_bytes(),
-        ) {
-            return Err(CryptoError::Unauthorized(format!(
-                "depth-1 cert '{}' issuer_public_key_hex does not match delegate peer_id '{}'",
-                cert.claims.cert_id, delegate.claims.peer_id
-            )));
-        }
-        if cert.claims.issued_at_ms < delegate.claims.issued_at_ms {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 cert '{}' issued_at_ms precedes delegate issued_at_ms",
-                cert.claims.cert_id
-            )));
-        }
-        if cert.claims.expires_at_ms > delegate.claims.expires_at_ms {
-            return Err(CryptoError::InvalidState(format!(
-                "depth-1 cert '{}' expires_at_ms ({}) exceeds delegate expires_at_ms ({})",
-                cert.claims.cert_id, cert.claims.expires_at_ms, delegate.claims.expires_at_ms
-            )));
-        }
-        enforce_project_subset(
-            &cert.claims.allowed_projects,
-            &delegate.claims.allowed_projects,
-        )?;
-
-        // Verify leaf signature under the verified delegate's Ed25519 public key.
-        let payload = canonical_node_cert_payload(cert);
-        if !verifier.verify(
-            delegate.claims.peer_id.as_str(),
-            &payload,
-            &cert.signature_hex,
-        ) {
-            return Err(CryptoError::Unauthorized(format!(
-                "invalid delegate signature on depth-1 node cert '{}'",
-                cert.claims.cert_id
-            )));
-        }
-
-        Ok(AuthorizedNode {
-            cert_id: cert.claims.cert_id.clone(),
-            peer_id: cert.claims.peer_id.clone(),
-            label: cert.claims.label.clone(),
-            trust_tier: cert.claims.trust_tier,
-            can_enroll_ephemeral: false,
-            allowed_projects: cert.claims.allowed_projects.clone(),
-            issued_at_ms: cert.claims.issued_at_ms,
-            expires_at_ms: cert.claims.expires_at_ms.min(delegate.claims.expires_at_ms),
-            delegation_depth: 1,
-            enrolled_by_cert_id: Some(delegate.claims.cert_id.clone()),
-            enrolled_by_peer_id: Some(delegate.claims.peer_id.clone()),
-        })
+        self.inner.authorize_with_scope_validator(
+            cert,
+            transport_peer_id,
+            now_ms,
+            verifier,
+            validate_project_slug,
+        )
     }
 }
 
@@ -924,119 +527,49 @@ impl MultiScopeAuthorizer {
     }
 }
 
-fn validate_cert_id(cert_id: &str) -> CryptoResult<()> {
-    if cert_id.is_empty() || cert_id.len() > MAX_CERT_ID_LEN {
-        return Err(CryptoError::InvalidEntry(format!(
-            "invalid cert_id: must be 1..={MAX_CERT_ID_LEN} bytes"
-        )));
-    }
-    if cert_id.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CryptoError::InvalidEntry(
-            "invalid cert_id: contains NUL or control characters".to_owned(),
-        ));
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use epsilon_proto::NodeTrustTier;
 
-fn validate_node_label(label: &str) -> CryptoResult<()> {
-    if label.trim().is_empty() || label.len() > MAX_NODE_LABEL_LEN {
-        return Err(CryptoError::InvalidEntry(format!(
-            "invalid node label: must be non-empty and at most {MAX_NODE_LABEL_LEN} bytes"
-        )));
-    }
-    if label.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CryptoError::InvalidEntry(
-            "invalid node label: contains NUL or control characters".to_owned(),
-        ));
-    }
-    Ok(())
-}
+    use super::*;
+    use crate::keys::{ED25519_KEY_LEN, Ed25519KeyPair, Ed25519Verifier};
 
-fn validate_allowed_projects(projects: &[ProjectSlug]) -> CryptoResult<()> {
-    if projects.len() > MAX_ALLOWED_PROJECTS {
-        return Err(CryptoError::LimitExceeded(format!(
-            "allowed_projects count {} exceeds limit {MAX_ALLOWED_PROJECTS}",
-            projects.len()
-        )));
-    }
-    let mut seen = BTreeSet::new();
-    for slug in projects {
-        ProjectSlug::parse(slug.as_str()).map_err(CryptoError::InvalidEntry)?;
-        if !seen.insert(slug.as_str()) {
-            return Err(CryptoError::InvalidEntry(format!(
-                "duplicate project slug '{}' in allowed_projects",
-                slug.as_str()
-            )));
-        }
-    }
-    Ok(())
-}
+    #[test]
+    fn epsilon_mesh_authorizer_enforces_strict_project_slug_syntax() {
+        let ca = Ed25519KeyPair::from_secret_bytes(&[0x31; ED25519_KEY_LEN]);
+        let node = Ed25519KeyPair::from_secret_bytes(&[0x32; ED25519_KEY_LEN]);
+        let now_ms = 1_750_000_000_000u64;
 
-fn validate_tier_invariants(claims: &NodeCertClaims) -> CryptoResult<()> {
-    match claims.trust_tier {
-        NodeTrustTier::OwnerDevice => {
-            if claims.can_enroll_ephemeral {
-                return Err(CryptoError::InvalidEntry(
-                    "owner_device certificates must not set can_enroll_ephemeral (owner devices sign directly with Root CA)"
-                        .to_owned(),
-                ));
-            }
-        }
-        NodeTrustTier::DevServer => {}
-        NodeTrustTier::EphemeralVm => {
-            if claims.can_enroll_ephemeral {
-                return Err(CryptoError::InvalidEntry(
-                    "ephemeral_vm certificates must have can_enroll_ephemeral == false".to_owned(),
-                ));
-            }
-            if claims.allowed_projects.is_empty() {
-                return Err(CryptoError::InvalidEntry(
-                    "ephemeral_vm certificates must specify at least one allowed project"
-                        .to_owned(),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+        let bad_claims = NodeCertClaims {
+            cert_id: "cert-bad-slug".to_owned(),
+            peer_id: node.peer_id(),
+            label: "bad-node".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            can_enroll_ephemeral: false,
+            allowed_projects: vec![ProjectSlug::from("../escape")],
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+            delegation_depth: 0,
+            issuer_cert_id: None,
+        };
 
-fn validate_time_window(claims: &NodeCertClaims, now_ms: u64) -> CryptoResult<()> {
-    if claims.issued_at_ms >= claims.expires_at_ms {
-        return Err(CryptoError::InvalidState(format!(
-            "node cert '{}' has invalid validity window [{}, {})",
-            claims.cert_id, claims.issued_at_ms, claims.expires_at_ms
-        )));
-    }
-    if now_ms < claims.issued_at_ms {
-        return Err(CryptoError::InvalidState(format!(
-            "node cert '{}' is not yet valid at {now_ms} (issued_at_ms={})",
-            claims.cert_id, claims.issued_at_ms
-        )));
-    }
-    if now_ms >= claims.expires_at_ms {
-        return Err(CryptoError::InvalidState(format!(
-            "node cert '{}' expired at {} (now_ms={now_ms})",
-            claims.cert_id, claims.expires_at_ms
-        )));
-    }
-    Ok(())
-}
+        // Issuance rejects invalid ProjectSlug fail-closed.
+        assert!(issue_root_node_cert(bad_claims.clone(), &ca).is_err());
 
-fn enforce_project_subset(
-    leaf_projects: &[ProjectSlug],
-    delegate_projects: &[ProjectSlug],
-) -> CryptoResult<()> {
-    if delegate_projects.is_empty() {
-        return Ok(());
+        // Even if signed via generic `mesh_crypto` (which permits non-whitespace strings),
+        // Epsilon's `MeshNodeAuthorizer` MUST reject invalid `ProjectSlug`s fail-closed!
+        let generic_signed =
+            mesh_crypto::authz::issue_root_node_cert(bad_claims, &ca).expect("generic sign");
+        let authz = MeshNodeAuthorizer::new(ca.public_key_hex());
+        assert!(
+            authz
+                .authorize(
+                    &generic_signed,
+                    &node.peer_id(),
+                    now_ms + 1_000,
+                    &Ed25519Verifier
+                )
+                .is_err()
+        );
     }
-    let allowed: BTreeSet<&str> = delegate_projects.iter().map(ProjectSlug::as_str).collect();
-    for slug in leaf_projects {
-        if !allowed.contains(slug.as_str()) {
-            return Err(CryptoError::Unauthorized(format!(
-                "delegated cert project '{}' is not permitted by delegate's allowed_projects",
-                slug.as_str()
-            )));
-        }
-    }
-    Ok(())
 }
