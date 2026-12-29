@@ -139,7 +139,7 @@ async fn pair_peer_without_ssh_host(
 ) -> PeerId {
     let joiner_peer = PeerId::parse(
         joiner_rpc
-            .call("bus.id", json!({}))
+            .call("mesh.bus.id", json!({}))
             .await
             .expect("bus.id joiner")["peer_id"]
             .as_str()

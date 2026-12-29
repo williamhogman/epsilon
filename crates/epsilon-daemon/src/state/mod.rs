@@ -4747,19 +4747,7 @@ impl DaemonState {
                 | DaemonRpcMethod::GitBundleApply
                 | DaemonRpcMethod::GitBundleCreate
                 | DaemonRpcMethod::GitBundleCleanup
-                | DaemonRpcMethod::BusId
-                | DaemonRpcMethod::BusCertIssue
-                | DaemonRpcMethod::BusCertVerify
-                | DaemonRpcMethod::BusRendezvousAnnounce
-                | DaemonRpcMethod::BusRendezvousDiscover
-                | DaemonRpcMethod::BusRendezvousPost
                 | DaemonRpcMethod::MeshBusId
-                | DaemonRpcMethod::MeshCertIssue
-                | DaemonRpcMethod::MeshCertVerify
-                | DaemonRpcMethod::MeshRendezvousAnnounce
-                | DaemonRpcMethod::MeshRendezvousDiscover
-                | DaemonRpcMethod::MeshRendezvousPost
-                | DaemonRpcMethod::MeshRendezvousPoll
                 | DaemonRpcMethod::MeshInit
                 | DaemonRpcMethod::MeshStatus
                 | DaemonRpcMethod::MeshInvite
@@ -5002,21 +4990,7 @@ impl DaemonState {
             "git.bundle_apply" => Box::pin(self.rpc_git_bundle_apply(params)).await,
             "git.bundle_create" => self.rpc_git_bundle_create(params).await,
             "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(params).await,
-            "bus.id" => self.rpc_bus_id(params).await,
-            "bus.cert.issue" => self.rpc_bus_cert_issue(params).await,
-            "bus.cert.verify" => self.rpc_bus_cert_verify(params).await,
-            "bus.rendezvous.announce" => self.rpc_bus_rendezvous_announce(params).await,
-            "bus.rendezvous.discover" => self.rpc_bus_rendezvous_discover(params).await,
-            "bus.rendezvous.post" => self.rpc_bus_rendezvous_post(params).await,
             "mesh.bus.id" => self.rpc_mesh_bus_id(params).await,
-            "mesh.cert.issue" => self.rpc_mesh_cert_issue(params).await,
-            "mesh.cert.verify" => self.rpc_mesh_cert_verify(params).await,
-            "mesh.rendezvous.announce" => self.rpc_mesh_rendezvous_announce(params).await,
-            "mesh.rendezvous.discover" => self.rpc_mesh_rendezvous_discover(params).await,
-            "mesh.rendezvous.post" => self.rpc_mesh_rendezvous_post(params).await,
-            // Tracked deprecated shim pending Wave 2C removal of `epsilon bus rendezvous poll`
-            // (`crates/epsilon-cli/src/bus.rs:947`, `crates/epsilon-cli/tests/bus_cli_e2e.rs:1022`).
-            "mesh.rendezvous.poll" => self.rpc_mesh_rendezvous_poll(params).await,
             "mesh.rendezvous.configure" => {
                 Box::pin(self.rpc_mesh_rendezvous_configure(params)).await
             }

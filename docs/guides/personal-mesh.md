@@ -269,54 +269,16 @@ Across every user surface (CLI `epsilon status`, TUI, WebUI, and iOS Companion),
 
 Because `CardTriage` snooze operations replicate through the causal `ScopeSyncLog`, snoozing a Card on `iphone` immediately moves it to **Snoozed** on `laptop`'s WebUI, TUI, and CLI, and any fresh reply from a worker wakes it cleanly across all surfaces.
 
-## Low-level bus and self-hosted zero-knowledge rendezvous
+## Self-hosted trustless coordinator (`epsilon coord`)
 
-Beneath Personal Mesh sits the Layer-1 `epsilon bus` primitive for peer identities, swarm-scoped join certificates, and self-hosted zero-knowledge rendezvous (used both for asynchronous store-and-forward diagnostics and as the transport bridge for the native iOS Companion App):
-
-```bash
-# Inspect this daemon's persistent Ed25519 peer ID
-epsilon bus id
-
-# Generate a 32-byte CSPRNG symmetric SwarmKey (written atomically 0600)
-epsilon bus keygen --out ~/.epsilon/swarm.key
-
-# Issue and verify a swarm-scoped Ed25519 join certificate
-epsilon bus cert issue \
-  --swarm auth-refactor \
-  --peer <worker-peer-id> \
-  --role worker \
-  --project api-service \
-  --ttl 4h \
-  --out ./worker-join-cert.json
-
-epsilon bus cert verify \
-  --cert-file ./worker-join-cert.json \
-  --transport-peer <worker-peer-id> \
-  --swarm auth-refactor
-```
-
-### Running a self-hosted zero-knowledge rendezvous server
-
-The rendezvous service stores only signed peer announcements and ChaCha20-Poly1305 AEAD ciphertext envelopes keyed by the `SwarmKey`. The server never sees plaintext messages, card bodies, or approval payloads:
+For endpoint discovery, short-PIN mobile/web pairing, and zero-knowledge offline wakeups behind strict NAT, run a self-hosted trustless coordinator ([ADR 0027](../adr/0027-trustless-global-coordinator-and-multiplayer-foundation.md)). A compromised coordinator can only degrade availability; it never learns plaintext payloads or peer authority:
 
 ```bash
-# Bind on loopback for local development or reverse-proxy behind TLS for remote/iOS use
-epsilon bus serve-rendezvous \
-  --bind 127.0.0.1:8080 \
-  --max-swarms 64 \
-  --max-peers-per-swarm 32 \
-  --max-envelopes-per-swarm 1024 \
-  --max-concurrent-connections 128 \
-  --json
-```
+# Inspect this node's mesh identity and active peers
+epsilon mesh status
 
-Use the diagnostic rendezvous subcommands to verify reachability and end-to-end encryption against a running server:
-
-```bash
-epsilon bus rendezvous announce --url http://127.0.0.1:8080 --swarm auth-refactor
-epsilon bus rendezvous discover --url http://127.0.0.1:8080 --swarm auth-refactor
-epsilon bus rendezvous post --url http://127.0.0.1:8080 --swarm auth-refactor --key-file ~/.epsilon/swarm.key --text "ping"
-epsilon bus rendezvous poll --url http://127.0.0.1:8080 --swarm auth-refactor --key-file ~/.epsilon/swarm.key
+# Run a self-hosted trustless coordinator (loopback or behind TLS)
+epsilon coord serve --bind 127.0.0.1:8080
 ```
 
 Next, read [Surfaces and daemon operations](surfaces.md) to connect the Rust/WASM WebUI, native iOS Companion App, and Persistent Chief of Staff to your Personal Mesh.

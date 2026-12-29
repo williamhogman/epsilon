@@ -47,17 +47,12 @@ pub use iroh_transport::{
 pub use rendezvous::{
     ContactCardGetResponse, DEFAULT_CLIENT_CONNECT_TIMEOUT, DEFAULT_CLIENT_MAX_RESPONSE_BYTES,
     DEFAULT_CLIENT_REQUEST_TIMEOUT, DEFAULT_MAX_CONCURRENT_CONNECTIONS, DEFAULT_MAX_CONTACT_SLOTS,
-    DEFAULT_MAX_ENVELOPES_PER_SWARM, DEFAULT_MAX_NOTE_MAILBOXES, DEFAULT_MAX_PEERS_PER_SWARM,
-    DEFAULT_MAX_POLL_RESPONSE_BYTES, DEFAULT_MAX_SWARMS, DEFAULT_SERVER_REQUEST_TIMEOUT,
-    EnvelopePollResponse, HealthResponse, HealthV2Response, MAX_ENVELOPE_CIPHERTEXT_BYTES,
-    MAX_OFFLINE_NOTE_APPROVAL_JSON_BYTES, MAX_OFFLINE_NOTE_ID_BYTES,
-    MAX_OFFLINE_NOTE_SUMMARY_BYTES, MAX_PEER_ADDR_LEN, MAX_PEER_ANNOUNCEMENT_TTL_MS,
-    MAX_PEER_DIRECT_ADDRS, MAX_RENDEZVOUS_BODY_BYTES, OfflineNote, OfflineNotesPollResponse,
-    PeerAnnouncement, PeerDirectoryResponse, PostEnvelopeResponse, PostOfflineNoteResponse,
-    RendezvousClient, RendezvousClientConfig, SequencedRendezvousEnvelope, SignedOfflineNote,
-    mesh_contact_bucket_hash, mesh_offline_inbox_bucket_hash, open_contact_card_v1,
-    open_offline_note_v1, seal_contact_card_v1, seal_offline_note_v1, sign_contact_card_v1,
-    validate_contact_slot_id, validate_note_mailbox_id, validate_swarm_id_hash,
+    DEFAULT_MAX_ENVELOPES_PER_SWARM, DEFAULT_MAX_NOTE_MAILBOXES, DEFAULT_MAX_POLL_RESPONSE_BYTES,
+    DEFAULT_MAX_SWARMS, DEFAULT_SERVER_REQUEST_TIMEOUT, EnvelopePollResponse, HealthResponse,
+    HealthV2Response, MAX_ENVELOPE_CIPHERTEXT_BYTES, MAX_RENDEZVOUS_BODY_BYTES,
+    OfflineNotesPollResponse, PostEnvelopeResponse, PostOfflineNoteResponse, RendezvousClient,
+    RendezvousClientConfig, SequencedRendezvousEnvelope, validate_contact_slot_id,
+    validate_note_mailbox_id, validate_swarm_id_hash,
 };
 #[cfg(feature = "server")]
 pub use rendezvous::{RendezvousServer, RendezvousServerConfig};

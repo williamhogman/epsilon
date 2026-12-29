@@ -1568,9 +1568,7 @@ fn parse_mesh_list_for_pairing(list_result: &Value) -> CliResult<MeshListSnapsho
     })
 }
 
-fn is_strict_64_lower_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+use epsilon_proto::is_strict_64_lower_hex;
 
 fn sanitize_pairing_direct_addrs(raw: &[String]) -> Vec<String> {
     let mut seen = BTreeSet::new();

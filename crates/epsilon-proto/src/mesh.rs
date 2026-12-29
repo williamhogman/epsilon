@@ -467,14 +467,6 @@ pub enum DaemonRpcMethod {
     MeshRevoke,
     #[serde(rename = "mesh.ca.export")]
     MeshCaExport,
-    #[serde(rename = "mesh.cert.issue")]
-    MeshCertIssue,
-    #[serde(rename = "mesh.cert.verify")]
-    MeshCertVerify,
-    #[serde(rename = "bus.cert.issue")]
-    BusCertIssue,
-    #[serde(rename = "bus.cert.verify")]
-    BusCertVerify,
     #[serde(rename = "inbox.pairing_uri")]
     InboxPairingUri,
     #[serde(rename = "mesh.rendezvous.configure")]
@@ -491,20 +483,6 @@ pub enum DaemonRpcMethod {
     MeshGatewayProxy,
     #[serde(rename = "mesh.tunnel.open")]
     MeshTunnelOpen,
-    #[serde(rename = "bus.rendezvous.announce")]
-    BusRendezvousAnnounce,
-    #[serde(rename = "bus.rendezvous.discover")]
-    BusRendezvousDiscover,
-    #[serde(rename = "bus.rendezvous.post")]
-    BusRendezvousPost,
-    #[serde(rename = "mesh.rendezvous.announce")]
-    MeshRendezvousAnnounce,
-    #[serde(rename = "mesh.rendezvous.discover")]
-    MeshRendezvousDiscover,
-    #[serde(rename = "mesh.rendezvous.post")]
-    MeshRendezvousPost,
-    #[serde(rename = "mesh.rendezvous.poll")]
-    MeshRendezvousPoll,
     #[serde(rename = "swarm.sync.configure")]
     SwarmSyncConfigure,
     #[serde(rename = "swarm.sync.push")]
@@ -788,8 +766,6 @@ pub enum DaemonRpcMethod {
     MeshBusId,
     #[serde(rename = "mesh.node.summary")]
     MeshNodeSummary,
-    #[serde(rename = "bus.id")]
-    BusId,
     #[serde(rename = "policy.get")]
     PolicyGet,
 
@@ -815,10 +791,6 @@ impl DaemonRpcMethod {
         Self::MeshInvite,
         Self::MeshRevoke,
         Self::MeshCaExport,
-        Self::MeshCertIssue,
-        Self::MeshCertVerify,
-        Self::BusCertIssue,
-        Self::BusCertVerify,
         Self::InboxPairingUri,
         Self::MeshRendezvousConfigure,
         Self::MeshRendezvousStatus,
@@ -827,13 +799,6 @@ impl DaemonRpcMethod {
         Self::PolicySet,
         Self::MeshGatewayProxy,
         Self::MeshTunnelOpen,
-        Self::BusRendezvousAnnounce,
-        Self::BusRendezvousDiscover,
-        Self::BusRendezvousPost,
-        Self::MeshRendezvousAnnounce,
-        Self::MeshRendezvousDiscover,
-        Self::MeshRendezvousPost,
-        Self::MeshRendezvousPoll,
         Self::SwarmSyncConfigure,
         Self::SwarmSyncPush,
         Self::SwarmSyncPull,
@@ -975,7 +940,6 @@ impl DaemonRpcMethod {
         Self::MeshList,
         Self::MeshBusId,
         Self::MeshNodeSummary,
-        Self::BusId,
         Self::PolicyGet,
         // EventStream (1)
         Self::EventsSubscribe,
@@ -998,10 +962,6 @@ impl DaemonRpcMethod {
             Self::MeshInvite => "mesh.invite",
             Self::MeshRevoke => "mesh.revoke",
             Self::MeshCaExport => "mesh.ca.export",
-            Self::MeshCertIssue => "mesh.cert.issue",
-            Self::MeshCertVerify => "mesh.cert.verify",
-            Self::BusCertIssue => "bus.cert.issue",
-            Self::BusCertVerify => "bus.cert.verify",
             Self::InboxPairingUri => "inbox.pairing_uri",
             Self::MeshRendezvousConfigure => "mesh.rendezvous.configure",
             Self::MeshRendezvousStatus => "mesh.rendezvous.status",
@@ -1010,13 +970,6 @@ impl DaemonRpcMethod {
             Self::PolicySet => "policy.set",
             Self::MeshGatewayProxy => "mesh.gateway.proxy",
             Self::MeshTunnelOpen => "mesh.tunnel.open",
-            Self::BusRendezvousAnnounce => "bus.rendezvous.announce",
-            Self::BusRendezvousDiscover => "bus.rendezvous.discover",
-            Self::BusRendezvousPost => "bus.rendezvous.post",
-            Self::MeshRendezvousAnnounce => "mesh.rendezvous.announce",
-            Self::MeshRendezvousDiscover => "mesh.rendezvous.discover",
-            Self::MeshRendezvousPost => "mesh.rendezvous.post",
-            Self::MeshRendezvousPoll => "mesh.rendezvous.poll",
             Self::SwarmSyncConfigure => "swarm.sync.configure",
             Self::SwarmSyncPush => "swarm.sync.push",
             Self::SwarmSyncPull => "swarm.sync.pull",
@@ -1159,7 +1112,6 @@ impl DaemonRpcMethod {
             Self::MeshList => "mesh.list",
             Self::MeshBusId => "mesh.bus.id",
             Self::MeshNodeSummary => "mesh.node.summary",
-            Self::BusId => "bus.id",
             Self::PolicyGet => "policy.get",
             // EventStream
             Self::EventsSubscribe => "events.subscribe",
@@ -1183,10 +1135,6 @@ impl DaemonRpcMethod {
             "mesh.invite" => Some(Self::MeshInvite),
             "mesh.revoke" => Some(Self::MeshRevoke),
             "mesh.ca.export" => Some(Self::MeshCaExport),
-            "mesh.cert.issue" => Some(Self::MeshCertIssue),
-            "mesh.cert.verify" => Some(Self::MeshCertVerify),
-            "bus.cert.issue" => Some(Self::BusCertIssue),
-            "bus.cert.verify" => Some(Self::BusCertVerify),
             "inbox.pairing_uri" => Some(Self::InboxPairingUri),
             "mesh.rendezvous.configure" => Some(Self::MeshRendezvousConfigure),
             "mesh.rendezvous.status" => Some(Self::MeshRendezvousStatus),
@@ -1195,13 +1143,6 @@ impl DaemonRpcMethod {
             "policy.set" => Some(Self::PolicySet),
             "mesh.gateway.proxy" => Some(Self::MeshGatewayProxy),
             "mesh.tunnel.open" => Some(Self::MeshTunnelOpen),
-            "bus.rendezvous.announce" => Some(Self::BusRendezvousAnnounce),
-            "bus.rendezvous.discover" => Some(Self::BusRendezvousDiscover),
-            "bus.rendezvous.post" => Some(Self::BusRendezvousPost),
-            "mesh.rendezvous.announce" => Some(Self::MeshRendezvousAnnounce),
-            "mesh.rendezvous.discover" => Some(Self::MeshRendezvousDiscover),
-            "mesh.rendezvous.post" => Some(Self::MeshRendezvousPost),
-            "mesh.rendezvous.poll" => Some(Self::MeshRendezvousPoll),
             "swarm.sync.configure" => Some(Self::SwarmSyncConfigure),
             "swarm.sync.push" => Some(Self::SwarmSyncPush),
             "swarm.sync.pull" => Some(Self::SwarmSyncPull),
@@ -1344,7 +1285,6 @@ impl DaemonRpcMethod {
             "mesh.list" => Some(Self::MeshList),
             "mesh.bus.id" => Some(Self::MeshBusId),
             "mesh.node.summary" => Some(Self::MeshNodeSummary),
-            "bus.id" => Some(Self::BusId),
             "policy.get" => Some(Self::PolicyGet),
             // EventStream
             "events.subscribe" => Some(Self::EventsSubscribe),
@@ -1368,10 +1308,6 @@ impl DaemonRpcMethod {
             | Self::MeshInvite
             | Self::MeshRevoke
             | Self::MeshCaExport
-            | Self::MeshCertIssue
-            | Self::MeshCertVerify
-            | Self::BusCertIssue
-            | Self::BusCertVerify
             | Self::InboxPairingUri
             | Self::MeshRendezvousConfigure
             | Self::MeshRendezvousStatus
@@ -1380,13 +1316,6 @@ impl DaemonRpcMethod {
             | Self::PolicySet
             | Self::MeshGatewayProxy
             | Self::MeshTunnelOpen
-            | Self::BusRendezvousAnnounce
-            | Self::BusRendezvousDiscover
-            | Self::BusRendezvousPost
-            | Self::MeshRendezvousAnnounce
-            | Self::MeshRendezvousDiscover
-            | Self::MeshRendezvousPost
-            | Self::MeshRendezvousPoll
             | Self::SwarmSyncConfigure
             | Self::SwarmSyncPush
             | Self::SwarmSyncPull => RpcAccessClass::LocalOnly,
@@ -1528,7 +1457,6 @@ impl DaemonRpcMethod {
             | Self::MeshList
             | Self::MeshBusId
             | Self::MeshNodeSummary
-            | Self::BusId
             | Self::PolicyGet => RpcAccessClass::NodeRead,
 
             Self::EventsSubscribe => RpcAccessClass::EventStream,
@@ -1899,7 +1827,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 172);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 160);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -1927,11 +1855,11 @@ mod tests {
             }
         }
 
-        assert_eq!(counts[&RpcAccessClass::LocalOnly], 35);
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 24);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 44);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
-        assert_eq!(counts[&RpcAccessClass::NodeRead], 14);
+        assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 
         // SEC-11: Every `cos.*` RPC MUST be strictly `OwnerAdmin` and NEVER in `ReadOnlyProxyMethod`.

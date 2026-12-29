@@ -239,7 +239,10 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );

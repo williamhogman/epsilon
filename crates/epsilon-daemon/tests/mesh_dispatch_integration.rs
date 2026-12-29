@@ -244,12 +244,18 @@ async fn live_two_daemon_dispatch_approval_dedup_pr09_policy_and_ephemeral_pivot
     assert!(!addrs_laptop.is_empty());
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );
     let peer_vm = PeerId::from(
-        rpc_vm.call("bus.id", json!({})).await.expect("bus.id vm")["peer_id"]
+        rpc_vm
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id vm")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -857,7 +863,10 @@ async fn live_dispatch_poll_inbox_deny_and_git_bundle_sync_e2e() {
     let laptop_cert: SignedNodeCert =
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1096,12 +1105,12 @@ async fn live_correctness_review_must_1_2_3_4_regressions() {
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
 
     let peer_b = PeerId::from(
-        rpc_b.call("bus.id", json!({})).await.unwrap()["peer_id"]
+        rpc_b.call("mesh.bus.id", json!({})).await.unwrap()["peer_id"]
             .as_str()
             .unwrap(),
     );
     let peer_c = PeerId::from(
-        rpc_c.call("bus.id", json!({})).await.unwrap()["peer_id"]
+        rpc_c.call("mesh.bus.id", json!({})).await.unwrap()["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1660,7 +1669,10 @@ async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manu
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1968,7 +1980,10 @@ async fn mesh_04_remote_spawn_preserves_no_start_and_initial_proxy_state() {
         serde_json::from_value(init_laptop["node_cert"].clone()).unwrap();
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("bus.id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );

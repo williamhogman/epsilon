@@ -18,7 +18,6 @@ use epsilon_web::{BoxedDaemonStream, DaemonStreamConnector};
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::bus::BusCommands;
 use crate::commands::{Cli, CliError, CliResult, Commands, DaemonAction};
 use crate::connect::{DaemonEndpoints, connect_local_daemon, connect_local_unix_stream};
 use crate::mesh::MeshCommands;
@@ -144,10 +143,7 @@ pub fn is_strictly_local_command(command: Option<&Commands>) -> bool {
                 | Some(DaemonAction::Install(_))
                 | Some(DaemonAction::Uninstall(_))
         ),
-        Some(Commands::Bus(args)) => matches!(
-            args.command,
-            BusCommands::Keygen(_) | BusCommands::ServeRendezvous(_)
-        ),
+
         Some(Commands::Mesh(args)) => match &args.command {
             MeshCommands::Bootstrap(_) => true,
             MeshCommands::Pair(pair) => pair.cert.is_none() && pair.cert_file.is_none(),
@@ -946,8 +942,6 @@ mod tests {
             &["epsilon", "daemon"],
             &["epsilon", "daemon", "upgrade"],
             &["epsilon", "ssh", "dev-vm"],
-            &["epsilon", "bus", "keygen"],
-            &["epsilon", "bus", "serve-rendezvous"],
             &["epsilon", "mesh", "pair"],
         ];
         for argv in local_only_cases {

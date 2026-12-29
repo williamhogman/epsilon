@@ -1670,12 +1670,12 @@ mod sealed_containment_tests {
         call_local(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
 
         let owner_peer_id = PeerId::from(
-            call_local(&state_owner, "bus.id", json!({})).await["peer_id"]
+            call_local(&state_owner, "mesh.bus.id", json!({})).await["peer_id"]
                 .as_str()
                 .unwrap(),
         );
         let dev_peer_id = PeerId::from(
-            call_local(&state_dev, "bus.id", json!({})).await["peer_id"]
+            call_local(&state_dev, "mesh.bus.id", json!({})).await["peer_id"]
                 .as_str()
                 .unwrap(),
         );

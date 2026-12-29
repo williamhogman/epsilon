@@ -564,7 +564,10 @@ async fn cross_node_project_resolve_slug_and_user_agent_backup_and_epoch_fence_r
     let peer_a = PeerId::from(init_a["peer_id"].as_str().unwrap());
     let addrs_a: Vec<String> = serde_json::from_value(init_a["bound_addrs"].clone()).unwrap();
 
-    let id_b = rpc_b.call("bus.id", json!({})).await.expect("bus.id B");
+    let id_b = rpc_b
+        .call("mesh.bus.id", json!({}))
+        .await
+        .expect("bus.id B");
     let peer_b = PeerId::from(id_b["peer_id"].as_str().unwrap());
 
     let invite = rpc_a
@@ -879,12 +882,15 @@ async fn must1_unenrolled_keypair_and_ephemeral_vm_rejected_for_fence_and_backup
     let peer_owner = PeerId::from(init_owner["peer_id"].as_str().unwrap());
 
     let peer_dev = PeerId::from(
-        rpc_dev.call("bus.id", json!({})).await.expect("id dev")["peer_id"]
+        rpc_dev
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("id dev")["peer_id"]
             .as_str()
             .unwrap(),
     );
     let peer_vm = PeerId::from(
-        rpc_vm.call("bus.id", json!({})).await.expect("id vm")["peer_id"]
+        rpc_vm.call("mesh.bus.id", json!({})).await.expect("id vm")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1110,7 +1116,10 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
         .expect("mesh.init A");
     let peer_a = PeerId::from(init_a["peer_id"].as_str().unwrap());
     let peer_b = PeerId::from(
-        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+        rpc_b
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id B")["peer_id"]
             .as_str()
             .unwrap(),
     );
@@ -1541,7 +1550,10 @@ async fn background_iroh_supervisor_ingests_swarm_sync_and_budget_ctrl_without_m
     let cert_a: SignedNodeCert = serde_json::from_value(init_a["node_cert"].clone()).unwrap();
 
     let peer_b = PeerId::from(
-        rpc_b.call("bus.id", json!({})).await.expect("bus.id B")["peer_id"]
+        rpc_b
+            .call("mesh.bus.id", json!({}))
+            .await
+            .expect("bus.id B")["peer_id"]
             .as_str()
             .unwrap(),
     );

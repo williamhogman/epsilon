@@ -6,7 +6,6 @@ pub mod agent_rpc;
 pub mod artifact_rpc;
 pub mod blob_store;
 pub mod board_v2;
-pub mod bus_rpc;
 pub mod card_rpc;
 pub mod client;
 pub mod compute_rpc;
@@ -41,7 +40,6 @@ pub use blob_store::{
     BlobPutResult, BlobSliceResult, BlobStore, BlobStoreError, DEFAULT_GC_CREATION_GRACE_MS,
     DEFAULT_UPLOAD_IDLE_TIMEOUT_MS,
 };
-pub use bus_rpc::{DEFAULT_RENDEZVOUS_ANNOUNCE_TTL_MS, MAX_JOIN_CERT_TTL_MS};
 pub use client::{RpcClient, RpcClientError, RpcClientResult};
 pub use direnv::{
     DEFAULT_DIRENV_EXPORT_TIMEOUT, DEFAULT_DIRENV_MAX_ENTRIES,

@@ -63,34 +63,13 @@ const MAX_REDACTED_ERROR_LEN: usize = 256;
 // Zeroizing Secret Wrappers & Redaction Helpers
 // -----------------------------------------------------------------------------
 
-struct ZeroizingBytes(Vec<u8>);
-impl Drop for ZeroizingBytes {
-    fn drop(&mut self) {
-        zeroize_slice(&mut self.0);
-    }
-}
-
-struct ZeroizingString(String);
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        // SAFETY: overwriting every byte with 0 leaves valid UTF-8.
-        zeroize_slice(unsafe { self.0.as_bytes_mut() });
-    }
-}
+use crate::mesh_rpc::{ZeroizingBytes, ZeroizingString, zeroize_bytes as zeroize_slice};
 
 struct ZeroizingKey([u8; ED25519_KEY_LEN]);
 impl Drop for ZeroizingKey {
     fn drop(&mut self) {
         zeroize_slice(&mut self.0);
     }
-}
-
-fn zeroize_slice(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid mutable byte reference.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 /// Extract ONLY `scheme://host[:port]` from a rendezvous URL, stripping any capability path,
