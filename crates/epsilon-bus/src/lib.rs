@@ -1,6 +1,7 @@
-//! Real `iroh 1.7.0` QUIC [`BusTransport`], OS key-file / `iroh` key adapters over
-//! `epsilon-crypto`, and generic open-source zero-knowledge hosted rendezvous server/client
-//! (`[D39]`–`[D43]`, `[D49]`–`[D52]`, `[D59]`, `[D85]`, ADR 0016, ADR 0021).
+//! Thin Epsilon adapter over [`iroh_mesh_bus`] (`iroh 1.7.0` QUIC [`BusTransport`]), OS key-file /
+//! `iroh` key adapters over `epsilon-crypto`, and generic open-source zero-knowledge hosted
+//! rendezvous server/client (`[D39]`–`[D43]`, `[D49]`–`[D52]`, `[D59]`, `[D85]`, ADR 0016,
+//! ADR 0021).
 
 pub mod crypto;
 pub mod iroh_transport;
@@ -32,16 +33,17 @@ pub use epsilon_proto::{
     RPC_PROTOCOL_VERSION_MIN, TransportPath,
 };
 pub use iroh_transport::{
-    ActiveAlpnKind, AuthenticatedInboundFrame, AuthenticatedRpcStream, DEFAULT_FRAME_TIMEOUT,
-    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_ENDPOINT_OBSERVATIONS,
-    DEFAULT_MAX_INBOX_FRAMES, DEFAULT_MAX_RPC_STREAMS, DEFAULT_NODE_CAPABILITIES,
-    DEFAULT_POOLED_LIVENESS_TIMEOUT, EPSILON_BUS_ALPN, InboundPairStream, InboundRpcStream,
-    IrohBusConfig, IrohBusTransport, KeySource, LocalEndpointSnapshot, MAX_ALPN_LEN,
-    MAX_CAPABILITIES, MAX_CAPABILITY_LEN, MAX_CONCURRENT_PAIR_CONNECTIONS, MAX_DAEMON_VERSION_LEN,
-    MAX_DIRECT_ADDRS, MAX_FRAME_BYTES, MAX_HANDSHAKE_BYTES, NegotiatedRpcStreamMeta,
-    OutboundRpcStream, PairRecvStream, PairSendStream, PeerConnectionTelemetry,
-    PeerEndpointObserved, PeerTransportTelemetry, RelayConfig, RpcStreamHello, RpcStreamWelcome,
-    dial_pair_stream_ephemeral, inspect_connection_telemetry, perform_rpc_stream_client_handshake,
+    ActiveAlpnKind, AuthenticatedInboundFrame, AuthenticatedRpcStream, BusAlpnConfig,
+    DEFAULT_FRAME_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_MAX_CONCURRENT_STREAMS,
+    DEFAULT_MAX_ENDPOINT_OBSERVATIONS, DEFAULT_MAX_INBOX_FRAMES, DEFAULT_MAX_RPC_STREAMS,
+    DEFAULT_NODE_CAPABILITIES, DEFAULT_POOLED_LIVENESS_TIMEOUT, EPSILON_BUS_ALPN,
+    EpsilonStreamAuthorizer, InboundPairStream, InboundRpcStream, IrohBusConfig, IrohBusTransport,
+    KeySource, LocalEndpointSnapshot, MAX_ALPN_LEN, MAX_CAPABILITIES, MAX_CAPABILITY_LEN,
+    MAX_CONCURRENT_PAIR_CONNECTIONS, MAX_DAEMON_VERSION_LEN, MAX_DIRECT_ADDRS, MAX_FRAME_BYTES,
+    MAX_HANDSHAKE_BYTES, NegotiatedRpcStreamMeta, OutboundRpcStream, PairRecvStream,
+    PairSendStream, PeerConnectionTelemetry, PeerEndpointObserved, PeerTransportTelemetry,
+    RelayConfig, RpcStreamHello, RpcStreamWelcome, StreamAuthorizer, dial_pair_stream_ephemeral,
+    inspect_connection_telemetry, perform_rpc_stream_client_handshake,
     perform_rpc_stream_server_handshake, validate_http_relay_url,
 };
 pub use rendezvous::{

@@ -332,6 +332,16 @@ impl MeshNodeAuthorizer {
         self.inner.mesh_ca_public_key_hex()
     }
 
+    /// Borrow the underlying generic [`mesh_crypto::authz::MeshNodeAuthorizer`].
+    pub fn as_inner(&self) -> &mesh_crypto::authz::MeshNodeAuthorizer<ProjectSlug> {
+        &self.inner
+    }
+
+    /// Mutably borrow the underlying generic [`mesh_crypto::authz::MeshNodeAuthorizer`].
+    pub fn as_inner_mut(&mut self) -> &mut mesh_crypto::authz::MeshNodeAuthorizer<ProjectSlug> {
+        &mut self.inner
+    }
+
     pub fn revoked_cert_ids(&self) -> &BTreeSet<String> {
         self.inner.revoked_cert_ids()
     }

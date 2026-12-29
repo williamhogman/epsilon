@@ -4,36 +4,27 @@
 //! Performs zero ambient OS or network I/O and strictly uses `BTreeMap`/`BTreeSet` (ADR 0011).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
 
+pub use epsilon_crypto::{
+    MAX_ENDPOINT_ADDR_LEN, MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL,
+    MAX_REPLAY_ENTRIES_PER_PEER, RpcReplayCache,
+};
 pub use epsilon_proto::{
     DaemonRpcMethod, MeshErrorKind, NodeHealthState, ReadOnlyProxyMethod, RpcAccessClass,
     SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse,
 };
-use epsilon_proto::{MAX_NODE_LABEL_LEN, PeerId, PeerRecord, RpcProxyRequest, RpcProxyResponse};
+use epsilon_proto::{PeerId, PeerRecord, ProjectSlug, RpcProxyRequest, RpcProxyResponse};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::{SignatureSigner, SignatureVerifier};
 use crate::error::{CoreError, CoreResult};
 
-const MAX_CERT_ID_LEN: usize = 128;
-
 /// Default maximum permitted TTL for a signed read-only `epsilon/rpc-proxy/1` request (60s, `PR-08`).
 pub const DEFAULT_MAX_RPC_PROXY_TTL_MS: u64 = 60_000;
 
 /// Maximum length in bytes for a validated `RpcProxyRequest::request_id` (`PR-08`).
-pub const MAX_RPC_PROXY_REQUEST_ID_LEN: usize = 128;
-
-/// Maximum unexpired replay-cache entries tracked per peer (`SEC-12`, `PR-08`, ADR 0024).
-pub const MAX_REPLAY_ENTRIES_PER_PEER: usize = 256;
-
-/// Maximum unexpired replay-cache entries tracked globally across all peers (`SEC-12`, `PR-08`, ADR 0024).
-pub const MAX_REPLAY_ENTRIES_GLOBAL: usize = 8192;
-
-/// Maximum number of `direct_addrs` accepted in a [`SignedPeerEndpointRecord`] (`PR-08`, ADR 0024).
-pub const MAX_ENDPOINT_DIRECT_ADDRS: usize = 32;
-
-/// Maximum byte length of any address or relay URL in a [`SignedPeerEndpointRecord`] (`PR-08`, ADR 0024).
-pub const MAX_ENDPOINT_ADDR_LEN: usize = 256;
+pub const MAX_RPC_PROXY_REQUEST_ID_LEN: usize = epsilon_crypto::MAX_REPLAY_REQUEST_ID_LEN;
 
 /// Strict read-only method allowlist for `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`, `[D68]`,
 /// `PR-08`, ADR 0021 OPP-12).
@@ -264,158 +255,12 @@ pub fn verify_rpc_proxy_request_envelope_v2(
     Ok(method)
 }
 
-/// Pure, deterministic, per-peer and globally bounded anti-replay cache for unary RPC proxy
-/// mutations (`SEC-09`, `SEC-12`, `PR-08`, ADR 0011, ADR 0024).
-///
-/// Strictly uses `BTreeMap` and explicit `now_ms` parameters (zero `HashMap`, zero ambient clock).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RpcReplayCache {
-    per_peer: BTreeMap<PeerId, BTreeMap<String, u64>>,
-    total_entries: usize,
-    max_per_peer: usize,
-    max_global: usize,
-}
-
-impl Default for RpcReplayCache {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RpcReplayCache {
-    /// Construct a replay cache using canonical bounds
-    /// ([`MAX_REPLAY_ENTRIES_PER_PEER`], [`MAX_REPLAY_ENTRIES_GLOBAL`]).
-    pub fn new() -> Self {
-        Self::with_limits(MAX_REPLAY_ENTRIES_PER_PEER, MAX_REPLAY_ENTRIES_GLOBAL)
-    }
-
-    /// Construct a replay cache with explicit deterministic bounds (at least 1 each).
-    pub fn with_limits(max_per_peer: usize, max_global: usize) -> Self {
-        Self {
-            per_peer: BTreeMap::new(),
-            total_entries: 0,
-            max_per_peer: max_per_peer.max(1),
-            max_global: max_global.max(1),
-        }
-    }
-
-    /// Total number of currently cached entries across all peers.
-    pub fn len(&self) -> usize {
-        self.total_entries
-    }
-
-    /// Return `true` iff no entries are cached.
-    pub fn is_empty(&self) -> bool {
-        self.total_entries == 0
-    }
-
-    /// Number of currently cached entries for `peer`.
-    pub fn peer_len(&self, peer: &PeerId) -> usize {
-        self.per_peer.get(peer).map_or(0, BTreeMap::len)
-    }
-
-    /// Deterministically prune all entries with `expires_at_ms <= now_ms` and return the count
-    /// removed.
-    pub fn prune(&mut self, now_ms: u64) -> usize {
-        let mut removed = 0usize;
-        let mut empty_peers = Vec::new();
-        for (peer, entries) in &mut self.per_peer {
-            let before = entries.len();
-            entries.retain(|_, exp| *exp > now_ms);
-            let delta = before - entries.len();
-            removed += delta;
-            if entries.is_empty() {
-                empty_peers.push(peer.clone());
-            }
-        }
-        for peer in empty_peers {
-            self.per_peer.remove(&peer);
-        }
-        self.total_entries = self.total_entries.saturating_sub(removed);
-        removed
-    }
-
-    /// Check `(peer, request_id)` for replay at `now_ms`, pruning expired entries first, and
-    /// record `(peer, request_id) -> expires_at_ms` if unseen and within quotas (`SEC-09`, `SEC-12`).
-    ///
-    /// Fails closed without evicting any other peer's entries if either the per-peer quota or
-    /// global quota is saturated.
-    pub fn check_and_record(
-        &mut self,
-        peer: PeerId,
-        request_id: &str,
-        now_ms: u64,
-        expires_at_ms: u64,
-    ) -> Result<(), String> {
-        if request_id.is_empty() || request_id.len() > MAX_RPC_PROXY_REQUEST_ID_LEN {
-            return Err(format!(
-                "invalid request_id: must be 1..={MAX_RPC_PROXY_REQUEST_ID_LEN} bytes"
-            ));
-        }
-        if request_id.chars().any(|c| c == '\0' || c.is_control()) {
-            return Err("invalid request_id: contains NUL or control characters".to_owned());
-        }
-        if expires_at_ms <= now_ms {
-            return Err(format!(
-                "request '{request_id}' already expired at {expires_at_ms} (now_ms={now_ms})"
-            ));
-        }
-
-        // First prune expired entries for this peer (fast path), and prune globally if needed
-        // before rejecting on the global quota.
-        if let Some(entries) = self.per_peer.get_mut(&peer) {
-            let before = entries.len();
-            entries.retain(|_, exp| *exp > now_ms);
-            self.total_entries = self.total_entries.saturating_sub(before - entries.len());
-            if entries.contains_key(request_id) {
-                return Err(format!(
-                    "duplicate/replayed request_id '{request_id}' for peer '{peer}'"
-                ));
-            }
-            if entries.len() >= self.max_per_peer {
-                return Err(format!(
-                    "replay cache per-peer quota ({}) exceeded for peer '{peer}'",
-                    self.max_per_peer
-                ));
-            }
-            if entries.is_empty() {
-                self.per_peer.remove(&peer);
-            }
-        }
-
-        if self.total_entries >= self.max_global {
-            self.prune(now_ms);
-            if self.total_entries >= self.max_global {
-                return Err(format!(
-                    "replay cache global quota ({}) exceeded",
-                    self.max_global
-                ));
-            }
-        }
-
-        self.per_peer
-            .entry(peer)
-            .or_default()
-            .insert(request_id.to_owned(), expires_at_ms);
-        self.total_entries += 1;
-        Ok(())
-    }
-}
-
 /// Sign a [`SignedPeerEndpointRecord`] for Layer-C self-healing address gossip (`PR-08`, ADR 0024).
 pub fn sign_peer_endpoint_record(
-    mut record: SignedPeerEndpointRecord,
+    record: SignedPeerEndpointRecord,
     signer: &dyn SignatureSigner,
 ) -> CoreResult<SignedPeerEndpointRecord> {
-    validate_peer_endpoint_record(&record)?;
-    let sig = signer.sign(&record.canonical_bytes());
-    if sig.is_empty() {
-        return Err(CoreError::InvalidEntry(
-            "peer endpoint record signature must not be empty".to_owned(),
-        ));
-    }
-    record.signature_hex = sig;
-    Ok(record)
+    epsilon_crypto::sign_peer_endpoint_record(record, signer).map_err(CoreError::from)
 }
 
 /// Verify a [`SignedPeerEndpointRecord`] against its self-attested Ed25519 `peer_id` (and
@@ -426,74 +271,8 @@ pub fn verify_signed_peer_endpoint_record(
     expected_peer: Option<&PeerId>,
     verifier: &dyn SignatureVerifier,
 ) -> CoreResult<()> {
-    validate_peer_endpoint_record(record)?;
-    if let Some(expected) = expected_peer
-        && record.peer_id != *expected
-    {
-        return Err(CoreError::InvalidState(format!(
-            "peer endpoint record peer_id '{}' does not match expected peer '{expected}'",
-            record.peer_id
-        )));
-    }
-    if record.signature_hex.is_empty() {
-        return Err(CoreError::InvalidState(format!(
-            "peer endpoint record for '{}' missing signature",
-            record.peer_id
-        )));
-    }
-    if !verifier.verify(
-        record.peer_id.as_str(),
-        &record.canonical_bytes(),
-        &record.signature_hex,
-    ) {
-        return Err(CoreError::InvalidState(format!(
-            "peer endpoint record signature verification failed for peer '{}'",
-            record.peer_id
-        )));
-    }
-    Ok(())
-}
-
-fn validate_peer_endpoint_record(record: &SignedPeerEndpointRecord) -> CoreResult<()> {
-    PeerId::parse(record.peer_id.as_str()).map_err(CoreError::InvalidEntry)?;
-    if record.endpoint_epoch_ms == 0 {
-        return Err(CoreError::InvalidEntry(
-            "peer endpoint record endpoint_epoch_ms must be > 0".to_owned(),
-        ));
-    }
-    if record.direct_addrs.len() > MAX_ENDPOINT_DIRECT_ADDRS {
-        return Err(CoreError::InvalidEntry(format!(
-            "peer endpoint record direct_addrs count {} exceeds limit {MAX_ENDPOINT_DIRECT_ADDRS}",
-            record.direct_addrs.len()
-        )));
-    }
-    for addr in &record.direct_addrs {
-        if addr.trim().is_empty() || addr.len() > MAX_ENDPOINT_ADDR_LEN {
-            return Err(CoreError::InvalidEntry(format!(
-                "invalid direct_addr in peer endpoint record: must be 1..={MAX_ENDPOINT_ADDR_LEN} bytes"
-            )));
-        }
-        if addr.chars().any(|c| c == '\0' || c.is_control()) {
-            return Err(CoreError::InvalidEntry(
-                "invalid direct_addr in peer endpoint record: contains NUL or control characters"
-                    .to_owned(),
-            ));
-        }
-    }
-    if let Some(relay_url) = &record.relay_url {
-        if relay_url.trim().is_empty() || relay_url.len() > MAX_ENDPOINT_ADDR_LEN {
-            return Err(CoreError::InvalidEntry(format!(
-                "invalid relay_url in peer endpoint record: must be 1..={MAX_ENDPOINT_ADDR_LEN} bytes"
-            )));
-        }
-        if relay_url.chars().any(|c| c == '\0' || c.is_control()) {
-            return Err(CoreError::InvalidEntry(
-                "invalid relay_url in peer endpoint record: contains NUL or control characters"
-                    .to_owned(),
-            ));
-        }
-    }
-    Ok(())
+    epsilon_crypto::verify_signed_peer_endpoint_record(record, expected_peer, verifier)
+        .map_err(CoreError::from)
 }
 
 /// Full fail-closed verification of an inbound [`RpcProxyRequest`]: checks envelope authenticity,
@@ -632,110 +411,59 @@ pub use epsilon_crypto::{
     issue_delegated_ephemeral_cert, issue_node_cert, issue_root_node_cert, verify_node_cert,
 };
 
-/// Deterministic Personal Mesh peer directory with cascading revocation (`[D66]`, `[D67]`, ADR 0019).
+/// Deterministic Personal Mesh peer directory with cascading revocation (`[D66]`, `[D67]`, ADR 0019),
+/// delegating to [`epsilon_crypto::GenericPeerStore`] specialized to [`ProjectSlug`] scopes.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PeerStore {
-    #[serde(default)]
-    pub peers: BTreeMap<PeerId, PeerRecord>,
-    #[serde(default)]
-    pub revoked_cert_ids: BTreeSet<String>,
-    #[serde(default)]
-    pub revoked_peers: BTreeSet<PeerId>,
+#[serde(transparent)]
+pub struct PeerStore(epsilon_crypto::GenericPeerStore<ProjectSlug>);
+
+impl Deref for PeerStore {
+    type Target = epsilon_crypto::GenericPeerStore<ProjectSlug>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for PeerStore {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl PeerStore {
     pub fn new() -> Self {
-        Self::default()
+        Self(epsilon_crypto::GenericPeerStore::new())
     }
 
     pub fn peers(&self) -> &BTreeMap<PeerId, PeerRecord> {
-        &self.peers
+        self.0.peers()
     }
 
     pub fn get_peer(&self, peer_id: &PeerId) -> Option<&PeerRecord> {
-        self.peers.get(peer_id)
+        self.0.get_peer(peer_id)
     }
 
     pub fn revoked_cert_ids(&self) -> &BTreeSet<String> {
-        &self.revoked_cert_ids
+        self.0.revoked_cert_ids()
     }
 
     pub fn revoked_peers(&self) -> &BTreeSet<PeerId> {
-        &self.revoked_peers
+        self.0.revoked_peers()
     }
 
     pub fn is_peer_revoked(&self, peer_id: &PeerId) -> bool {
-        self.revoked_peers.contains(peer_id)
-            || self.peers.get(peer_id).is_some_and(|record| record.revoked)
+        self.0.is_peer_revoked(peer_id)
     }
 
     pub fn is_cert_revoked(&self, cert_id: &str) -> bool {
-        self.revoked_cert_ids.contains(cert_id)
+        self.0.is_cert_revoked(cert_id)
     }
 
     /// Insert or update a verified [`PeerRecord`], failing closed if the peer, its cert, or its
     /// enrolling delegate is already revoked (`PR-08`).
     pub fn upsert_peer(&mut self, record: PeerRecord) -> CoreResult<()> {
-        PeerId::parse(record.peer_id.as_str()).map_err(CoreError::InvalidEntry)?;
-        validate_node_label(&record.label)?;
-        validate_cert_id(&record.cert.claims.cert_id)?;
-
-        if record.cert.claims.peer_id != record.peer_id {
-            return Err(CoreError::InvalidEntry(format!(
-                "peer record peer_id '{}' does not match cert peer_id '{}'",
-                record.peer_id, record.cert.claims.peer_id
-            )));
-        }
-        if record.cert.claims.trust_tier != record.trust_tier {
-            return Err(CoreError::InvalidEntry(format!(
-                "peer record trust_tier '{}' does not match cert trust_tier '{}'",
-                record.trust_tier, record.cert.claims.trust_tier
-            )));
-        }
-        if record.cert.claims.can_enroll_ephemeral != record.can_enroll_ephemeral {
-            return Err(CoreError::InvalidEntry(
-                "peer record can_enroll_ephemeral does not match cert claims".to_owned(),
-            ));
-        }
-        if record.enrolled_by_cert_id != record.cert.claims.issuer_cert_id {
-            return Err(CoreError::InvalidEntry(
-                "peer record enrolled_by_cert_id does not match cert issuer_cert_id".to_owned(),
-            ));
-        }
-        if record.revoked {
-            return Err(CoreError::InvalidState(format!(
-                "refusing to upsert already-revoked peer '{}'",
-                record.peer_id
-            )));
-        }
-        if self.revoked_peers.contains(&record.peer_id)
-            || self.revoked_cert_ids.contains(&record.cert.claims.cert_id)
-        {
-            return Err(CoreError::InvalidState(format!(
-                "peer '{}' or cert '{}' is revoked",
-                record.peer_id, record.cert.claims.cert_id
-            )));
-        }
-        if let Some(ref issuer_cert_id) = record.enrolled_by_cert_id
-            && self.revoked_cert_ids.contains(issuer_cert_id)
-        {
-            return Err(CoreError::InvalidState(format!(
-                "enrolling delegate cert '{issuer_cert_id}' for peer '{}' has been revoked",
-                record.peer_id
-            )));
-        }
-        if let Some(delegate) = record.cert.delegation_chain.as_deref()
-            && (self.revoked_peers.contains(&delegate.claims.peer_id)
-                || self.revoked_cert_ids.contains(&delegate.claims.cert_id))
-        {
-            return Err(CoreError::InvalidState(format!(
-                "enrolling delegate '{}' for peer '{}' has been revoked",
-                delegate.claims.peer_id, record.peer_id
-            )));
-        }
-
-        self.peers.insert(record.peer_id.clone(), record);
-        Ok(())
+        self.0.upsert_peer(record).map_err(CoreError::from)
     }
 
     /// Revoke `peer_id` and cascade revocation to every delegated `EphemeralVm` enrolled by that
@@ -743,16 +471,7 @@ impl PeerStore {
     ///
     /// Returns the deterministically sorted list of all affected [`PeerId`]s.
     pub fn revoke_peer(&mut self, peer_id: &PeerId) -> Vec<PeerId> {
-        self.revoked_peers.insert(peer_id.clone());
-        let mut affected = BTreeSet::new();
-        affected.insert(peer_id.clone());
-        if let Some(record) = self.peers.get_mut(peer_id) {
-            record.revoked = true;
-            self.revoked_cert_ids
-                .insert(record.cert.claims.cert_id.clone());
-        }
-        self.cascade_revocations(&mut affected);
-        affected.into_iter().collect()
+        self.0.revoke_peer(peer_id)
     }
 
     /// Revoke `cert_id` and cascade revocation to every peer holding that certificate AND every
@@ -760,96 +479,13 @@ impl PeerStore {
     ///
     /// Returns the deterministically sorted list of all affected [`PeerId`]s.
     pub fn revoke_cert_id(&mut self, cert_id: impl Into<String>) -> Vec<PeerId> {
-        let cert_id = cert_id.into();
-        self.revoked_cert_ids.insert(cert_id);
-        let mut affected = BTreeSet::new();
-        self.cascade_revocations(&mut affected);
-        affected.into_iter().collect()
+        self.0.revoke_cert_id(cert_id)
     }
 
     /// Propagate all peer and certificate revocations from this store into `authz`.
     pub fn sync_revocations_to(&self, authz: &mut MeshNodeAuthorizer) {
-        for cert_id in &self.revoked_cert_ids {
-            authz.revoke_cert(cert_id.clone());
-        }
-        for peer_id in &self.revoked_peers {
-            authz.revoke_peer(peer_id.clone());
-        }
+        self.0.sync_revocations_to(authz.as_inner_mut());
     }
-
-    fn cascade_revocations(&mut self, affected: &mut BTreeSet<PeerId>) {
-        loop {
-            let mut newly_revoked = Vec::new();
-            for (peer_id, record) in &self.peers {
-                let matches_revocation = self.revoked_peers.contains(peer_id)
-                    || self.revoked_cert_ids.contains(&record.cert.claims.cert_id)
-                    || record
-                        .enrolled_by_cert_id
-                        .as_ref()
-                        .is_some_and(|id| self.revoked_cert_ids.contains(id))
-                    || record
-                        .cert
-                        .claims
-                        .issuer_cert_id
-                        .as_ref()
-                        .is_some_and(|id| self.revoked_cert_ids.contains(id))
-                    || record.cert.delegation_chain.as_deref().is_some_and(|d| {
-                        self.revoked_peers.contains(&d.claims.peer_id)
-                            || self.revoked_cert_ids.contains(&d.claims.cert_id)
-                    });
-
-                if matches_revocation {
-                    let needs_update = !record.revoked
-                        || !self.revoked_peers.contains(peer_id)
-                        || !self.revoked_cert_ids.contains(&record.cert.claims.cert_id)
-                        || !affected.contains(peer_id);
-                    if needs_update {
-                        newly_revoked.push((peer_id.clone(), record.cert.claims.cert_id.clone()));
-                    }
-                }
-            }
-
-            if newly_revoked.is_empty() {
-                break;
-            }
-            for (peer_id, cert_id) in newly_revoked {
-                if let Some(record) = self.peers.get_mut(&peer_id) {
-                    record.revoked = true;
-                }
-                self.revoked_peers.insert(peer_id.clone());
-                self.revoked_cert_ids.insert(cert_id);
-                affected.insert(peer_id);
-            }
-        }
-    }
-}
-
-fn validate_cert_id(cert_id: &str) -> CoreResult<()> {
-    if cert_id.is_empty() || cert_id.len() > MAX_CERT_ID_LEN {
-        return Err(CoreError::InvalidEntry(format!(
-            "invalid cert_id: must be 1..={MAX_CERT_ID_LEN} bytes"
-        )));
-    }
-    if cert_id.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CoreError::InvalidEntry(
-            "invalid cert_id: contains NUL or control characters".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn validate_node_label(label: &str) -> CoreResult<()> {
-    if label.trim().is_empty() || label.len() > MAX_NODE_LABEL_LEN {
-        return Err(CoreError::InvalidEntry(format!(
-            "invalid node label: must be non-empty and at most {MAX_NODE_LABEL_LEN} bytes"
-        )));
-    }
-    if label.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(CoreError::InvalidEntry(
-            "invalid node label: contains NUL or control characters".to_owned(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]
