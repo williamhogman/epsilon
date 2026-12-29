@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub use mesh_wire::identity::{
+    MAX_PEER_ID_LEN, PeerId, RPC_PROTOCOL_VERSION_CURRENT, RPC_PROTOCOL_VERSION_MIN, TransportLayer,
+};
+
 use crate::project::ProjectSlug;
 use crate::swarm::{BoardEntryKind, BoardPayload, BoardResolution, MemberState, SwarmId};
-
-/// Maximum length in bytes for a validated [`PeerId`].
-pub const MAX_PEER_ID_LEN: usize = 128;
 
 /// Canonical ALPN identifier for offline multi-master swarm sync frames (ADR 0016).
 pub const ALPN_SWARM_SYNC: &str = "epsilon/swarm-sync/1";
@@ -35,96 +35,6 @@ pub const EPSILON_PAIR_ALPN: &[u8] = b"/epsilon/pair/1";
 
 /// Canonical sub-ALPN identifier for full-duplex NDJSON RPC streams (`mesh.tunnel.open`, ADR 0024).
 pub const ALPN_RPC_STREAM: &str = "epsilon/rpc-stream/1";
-
-/// Minimum supported RPC wire protocol version for cross-node negotiation (ADR 0024).
-pub const RPC_PROTOCOL_VERSION_MIN: u32 = 1;
-
-/// Current RPC wire protocol version advertised during cross-node negotiation (ADR 0024).
-pub const RPC_PROTOCOL_VERSION_CURRENT: u32 = 2;
-
-/// Validated opaque peer identity (for example a hex or base32 Ed25519 EndpointId).
-///
-/// Must be 1..=128 ASCII bytes containing strictly alphanumeric characters, `-`, or `_` (`PR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PeerId(pub String);
-
-impl PeerId {
-    /// Return `true` iff `raw` is a valid peer identity (`1..=128` ASCII `[A-Za-z0-9_-]`).
-    pub fn is_valid(raw: &str) -> bool {
-        let bytes = raw.as_bytes();
-        if bytes.is_empty() || bytes.len() > MAX_PEER_ID_LEN {
-            return false;
-        }
-        bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b'_')
-    }
-
-    /// Validate and construct a [`PeerId`], failing closed on invalid characters or length.
-    pub fn parse(raw: impl Into<String>) -> Result<Self, String> {
-        let s = raw.into();
-        if !Self::is_valid(&s) {
-            return Err(format!(
-                "invalid peer id '{s}': must be 1..={MAX_PEER_ID_LEN} ASCII alphanumeric, '-', or '_' characters"
-            ));
-        }
-        Ok(Self(s))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for PeerId {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for PeerId {
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
-impl AsRef<str> for PeerId {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for PeerId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Transport layer backing a `BusTransport` connection (`[D43]`, ADR 0016).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TransportLayer {
-    LocalUnix,
-    SshStdio,
-    IrohQuic,
-}
-
-impl TransportLayer {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::LocalUnix => "local_unix",
-            Self::SshStdio => "ssh_stdio",
-            Self::IrohQuic => "iroh_quic",
-        }
-    }
-}
-
-impl fmt::Display for TransportLayer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Capability-scoped peer role attested by a swarm join certificate (`[D39]` `[D50]`, ADR 0016).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

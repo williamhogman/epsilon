@@ -5,6 +5,7 @@ members = [
     "libs/ssrf-http",
     "libs/agent-patch",
     "libs/iui",
+    "libs/mesh-wire",
     "crates/epsilon-proto",
     "crates/epsilon-iui",
     "crates/epsilon-crypto",
@@ -36,6 +37,7 @@ qr-pure = { path = "libs/qr-pure" }
 ssrf-http = { path = "libs/ssrf-http" }
 agent-patch = { path = "libs/agent-patch" }
 iui = { path = "libs/iui" }
+mesh-wire = { path = "libs/mesh-wire" }
 epsilon-proto = { path = "crates/epsilon-proto" }
 epsilon-iui = { path = "crates/epsilon-iui" }
 epsilon-crypto = { path = "crates/epsilon-crypto" }
