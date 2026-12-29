@@ -2,8 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
 
-use epsilon_cli::eval::schema::CaseStatus::{Error, Fail, Pass};
-use epsilon_cli::eval::schema::{CaseStatus, EvalReport, compute_summary};
+use epsilon_eval::schema::CaseStatus::{Error, Fail, Pass};
+use epsilon_eval::schema::{CaseStatus, EvalReport, compute_summary};
 
 const VISUAL: &str = "visual-webui-markdown-escaped-pipe";
 
@@ -12,7 +12,8 @@ fn run(dir: &Path, trials: usize, ids: &[&str]) -> Output {
         .env("EPSILON_REPO_ROOT", dir)
         .arg("--evals-dir")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../evals"))
-        .args(["--epsilon-bin", env!("CARGO_BIN_EXE_epsilon")])
+        // Visual cases run in-process without spawning `epsilon`; pass an existing file path.
+        .args(["--epsilon-bin", env!("CARGO_BIN_EXE_epsilon-eval")])
         .args(["run", "--trials", &trials.to_string(), "--out"])
         .arg(dir.join("reports/out.json"))
         .args(ids)

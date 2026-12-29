@@ -5,7 +5,6 @@ pub mod contract_runner;
 pub mod mock_server;
 pub mod sandbox;
 pub mod schema;
-pub mod toml_lite;
 pub mod trajectory_runner;
 pub mod visual_runner;
 

@@ -7,7 +7,6 @@ pub mod bus;
 pub mod card;
 pub mod commands;
 pub mod connect;
-pub mod eval;
 pub mod mesh;
 pub mod patch;
 pub mod policy_inbox;

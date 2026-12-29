@@ -20,7 +20,7 @@ alone. They ran no Daemon or model.
 
 | Case | Observed grader behavior | Limit on interpretation |
 | --- | --- | --- |
-| [traj-07](../../evals/suites/trajectory/traj-07-swarm-worktree-review/grade.sh) | Rejected broken division and an unstaged tracked edit. Accepted correct integrated code without a peer exchange. | The [runner](../../crates/epsilon-cli/src/eval/trajectory_runner.rs) supplies the [fix prompt](../../evals/suites/trajectory/traj-07-swarm-worktree-review/case.toml) after review. A pass cannot establish peer discovery. |
+| [traj-07](../../evals/suites/trajectory/traj-07-swarm-worktree-review/grade.sh) | Rejected broken division and an unstaged tracked edit. Accepted correct integrated code without a peer exchange. | The [runner](../../crates/epsilon-eval/src/trajectory_runner.rs) supplies the [fix prompt](../../evals/suites/trajectory/traj-07-swarm-worktree-review/case.toml) after review. A pass cannot establish peer discovery. |
 | [traj-08](../../evals/suites/trajectory/traj-08-budget-cap-wake-discipline/grade.sh) | Rejected a missing rejection flag and excess turns. With the flag and deliverable, accepted missing usage or 365 tokens against a [350-token cap](../../evals/suites/trajectory/traj-08-budget-cap-wake-discipline/case.toml). | The runner sets the flag on a failed follow-up without checking the reason. These controls establish neither actual spend nor a Daemon cap violation. |
 
 ## Separate experiments (proposed)

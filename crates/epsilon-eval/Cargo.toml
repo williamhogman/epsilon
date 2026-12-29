@@ -1,0 +1,37 @@
+[package]
+name = "epsilon-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "epsilon_eval"
+path = "src/lib.rs"
+
+[[bin]]
+name = "epsilon-eval"
+path = "src/main.rs"
+
+[dependencies]
+bytes = { workspace = true }
+clap = { workspace = true }
+epsilon-cli = { path = "../epsilon-cli" }
+epsilon-core = { workspace = true }
+epsilon-daemon = { workspace = true }
+epsilon-proto = { workspace = true }
+epsilon-tui = { workspace = true }
+epsilon-web = { workspace = true }
+epsilon-web-ui = { workspace = true }
+http = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+libc = { workspace = true }

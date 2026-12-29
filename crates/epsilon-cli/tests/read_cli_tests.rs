@@ -1,9 +1,8 @@
 //! End-to-end binary integration tests for `epsilon read`.
 //!
 //! Runs the compiled `epsilon` binary hermetically with no daemon running to verify every
-//! `epsilon read` mode, range syntax, hashline contract, structural outline, `--around` block
-//! extractor, progressive auto-outline default, per-line truncation cap, JSON schema, and
-//! fail-closed error behavior.
+//! `epsilon read` mode, range syntax, hashline contract, bounded progressive preview default,
+//! per-line truncation cap, JSON schema, and fail-closed error behavior.
 
 use std::fs;
 use std::process::{Command, Output};
@@ -129,7 +128,7 @@ fn e2e_read_inline_multi_range_tail_and_byte_cap_continuation() {
 }
 
 #[test]
-fn e2e_read_smart_progressive_default_and_outline_and_around() {
+fn e2e_read_smart_progressive_default() {
     let dir = TempDir::new().unwrap();
     let rs = dir.path().join("big.rs");
     let mut src = String::new();
@@ -142,37 +141,15 @@ fn e2e_read_smart_progressive_default_and_outline_and_around() {
     }
     fs::write(&rs, &src).unwrap(); // 325 lines (> 250 default)
 
-    // Progressive default: outline + 40-line preview + actionable footer
+    // Bounded progressive default: 40-line preview + actionable footer
     let out = run_epsilon_read(&[rs.to_str().unwrap()]);
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("# Outline"));
-    assert!(stdout.contains("pub fn handler_1(v: usize) -> usize [L1-L5]"));
     assert!(stdout.contains("# Preview (first 40 lines)"));
     assert!(stdout.contains("40|}"));
     assert!(!stdout.contains("41|pub fn handler_9"));
     assert!(stdout.contains("325 lines"));
     assert!(stdout.contains("Use: epsilon read"));
-
-    // Explicit `--outline`
-    let out = run_epsilon_read(&["--outline", rs.to_str().unwrap()]);
-    assert!(out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("pub fn handler_65(v: usize) -> usize [L321-L325]"));
-    assert!(!stdout.contains("1|pub fn"));
-
-    // `--around` extracts exact enclosing function block
-    let out = run_epsilon_read(&["--around", "323", "-H", rs.to_str().unwrap()]);
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("321:"));
-    assert!(stdout.contains("|pub fn handler_65(v: usize) -> usize {"));
-    assert!(stdout.contains("325:"));
-    assert!(!stdout.contains("handler_64"));
 }
 
 #[test]
@@ -272,10 +249,6 @@ fn e2e_read_fail_closed_on_images_binaries_dirs_missing_and_bad_ranges() {
 
     // 7. Conflicting flags fail closed
     let out = run_epsilon_read(&["--raw", "--hashline", txt.to_str().unwrap()]);
-    assert!(!out.status.success());
-    let out = run_epsilon_read(&["--outline", "--around", "1", txt.to_str().unwrap()]);
-    assert!(!out.status.success());
-    let out = run_epsilon_read(&["--around", "0", txt.to_str().unwrap()]);
     assert!(!out.status.success());
 }
 
