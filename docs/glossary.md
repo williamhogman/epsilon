@@ -1,6 +1,6 @@
 # Glossary
 
-Status: Draft v4 (2026-12-26). Canonical vocabulary for `epsilon`. Use these
+Status: Draft v5 (2026-12-29). Canonical vocabulary for `epsilon`. Use these
 terms with their exact meanings; do not coin synonyms.
 
 - **Agent loop**: One turn cycle of projecting the active session branch to a
@@ -59,6 +59,10 @@ terms with their exact meanings; do not coin synonyms.
 - **MCP CLI bridge**: Daemon-managed persistent MCP server connections exposed
   to agents on demand via `epsilon mcp` subcommands inside `bash` `[D26]`
   `[D32]` (ADR 0006).
+- **NoiseRouteMux**: Bidirectional multiplexed routing layer in
+  `libs/mesh-wire` carrying end-to-end encrypted `Noise_IK` streams across
+  Tier A blind relays without exposing plaintext RPCs or payloads `[D91]`
+  (ADR 0029).
 - **Personal Mesh**: Zero-trust multi-project, multi-node P2P overlay linking
   `OwnerDevice`, `DevServer`, and `EphemeralVm` nodes over `iroh` QUIC and
   mTLS certificates with receiver-side inbound policy `[D66]` `[D67]` `[D68]`
@@ -90,6 +94,10 @@ terms with their exact meanings; do not coin synonyms.
   replicating `BoardEntry`, `SessionAppend`, content-addressed `MemoryWrite`,
   `CardTriage`, and `LeaseGrant` ops with offline convergence `[D40]` `[D80]`
   `[D85]` (ADR 0021).
+- **Sealed Directory v2**: Blinded AEAD-sealed directory records in
+  `libs/trustless-coord` carrying `SubtreePlacementHint` and
+  `ActiveFocusPointer` for cross-device `AgentTree` routing while excluding
+  `SEC-11` `Sealed` projects `[D91]` (ADR 0027, ADR 0028, ADR 0029).
 - **Seam**: A Rust trait boundary separating pure core logic from real OS,
   clock, RNG, filesystem, process, workspace, MCP, `BusTransport`, or
   multi-provider `ModelClient` (Gemini/OpenAI) network I/O `[D6]` (ADR 0013,
@@ -106,12 +114,23 @@ terms with their exact meanings; do not coin synonyms.
   the system prompt and whose body is read on demand `[D25]` `[D28]` (ADR 0006).
 - **Slice**: A narrowly scoped implementation change assigned to one Maker in an
   isolated git worktree `[D3]`.
+- **SnapshotSlot**: Encrypted warm-start state slot paired with a signed causal
+  `DeltaTail` on a Tier A blind relay so waking clients render recent state
+  immediately while excluding `SEC-11` `Sealed` projects `[D91]` (ADR 0029).
 - **Steer queue**: Urgent messages injected immediately after the currently
   running tool finishes, skipping remaining unstarted tool calls in that batch
   `[D14]` (ADR 0004).
 - **Swarm**: A coordinated `AgentTree` subtree whose members share a
   `BoardBinding` durable JSONL Board, `@mention` wake-ups, and isolated
   worktrees `[D12]` `[D21]` `[D86]` (ADR 0007, ADR 0028).
+- **Tier A blind relay**: Zero-trust coordinator substrate in
+  `libs/trustless-coord` and `epsilon-coord` holding only opaque ciphertext,
+  signed causal tails, blinded directory/push metadata, and availability-only
+  `WebhookRelay` wake forwarding `[D89]` `[D91]` (ADR 0027, ADR 0029).
+- **Tier B personal coordinator sidecar**: Opt-in user-operated sidecar or
+  plugin strictly outside `libs/trustless-coord` providing operator conveniences
+  such as X25519 forward-sealed webhooks, WoL/VM auto-wake, and device-aware
+  push coalescing `[D91]` (ADR 0029).
 - **Tree path**: Slash-delimited addressing syntax (`/` for root, `/<project>`,
   `/<project>/<node>/<child>`, relative `..`, `./<child>`, `@<sibling>`,
   `id:<id>`) used by `epsilon send` and `agent.*` commands `[D87]` (ADR 0028).

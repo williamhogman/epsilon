@@ -1,14 +1,15 @@
 # Architecture decision records
 
-Status: Draft v2 (2026-12-26). Keeping ADRs, owner-led design, and the lean
+Status: Draft v3 (2026-12-29). Keeping ADRs, owner-led design, and the lean
 risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
 Architectural ADRs 0003 through 0010, 0013, 0014, 0016 through 0021, and 0025
-through 0028 are Accepted by owner design decisions `[D3]`, `[D13]` through
+through 0029 are Accepted by owner design decisions `[D3]`, `[D13]` through
 `[D62]`, `[D66]` through `[D71]`, `[D73]` through `[D76]`, `[D78]`, `[D80]`,
-`[D84]`, `[D85]`, and `[D86]` through `[D88]` (ADR 0021 supersedes ADR 0014's
+`[D84]`, `[D85]`, and `[D86]` through `[D91]` (ADR 0021 supersedes ADR 0014's
 bespoke `UserAgentStore`; ADR 0028 supersedes ADR 0014's three-tier split while
 preserving `[D45]`, `[D56]`, `[D57]`, `[D58]`, and `PR-02` shims, and refines
-ADRs 0007, 0019, 0020, 0021, and 0025).
+ADRs 0007, 0019, 0020, 0021, and 0025; ADR 0029 extends ADR 0027 with Tier A
+blind relay UX primitives, Tier B sidecar boundaries, and Tier C red lines).
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -18,6 +19,7 @@ Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [primitives and hyperrepo interview](../interviews/2026-12-14-primitives-and-hyperrepo-interview.md),
 [megacooking primitives interview](../interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md),
 [agent tree unification interview](../interviews/2026-12-26-agent-tree-unification-interview.md),
+[first-party relay UX interview](../interviews/2026-12-29-first-party-relay-ux-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -101,3 +103,4 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0026](0026-epsilon-intelligent-ui.md) | Epsilon Intelligent UI: Layer 1 pure-Rust streaming compiler, 4-tier execution ladder, and CardKind::Interactive | Accepted | Owner [D3] |
 | [0027](0027-trustless-global-coordinator-and-multiplayer-foundation.md) | Trustless global coordinator (epsilon-coord) and cross-CA multiplayer foundation | Accepted | Owner [D3] |
 | [0028](0028-unified-agent-tree-primitive.md) | Unified AgentTree primitive and epsilon send CLI | Accepted | Owner [D86], [D87], [D88] |
+| [0029](0029-first-party-zero-trust-relay-ux.md) | 1st-Party Zero-Trust Relay UX | Accepted | Owner [D89], [D90], [D91] |
