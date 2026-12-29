@@ -145,8 +145,26 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
     let ssh_key = cli.ssh_key.clone();
     let transport = DaemonTransport::resolve(&cli, endpoints.clone(), autostart)?;
 
+    if cli.swarm.is_some() && cli.command.is_some() {
+        return Err(CliError::Usage(
+            "top-level `--swarm` attaches the interactive TUI to a swarm; pass `--swarm <id>` after the subcommand instead (or run `epsilon --swarm <id>`)"
+                .to_owned(),
+        ));
+    }
+
     match cli.command {
-        None => run_tui_command(transport, TuiArgs::default(), true).await,
+        None => {
+            let offer_inline_setup = cli.swarm.is_none();
+            run_tui_command(
+                transport,
+                TuiArgs {
+                    swarm: cli.swarm,
+                    ..TuiArgs::default()
+                },
+                offer_inline_setup,
+            )
+            .await
+        }
         Some(Commands::Setup(args)) => {
             transport.require_local("setup")?;
             run_setup_command(&endpoints, args).await
@@ -281,10 +299,16 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = transport.connect().await?;
             run_mcp_command(conn.client(), conn.is_remote(), args).await
         }
-        Some(Commands::Compute(args)) => {
-            let conn = transport.connect().await?;
-            run_compute_command(conn.client(), &endpoints.home_dir, args).await
-        }
+        Some(Commands::Compute(args)) => match args.command {
+            ComputeCommands::Init { path, force } => {
+                transport.require_local("compute init")?;
+                compute::run_compute_init_command(&endpoints, path, force, args.json)
+            }
+            _ => {
+                let conn = transport.connect().await?;
+                run_compute_command(conn.client(), &endpoints, args).await
+            }
+        },
         Some(Commands::Cache(args)) => {
             let conn = transport.connect().await?;
             run_cache_command(conn.client(), args).await

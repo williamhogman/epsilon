@@ -1149,6 +1149,8 @@ fn web_cli_parses_defaults_and_flags() {
             port: DEFAULT_WEB_PORT,
             wasm: None,
             open: false,
+            no_open: false,
+            allow_missing_wasm: false,
             json: false,
             allow_relays: ref relays,
             allow_any_wss: false,
@@ -1163,6 +1165,7 @@ fn web_cli_parses_defaults_and_flags() {
         "--wasm",
         "/tmp/custom.wasm",
         "--open",
+        "--allow-missing-wasm",
         "--json",
         "--allow-relay",
         "wss://relay.example.com",
@@ -1175,11 +1178,185 @@ fn web_cli_parses_defaults_and_flags() {
             port: 0,
             wasm: Some(ref p),
             open: true,
+            no_open: false,
+            allow_missing_wasm: true,
             json: true,
             allow_relays: ref relays,
             allow_any_wss: true,
         })) if p == Path::new("/tmp/custom.wasm") && relays == &["wss://relay.example.com"]
     ));
+
+    let cli_no_open =
+        parse_cli_from(["epsilon", "web", "--no-open"]).expect("web --no-open parses");
+    assert!(matches!(
+        cli_no_open.command,
+        Some(Commands::Web(WebArgs {
+            open: false,
+            no_open: true,
+            ..
+        }))
+    ));
+
+    assert!(
+        parse_cli_from(["epsilon", "web", "--open", "--no-open"]).is_err(),
+        "--open and --no-open must conflict fail-closed"
+    );
+}
+
+#[test]
+fn should_open_browser_covers_all_flag_and_tty_combinations() {
+    use super::tui_web::should_open_browser;
+
+    for open in [false, true] {
+        for no_open in [false, true] {
+            for json in [false, true] {
+                for stdout_is_tty in [false, true] {
+                    let expected = if no_open {
+                        false
+                    } else if open {
+                        true
+                    } else if json {
+                        false
+                    } else {
+                        stdout_is_tty
+                    };
+                    assert_eq!(
+                        should_open_browser(open, no_open, json, stdout_is_tty),
+                        expected,
+                        "mismatch for open={open} no_open={no_open} json={json} tty={stdout_is_tty}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn swarm_create_prompt_flags_and_top_level_swarm_tui_attach_parse_cleanly() {
+    use clap::CommandFactory as _;
+    Cli::command().debug_assert();
+
+    let with_prompt = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "create",
+        "Demo Swarm",
+        "--prompt",
+        "Audit the test suite",
+    ])
+    .expect("swarm create --prompt parses");
+    assert!(matches!(
+        with_prompt.command,
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Create {
+                ref title,
+                prompt: Some(ref p),
+                prompt_file: None,
+                ..
+            },
+            ..
+        })) if title == "Demo Swarm" && p == "Audit the test suite"
+    ));
+
+    let with_file = parse_cli_from([
+        "epsilon",
+        "swarm",
+        "create",
+        "Demo Swarm",
+        "--prompt-file",
+        "/tmp/task.md",
+    ])
+    .expect("swarm create --prompt-file parses");
+    assert!(matches!(
+        with_file.command,
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Create {
+                prompt: None,
+                prompt_file: Some(ref f),
+                ..
+            },
+            ..
+        })) if f == "/tmp/task.md"
+    ));
+
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "swarm",
+            "create",
+            "Demo Swarm",
+            "--prompt",
+            "inline",
+            "--prompt-file",
+            "/tmp/task.md",
+        ])
+        .is_err(),
+        "--prompt and --prompt-file must conflict fail-closed"
+    );
+
+    let root_swarm =
+        parse_cli_from(["epsilon", "--swarm", "sw-demo"]).expect("top-level --swarm parses");
+    assert_eq!(root_swarm.swarm.as_deref(), Some("sw-demo"));
+    assert!(root_swarm.command.is_none());
+
+    let tui_swarm =
+        parse_cli_from(["epsilon", "tui", "--swarm", "sw-demo"]).expect("tui --swarm parses");
+    assert!(matches!(
+        tui_swarm.command,
+        Some(Commands::Tui(TuiArgs {
+            swarm: Some(ref sw),
+            session: None,
+            ..
+        })) if sw == "sw-demo"
+    ));
+
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "tui",
+            "--swarm",
+            "sw-demo",
+            "--session",
+            "sess-1"
+        ])
+        .is_err(),
+        "tui --swarm and --session must conflict"
+    );
+
+    // Subcommand --swarm flags must remain unaffected by non-global root --swarm.
+    let sub_status = parse_cli_from(["epsilon", "swarm", "status", "--swarm", "sw-demo"])
+        .expect("swarm status --swarm parses");
+    assert!(sub_status.swarm.is_none());
+    let sub_post = parse_cli_from(["epsilon", "board", "post", "--swarm", "sw-demo", "hi"])
+        .expect("board post --swarm parses");
+    assert!(sub_post.swarm.is_none());
+}
+
+#[test]
+fn resolve_initial_swarm_prompt_validates_inline_file_and_empty_inputs() {
+    use super::swarm::resolve_initial_swarm_prompt;
+
+    assert_eq!(resolve_initial_swarm_prompt(None, None).unwrap(), None);
+    assert_eq!(
+        resolve_initial_swarm_prompt(Some("hello world".to_owned()), None).unwrap(),
+        Some("hello world".to_owned())
+    );
+    assert!(resolve_initial_swarm_prompt(Some("   \n\t  ".to_owned()), None).is_err());
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing = dir.path().join("does-not-exist.md");
+    assert!(resolve_initial_swarm_prompt(None, Some(missing.to_str().unwrap())).is_err());
+
+    let empty_file = dir.path().join("empty.md");
+    std::fs::write(&empty_file, "   \n").expect("write empty file");
+    assert!(resolve_initial_swarm_prompt(None, Some(empty_file.to_str().unwrap())).is_err());
+
+    let valid_file = dir.path().join("task.md");
+    std::fs::write(&valid_file, "Implement feature X\n").expect("write task file");
+    assert_eq!(
+        resolve_initial_swarm_prompt(None, Some(valid_file.to_str().unwrap())).unwrap(),
+        Some("Implement feature X\n".to_owned())
+    );
 }
 #[test]
 fn cli_parses_cp_and_git_sync_and_ssh_key_subcommands() {

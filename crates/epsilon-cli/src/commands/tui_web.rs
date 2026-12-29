@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use epsilon_proto::{
     DaemonEvent, DirenvMode, EntryKind, EventEnvelope, EventScope, PromptMode, SessionId,
-    SessionState, StreamChannel, SystemNoticeKind,
+    SessionState, StreamChannel, SwarmRoster, SystemNoticeKind,
 };
 use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TuiTransport, run_tui};
 use epsilon_web::{WASM_MAGIC, WasmAssetSource, WebServer, WebServerConfig};
@@ -46,6 +46,33 @@ pub(super) async fn run_attach_command(
 // -----------------------------------------------------------------------------
 
 pub(super) const WEB_WASM_BUILD_HINT: &str = "cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release (then pass --wasm target/wasm32-unknown-unknown/release/epsilon_web_ui.wasm, or install via Nix with `nix profile install .`)";
+
+pub(super) fn should_open_browser(
+    open: bool,
+    no_open: bool,
+    json: bool,
+    stdout_is_tty: bool,
+) -> bool {
+    if no_open {
+        false
+    } else if open {
+        true
+    } else if json {
+        false
+    } else {
+        stdout_is_tty
+    }
+}
+
+pub(super) fn missing_web_wasm_error() -> String {
+    "epsilon_web_ui.wasm was not found; refusing to serve an empty web UI.\n\
+Next steps:\n\
+  1. Build locally: cargo build -p epsilon-web-ui --target wasm32-unknown-unknown --release (or pass --wasm <path>)\n\
+  2. Install via Nix (bundles CLI + WASM): nix profile install .\n\
+  3. Pair a Hosted PWA browser: epsilon pair web\n\
+  4. Or pass --allow-missing-wasm for headless HTTP/WS API mode"
+        .to_owned()
+}
 
 fn validate_wasm_file(path: &Path) -> CliResult<()> {
     let meta = fs::metadata(path).map_err(|err| {
@@ -128,11 +155,26 @@ fn open_url_in_browser(url: &str) {
 }
 
 pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) -> CliResult<()> {
+    if let DaemonTransport::SshFallback {
+        ref host,
+        ref identity_key,
+    } = *transport
+    {
+        validate_ssh_host(host)?;
+        if let Some(key) = identity_key {
+            validate_ssh_key_path(key)?;
+        }
+    }
+
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let (wasm_source, wasm_loaded) =
         resolve_web_wasm_source(args.wasm.as_deref(), exe_dir.as_deref())?;
+
+    if !wasm_loaded && !args.allow_missing_wasm {
+        return Err(CliError::Usage(missing_web_wasm_error()));
+    }
 
     // Ensure the target daemon (local, iroh mesh node, or SSH fallback) is reachable before
     // binding the local loopback HTTP/WS bridge.
@@ -188,7 +230,12 @@ pub(super) async fn run_web_command(transport: &DaemonTransport, args: WebArgs) 
         out.flush()?;
     }
 
-    if args.open {
+    if should_open_browser(
+        args.open,
+        args.no_open,
+        args.json,
+        io::stdout().is_terminal(),
+    ) {
         open_url_in_browser(&url);
     }
 
@@ -263,7 +310,7 @@ pub(super) async fn run_tui_command(
 
     let local_endpoints_for_setup = match &transport {
         DaemonTransport::LocalSocket { endpoints, .. }
-            if offer_inline_setup && args.session.is_none() =>
+            if offer_inline_setup && args.session.is_none() && args.swarm.is_none() =>
         {
             Some(endpoints.clone())
         }
@@ -308,11 +355,12 @@ pub(super) async fn run_tui_command(
             workspace_path
         };
 
-    let initial_state = hydrate_tui_state(
+    let initial_state = hydrate_tui_state_with_swarm(
         &tui_transport,
         resolved_target,
         effective_workspace,
         args.session.as_deref(),
+        args.swarm.as_deref(),
         args.model.as_deref(),
         &args.gemini_tools,
         args.persistent,
@@ -331,6 +379,7 @@ pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -
     let tui_args = TuiArgs {
         path: args.path.map(PathBuf::from),
         session: args.session,
+        swarm: None,
         model: args.model,
         gemini_tools: args.gemini_tools,
         persistent: args.persistent,
@@ -339,12 +388,39 @@ pub(super) async fn run_ssh_tui_command(args: SshArgs, ssh_key: Option<&Path>) -
     run_tui_command(transport, tui_args, false).await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn hydrate_tui_state<T: TuiTransport>(
     transport: &T,
     target: ConnectionTarget,
     workspace_path: Option<String>,
     explicit_session: Option<&str>,
+    model: Option<&str>,
+    gemini_tools: &GeminiToolFlags,
+    persistent: bool,
+    direnv_mode: Option<DirenvMode>,
+) -> CliResult<AppState> {
+    hydrate_tui_state_with_swarm(
+        transport,
+        target,
+        workspace_path,
+        explicit_session,
+        None,
+        model,
+        gemini_tools,
+        persistent,
+        direnv_mode,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hydrate_tui_state_with_swarm<T: TuiTransport>(
+    transport: &T,
+    target: ConnectionTarget,
+    workspace_path: Option<String>,
+    explicit_session: Option<&str>,
+    explicit_swarm: Option<&str>,
     model: Option<&str>,
     gemini_tools: &GeminiToolFlags,
     persistent: bool,
@@ -366,10 +442,29 @@ pub(super) async fn hydrate_tui_state<T: TuiTransport>(
         state.apply_sessions_list(all_sessions.clone());
     }
 
-    // Choose target session: explicit `--session`, else latest session matching workspace, else
-    // create a new session in the resolved workspace.
+    // Choose target session: explicit `--session`, else explicit `--swarm` coordinator session,
+    // else latest session matching workspace, else create a new session in the resolved workspace.
     let (chosen_session_id, created_fresh) = if let Some(sid) = explicit_session {
         (SessionId::from(sid), false)
+    } else if let Some(swid) = explicit_swarm {
+        let status_val = transport
+            .call("swarm.status", json!({ "swarm_id": swid }))
+            .await?;
+        let roster: SwarmRoster = status_val
+            .get("roster")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .ok_or_else(|| {
+                CliError::Usage(format!("swarm.status for '{swid}' did not return a roster"))
+            })?;
+        let member = roster
+            .members
+            .get("coordinator")
+            .or_else(|| roster.members.values().next())
+            .ok_or_else(|| {
+                CliError::Usage(format!("swarm '{swid}' has no active members to attach to"))
+            })?;
+        (member.session_id.clone(), false)
     } else if let Some(ws) = workspace_path.as_deref() {
         let existing = all_sessions
             .iter()

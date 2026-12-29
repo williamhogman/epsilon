@@ -328,3 +328,142 @@ async fn web_subcommand_fails_closed_on_conflicting_transport_and_invalid_wasm()
         "expected magic header diagnostic, got: {corrupt_stderr}"
     );
 }
+
+#[tokio::test]
+async fn web_subcommand_fails_closed_when_wasm_missing_and_allows_explicit_headless_mode() {
+    let tmp = TempDir::new().expect("temp dir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).expect("create home dir");
+    let sock = home.join("daemon.sock");
+
+    // Copy the test binary into an isolated temp directory so `resolve_web_wasm_source`
+    // is guaranteed to find no stray `epsilon_web_ui.wasm` regardless of build artifacts.
+    let isolated_bin_dir = tmp.path().join("isolated").join("nested").join("bin");
+    std::fs::create_dir_all(&isolated_bin_dir).expect("create isolated bin dir");
+    let isolated_bin = isolated_bin_dir.join("epsilon");
+    std::fs::copy(epsilon_bin(), &isolated_bin).expect("copy epsilon binary");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&isolated_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod isolated binary");
+    }
+
+    // 1. Without WASM and without `--allow-missing-wasm`, `epsilon web` must fail closed BEFORE
+    //    connecting to the daemon or binding a port, printing concrete next steps.
+    let mut missing_cmd = TokioCommand::new(&isolated_bin);
+    strip_hermetic_env(&mut missing_cmd);
+    let missing_out = tokio::time::timeout(
+        READINESS_TIMEOUT,
+        missing_cmd
+            .arg("--home")
+            .arg(&home)
+            .arg("--sock")
+            .arg(&sock)
+            .arg("--no-autostart")
+            .arg("web")
+            .arg("--port")
+            .arg("0")
+            .output(),
+    )
+    .await
+    .expect("missing-wasm web timeout")
+    .expect("run missing-wasm web");
+    assert!(
+        !missing_out.status.success(),
+        "epsilon web without WASM asset must fail closed"
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    for needle in [
+        "cargo build",
+        "nix profile install",
+        "epsilon pair web",
+        "--allow-missing-wasm",
+    ] {
+        assert!(
+            missing_stderr.contains(needle),
+            "expected '{needle}' in missing-WASM error, got: {missing_stderr}"
+        );
+    }
+
+    // 2. Start isolated daemon and verify `--allow-missing-wasm --json --port 0` binds cleanly
+    //    and reports `wasm_loaded: false`.
+    let mut daemon_cmd = TokioCommand::new(&isolated_bin);
+    strip_hermetic_env(&mut daemon_cmd);
+    daemon_cmd
+        .arg("--home")
+        .arg(&home)
+        .arg("--sock")
+        .arg(&sock)
+        .arg("daemon")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut daemon_child = daemon_cmd.spawn().expect("spawn temp daemon");
+    let daemon_stdout = daemon_child.stdout.take().expect("daemon stdout");
+    let mut daemon_reader = BufReader::new(daemon_stdout);
+    let mut daemon_ready = String::new();
+    tokio::time::timeout(
+        READINESS_TIMEOUT,
+        daemon_reader.read_line(&mut daemon_ready),
+    )
+    .await
+    .expect("daemon readiness timeout")
+    .expect("read daemon readiness line");
+    assert!(
+        daemon_ready.contains("listening"),
+        "unexpected daemon readiness line: {daemon_ready}"
+    );
+
+    let mut headless_cmd = TokioCommand::new(&isolated_bin);
+    strip_hermetic_env(&mut headless_cmd);
+    headless_cmd
+        .arg("--home")
+        .arg(&home)
+        .arg("--sock")
+        .arg(&sock)
+        .arg("--no-autostart")
+        .arg("web")
+        .arg("--port")
+        .arg("0")
+        .arg("--json")
+        .arg("--allow-missing-wasm")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut web_child = headless_cmd.spawn().expect("spawn headless epsilon web");
+    let web_stdout = web_child.stdout.take().expect("web stdout");
+    let mut web_reader = BufReader::new(web_stdout);
+    let mut web_ready = String::new();
+    tokio::time::timeout(READINESS_TIMEOUT, web_reader.read_line(&mut web_ready))
+        .await
+        .expect("headless epsilon web readiness timeout")
+        .expect("read headless epsilon web readiness line");
+
+    let meta: Value = serde_json::from_str(web_ready.trim())
+        .unwrap_or_else(|e| panic!("invalid JSON readiness line '{web_ready}': {e}"));
+    assert_eq!(meta["wasm_loaded"].as_bool(), Some(false));
+    let port = meta["port"].as_u64().expect("port number in JSON") as u16;
+    assert_ne!(port, 0, "ephemeral port must be resolved non-zero");
+
+    #[cfg(unix)]
+    {
+        let web_pid = web_child.id().expect("epsilon web pid") as libc::pid_t;
+        // SAFETY: `web_pid` is our own live child process spawned above.
+        let rc = unsafe { libc::kill(web_pid, libc::SIGTERM) };
+        assert_eq!(rc, 0, "failed to send SIGTERM to headless epsilon web");
+    }
+
+    let web_status = tokio::time::timeout(SHUTDOWN_TIMEOUT, web_child.wait())
+        .await
+        .expect("headless epsilon web shutdown timeout")
+        .expect("wait headless epsilon web");
+    assert_eq!(
+        web_status.code(),
+        Some(0),
+        "headless epsilon web must exit 0 on SIGTERM, got: {web_status:?}"
+    );
+
+    let _ = daemon_child.kill().await;
+    let _ = daemon_child.wait().await;
+}

@@ -51,6 +51,9 @@ pub struct Cli {
     /// Disable automatic local daemon start when the socket is absent.
     pub no_autostart: bool,
 
+    /// Attach the interactive TUI directly to a swarm's coordinator session.
+    pub swarm: Option<String>,
+
     pub command: Option<Commands>,
 }
 
@@ -98,6 +101,10 @@ struct RawCli {
     #[arg(long, global = true)]
     no_autostart: bool,
 
+    /// Attach the interactive TUI directly to a swarm's coordinator session.
+    #[arg(long, value_name = "ID")]
+    swarm: Option<String>,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -112,6 +119,7 @@ impl From<RawCli> for Cli {
             sock: raw.sock,
             home: raw.home,
             no_autostart: raw.no_autostart,
+            swarm: raw.swarm,
             command: raw.command,
         }
     }
@@ -127,6 +135,7 @@ impl Cli {
             sock: self.sock.take(),
             home: self.home.take(),
             no_autostart: self.no_autostart,
+            swarm: self.swarm.take(),
             command: self.command.take(),
         }
     }
@@ -139,6 +148,7 @@ impl Cli {
         self.sock = raw.sock;
         self.home = raw.home;
         self.no_autostart = raw.no_autostart;
+        self.swarm = raw.swarm;
         self.command = raw.command;
     }
 }
@@ -831,9 +841,15 @@ pub struct WebArgs {
     /// Explicit path to a compiled `epsilon_web_ui.wasm` asset.
     #[arg(long, value_name = "PATH")]
     pub wasm: Option<PathBuf>,
-    /// Open the authenticated launch URL in the default system browser.
-    #[arg(long)]
+    /// Open the authenticated launch URL in the default system browser (even when stdout is not a TTY).
+    #[arg(long, conflicts_with = "no_open")]
     pub open: bool,
+    /// Do not automatically open the launch URL in the default system browser.
+    #[arg(long = "no-open", conflicts_with = "open")]
+    pub no_open: bool,
+    /// Allow binding the HTTP/WS bridge even when `epsilon_web_ui.wasm` is missing (headless API mode).
+    #[arg(long = "allow-missing-wasm")]
+    pub allow_missing_wasm: bool,
     /// Emit launch metadata as a single JSON object on stdout.
     #[arg(long)]
     pub json: bool,
@@ -851,8 +867,11 @@ pub struct TuiArgs {
     /// Optional workspace path (defaults to current working directory).
     pub path: Option<PathBuf>,
     /// Resume a specific session ID directly.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", conflicts_with = "swarm")]
     pub session: Option<String>,
+    /// Attach directly to a swarm's coordinator session.
+    #[arg(long, value_name = "ID", conflicts_with = "session")]
+    pub swarm: Option<String>,
     /// Model identifier used if creating a fresh session.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
@@ -1441,6 +1460,12 @@ pub enum SwarmCommands {
         /// Automatic `direnv` environment loading mode for swarm sessions (`auto`, `on`, or `off`).
         #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
         direnv: Option<DirenvMode>,
+        /// Initial task prompt posted immediately to `@coordinator` as board #1.
+        #[arg(long, value_name = "TEXT", conflicts_with = "prompt_file")]
+        prompt: Option<String>,
+        /// Read the initial task prompt from a file path (or `-` for stdin) and post to `@coordinator`.
+        #[arg(long = "prompt-file", value_name = "PATH|-", conflicts_with = "prompt")]
+        prompt_file: Option<String>,
     },
     /// List all swarms managed by the daemon (optionally filtered by `--project`).
     List {
@@ -2177,6 +2202,15 @@ pub struct ComputeArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ComputeCommands {
+    /// Scaffold a private (mode 0600) `compute.json` template without requiring a running daemon.
+    Init {
+        /// Custom output path (defaults to `<global_config_dir>/compute.json`).
+        #[arg(long, value_name = "PATH")]
+        path: Option<PathBuf>,
+        /// Overwrite an existing regular `compute.json` file.
+        #[arg(long)]
+        force: bool,
+    },
     /// List configured compute providers, capabilities, and fail-closed budget status.
     Providers,
     /// Provision a new ephemeral sandbox through a configured provider.
