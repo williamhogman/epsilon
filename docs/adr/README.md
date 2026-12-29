@@ -1,12 +1,14 @@
 # Architecture decision records
 
-Status: Draft v1 (2026-12-15). Keeping ADRs, owner-led design, and the lean
+Status: Draft v2 (2026-12-26). Keeping ADRs, owner-led design, and the lean
 risk-tiered operating model are Decided `[D3]` `[D64]` (ADR 0001) (ADR 0015).
-Architectural ADRs 0003 through 0010, 0013, 0014, and 0016 through 0021 are
-Accepted by owner design decisions `[D13]` through `[D62]`, `[D66]` through
-`[D71]`, `[D73]` through `[D76]`, `[D78]`, `[D80]`, `[D84]`, and `[D85]` (ADR
-0021 supersedes ADR 0014's bespoke `UserAgentStore` while keeping Project and
-tree semantics and `PR-02` shims).
+Architectural ADRs 0003 through 0010, 0013, 0014, 0016 through 0021, and 0025
+through 0028 are Accepted by owner design decisions `[D3]`, `[D13]` through
+`[D62]`, `[D66]` through `[D71]`, `[D73]` through `[D76]`, `[D78]`, `[D80]`,
+`[D84]`, `[D85]`, and `[D86]` through `[D88]` (ADR 0021 supersedes ADR 0014's
+bespoke `UserAgentStore`; ADR 0028 supersedes ADR 0014's three-tier split while
+preserving `[D45]`, `[D56]`, `[D57]`, `[D58]`, and `PR-02` shims, and refines
+ADRs 0007, 0019, 0020, 0021, and 0025).
 Scope: what an ADR is, when one is required, lifecycle rules, verdicts, and the
 index of all ADRs.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
@@ -15,6 +17,7 @@ Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [personal mesh interview](../interviews/2026-12-13-personal-mesh-interview.md),
 [primitives and hyperrepo interview](../interviews/2026-12-14-primitives-and-hyperrepo-interview.md),
 [megacooking primitives interview](../interviews/2026-12-15-megacooking-primitives-mobile-flywheel-inbox-interview.md),
+[agent tree unification interview](../interviews/2026-12-26-agent-tree-unification-interview.md),
 cited as `[D#]`; [open questions](../open-questions.md), cited as `[Q-...]`.
 
 ## What an ADR is
@@ -83,7 +86,7 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0011](0011-compile-time-determinism-lints.md) | Enforce compile-time determinism Clippy bans in pure core crates | Accepted | Quorum 2/3 ([correctness](verdicts/0011-r1-correctness.md), [simplicity](verdicts/0011-r1-simplicity.md); dissent: [verifiability](verdicts/0011-r1-verifiability.md)) |
 | [0012](0012-gate-and-stamp-enforcement.md) | Enforce gates, stamps, and protected-set isolation in two tiers | Accepted | Quorum 3/3 ([correctness](verdicts/0012-r2-correctness.md), [verifiability](verdicts/0012-r2-verifiability.md), [simplicity](verdicts/0012-r2-simplicity.md)) |
 | [0013](0013-multi-provider-model-client-and-openai-responses.md) | Multi-provider ModelClient routing and native OpenAI Responses API | Accepted | Owner [D46], [D48], [D51] |
-| [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent (`UserAgentStore` superseded by ADR 0021) | Accepted | Owner [D45], [D56], [D57], [D58] |
+| [0014](0014-projects-agent-tree-and-persistent-user-agent.md) | First-class Project boundary, hierarchical agent trees, and persistent User Agent (three-tier split superseded by ADR 0028; `UserAgentStore` superseded by ADR 0021) | Accepted | Owner [D45], [D56], [D57], [D58] |
 | [0015](0015-lean-risk-tiered-workflow.md) | Lean risk-tiered operating model | Accepted | Owner [D64] |
 | [0016](0016-layered-iroh-bus-zero-trust-ca-and-sync.md) | Layered iroh bus, zero-trust swarm CA, and offline sync | Accepted | Owner [D39], [D40], [D42], [D43], [D49], [D50], [D52], [D61] |
 | [0017](0017-wasm-webui-thin-rpc-client.md) | Rust/WASM WebUI thin RPC client via epsilon web | Accepted | Owner [D55] |
@@ -97,3 +100,4 @@ commit or SHA-256 reviewed, concrete checks tried, and result (`REFUTED` or
 | [0025](0025-unified-logical-ui-model.md) | Unified pure-Rust logical UI model crate across all clients | Accepted | Owner [D3] |
 | [0026](0026-epsilon-intelligent-ui.md) | Epsilon Intelligent UI: Layer 1 pure-Rust streaming compiler, 4-tier execution ladder, and CardKind::Interactive | Accepted | Owner [D3] |
 | [0027](0027-trustless-global-coordinator-and-multiplayer-foundation.md) | Trustless global coordinator (epsilon-coord) and cross-CA multiplayer foundation | Accepted | Owner [D3] |
+| [0028](0028-unified-agent-tree-primitive.md) | Unified AgentTree primitive and epsilon send CLI | Accepted | Owner [D86], [D87], [D88] |
