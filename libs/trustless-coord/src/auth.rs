@@ -2,8 +2,9 @@
 //! root CA cert verification via [`CertVerifier`]) and Open ("Kind-Soul") mode (stateless
 //! Proof-of-Work + per-client token-bucket rate limiting).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use http::HeaderMap;
 use mesh_crypto::{
@@ -33,6 +34,13 @@ pub const HEADER_POW: &str = CoordBrandConfig::EPSILON_DEFAULT.header_pow;
 
 const MAX_POW_FUTURE_SKEW_MS: u64 = 30_000;
 const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+/// Default maximum spent PoW tuples retained in [`SpentPowCache`] (`"TBD, measure first"`).
+pub const DEFAULT_MAX_SPENT_POW_ENTRIES: usize = 16_384;
+
+/// Monotonic client-side PoW nonce partition counter so consecutive legitimate client calls
+/// within the same millisecond never collide on a previously spent nonce.
+static CLIENT_POW_NONCE_SEED: AtomicU64 = AtomicU64::new(1);
 
 /// Pluggable certificate verifier seam for Private-mode CA certificate authentication.
 ///
@@ -186,6 +194,12 @@ pub enum CoordAuth<Scope = String> {
     },
     /// Open ("Kind-Soul") mode automatic stateless PoW solver with explicit difficulty.
     Pow { difficulty_bits: u8 },
+    /// Open ("Kind-Soul") mode automatic body-size-tiered PoW solver (ADR 0029).
+    PowTiered {
+        base_difficulty_bits: u8,
+        large_body_threshold_bytes: usize,
+        large_body_extra_bits: u8,
+    },
 }
 
 impl<Scope: AsRef<str>> CoordAuth<Scope> {
@@ -201,6 +215,15 @@ impl<Scope: AsRef<str>> CoordAuth<Scope> {
                 keypair,
             },
             Self::Pow { difficulty_bits } => CoordAuth::Pow { difficulty_bits },
+            Self::PowTiered {
+                base_difficulty_bits,
+                large_body_threshold_bytes,
+                large_body_extra_bits,
+            } => CoordAuth::PowTiered {
+                base_difficulty_bits,
+                large_body_threshold_bytes,
+                large_body_extra_bits,
+            },
         }
     }
 }
@@ -221,6 +244,16 @@ impl<Scope> fmt::Debug for CoordAuth<Scope> {
             Self::Pow { difficulty_bits } => f
                 .debug_struct("CoordAuth::Pow")
                 .field("difficulty_bits", difficulty_bits)
+                .finish(),
+            Self::PowTiered {
+                base_difficulty_bits,
+                large_body_threshold_bytes,
+                large_body_extra_bits,
+            } => f
+                .debug_struct("CoordAuth::PowTiered")
+                .field("base_difficulty_bits", base_difficulty_bits)
+                .field("large_body_threshold_bytes", large_body_threshold_bytes)
+                .field("large_body_extra_bits", large_body_extra_bits)
                 .finish(),
         }
     }
@@ -309,7 +342,47 @@ pub fn build_auth_headers_with_brand<Scope: Serialize>(
             headers.push((brand.header_node_cert.to_owned(), cert_b64));
         }
         CoordAuth::Pow { difficulty_bits } => {
-            let pow_header = solve_pow_with_brand(brand, method, path, now_ms, *difficulty_bits)?;
+            let start_nonce = CLIENT_POW_NONCE_SEED
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_shl(32);
+            let pow_header = solve_pow_from_nonce_with_brand(
+                brand,
+                method,
+                path,
+                body_bytes,
+                now_ms,
+                *difficulty_bits,
+                start_nonce,
+            )?;
+            headers.push((brand.header_pow.to_owned(), pow_header));
+        }
+        CoordAuth::PowTiered {
+            base_difficulty_bits,
+            large_body_threshold_bytes,
+            large_body_extra_bits,
+        } => {
+            let effective_bits = if *base_difficulty_bits == 0 {
+                0
+            } else if *large_body_extra_bits > 0 && body_bytes.len() >= *large_body_threshold_bytes
+            {
+                base_difficulty_bits
+                    .saturating_add(*large_body_extra_bits)
+                    .min(32)
+            } else {
+                (*base_difficulty_bits).min(32)
+            };
+            let start_nonce = CLIENT_POW_NONCE_SEED
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_shl(32);
+            let pow_header = solve_pow_from_nonce_with_brand(
+                brand,
+                method,
+                path,
+                body_bytes,
+                now_ms,
+                effective_bits,
+                start_nonce,
+            )?;
             headers.push((brand.header_pow.to_owned(), pow_header));
         }
     }
@@ -335,22 +408,23 @@ pub fn build_auth_headers<Scope: Serialize>(
     )
 }
 
-/// Compute the SHA-256 digest checked by stateless Open-mode Proof-of-Work under an explicit
-/// [`CoordBrandConfig`].
-pub fn pow_digest_with_brand(
+fn pow_digest_with_body_hash(
     brand: &CoordBrandConfig,
     method: &str,
     path: &str,
+    body_sha256_hex: &str,
     timestamp_ms: u64,
     nonce: &str,
 ) -> [u8; 32] {
     let mut preimage =
-        Vec::with_capacity(brand.pow_domain.len() + 32 + method.len() + path.len() + nonce.len());
+        Vec::with_capacity(brand.pow_domain.len() + 96 + method.len() + path.len() + nonce.len());
     preimage.extend_from_slice(brand.pow_domain);
     preimage.push(0x00);
     preimage.extend_from_slice(method.as_bytes());
     preimage.push(0x00);
     preimage.extend_from_slice(path.as_bytes());
+    preimage.push(0x00);
+    preimage.extend_from_slice(body_sha256_hex.as_bytes());
     preimage.push(0x00);
     preimage.extend_from_slice(timestamp_ms.to_string().as_bytes());
     preimage.push(0x00);
@@ -358,13 +432,34 @@ pub fn pow_digest_with_brand(
     sha256(&preimage)
 }
 
-/// Compute the SHA-256 digest checked by stateless Open-mode Proof-of-Work using
+/// Compute the body-bound SHA-256 digest checked by Open-mode Proof-of-Work under an explicit
+/// [`CoordBrandConfig`] (ADR 0029).
+pub fn pow_digest_with_brand(
+    brand: &CoordBrandConfig,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    timestamp_ms: u64,
+    nonce: &str,
+) -> [u8; 32] {
+    let body_hash = sha256_hex(body_bytes);
+    pow_digest_with_body_hash(brand, method, path, &body_hash, timestamp_ms, nonce)
+}
+
+/// Compute the body-bound SHA-256 digest checked by Open-mode Proof-of-Work using
 /// [`CoordBrandConfig::EPSILON_DEFAULT`].
-pub fn pow_digest(method: &str, path: &str, timestamp_ms: u64, nonce: &str) -> [u8; 32] {
+pub fn pow_digest(
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    timestamp_ms: u64,
+    nonce: &str,
+) -> [u8; 32] {
     pow_digest_with_brand(
         &CoordBrandConfig::EPSILON_DEFAULT,
         method,
         path,
+        body_bytes,
         timestamp_ms,
         nonce,
     )
@@ -384,22 +479,28 @@ pub fn leading_zero_bits(digest: &[u8; 32]) -> u32 {
     bits
 }
 
-/// Deterministically solve stateless PoW under an explicit [`CoordBrandConfig`].
-pub fn solve_pow_with_brand(
+/// Deterministically solve body-bound PoW starting at `start_nonce` under an explicit
+/// [`CoordBrandConfig`].
+pub fn solve_pow_from_nonce_with_brand(
     brand: &CoordBrandConfig,
     method: &str,
     path: &str,
+    body_bytes: &[u8],
     timestamp_ms: u64,
     difficulty_bits: u8,
+    start_nonce: u64,
 ) -> CoordResult<String> {
     if difficulty_bits > 32 {
         return Err(CoordError::InvalidPow(format!(
             "unsupported PoW difficulty {difficulty_bits} (max 32)"
         )));
     }
-    for nonce in 0u64..u64::MAX {
+    let body_hash = sha256_hex(body_bytes);
+    for offset in 0u64..u64::MAX {
+        let nonce = start_nonce.wrapping_add(offset);
         let nonce_str = nonce.to_string();
-        let digest = pow_digest_with_brand(brand, method, path, timestamp_ms, &nonce_str);
+        let digest =
+            pow_digest_with_body_hash(brand, method, path, &body_hash, timestamp_ms, &nonce_str);
         if leading_zero_bits(&digest) >= u32::from(difficulty_bits) {
             return Ok(format!("{nonce_str}:{timestamp_ms}"));
         }
@@ -407,11 +508,32 @@ pub fn solve_pow_with_brand(
     Err(CoordError::InvalidPow("PoW search exhausted".to_owned()))
 }
 
-/// Deterministically solve stateless PoW for `(method, path, timestamp_ms, difficulty_bits)` using
-/// [`CoordBrandConfig::EPSILON_DEFAULT`].
+/// Deterministically solve body-bound PoW under an explicit [`CoordBrandConfig`].
+pub fn solve_pow_with_brand(
+    brand: &CoordBrandConfig,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    timestamp_ms: u64,
+    difficulty_bits: u8,
+) -> CoordResult<String> {
+    solve_pow_from_nonce_with_brand(
+        brand,
+        method,
+        path,
+        body_bytes,
+        timestamp_ms,
+        difficulty_bits,
+        0,
+    )
+}
+
+/// Deterministically solve body-bound PoW for `(method, path, body_bytes, timestamp_ms, difficulty_bits)`
+/// using [`CoordBrandConfig::EPSILON_DEFAULT`].
 pub fn solve_pow(
     method: &str,
     path: &str,
+    body_bytes: &[u8],
     timestamp_ms: u64,
     difficulty_bits: u8,
 ) -> CoordResult<String> {
@@ -419,21 +541,110 @@ pub fn solve_pow(
         &CoordBrandConfig::EPSILON_DEFAULT,
         method,
         path,
+        body_bytes,
         timestamp_ms,
         difficulty_bits,
     )
 }
 
-/// Verify a PoW header value `<nonce>:<timestamp_ms>` fail-closed under an explicit
-/// [`CoordBrandConfig`].
-pub fn verify_pow_header_with_brand(
+/// Canonical spent PoW replay-protection tuple `(method, path, ts_ms, nonce, body_sha256)`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpentPowKey {
+    pub method: String,
+    pub path: String,
+    pub ts_ms: u64,
+    pub nonce: String,
+    pub body_sha256: String,
+}
+
+/// Bounded anti-replay cache for spent Open-mode PoW nonces (ADR 0029).
+///
+/// Prunes strictly expired entries (`now_ms - ts_ms > pow_ttl_ms`) and enforces a hard
+/// `max_entries` cap, failing closed on any replay of `(method, path, ts_ms, nonce, body_sha256)`
+/// within `pow_ttl_ms`.
+#[derive(Debug)]
+pub struct SpentPowCache {
+    max_entries: usize,
+    next_seq: u64,
+    entries: BTreeMap<SpentPowKey, (u64, u64)>,
+    expiry_order: BTreeSet<(u64, u64, SpentPowKey)>,
+}
+
+impl Default for SpentPowCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_MAX_SPENT_POW_ENTRIES)
+    }
+}
+
+impl SpentPowCache {
+    /// Construct a bounded [`SpentPowCache`] holding at most `max_entries` (`>= 1`) active tuples.
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            next_seq: 1,
+            entries: BTreeMap::new(),
+            expiry_order: BTreeSet::new(),
+        }
+    }
+
+    /// Prune all strictly expired entries whose `expires_at_ms < now_ms`.
+    pub fn prune_expired(&mut self, now_ms: u64) {
+        while let Some((expires_at_ms, _, _)) = self.expiry_order.first() {
+            if *expires_at_ms < now_ms {
+                if let Some((_, _, key)) = self.expiry_order.pop_first() {
+                    self.entries.remove(&key);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Check if `key` was already spent within `pow_ttl_ms`, rejecting replays fail-closed and
+    /// otherwise recording it under the bounded entry cap.
+    pub fn check_and_spend(
+        &mut self,
+        key: SpentPowKey,
+        pow_ttl_ms: u64,
+        now_ms: u64,
+    ) -> CoordResult<()> {
+        self.prune_expired(now_ms);
+        if self.entries.contains_key(&key) {
+            return Err(CoordError::InvalidPow(
+                "PoW nonce already spent (replay rejected)".to_owned(),
+            ));
+        }
+        // Fail closed rather than evicting unexpired nonces: an attacker must NEVER be able to
+        // flood cheap requests to evict an unexpired high-difficulty PoW and replay it.
+        if self.entries.len() >= self.max_entries {
+            return Err(CoordError::RateLimited);
+        }
+        let expires_at_ms = key.ts_ms.saturating_add(pow_ttl_ms);
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entries.insert(key.clone(), (expires_at_ms, seq));
+        self.expiry_order.insert((expires_at_ms, seq, key));
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+fn verify_pow_header_inner(
     header_value: &str,
     brand: &CoordBrandConfig,
     method: &str,
     path: &str,
+    body_bytes: &[u8],
     now_ms: u64,
     cfg: &OpenModeConfig,
-) -> CoordResult<()> {
+) -> CoordResult<SpentPowKey> {
     let Some((nonce, ts_str)) = header_value.trim().split_once(':') else {
         return Err(CoordError::InvalidPow(format!(
             "malformed {} header (expected '<nonce>:<timestamp_ms>')",
@@ -456,14 +667,52 @@ pub fn verify_pow_header_with_brand(
     if now_ms.saturating_sub(ts_ms) > cfg.pow_ttl_ms {
         return Err(CoordError::InvalidPow("PoW timestamp expired".to_owned()));
     }
-    let digest = pow_digest_with_brand(brand, method, path, ts_ms, nonce);
-    if leading_zero_bits(&digest) < u32::from(cfg.pow_difficulty_bits) {
+    let required_bits = cfg.effective_pow_difficulty_bits(body_bytes.len());
+    let body_sha256 = sha256_hex(body_bytes);
+    let digest = pow_digest_with_body_hash(brand, method, path, &body_sha256, ts_ms, nonce);
+    if leading_zero_bits(&digest) < u32::from(required_bits) {
         return Err(CoordError::InvalidPow(format!(
-            "insufficient PoW leading zero bits (required {})",
-            cfg.pow_difficulty_bits
+            "insufficient PoW leading zero bits (required {required_bits})"
         )));
     }
+    Ok(SpentPowKey {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        ts_ms,
+        nonce: nonce.to_owned(),
+        body_sha256,
+    })
+}
+
+/// Verify a body-bound PoW header value `<nonce>:<timestamp_ms>` fail-closed under an explicit
+/// [`CoordBrandConfig`].
+pub fn verify_pow_header_with_brand(
+    header_value: &str,
+    brand: &CoordBrandConfig,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    now_ms: u64,
+    cfg: &OpenModeConfig,
+) -> CoordResult<()> {
+    let _ = verify_pow_header_inner(header_value, brand, method, path, body_bytes, now_ms, cfg)?;
     Ok(())
+}
+
+/// Verify a body-bound PoW header value AND mark it spent in `spent_pow` fail-closed (ADR 0029).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_pow_header_and_spend_with_brand(
+    header_value: &str,
+    brand: &CoordBrandConfig,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    now_ms: u64,
+    cfg: &OpenModeConfig,
+    spent_pow: &mut SpentPowCache,
+) -> CoordResult<()> {
+    let key = verify_pow_header_inner(header_value, brand, method, path, body_bytes, now_ms, cfg)?;
+    spent_pow.check_and_spend(key, cfg.pow_ttl_ms, now_ms)
 }
 
 /// Verify an `X-Epsilon-Pow: <nonce>:<timestamp_ms>` header value fail-closed using
@@ -472,6 +721,7 @@ pub fn verify_pow_header(
     header_value: &str,
     method: &str,
     path: &str,
+    body_bytes: &[u8],
     now_ms: u64,
     cfg: &OpenModeConfig,
 ) -> CoordResult<()> {
@@ -480,6 +730,7 @@ pub fn verify_pow_header(
         &CoordBrandConfig::EPSILON_DEFAULT,
         method,
         path,
+        body_bytes,
         now_ms,
         cfg,
     )
@@ -689,13 +940,14 @@ pub fn verify_private_auth(
 }
 
 /// Gate an incoming HTTP/WS request according to the coordinator's [`HostingMode`],
-/// [`CoordBrandConfig`], and [`CertVerifier`].
+/// [`CoordBrandConfig`], [`CertVerifier`], and optional [`SpentPowCache`].
 #[allow(clippy::too_many_arguments)]
-pub fn authorize_request_with(
+pub fn authorize_request_with_pow_cache(
     mode: &HostingMode,
     brand: &CoordBrandConfig,
     cert_verifier: &dyn CertVerifier,
     rate_limiter: &mut RateLimiter,
+    spent_pow: Option<&mut SpentPowCache>,
     client_key: &str,
     headers: &HeaderMap,
     method: &str,
@@ -721,18 +973,57 @@ pub fn authorize_request_with(
                 cfg.rate_limit_refill_per_sec,
                 now_ms,
             )?;
-            if cfg.pow_difficulty_bits > 0 {
+            let required_bits = cfg.effective_pow_difficulty_bits(body_bytes.len());
+            if required_bits > 0 {
                 let Some(pow_hdr) = header_str(headers, brand.header_pow) else {
                     return Err(CoordError::InvalidPow(format!(
-                        "missing {} header (difficulty {} bits required)",
-                        brand.header_pow, cfg.pow_difficulty_bits
+                        "missing {} header (difficulty {required_bits} bits required)",
+                        brand.header_pow
                     )));
                 };
-                verify_pow_header_with_brand(pow_hdr, brand, method, path, now_ms, cfg)?;
+                if let Some(cache) = spent_pow {
+                    verify_pow_header_and_spend_with_brand(
+                        pow_hdr, brand, method, path, body_bytes, now_ms, cfg, cache,
+                    )?;
+                } else {
+                    verify_pow_header_with_brand(
+                        pow_hdr, brand, method, path, body_bytes, now_ms, cfg,
+                    )?;
+                }
             }
             Ok(())
         }
     }
+}
+
+/// Gate an incoming HTTP/WS request according to the coordinator's [`HostingMode`],
+/// [`CoordBrandConfig`], and [`CertVerifier`].
+#[allow(clippy::too_many_arguments)]
+pub fn authorize_request_with(
+    mode: &HostingMode,
+    brand: &CoordBrandConfig,
+    cert_verifier: &dyn CertVerifier,
+    rate_limiter: &mut RateLimiter,
+    client_key: &str,
+    headers: &HeaderMap,
+    method: &str,
+    path: &str,
+    body_bytes: &[u8],
+    now_ms: u64,
+) -> CoordResult<()> {
+    authorize_request_with_pow_cache(
+        mode,
+        brand,
+        cert_verifier,
+        rate_limiter,
+        None,
+        client_key,
+        headers,
+        method,
+        path,
+        body_bytes,
+        now_ms,
+    )
 }
 
 /// Gate an incoming HTTP/WS request according to the coordinator's [`HostingMode`] using

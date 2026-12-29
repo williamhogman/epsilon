@@ -1,11 +1,16 @@
 //! Thin `epsilon-daemon` adapter over `noise_ws_tunnel::relay` (`PR-08`, ADR 0027).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use epsilon_coord::{
+    EncryptedUiSnapshotV1, RelayGoodbyeReason, ScopeSyncWatermark, SnapshotAgentNode,
+    SnapshotAttentionItem, filter_ui_snapshot_for_tier_a,
+};
 use epsilon_core::{CoreError, CoreResult};
-use epsilon_proto::ProjectSlug;
+use epsilon_proto::{PeerId, ProjectSlug};
 pub use noise_ws_tunnel::relay::{
     RelayClient, RelayHost, RelayTunnelConfig, RelayVirtualStream, connect_ws_with_rustls,
     connect_ws_with_rustls_with_policy, connect_ws_with_rustls_with_policy_and_timeout,
@@ -65,8 +70,36 @@ impl RelayTunnelHandle {
         self.0.wait_connected(timeout).await
     }
 
+    /// Shut down the outbound relay tunnel cleanly, emitting `RelayOp::Goodbye(reason)` before
+    /// closing the WebSocket so watching clients immediately see `GracefulSleep` / `Upgrading` /
+    /// `Offline` (ADR 0029).
+    pub async fn shutdown_with_reason(self, reason: RelayGoodbyeReason) {
+        self.0.shutdown_with_reason(reason).await;
+    }
+
     /// Shut down the outbound relay tunnel cleanly and await task exit.
     pub async fn shutdown(self) {
         self.0.shutdown().await;
     }
+}
+
+/// Build a `SEC-11`-filtered [`EncryptedUiSnapshotV1`] projection safe to seal onto a Tier A
+/// public relay (ADR 0029): all `Sealed` projects are stripped fail-closed before serialization.
+pub fn build_tier_a_ui_snapshot_projection(
+    source_peer_id: PeerId,
+    agent_tree: Vec<SnapshotAgentNode>,
+    attention_inbox: Vec<SnapshotAttentionItem>,
+    scope_watermarks: Vec<ScopeSyncWatermark>,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+    now_ms: u64,
+) -> EncryptedUiSnapshotV1 {
+    let raw = EncryptedUiSnapshotV1 {
+        version: 1,
+        source_peer_id,
+        agent_tree,
+        attention_inbox,
+        scope_watermarks,
+        created_at_ms: now_ms,
+    };
+    filter_ui_snapshot_for_tier_a(&raw, sealed_projects)
 }

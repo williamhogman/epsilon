@@ -5,8 +5,8 @@
 //! `webpki-roots 1.0` + `tokio_tungstenite::Connector::Rustls`.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +15,7 @@ use mesh_crypto::{WIRE_TAG_NOISE_IK, WIRE_TAG_PAIR_SPAKE2};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use trustless_coord::{
     DEFAULT_MAX_RELAY_FRAME_BYTES, DEFAULT_RELAY_INITIAL_CREDITS, DEFAULT_RELAY_MAX_CREDITS,
     DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES, DISCOVERY_TIMEOUT, RELAY_HEADER_LEN, RelayAuthFrame,
-    RelayErrorCode, RelayFrame, RelayOp,
+    RelayErrorCode, RelayFrame, RelayGoodbyeReason, RelayOp, RelaySlotState,
 };
 
 use crate::tunnel::{
@@ -214,6 +214,7 @@ impl RelayTunnelConfig {
 pub struct RelayTunnelHandle {
     connected_rx: watch::Receiver<bool>,
     shutdown_tx: watch::Sender<bool>,
+    goodbye_reason: Arc<StdMutex<RelayGoodbyeReason>>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -226,15 +227,18 @@ impl RelayTunnelHandle {
     {
         let (connected_tx, connected_rx) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let goodbye_reason = Arc::new(StdMutex::new(RelayGoodbyeReason::Shutdown));
         let task = tokio::spawn(run_daemon_relay_supervisor(
             host,
             config,
             connected_tx,
             shutdown_rx,
+            Arc::clone(&goodbye_reason),
         ));
         Self {
             connected_rx,
             shutdown_tx,
+            goodbye_reason,
             task: Some(task),
         }
     }
@@ -261,12 +265,24 @@ impl RelayTunnelHandle {
         res.unwrap_or(false)
     }
 
-    /// Shut down the outbound relay tunnel cleanly and await task exit.
-    pub async fn shutdown(mut self) {
+    /// Shut down the outbound relay tunnel cleanly, emitting `RelayOp::Goodbye(reason)` before
+    /// closing the WebSocket so watching clients immediately see `GracefulSleep` / `Upgrading` /
+    /// `Offline` (ADR 0029).
+    pub async fn shutdown_with_reason(mut self, reason: RelayGoodbyeReason) {
+        if let Ok(mut guard) = self.goodbye_reason.lock() {
+            *guard = reason;
+        }
         let _ = self.shutdown_tx.send(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
+    }
+
+    /// Shut down the outbound relay tunnel cleanly with `RelayGoodbyeReason::Shutdown` and await
+    /// task exit.
+    pub async fn shutdown(self) {
+        self.shutdown_with_reason(RelayGoodbyeReason::Shutdown)
+            .await;
     }
 }
 
@@ -368,6 +384,7 @@ async fn run_daemon_relay_supervisor<H, S>(
     config: RelayTunnelConfig,
     connected_tx: watch::Sender<bool>,
     mut shutdown_rx: watch::Receiver<bool>,
+    goodbye_reason: Arc<StdMutex<RelayGoodbyeReason>>,
 ) where
     H: RelayHost<S> + 'static,
     S: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
@@ -515,7 +532,14 @@ async fn run_daemon_relay_supervisor<H, S>(
         info!(url = %config.relay_url, "outbound blind-relay WSS tunnel connected");
         let _ = connected_tx.send(true);
 
-        run_daemon_relay_session(Arc::clone(&host), &config, &mut ws, &mut shutdown_rx).await;
+        run_daemon_relay_session(
+            Arc::clone(&host),
+            &config,
+            &mut ws,
+            &mut shutdown_rx,
+            &goodbye_reason,
+        )
+        .await;
 
         let _ = connected_tx.send(false);
         if *shutdown_rx.borrow() {
@@ -540,6 +564,7 @@ async fn run_daemon_relay_session<H, S>(
     config: &RelayTunnelConfig,
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    goodbye_reason: &StdMutex<RelayGoodbyeReason>,
 ) where
     H: RelayHost<S> + 'static,
     S: Clone + Serialize + DeserializeOwned + Send + Sync + 'static,
@@ -558,7 +583,29 @@ async fn run_daemon_relay_session<H, S>(
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
-                    let _ = ws.close(None).await;
+                    let reason = goodbye_reason
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or(RelayGoodbyeReason::Shutdown);
+                    if let Ok(bytes) = RelayFrame::goodbye(reason).encode(max_payload) {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            ws.send(Message::Binary(bytes.into())),
+                        )
+                        .await;
+                    }
+                    let _ = tokio::time::timeout(Duration::from_millis(500), ws.close(None)).await;
+                    // Complete the RFC 6455 close handshake (draining any in-flight frames such as
+                    // `RelayOp::Close`) so dropping the TCP socket never emits TCP RST that could
+                    // preempt delivery of the just-sent `RelayOp::Goodbye` frame on the server.
+                    let _ = tokio::time::timeout(Duration::from_millis(500), async {
+                        while let Some(msg) = ws.next().await {
+                            if matches!(msg, Ok(Message::Close(_)) | Err(_)) {
+                                break;
+                            }
+                        }
+                    })
+                    .await;
                     break;
                 }
             }
@@ -691,7 +738,10 @@ async fn run_daemon_relay_session<H, S>(
                             RelayOp::Close | RelayOp::Error => {
                                 streams.lock().await.remove(&frame.stream_id);
                             }
-                            RelayOp::Auth => {}
+                            RelayOp::Auth
+                            | RelayOp::WatchSlot
+                            | RelayOp::SlotStatus
+                            | RelayOp::Goodbye => {}
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
@@ -736,6 +786,7 @@ impl Drop for ClientStreamEntry {
 pub struct RelayClient {
     out_tx: mpsc::Sender<RelayFrame>,
     streams: Arc<AsyncMutex<BTreeMap<u32, ClientStreamEntry>>>,
+    slot_status_tx: broadcast::Sender<(String, RelaySlotState, u64)>,
     next_stream_id: AtomicU32,
     initial_credits: u32,
     queue_frames: usize,
@@ -784,6 +835,8 @@ impl RelayClient {
         let streams: Arc<AsyncMutex<BTreeMap<u32, ClientStreamEntry>>> =
             Arc::new(AsyncMutex::new(BTreeMap::new()));
         let streams_bg = Arc::clone(&streams);
+        let (slot_status_tx, _) = broadcast::channel(64);
+        let slot_status_tx_bg = slot_status_tx.clone();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let task = tokio::spawn(async move {
@@ -857,7 +910,17 @@ impl RelayClient {
                                     RelayOp::Close => {
                                         streams_bg.lock().await.remove(&frame.stream_id);
                                     }
-                                    RelayOp::Open | RelayOp::Auth => {}
+                                    RelayOp::SlotStatus => {
+                                        if let Ok(parsed) =
+                                            RelayFrame::parse_slot_status(&frame.payload)
+                                        {
+                                            let _ = slot_status_tx_bg.send(parsed);
+                                        }
+                                    }
+                                    RelayOp::Open
+                                    | RelayOp::Auth
+                                    | RelayOp::WatchSlot
+                                    | RelayOp::Goodbye => {}
                                 }
                             }
                             Some(Ok(Message::Ping(data))) => {
@@ -878,6 +941,7 @@ impl RelayClient {
         Ok(Self {
             out_tx,
             streams,
+            slot_status_tx,
             next_stream_id: AtomicU32::new(1),
             initial_credits: DEFAULT_RELAY_INITIAL_CREDITS,
             queue_frames: DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES,
@@ -913,6 +977,22 @@ impl RelayClient {
             outbound_credits,
             closed_sent: false,
         }
+    }
+
+    /// Subscribe to live [`RelayOp::SlotStatus`] notifications received by this [`RelayClient`].
+    pub fn subscribe_slot_status(&self) -> broadcast::Receiver<(String, RelaySlotState, u64)> {
+        self.slot_status_tx.subscribe()
+    }
+
+    /// Send a `RelayOp::WatchSlot` frame to observe live slot liveness transitions (`Online`,
+    /// `GracefulSleep`, `Upgrading`, `Offline`) (ADR 0029).
+    pub async fn watch_slots(&self, slots: &[&str]) -> Result<(), TunnelTransportError> {
+        let frame = RelayFrame::watch_slots(slots)
+            .map_err(|e| TunnelTransportError::Protocol(e.to_string()))?;
+        self.out_tx
+            .send(frame)
+            .await
+            .map_err(|_| TunnelTransportError::Closed)
     }
 
     pub async fn close(self) {

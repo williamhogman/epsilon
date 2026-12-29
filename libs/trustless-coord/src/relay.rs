@@ -46,7 +46,10 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tracing::{debug, warn};
 
 #[cfg(feature = "server")]
-use crate::auth::{CertVerifier, verify_pow_header_with_brand, verify_private_auth_with};
+use crate::auth::{
+    CertVerifier, SpentPowCache, verify_pow_header_and_spend_with_brand,
+    verify_pow_header_with_brand, verify_private_auth_with,
+};
 use crate::auth::{CoordAuth, build_auth_headers_with_brand};
 use crate::brand::CoordBrandConfig;
 #[cfg(feature = "server")]
@@ -81,6 +84,14 @@ pub enum RelayOp {
     Error = 0x05,
     /// First-frame UTF-8 JSON authentication payload (on `stream_id == 0`).
     Auth = 0x06,
+    /// Client -> Relay (`stream_id == 0`): watch up to `max_watched_slots_per_client` slots
+    /// (`[count: u8 || (slot_len: u16 BE || slot_utf8)...]`) (ADR 0029).
+    WatchSlot = 0x07,
+    /// Relay -> Client (`stream_id == 0`): slot liveness notification
+    /// (`[slot_len: u16 BE || slot_utf8 || status: u8 || ts_ms: u64 BE]`) (ADR 0029).
+    SlotStatus = 0x08,
+    /// Daemon -> Relay (`stream_id == 0`): graceful transition signal (`[reason: u8]`) (ADR 0029).
+    Goodbye = 0x09,
 }
 
 impl RelayOp {
@@ -92,9 +103,62 @@ impl RelayOp {
             0x04 => Ok(Self::Credit),
             0x05 => Ok(Self::Error),
             0x06 => Ok(Self::Auth),
+            0x07 => Ok(Self::WatchSlot),
+            0x08 => Ok(Self::SlotStatus),
+            0x09 => Ok(Self::Goodbye),
             other => Err(CoordError::InvalidInput(format!(
                 "unknown relay opcode 0x{other:02x}"
             ))),
+        }
+    }
+}
+
+/// Slot liveness states carried by [`RelayOp::SlotStatus`] (ADR 0029).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelaySlotState {
+    Offline = 0x00,
+    Online = 0x01,
+    GracefulSleep = 0x02,
+    Upgrading = 0x03,
+}
+
+impl RelaySlotState {
+    pub fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            0x00 => Some(Self::Offline),
+            0x01 => Some(Self::Online),
+            0x02 => Some(Self::GracefulSleep),
+            0x03 => Some(Self::Upgrading),
+            _ => None,
+        }
+    }
+}
+
+/// Graceful daemon transition reason carried by [`RelayOp::Goodbye`] (ADR 0029).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayGoodbyeReason {
+    Sleeping = 0x01,
+    Upgrading = 0x02,
+    Shutdown = 0x03,
+}
+
+impl RelayGoodbyeReason {
+    pub fn from_u8(byte: u8) -> Option<Self> {
+        match byte {
+            0x01 => Some(Self::Sleeping),
+            0x02 => Some(Self::Upgrading),
+            0x03 => Some(Self::Shutdown),
+            _ => None,
+        }
+    }
+
+    pub const fn to_slot_state(self) -> RelaySlotState {
+        match self {
+            Self::Sleeping => RelaySlotState::GracefulSleep,
+            Self::Upgrading => RelaySlotState::Upgrading,
+            Self::Shutdown => RelaySlotState::Offline,
         }
     }
 }
@@ -280,26 +344,34 @@ pub fn hash_slot_claim_token(token: &str) -> CoordResult<[u8; 32]> {
     Ok(sha256(token.as_bytes()))
 }
 
+/// Extract and hash an optional claim-token HTTP header by name fail-closed.
+#[cfg(feature = "server")]
+pub(crate) fn parse_named_claim_token_header(
+    headers: &HeaderMap,
+    header_name: &str,
+) -> CoordResult<Option<[u8; 32]>> {
+    let mut vals = headers.get_all(header_name).iter();
+    let Some(first) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(CoordError::InvalidInput(format!(
+            "duplicate {header_name} header"
+        )));
+    }
+    let raw = first
+        .to_str()
+        .map_err(|_| CoordError::InvalidInput(format!("invalid {header_name} header")))?;
+    hash_slot_claim_token(raw).map(Some)
+}
+
 /// Extract and hash an optional daemon relay-claim HTTP upgrade header fail-closed.
 #[cfg(feature = "server")]
 pub(crate) fn parse_claim_token_header(
     headers: &HeaderMap,
     brand: &CoordBrandConfig,
 ) -> CoordResult<Option<[u8; 32]>> {
-    let mut vals = headers.get_all(brand.header_relay_claim).iter();
-    let Some(first) = vals.next() else {
-        return Ok(None);
-    };
-    if vals.next().is_some() {
-        return Err(CoordError::InvalidInput(format!(
-            "duplicate {} header",
-            brand.header_relay_claim
-        )));
-    }
-    let raw = first.to_str().map_err(|_| {
-        CoordError::InvalidInput(format!("invalid {} header", brand.header_relay_claim))
-    })?;
-    hash_slot_claim_token(raw).map(Some)
+    parse_named_claim_token_header(headers, brand.header_relay_claim)
 }
 
 /// Decoded 5-byte binary relay frame: `[stream_id: u32 BE || op: u8 || payload...]`.
@@ -464,14 +536,159 @@ impl RelayFrame {
     pub fn parse_auth(payload: &[u8]) -> CoordResult<RelayAuthFrame> {
         serde_json::from_slice(payload).map_err(|e| CoordError::Serialization(e.to_string()))
     }
+
+    /// Build a client -> relay `WatchSlot` frame (`stream_id == 0`):
+    /// `[count: u8 || (slot_len: u16 BE || slot_utf8)...]`.
+    pub fn watch_slots(slots: &[&str]) -> CoordResult<Self> {
+        let count = u8::try_from(slots.len())
+            .map_err(|_| CoordError::InvalidInput("too many watched slots".to_owned()))?;
+        let mut payload = Vec::with_capacity(1 + slots.len() * 34);
+        payload.push(count);
+        for slot in slots {
+            validate_slot_id(slot).map_err(|e| CoordError::InvalidInput(e.to_string()))?;
+            let bytes = slot.as_bytes();
+            let len = u16::try_from(bytes.len())
+                .map_err(|_| CoordError::InvalidInput("slot_id length overflow".to_owned()))?;
+            payload.extend_from_slice(&len.to_be_bytes());
+            payload.extend_from_slice(bytes);
+        }
+        Ok(Self {
+            stream_id: 0,
+            op: RelayOp::WatchSlot,
+            payload,
+        })
+    }
+
+    /// Parse a client -> relay `WatchSlot` payload enforcing `max_slots` fail-closed.
+    pub fn parse_watch_slots(payload: &[u8], max_slots: usize) -> CoordResult<Vec<String>> {
+        if payload.is_empty() {
+            return Err(CoordError::InvalidInput(
+                "empty WatchSlot payload".to_owned(),
+            ));
+        }
+        let count = usize::from(payload[0]);
+        if count > max_slots {
+            return Err(CoordError::InvalidInput(format!(
+                "WatchSlot count {count} exceeds max_watched_slots_per_client ({max_slots})"
+            )));
+        }
+        let mut offset = 1usize;
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
+            if offset + 2 > payload.len() {
+                return Err(CoordError::InvalidInput(
+                    "truncated WatchSlot entry length".to_owned(),
+                ));
+            }
+            let slot_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+            offset += 2;
+            if offset + slot_len > payload.len() {
+                return Err(CoordError::InvalidInput(
+                    "truncated WatchSlot slot_id".to_owned(),
+                ));
+            }
+            let slot = std::str::from_utf8(&payload[offset..offset + slot_len]).map_err(|_| {
+                CoordError::InvalidInput("WatchSlot slot_id is not valid UTF-8".to_owned())
+            })?;
+            validate_slot_id(slot).map_err(|e| CoordError::InvalidInput(e.to_string()))?;
+            slots.push(slot.to_owned());
+            offset += slot_len;
+        }
+        if offset != payload.len() {
+            return Err(CoordError::InvalidInput(
+                "trailing bytes in WatchSlot payload".to_owned(),
+            ));
+        }
+        Ok(slots)
+    }
+
+    /// Build a relay -> client `SlotStatus` frame (`stream_id == 0`):
+    /// `[slot_len: u16 BE || slot_utf8 || status: u8 || ts_ms: u64 BE]`.
+    pub fn slot_status(slot_id: &str, state: RelaySlotState, ts_ms: u64) -> CoordResult<Self> {
+        validate_slot_id(slot_id).map_err(|e| CoordError::InvalidInput(e.to_string()))?;
+        let bytes = slot_id.as_bytes();
+        let len = u16::try_from(bytes.len())
+            .map_err(|_| CoordError::InvalidInput("slot_id length overflow".to_owned()))?;
+        let mut payload = Vec::with_capacity(2 + bytes.len() + 1 + 8);
+        payload.extend_from_slice(&len.to_be_bytes());
+        payload.extend_from_slice(bytes);
+        payload.push(state as u8);
+        payload.extend_from_slice(&ts_ms.to_be_bytes());
+        Ok(Self {
+            stream_id: 0,
+            op: RelayOp::SlotStatus,
+            payload,
+        })
+    }
+
+    /// Parse a relay -> client `SlotStatus` payload into `(slot_id, state, ts_ms)`.
+    pub fn parse_slot_status(payload: &[u8]) -> CoordResult<(String, RelaySlotState, u64)> {
+        if payload.len() < 2 + 1 + 8 {
+            return Err(CoordError::InvalidInput(
+                "truncated SlotStatus payload".to_owned(),
+            ));
+        }
+        let slot_len = u16::from_be_bytes([payload[0], payload[1]]) as usize;
+        if payload.len() != 2 + slot_len + 1 + 8 {
+            return Err(CoordError::InvalidInput(
+                "malformed SlotStatus payload length".to_owned(),
+            ));
+        }
+        let slot = std::str::from_utf8(&payload[2..2 + slot_len]).map_err(|_| {
+            CoordError::InvalidInput("SlotStatus slot_id is not valid UTF-8".to_owned())
+        })?;
+        validate_slot_id(slot).map_err(|e| CoordError::InvalidInput(e.to_string()))?;
+        let state = RelaySlotState::from_u8(payload[2 + slot_len]).ok_or_else(|| {
+            CoordError::InvalidInput(format!(
+                "unknown SlotStatus state 0x{:02x}",
+                payload[2 + slot_len]
+            ))
+        })?;
+        let ts_off = 2 + slot_len + 1;
+        let ts_ms = u64::from_be_bytes([
+            payload[ts_off],
+            payload[ts_off + 1],
+            payload[ts_off + 2],
+            payload[ts_off + 3],
+            payload[ts_off + 4],
+            payload[ts_off + 5],
+            payload[ts_off + 6],
+            payload[ts_off + 7],
+        ]);
+        Ok((slot.to_owned(), state, ts_ms))
+    }
+
+    /// Build a daemon -> relay `Goodbye` frame (`stream_id == 0`): `[reason: u8]`.
+    pub fn goodbye(reason: RelayGoodbyeReason) -> Self {
+        Self {
+            stream_id: 0,
+            op: RelayOp::Goodbye,
+            payload: vec![reason as u8],
+        }
+    }
+
+    /// Parse a daemon -> relay `Goodbye` payload into [`RelayGoodbyeReason`].
+    pub fn parse_goodbye(payload: &[u8]) -> CoordResult<RelayGoodbyeReason> {
+        if payload.len() != 1 {
+            return Err(CoordError::InvalidInput(format!(
+                "Goodbye payload must be 1 byte, got {}",
+                payload.len()
+            )));
+        }
+        RelayGoodbyeReason::from_u8(payload[0]).ok_or_else(|| {
+            CoordError::InvalidInput(format!("unknown Goodbye reason 0x{:02x}", payload[0]))
+        })
+    }
 }
 
-/// Evaluate upgrade HTTP headers for `/v1/relay/*`.
+/// Evaluate upgrade HTTP headers for `/v1/relay/*` and `/v1/mailbox/*/ws`.
 #[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_relay_upgrade_headers(
     mode: &HostingMode,
     brand: &CoordBrandConfig,
     cert_verifier: &dyn CertVerifier,
+    spent_pow: Option<&Mutex<SpentPowCache>>,
     headers: &HeaderMap,
     path: &str,
     now_ms: u64,
@@ -502,7 +719,23 @@ pub(crate) fn check_relay_upgrade_headers(
             let Some(pow_raw) = headers.get(brand.header_pow).and_then(|v| v.to_str().ok()) else {
                 return Ok(false);
             };
-            verify_pow_header_with_brand(pow_raw, brand, "GET", path, now_ms, open_cfg)?;
+            if let Some(cache_mutex) = spent_pow {
+                let mut cache = cache_mutex
+                    .lock()
+                    .map_err(|_| CoordError::Transport("spent PoW lock poisoned".to_owned()))?;
+                verify_pow_header_and_spend_with_brand(
+                    pow_raw,
+                    brand,
+                    "GET",
+                    path,
+                    &[],
+                    now_ms,
+                    open_cfg,
+                    &mut cache,
+                )?;
+            } else {
+                verify_pow_header_with_brand(pow_raw, brand, "GET", path, &[], now_ms, open_cfg)?;
+            }
             Ok(true)
         }
     }
@@ -510,10 +743,12 @@ pub(crate) fn check_relay_upgrade_headers(
 
 /// Verify a first-frame [`RelayAuthFrame`] against the server's [`HostingMode`].
 #[cfg(feature = "server")]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_relay_auth_frame(
     mode: &HostingMode,
     brand: &CoordBrandConfig,
     cert_verifier: &dyn CertVerifier,
+    spent_pow: Option<&Mutex<SpentPowCache>>,
     auth: &RelayAuthFrame,
     path: &str,
     now_ms: u64,
@@ -539,7 +774,23 @@ pub(crate) fn verify_relay_auth_frame(
             let pow = auth.pow.as_deref().ok_or_else(|| {
                 CoordError::InvalidPow("missing PoW solution in relay Auth frame".to_owned())
             })?;
-            verify_pow_header_with_brand(pow, brand, "GET", path, now_ms, open_cfg)
+            if let Some(cache_mutex) = spent_pow {
+                let mut cache = cache_mutex
+                    .lock()
+                    .map_err(|_| CoordError::Transport("spent PoW lock poisoned".to_owned()))?;
+                verify_pow_header_and_spend_with_brand(
+                    pow,
+                    brand,
+                    "GET",
+                    path,
+                    &[],
+                    now_ms,
+                    open_cfg,
+                    &mut cache,
+                )
+            } else {
+                verify_pow_header_with_brand(pow, brand, "GET", path, &[], now_ms, open_cfg)
+            }
         }
     }
 }
@@ -554,12 +805,14 @@ struct DaemonEndpoint {
     tx: mpsc::Sender<RelayFrame>,
     next_stream_id: u32,
     streams: BTreeSet<u32>,
+    goodbye_state: Option<RelaySlotState>,
 }
 
 #[cfg(feature = "server")]
 struct ClientEndpoint {
     tx: mpsc::Sender<RelayFrame>,
     streams: BTreeSet<u32>,
+    watched_slots: BTreeSet<String>,
 }
 
 #[allow(dead_code)]
@@ -589,6 +842,12 @@ struct RelayHubInner {
     slot_owners: BTreeMap<String, SlotOwnerRecord>,
     #[cfg(feature = "server")]
     daemons_by_slot: BTreeMap<String, DaemonEndpoint>,
+    /// Last known `(RelaySlotState, ts_ms)` per slot for `WatchSlot` / `SlotStatus` notifications.
+    #[cfg(feature = "server")]
+    slot_states: BTreeMap<String, (RelaySlotState, u64)>,
+    /// Reverse index `slot_id -> set of client_id` watching liveness transitions.
+    #[cfg(feature = "server")]
+    slot_watchers: BTreeMap<String, BTreeSet<u64>>,
     #[cfg(feature = "server")]
     clients: BTreeMap<u64, ClientEndpoint>,
     /// `(client_id, client_stream_id) -> StreamRoute`
@@ -632,6 +891,10 @@ impl RelayHub {
                 #[cfg(feature = "server")]
                 daemons_by_slot: BTreeMap::new(),
                 #[cfg(feature = "server")]
+                slot_states: BTreeMap::new(),
+                #[cfg(feature = "server")]
+                slot_watchers: BTreeMap::new(),
+                #[cfg(feature = "server")]
                 clients: BTreeMap::new(),
                 client_streams: BTreeMap::new(),
                 daemon_streams: BTreeMap::new(),
@@ -668,10 +931,38 @@ impl RelayHub {
     ///   leaving any active daemon and its streams completely untouched!
     /// - If `claim_token_hash` matches the slot owner, cleanly replaces any stale connection from
     ///   that same owner and notifies affected clients with `RelayOp::Close`.
+    fn notify_slot_watchers(
+        inner: &RelayHubInner,
+        slot_id: &str,
+        state: RelaySlotState,
+        ts_ms: u64,
+    ) -> Vec<OutboundAction> {
+        let Some(watcher_ids) = inner.slot_watchers.get(slot_id) else {
+            return Vec::new();
+        };
+        let Ok(frame) = RelayFrame::slot_status(slot_id, state, ts_ms) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(watcher_ids.len());
+        for &cid in watcher_ids {
+            if let Some(client) = inner.clients.get(&cid) {
+                out.push((
+                    OutboundTarget::Client {
+                        client_id: cid,
+                        tx: client.tx.clone(),
+                    },
+                    frame.clone(),
+                ));
+            }
+        }
+        out
+    }
+
     fn register_daemon(
         &self,
         slot_id: &str,
         claim_token_hash: [u8; 32],
+        now_ms: u64,
     ) -> CoordResult<(u64, mpsc::Receiver<RelayFrame>, Vec<OutboundAction>)> {
         let mut inner = self.inner.lock().expect("relay hub lock poisoned");
 
@@ -704,6 +995,7 @@ impl RelayHub {
                 .map(|(s, _)| s.clone());
             if let Some(old_slot) = evict_slot {
                 inner.slot_owners.remove(&old_slot);
+                inner.slot_states.remove(&old_slot);
             } else {
                 return Err(CoordError::QuotaExceeded(format!(
                     "max_relay_slots ({}) reached",
@@ -738,12 +1030,22 @@ impl RelayHub {
                 tx,
                 next_stream_id: 1,
                 streams: BTreeSet::new(),
+                goodbye_state: None,
             },
         );
+        inner
+            .slot_states
+            .insert(slot_id.to_owned(), (RelaySlotState::Online, now_ms));
+        close_notifications.extend(Self::notify_slot_watchers(
+            &inner,
+            slot_id,
+            RelaySlotState::Online,
+            now_ms,
+        ));
         Ok((daemon_id, rx, close_notifications))
     }
 
-    fn unregister_daemon(&self, slot_id: &str, daemon_id: u64) -> Vec<OutboundAction> {
+    fn unregister_daemon(&self, slot_id: &str, daemon_id: u64, now_ms: u64) -> Vec<OutboundAction> {
         let mut inner = self.inner.lock().expect("relay hub lock poisoned");
         let matches = inner
             .daemons_by_slot
@@ -755,7 +1057,31 @@ impl RelayHub {
         let Some(removed) = inner.daemons_by_slot.remove(slot_id) else {
             return Vec::new();
         };
-        Self::teardown_daemon_streams(&mut inner, removed.daemon_id, removed.streams)
+        let mut actions =
+            Self::teardown_daemon_streams(&mut inner, removed.daemon_id, removed.streams);
+        // Preserve `GracefulSleep` or `Upgrading` already signalled via `RelayOp::Goodbye`;
+        // otherwise transition slot to `Offline` and notify watchers immediately.
+        if !matches!(
+            removed.goodbye_state,
+            Some(RelaySlotState::GracefulSleep | RelaySlotState::Upgrading)
+        ) {
+            let already_offline = inner
+                .slot_states
+                .get(slot_id)
+                .is_some_and(|(s, _)| *s == RelaySlotState::Offline);
+            inner
+                .slot_states
+                .insert(slot_id.to_owned(), (RelaySlotState::Offline, now_ms));
+            if !already_offline {
+                actions.extend(Self::notify_slot_watchers(
+                    &inner,
+                    slot_id,
+                    RelaySlotState::Offline,
+                    now_ms,
+                ));
+            }
+        }
+        actions
     }
 
     fn teardown_daemon_streams(
@@ -794,6 +1120,7 @@ impl RelayHub {
             ClientEndpoint {
                 tx,
                 streams: BTreeSet::new(),
+                watched_slots: BTreeSet::new(),
             },
         );
         (client_id, rx)
@@ -804,6 +1131,14 @@ impl RelayHub {
         let Some(client) = inner.clients.remove(&client_id) else {
             return Vec::new();
         };
+        for slot in client.watched_slots {
+            if let Some(watchers) = inner.slot_watchers.get_mut(&slot) {
+                watchers.remove(&client_id);
+                if watchers.is_empty() {
+                    inner.slot_watchers.remove(&slot);
+                }
+            }
+        }
         let mut out = Vec::new();
         for csid in client.streams {
             if let Some(route) = inner.client_streams.remove(&(client_id, csid)) {
@@ -834,7 +1169,7 @@ impl RelayHub {
     /// connection is immediately torn down (`unregister_client` / `unregister_daemon`, dropping its
     /// `mpsc::Sender` so its WS loop closes immediately, cleaning up all its stream map entries,
     /// and propagating `RelayOp::Close` to every healthy peer).
-    fn dispatch_actions(&self, initial: Vec<OutboundAction>) {
+    fn dispatch_actions(&self, initial: Vec<OutboundAction>, now_ms: u64) {
         let mut queue = VecDeque::from(initial);
         while let Some((target, frame)) = queue.pop_front() {
             match target {
@@ -861,7 +1196,7 @@ impl RelayHub {
                             error = %err,
                             "relay daemon outbound queue full/closed; tearing down daemon fail-closed"
                         );
-                        let follow_up = self.unregister_daemon(&slot_id, daemon_id);
+                        let follow_up = self.unregister_daemon(&slot_id, daemon_id, now_ms);
                         queue.extend(follow_up);
                     }
                 }
@@ -869,7 +1204,12 @@ impl RelayHub {
         }
     }
 
-    fn handle_client_frame(&self, client_id: u64, frame: RelayFrame) -> Vec<OutboundAction> {
+    fn handle_client_frame(
+        &self,
+        client_id: u64,
+        frame: RelayFrame,
+        now_ms: u64,
+    ) -> Vec<OutboundAction> {
         let mut inner = self.inner.lock().expect("relay hub lock poisoned");
         let Some(client_tx) = inner.clients.get(&client_id).map(|c| c.tx.clone()) else {
             return Vec::new();
@@ -880,6 +1220,69 @@ impl RelayHub {
         };
 
         if frame.stream_id == 0 {
+            if frame.op == RelayOp::WatchSlot {
+                let max_watched = inner.limits.max_watched_slots_per_client;
+                let slots = match RelayFrame::parse_watch_slots(&frame.payload, max_watched) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return vec![(
+                            client_target(),
+                            RelayFrame::error(0, RelayErrorCode::ProtocolError, &err.to_string()),
+                        )];
+                    }
+                };
+                // Replace client's watched set cleanly and maintain reverse index without leaks.
+                let old_watched = inner
+                    .clients
+                    .get_mut(&client_id)
+                    .map(|c| std::mem::take(&mut c.watched_slots))
+                    .unwrap_or_default();
+                for old_slot in old_watched {
+                    if let Some(watchers) = inner.slot_watchers.get_mut(&old_slot) {
+                        watchers.remove(&client_id);
+                        if watchers.is_empty() {
+                            inner.slot_watchers.remove(&old_slot);
+                        }
+                    }
+                }
+                let mut new_set = BTreeSet::new();
+                for s in &slots {
+                    new_set.insert(s.clone());
+                }
+                if new_set.len() > max_watched {
+                    return vec![(
+                        client_target(),
+                        RelayFrame::error(
+                            0,
+                            RelayErrorCode::ProtocolError,
+                            "max_watched_slots_per_client exceeded",
+                        ),
+                    )];
+                }
+                for s in &new_set {
+                    inner
+                        .slot_watchers
+                        .entry(s.clone())
+                        .or_default()
+                        .insert(client_id);
+                }
+                if let Some(client) = inner.clients.get_mut(&client_id) {
+                    client.watched_slots = new_set;
+                }
+                // Immediately emit current SlotStatus for every requested slot in order.
+                let mut out = Vec::with_capacity(slots.len());
+                for s in slots {
+                    let (st, ts) = inner
+                        .slot_states
+                        .get(&s)
+                        .copied()
+                        .unwrap_or((RelaySlotState::Offline, now_ms));
+                    if let Ok(status_frame) = RelayFrame::slot_status(&s, st, ts) {
+                        out.push((client_target(), status_frame));
+                    }
+                }
+                return out;
+            }
             return vec![(
                 client_target(),
                 RelayFrame::error(0, RelayErrorCode::ProtocolError, "stream_id 0 is reserved"),
@@ -1132,7 +1535,11 @@ impl RelayHub {
                 }
                 Vec::new()
             }
-            RelayOp::Error | RelayOp::Auth => vec![(
+            RelayOp::Error
+            | RelayOp::Auth
+            | RelayOp::WatchSlot
+            | RelayOp::SlotStatus
+            | RelayOp::Goodbye => vec![(
                 client_target(),
                 RelayFrame::error(
                     frame.stream_id,
@@ -1148,6 +1555,7 @@ impl RelayHub {
         slot_id: &str,
         daemon_id: u64,
         frame: RelayFrame,
+        now_ms: u64,
     ) -> Vec<OutboundAction> {
         let mut inner = self.inner.lock().expect("relay hub lock poisoned");
         let Some(daemon_tx) = inner
@@ -1165,6 +1573,29 @@ impl RelayHub {
         };
 
         if frame.stream_id == 0 {
+            if frame.op == RelayOp::Goodbye {
+                let reason = match RelayFrame::parse_goodbye(&frame.payload) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        return vec![(
+                            daemon_target(),
+                            RelayFrame::error(0, RelayErrorCode::ProtocolError, &err.to_string()),
+                        )];
+                    }
+                };
+                let target_state = reason.to_slot_state();
+                if let Some(daemon) = inner
+                    .daemons_by_slot
+                    .get_mut(slot_id)
+                    .filter(|d| d.daemon_id == daemon_id)
+                {
+                    daemon.goodbye_state = Some(target_state);
+                }
+                inner
+                    .slot_states
+                    .insert(slot_id.to_owned(), (target_state, now_ms));
+                return Self::notify_slot_watchers(&inner, slot_id, target_state, now_ms);
+            }
             return vec![(
                 daemon_target(),
                 RelayFrame::error(0, RelayErrorCode::ProtocolError, "stream_id 0 is reserved"),
@@ -1304,7 +1735,11 @@ impl RelayHub {
                 }
                 Vec::new()
             }
-            RelayOp::Open | RelayOp::Auth => vec![(
+            RelayOp::Open
+            | RelayOp::Auth
+            | RelayOp::WatchSlot
+            | RelayOp::SlotStatus
+            | RelayOp::Goodbye => vec![(
                 daemon_target(),
                 RelayFrame::error(
                     frame.stream_id,
@@ -1387,6 +1822,7 @@ async fn ensure_client_ws_authenticated(
     hosting_mode: &HostingMode,
     brand: &CoordBrandConfig,
     cert_verifier: &dyn CertVerifier,
+    spent_pow: &Mutex<SpentPowCache>,
     clock: &Arc<dyn Clock>,
     path: &str,
     limits: &RelayStreamLimits,
@@ -1401,6 +1837,7 @@ async fn ensure_client_ws_authenticated(
         hosting_mode,
         brand,
         cert_verifier,
+        Some(spent_pow),
         &auth_frame,
         path,
         now_ms,
@@ -1421,6 +1858,7 @@ async fn ensure_daemon_ws_authenticated_and_claimed(
     hosting_mode: &HostingMode,
     brand: &CoordBrandConfig,
     cert_verifier: &dyn CertVerifier,
+    spent_pow: &Mutex<SpentPowCache>,
     clock: &Arc<dyn Clock>,
     path: &str,
     limits: &RelayStreamLimits,
@@ -1438,6 +1876,7 @@ async fn ensure_daemon_ws_authenticated_and_claimed(
             hosting_mode,
             brand,
             cert_verifier,
+            Some(spent_pow),
             &auth_frame,
             path,
             now_ms,
@@ -1485,6 +1924,7 @@ pub(crate) async fn serve_relay_daemon_ws(
     hosting_mode: HostingMode,
     brand: CoordBrandConfig,
     cert_verifier: Arc<dyn CertVerifier>,
+    spent_pow: Arc<Mutex<SpentPowCache>>,
     clock: Arc<dyn Clock>,
     slot_id: String,
     path: String,
@@ -1505,6 +1945,7 @@ pub(crate) async fn serve_relay_daemon_ws(
         &hosting_mode,
         &brand,
         cert_verifier.as_ref(),
+        spent_pow.as_ref(),
         &clock,
         &path,
         &limits,
@@ -1516,16 +1957,17 @@ pub(crate) async fn serve_relay_daemon_ws(
         return;
     };
 
-    let (daemon_id, mut out_rx, displaced_closes) = match hub.register_daemon(&slot_id, claim_hash)
-    {
-        Ok(triple) => triple,
-        Err(err) => {
-            warn!(slot = %slot_id, error = %err, "failed to register relay daemon slot");
-            close_ws_policy(&mut ws).await;
-            return;
-        }
-    };
-    hub.dispatch_actions(displaced_closes);
+    let now_ms = clock.now_ms();
+    let (daemon_id, mut out_rx, displaced_closes) =
+        match hub.register_daemon(&slot_id, claim_hash, now_ms) {
+            Ok(triple) => triple,
+            Err(err) => {
+                warn!(slot = %slot_id, error = %err, "failed to register relay daemon slot");
+                close_ws_policy(&mut ws).await;
+                return;
+            }
+        };
+    hub.dispatch_actions(displaced_closes, now_ms);
 
     let max_payload = limits.max_relay_frame_bytes;
     let mut saw_non_auth_frame = false;
@@ -1568,8 +2010,10 @@ pub(crate) async fn serve_relay_daemon_ws(
                             continue;
                         }
                         saw_non_auth_frame = true;
-                        let actions = hub.handle_daemon_frame(&slot_id, daemon_id, frame);
-                        hub.dispatch_actions(actions);
+                        let frame_now_ms = clock.now_ms();
+                        let actions =
+                            hub.handle_daemon_frame(&slot_id, daemon_id, frame, frame_now_ms);
+                        hub.dispatch_actions(actions, frame_now_ms);
                     }
                     Some(Ok(Message::Ping(data))) => {
                         if ws.send(Message::Pong(data)).await.is_err() {
@@ -1581,15 +2025,20 @@ pub(crate) async fn serve_relay_daemon_ws(
                         close_ws_policy(&mut ws).await;
                         break;
                     }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                    Some(Ok(Message::Close(_))) => {
+                        let _ = ws.close(None).await;
+                        break;
+                    }
+                    Some(Err(_)) | None => break,
                     Some(Ok(Message::Frame(_))) => {}
                 }
             }
         }
     }
 
-    let close_actions = hub.unregister_daemon(&slot_id, daemon_id);
-    hub.dispatch_actions(close_actions);
+    let close_now_ms = clock.now_ms();
+    let close_actions = hub.unregister_daemon(&slot_id, daemon_id, close_now_ms);
+    hub.dispatch_actions(close_actions, close_now_ms);
 }
 
 /// Serve a client multiplexed stream WebSocket (`GET /v1/relay/client/ws`).
@@ -1601,6 +2050,7 @@ pub(crate) async fn serve_relay_client_ws(
     hosting_mode: HostingMode,
     brand: CoordBrandConfig,
     cert_verifier: Arc<dyn CertVerifier>,
+    spent_pow: Arc<Mutex<SpentPowCache>>,
     clock: Arc<dyn Clock>,
     path: String,
     already_authenticated: bool,
@@ -1619,6 +2069,7 @@ pub(crate) async fn serve_relay_client_ws(
         &hosting_mode,
         &brand,
         cert_verifier.as_ref(),
+        spent_pow.as_ref(),
         &clock,
         &path,
         &limits,
@@ -1672,8 +2123,9 @@ pub(crate) async fn serve_relay_client_ws(
                             continue;
                         }
                         saw_non_auth_frame = true;
-                        let actions = hub.handle_client_frame(client_id, frame);
-                        hub.dispatch_actions(actions);
+                        let frame_now_ms = clock.now_ms();
+                        let actions = hub.handle_client_frame(client_id, frame, frame_now_ms);
+                        hub.dispatch_actions(actions, frame_now_ms);
                     }
                     Some(Ok(Message::Ping(data))) => {
                         if ws.send(Message::Pong(data)).await.is_err() {
@@ -1692,8 +2144,9 @@ pub(crate) async fn serve_relay_client_ws(
         }
     }
 
+    let close_now_ms = clock.now_ms();
     let close_actions = hub.unregister_client(client_id);
-    hub.dispatch_actions(close_actions);
+    hub.dispatch_actions(close_actions, close_now_ms);
 }
 
 #[cfg(test)]

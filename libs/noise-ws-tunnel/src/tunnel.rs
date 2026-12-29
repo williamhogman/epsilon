@@ -106,6 +106,9 @@ pub enum NoiseControlOp {
     Rekey = 0x03,
     /// Graceful encrypted tunnel close notification: `[0x04]`.
     Close = 0x04,
+    /// Graceful encrypted tunnel draining notification: `[0x05 || reason: u8 || eta_ms: u32 BE]`
+    /// (ADR 0029).
+    Draining = 0x05,
 }
 
 impl NoiseControlOp {
@@ -115,8 +118,28 @@ impl NoiseControlOp {
             0x02 => Some(Self::Pong),
             0x03 => Some(Self::Rekey),
             0x04 => Some(Self::Close),
+            0x05 => Some(Self::Draining),
             _ => None,
         }
+    }
+
+    /// Encode a `NoiseLane::Control` `Draining` payload: `[0x05 || reason: u8 || eta_ms: u32 BE]`.
+    pub fn encode_draining(reason: u8, eta_ms: u32) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6);
+        out.push(Self::Draining as u8);
+        out.push(reason);
+        out.extend_from_slice(&eta_ms.to_be_bytes());
+        out
+    }
+
+    /// Parse the 5-byte body following `NoiseControlOp::Draining` into `(reason, eta_ms)`.
+    pub fn parse_draining_body(rest: &[u8]) -> Option<(u8, u32)> {
+        if rest.len() != 5 {
+            return None;
+        }
+        let reason = rest[0];
+        let eta_ms = u32::from_be_bytes([rest[1], rest[2], rest[3], rest[4]]);
+        Some((reason, eta_ms))
     }
 }
 
@@ -687,6 +710,24 @@ where
                                     Some(NoiseControlOp::Close) => {
                                         break;
                                     }
+                                    Some(NoiseControlOp::Draining) => {
+                                        if let Some((reason, eta_ms)) =
+                                            NoiseControlOp::parse_draining_body(rest)
+                                        {
+                                            debug!(
+                                                reason,
+                                                eta_ms,
+                                                "received NoiseLane::Control Draining notification"
+                                            );
+                                        } else {
+                                            policy_close = true;
+                                            tunnel_err = Some(TunnelTransportError::Protocol(
+                                                "Control Draining frame must be 5 bytes (reason + eta_ms)"
+                                                    .to_owned(),
+                                            ));
+                                            break;
+                                        }
+                                    }
                                     None => {
                                         policy_close = true;
                                         tunnel_err = Some(TunnelTransportError::Protocol(format!(
@@ -934,6 +975,19 @@ impl<T: BinaryFrameTransport, S> NoiseIkClient<T, S> {
                 self.rpc_read_buf.extend_from_slice(&frame.payload);
             }
         }
+    }
+
+    /// Send a graceful `NoiseLane::Control` `Draining` signal (`[0x05 || reason || eta_ms]`).
+    pub async fn send_draining(
+        &mut self,
+        reason: u8,
+        eta_ms: u32,
+    ) -> Result<(), TunnelTransportError> {
+        self.send_mux(&NoiseMuxFrame::new(
+            NoiseLane::Control,
+            NoiseControlOp::encode_draining(reason, eta_ms),
+        ))
+        .await
     }
 
     /// Close the tunnel cleanly.

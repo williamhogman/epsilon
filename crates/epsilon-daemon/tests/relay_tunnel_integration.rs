@@ -609,3 +609,205 @@ async fn stalled_relay_client_withholding_credit_still_terminates_immediately_on
     tunnel_handle.shutdown().await;
     coord.shutdown().await;
 }
+
+#[tokio::test]
+async fn daemon_graceful_goodbye_and_noise_control_draining_end_to_end() {
+    use epsilon_coord::{RelayGoodbyeReason, RelaySlotState};
+    use epsilon_daemon::noise_tunnel::NoiseControlOp;
+
+    // 1. Unit check on NoiseControlOp::Draining codec.
+    let encoded = NoiseControlOp::encode_draining(2, 1500);
+    assert_eq!(encoded[0], NoiseControlOp::Draining as u8);
+    assert_eq!(
+        NoiseControlOp::from_u8(0x05),
+        Some(NoiseControlOp::Draining)
+    );
+    assert_eq!(
+        NoiseControlOp::parse_draining_body(&encoded[1..]),
+        Some((2, 1500))
+    );
+    assert_eq!(NoiseControlOp::parse_draining_body(&[1, 2, 3]), None);
+
+    let now_ms = 1_750_000_000_000u64;
+    let clock = Arc::new(SharedClock::new(now_ms));
+    let relay_token = "goodbye-draining-token";
+    let coord = CoordServerHandle::bind(
+        CoordServerConfig {
+            hosting_mode: HostingMode::Private(PrivateModeConfig::with_token(relay_token)),
+            ..CoordServerConfig::default()
+        },
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    )
+    .await
+    .expect("bind coord");
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(&home_dir).expect("home_dir");
+    let dcfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_enable_iroh_inbound_supervisor(false);
+    let (state, _rx) = DaemonState::initialize(dcfg).await.expect("init daemon");
+
+    let bus_id = state
+        .authorize_and_dispatch_rpc(&RpcCallerContext::LocalUnix, "mesh.bus.id", json!({}))
+        .await
+        .expect("mesh.bus.id");
+    let local_peer = PeerId::from(bus_id["peer_id"].as_str().unwrap().to_owned());
+
+    let ca_key = Ed25519KeyPair::from_secret_bytes(&[0xD1; 32]);
+    let peer_ed = Ed25519KeyPair::from_secret_bytes(&[0xB1; 32]);
+    let peer_x = X25519KeyPair::from_secret_bytes([0xB2; 32]);
+    let expires_at_ms = now_ms + 3_600_000;
+
+    let local_cert = issue_root_node_cert(
+        NodeCertClaims {
+            cert_id: "cert-local-goodbye".to_owned(),
+            peer_id: local_peer,
+            label: "goodbye-daemon".to_owned(),
+            trust_tier: NodeTrustTier::DevServer,
+            allowed_projects: Vec::new(),
+            issued_at_ms: now_ms - 5_000,
+            expires_at_ms,
+            can_enroll_ephemeral: false,
+            issuer_cert_id: None,
+            delegation_depth: 0,
+        },
+        &ca_key,
+    )
+    .unwrap();
+    let peer_cert = issue_root_node_cert(
+        NodeCertClaims {
+            cert_id: "cert-peer-goodbye".to_owned(),
+            peer_id: peer_ed.peer_id(),
+            label: "goodbye-client".to_owned(),
+            trust_tier: NodeTrustTier::OwnerDevice,
+            allowed_projects: Vec::new(),
+            issued_at_ms: now_ms - 5_000,
+            expires_at_ms,
+            can_enroll_ephemeral: false,
+            issuer_cert_id: None,
+            delegation_depth: 0,
+        },
+        &ca_key,
+    )
+    .unwrap();
+
+    let mesh_dir = home_dir.join("mesh");
+    fs::create_dir_all(&mesh_dir).unwrap();
+    fs::write(mesh_dir.join("ca.pub"), ca_key.public_key_hex()).unwrap();
+    fs::write(
+        mesh_dir.join("node.cert.json"),
+        serde_json::to_vec_pretty(&local_cert).unwrap(),
+    )
+    .unwrap();
+    let mut store = PeerStore::new();
+    store
+        .upsert_peer(PeerRecord {
+            peer_id: peer_ed.peer_id(),
+            label: "goodbye-client".to_owned(),
+            trust_tier: NodeTrustTier::OwnerDevice,
+            can_enroll_ephemeral: false,
+            cert: peer_cert.clone(),
+            direct_addrs: Vec::new(),
+            relay_url: None,
+            capabilities: NodeCapabilities::default(),
+            revoked: false,
+            enrolled_by_cert_id: None,
+            paired_at_ms: now_ms,
+            last_seen_ms: None,
+            bound_origin: None,
+            tunnel_x25519_pubkey_hex: Some(peer_x.public_key_hex()),
+            webauthn_credential: None,
+        })
+        .unwrap();
+    fs::write(
+        mesh_dir.join("peers.json"),
+        serde_json::to_vec_pretty(&store).unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for p in [mesh_dir.join("node.cert.json"), mesh_dir.join("peers.json")] {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    let tunnel_key = state
+        .load_or_generate_tunnel_x25519_key()
+        .await
+        .expect("tunnel key");
+    let daemon_static_pub = tunnel_key.public_key_bytes();
+    let slot_id = derive_daemon_relay_slot_id(&daemon_static_pub);
+
+    // Connect RelayClient watcher BEFORE daemon comes online.
+    let relay_client = RelayClient::connect_with_policy(
+        &coord.ws_url("/v1/relay/client/ws"),
+        Some(RelayAuthFrame::with_token(relay_token)),
+        &[],
+        true,
+    )
+    .await
+    .expect("relay client");
+    let mut status_rx = relay_client.subscribe_slot_status();
+    relay_client.watch_slots(&[&slot_id]).await.expect("watch");
+
+    let (s0, st0, _) = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+        .await
+        .expect("init timeout")
+        .expect("init status");
+    assert_eq!(s0, slot_id);
+    assert_eq!(st0, RelaySlotState::Offline);
+
+    // Start daemon tunnel -> watcher immediately observes Online!
+    let mut tunnel_handle = RelayTunnelHandle::spawn(
+        Arc::clone(&state),
+        RelayTunnelConfig::new(coord.ws_url(&format!("/v1/relay/daemon/{slot_id}/ws")))
+            .with_auth_frame(RelayAuthFrame::with_token(relay_token))
+            .with_allow_loopback(true),
+    );
+    assert!(tunnel_handle.wait_connected(Duration::from_secs(3)).await);
+
+    let (s1, st1, _) = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+        .await
+        .expect("online timeout")
+        .expect("online status");
+    assert_eq!(s1, slot_id);
+    assert_eq!(st1, RelaySlotState::Online);
+
+    // Open Noise_IK tunnel, send Control::Draining, and verify RPC still works cleanly!
+    let vstream = relay_client.prepare_stream(&slot_id).await;
+    let cfg = NoiseIkClientConfig {
+        client_static: peer_x,
+        client_ed25519: peer_ed,
+        client_cert: peer_cert,
+        daemon_static_pub,
+        root_ca_pubkey_hex: ca_key.public_key_hex(),
+        client_version: None,
+    };
+    let mut nc = NoiseIkClient::connect(vstream, &cfg, [0xB3; 32], now_ms)
+        .await
+        .expect("noise connect");
+    nc.send_draining(1, 2500).await.expect("send draining");
+    let ping = nc
+        .call_rpc("daemon.ping", json!({}))
+        .await
+        .expect("ping after draining");
+    assert_eq!(ping.result().unwrap()["ok"], json!(true));
+    nc.close().await;
+
+    // Shut down daemon with `RelayGoodbyeReason::Sleeping` -> watcher receives `GracefulSleep`!
+    tunnel_handle
+        .shutdown_with_reason(RelayGoodbyeReason::Sleeping)
+        .await;
+    let (s2, st2, _) = tokio::time::timeout(Duration::from_secs(2), status_rx.recv())
+        .await
+        .expect("sleep timeout")
+        .expect("sleep status");
+    assert_eq!(s2, slot_id);
+    assert_eq!(st2, RelaySlotState::GracefulSleep);
+
+    relay_client.close().await;
+    coord.shutdown().await;
+}
