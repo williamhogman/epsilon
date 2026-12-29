@@ -20,6 +20,7 @@ async fn main() -> ExitCode {
                 | Some(Commands::Tui(_))
                 | Some(Commands::Attach(_))
                 | Some(Commands::Ssh(_))
+                | Some(Commands::Bootstrap(_))
                 | Some(Commands::Mesh(_))
                 | Some(Commands::Cp(_))
                 | Some(Commands::GitSync(_))

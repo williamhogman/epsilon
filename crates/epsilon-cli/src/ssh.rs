@@ -309,6 +309,31 @@ pub struct SshConnectOptions {
     pub batch_mode: bool,
     pub port: Option<u16>,
     pub user: Option<String>,
+    /// Opt-in first-contact SSH host key acceptance (`-o StrictHostKeyChecking=accept-new`).
+    /// Never emits `StrictHostKeyChecking=no`; changed/MITM host keys always fail closed.
+    pub accept_host_key: bool,
+}
+
+/// Return `true` when OpenSSH output indicates an unknown first-contact host key rather than a
+/// changed/MITM host key (`REMOTE HOST IDENTIFICATION HAS CHANGED`).
+pub fn is_ssh_host_key_verification_failure(stderr_or_msg: &str) -> bool {
+    let lower = stderr_or_msg.to_ascii_lowercase();
+    if lower.contains("remote host identification has changed")
+        || lower.contains("offending")
+        || lower.contains("possible dns spoofing")
+    {
+        return false;
+    }
+    lower.contains("host key verification failed")
+        || lower.contains("authenticity of host")
+        || lower.contains("are you sure you want to continue connecting")
+}
+
+/// Build an actionable error hint when SSH host-key verification fails without `--accept-host-key`.
+pub fn format_ssh_host_key_hint(host: &str) -> String {
+    format!(
+        "SSH host key for '{host}' is not yet in known_hosts. Either connect once with `ssh {host}` to verify the host fingerprint, or re-run with `--accept-host-key` (uses `StrictHostKeyChecking=accept-new`; changed keys still fail closed)."
+    )
 }
 
 fn is_real_ssh_binary(binary: &str) -> bool {
@@ -344,6 +369,10 @@ pub fn build_ssh_prefix_args(host: &str, opts: &SshConnectOptions) -> SshResult<
     if opts.batch_mode || opts.identity_key.is_some() {
         args.push(OsString::from("-o"));
         args.push(OsString::from("BatchMode=yes"));
+    }
+    if opts.accept_host_key {
+        args.push(OsString::from("-o"));
+        args.push(OsString::from("StrictHostKeyChecking=accept-new"));
     }
     if let Some(ref key) = opts.identity_key {
         args.push(OsString::from("-o"));
@@ -619,6 +648,7 @@ pub async fn open_ssh_stdio_stream(
             batch_mode,
             port,
             user: user.map(str::to_owned),
+            accept_host_key: false,
         },
     )?;
 
@@ -684,6 +714,18 @@ pub async fn connect_ssh_client_with_options(
     port: Option<u16>,
     user: Option<&str>,
 ) -> SshResult<ConnectedClient> {
+    connect_ssh_client_with_policy(host, explicit_key, port, user, false).await
+}
+
+/// Spawn fail-closed `ssh` with optional explicit identity key, TCP port (`-p`), remote user
+/// (`-l`), and opt-in first-contact host-key policy (`StrictHostKeyChecking=accept-new`).
+pub async fn connect_ssh_client_with_policy(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+    accept_host_key: bool,
+) -> SshResult<ConnectedClient> {
     let binary = ssh_binary();
     let identity_key = resolve_ssh_key(explicit_key);
     let batch_mode = identity_key.is_some() || is_real_ssh_binary(&binary);
@@ -692,6 +734,7 @@ pub async fn connect_ssh_client_with_options(
         batch_mode,
         port,
         user: user.map(str::to_owned),
+        accept_host_key,
     };
     let args = build_ssh_args(host, &opts)?;
 
@@ -734,6 +777,32 @@ pub async fn run_ssh_command_with_stdin(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> SshResult<SshCommandOutput> {
+    run_ssh_command_with_policy(
+        host,
+        explicit_key,
+        port,
+        user,
+        false,
+        remote_args,
+        stdin_bytes,
+        timeout,
+    )
+    .await
+}
+
+/// Execute a one-shot non-interactive SSH command with explicit opt-in first-contact host-key
+/// policy (`StrictHostKeyChecking=accept-new`) and optional stdin streaming (`PR-08`, ADR 0018).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ssh_command_with_policy(
+    host: &str,
+    explicit_key: Option<&Path>,
+    port: Option<u16>,
+    user: Option<&str>,
+    accept_host_key: bool,
+    remote_args: &[OsString],
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> SshResult<SshCommandOutput> {
     let binary = ssh_binary();
     let identity_key = resolve_ssh_key(explicit_key);
     let opts = SshConnectOptions {
@@ -741,6 +810,7 @@ pub async fn run_ssh_command_with_stdin(
         batch_mode: true,
         port,
         user: user.map(str::to_owned),
+        accept_host_key,
     };
     let args = build_ssh_command_args(host, &opts, remote_args)?;
 
@@ -1553,6 +1623,7 @@ mod tests {
                 batch_mode: true,
                 port: None,
                 user: None,
+                accept_host_key: false,
             },
         )
         .expect("real ssh args");
@@ -1578,6 +1649,7 @@ mod tests {
                 batch_mode: false,
                 port: None,
                 user: None,
+                accept_host_key: false,
             },
         )
         .expect("keyed ssh args");
@@ -1607,6 +1679,7 @@ mod tests {
                 batch_mode: true,
                 port: Some(2222),
                 user: Some("ops_user-1".to_owned()),
+                accept_host_key: false,
             },
         )
         .expect("port and user ssh args");
@@ -1724,6 +1797,7 @@ mod tests {
                 batch_mode: false,
                 port: Some(2222),
                 user: Some("ops".to_owned()),
+                accept_host_key: false,
             },
             &[
                 OsString::from("sh"),
@@ -1769,5 +1843,69 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn accept_host_key_emits_accept_new_strictly_before_dashdash_and_never_no() {
+        let default_args = build_ssh_prefix_args("vm.example.com", &SshConnectOptions::default())
+            .expect("default prefix args");
+        assert!(
+            !default_args
+                .iter()
+                .any(|a| a.to_string_lossy().contains("StrictHostKeyChecking")),
+            "default SSH options must stay fail-closed without StrictHostKeyChecking override: {default_args:?}"
+        );
+
+        let args = build_ssh_command_args(
+            "vm.example.com",
+            &SshConnectOptions {
+                batch_mode: true,
+                accept_host_key: true,
+                ..SshConnectOptions::default()
+            },
+            &[OsString::from("sh -s")],
+        )
+        .expect("accept_host_key args");
+        let dashdash_pos = args
+            .iter()
+            .position(|a| a == "--")
+            .expect("must contain --");
+        let opt_pos = args
+            .iter()
+            .position(|a| a == "StrictHostKeyChecking=accept-new")
+            .expect("must contain StrictHostKeyChecking=accept-new");
+        assert!(opt_pos < dashdash_pos, "option must precede `--`");
+        assert_eq!(args[opt_pos - 1], OsString::from("-o"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.to_string_lossy().contains("StrictHostKeyChecking=no")),
+            "must NEVER emit StrictHostKeyChecking=no: {args:?}"
+        );
+    }
+
+    #[test]
+    fn host_key_verification_classifier_distinguishes_first_contact_from_mitm() {
+        assert!(is_ssh_host_key_verification_failure(
+            "Host key verification failed.\r\n"
+        ));
+        assert!(is_ssh_host_key_verification_failure(
+            "The authenticity of host 'vm.example.com (192.0.2.10)' can't be established."
+        ));
+        // Changed / MITM host key MUST NOT suggest `--accept-host-key`.
+        assert!(!is_ssh_host_key_verification_failure(
+            "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed."
+        ));
+        assert!(!is_ssh_host_key_verification_failure(
+            "Offending ED25519 key in ~/.ssh/known_hosts:12\nHost key verification failed."
+        ));
+        assert!(!is_ssh_host_key_verification_failure(
+            "Permission denied (publickey)."
+        ));
+
+        let hint = format_ssh_host_key_hint("ops@vm.example.com");
+        assert!(hint.contains("ssh ops@vm.example.com"));
+        assert!(hint.contains("--accept-host-key"));
+        assert!(hint.contains("accept-new"));
     }
 }

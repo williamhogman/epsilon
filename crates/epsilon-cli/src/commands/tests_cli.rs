@@ -4429,3 +4429,147 @@ fn resolve_requester_for_swarm_handles_same_cross_no_env_and_explicit() {
         "coordinator"
     );
 }
+
+#[test]
+fn cli_parses_top_level_bootstrap_unified_flags_and_enforces_mutual_exclusions() {
+    // 1. Top-level `epsilon bootstrap <HOST>` with unified SSH flags, `--binary`, `--no-env`, `--accept-host-key`.
+    let remote = parse_cli_from([
+        "epsilon",
+        "bootstrap",
+        "vm.example.com",
+        "--user",
+        "ops",
+        "--port",
+        "2222",
+        "--key",
+        "/tmp/id_ed25519",
+        "--accept-host-key",
+        "--binary",
+        "/tmp/epsilon",
+        "--no-env",
+        "--label",
+        "dev-vm",
+        "--tier",
+        "dev-server",
+        "--json",
+    ])
+    .expect("parse top-level bootstrap <host>");
+    match remote.command {
+        Some(Commands::Bootstrap(ref b)) => {
+            assert_eq!(b.host.as_deref(), Some("vm.example.com"));
+            assert!(!b.local);
+            assert_eq!(b.ssh_user.as_deref(), Some("ops"));
+            assert_eq!(b.ssh_port, Some(2222));
+            assert_eq!(b.key.as_deref(), Some(Path::new("/tmp/id_ed25519")));
+            assert!(b.accept_host_key);
+            assert_eq!(b.binary.as_deref(), Some(Path::new("/tmp/epsilon")));
+            assert!(b.no_env);
+            assert_eq!(b.label.as_deref(), Some("dev-vm"));
+            assert_eq!(b.tier, Some(crate::mesh::BootstrapTrustTierArg::DevServer));
+            assert!(b.json);
+        }
+        other => panic!("expected Commands::Bootstrap, got {other:?}"),
+    }
+
+    // 2. Top-level `epsilon bootstrap --local`.
+    let local = parse_cli_from(["epsilon", "bootstrap", "--local", "--dry-run", "--json"])
+        .expect("parse top-level bootstrap --local");
+    match local.command {
+        Some(Commands::Bootstrap(ref b)) => {
+            assert!(b.local);
+            assert!(b.host.is_none());
+            assert!(b.dry_run);
+            assert!(b.json);
+        }
+        other => panic!("expected Commands::Bootstrap, got {other:?}"),
+    }
+
+    // 3. Backwards-compatible aliases `--ssh-user` / `--ssh-port` still work on top-level `bootstrap`.
+    let legacy_aliases = parse_cli_from([
+        "epsilon",
+        "bootstrap",
+        "vm.example.com",
+        "--ssh-user",
+        "ops",
+        "--ssh-port",
+        "2200",
+    ])
+    .expect("parse bootstrap legacy aliases");
+    match legacy_aliases.command {
+        Some(Commands::Bootstrap(ref b)) => {
+            assert_eq!(b.ssh_user.as_deref(), Some("ops"));
+            assert_eq!(b.ssh_port, Some(2200));
+        }
+        other => panic!("expected Commands::Bootstrap, got {other:?}"),
+    }
+
+    // 4. Clap mutual exclusions fail closed.
+    for bad_argv in [
+        vec!["epsilon", "bootstrap", "vm.example.com", "--local"],
+        vec![
+            "epsilon",
+            "bootstrap",
+            "vm.example.com",
+            "--flake",
+            "github:example/epsilon",
+            "--binary",
+            "/tmp/epsilon",
+        ],
+        vec![
+            "epsilon",
+            "bootstrap",
+            "vm.example.com",
+            "--env-file",
+            "/tmp/daemon.env",
+            "--no-env",
+        ],
+        vec!["epsilon", "mesh", "bootstrap", "vm.example.com", "--local"],
+    ] {
+        assert!(
+            parse_cli_from(bad_argv.clone()).is_err(),
+            "expected conflicting flags to fail closed: {bad_argv:?}"
+        );
+    }
+
+    // 5. Transport resolution: ambient `$EPSILON_NODE` is ignored, explicit `--node` fails closed,
+    //    global `--ssh-key` is allowed on `epsilon bootstrap <host>`, and global `--ssh` fails closed.
+    let ep =
+        DaemonEndpoints::resolve_from(Some(Path::new("/tmp/epsilon-test-home")), None, None, None);
+
+    let ambient_ok = DaemonTransport::resolve_from(&remote, Some("dev-server"), ep.clone(), true)
+        .expect("bootstrap ignores ambient EPSILON_NODE");
+    assert!(ambient_ok.require_local("bootstrap").is_ok());
+
+    let keyed = parse_cli_from([
+        "epsilon",
+        "--ssh-key",
+        "/tmp/global_key",
+        "bootstrap",
+        "vm.example.com",
+    ])
+    .expect("parse global --ssh-key with bootstrap");
+    assert!(
+        DaemonTransport::resolve_from(&keyed, None, ep.clone(), true)
+            .and_then(|t| t.require_local("bootstrap"))
+            .is_ok()
+    );
+
+    let with_node = parse_cli_from(["epsilon", "--node", "dev", "bootstrap", "vm.example.com"])
+        .expect("parse --node bootstrap");
+    assert!(
+        DaemonTransport::resolve_from(&with_node, None, ep.clone(), true)
+            .and_then(|t| t.require_local("bootstrap"))
+            .is_err(),
+        "explicit --node must fail closed on top-level bootstrap"
+    );
+
+    let with_global_ssh =
+        parse_cli_from(["epsilon", "--ssh", "a.example", "bootstrap", "b.example"])
+            .expect("parse global --ssh with bootstrap host");
+    assert!(
+        DaemonTransport::resolve_from(&with_global_ssh, None, ep, true)
+            .and_then(|t| t.require_local("bootstrap"))
+            .is_err(),
+        "global --ssh must fail closed on top-level bootstrap"
+    );
+}

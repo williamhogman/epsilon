@@ -109,37 +109,35 @@ Under the hood, `epsilon --ssh <host> mesh pair` automates five steps:
 4. Registers both nodes' certificates and endpoint hints (`--direct-addr`, `--relay-url`) in each daemon's peer store.
 5. Runs a live mutual mTLS QUIC verification check (`daemon.info` over `mesh.gateway.proxy`, skippable with `--no-verify` if the peer is temporarily firewalled).
 
-### 2b. One-command Nix VM bootstrap
+### 2b. One-command remote host bootstrap (`epsilon bootstrap`)
 
-For a brand-new Linux VM that has Nix installed (or only `curl`/SSH) and does not yet have `epsilon` or a systemd unit, use the built-in bootstrap flow.
-
-**Direct on-VM bootstrap** (run inside the fresh Linux VM with a pre-created mode-`0600` env file outside `/nix/store`):
+To bootstrap a remote host and enroll it into your Personal Mesh in a single command from your primary workstation, run `epsilon bootstrap <user@host>`:
 
 ```bash
-nix --extra-experimental-features 'nix-command flakes' run <flake-ref>#bootstrap -- \
-  --model gemini-2.5-pro \
-  --env-file /path/to/0600.env
+# Fast path when `epsilon` is already installed on the remote host (auto-initializes local Root CA if needed):
+epsilon bootstrap user@dev-server
+
+# Zero-Nix binary upload (streams local binary over SSH stdin with remote SHA-256 verification into ~/.local/bin/epsilon):
+epsilon bootstrap user@fresh-vm --binary ./epsilon --label dev-vm --tier dev-server
+
+# Nix flake install (also accepts $EPSILON_BOOTSTRAP_FLAKE):
+epsilon bootstrap user@fresh-vm --flake <flake-ref> --label dev-vm --tier dev-server
 ```
 
-This installs `epsilon`, writes a hardened `epsilon.service` systemd user unit (with `loginctl enable-linger` and `0600` `daemon.env`), starts the daemon, and verifies its live `iroh` peer listener.
+`epsilon bootstrap <user@host>` runs four fail-closed steps with live progress on stderr (keeping stdout clean for `--json`):
 
-**Push bootstrap and mesh enrollment from your primary workstation** (installs `epsilon` on the VM, streams your local mode-`0600` env file over SSH stdin without placing secrets in argv, installs the systemd service, and completes mutual Personal Mesh pairing in one command):
+1. **Probe remote host**: checks for an existing `epsilon` binary, Nix availability, remote OS/arch, and existing `~/.epsilon/daemon.env`.
+2. **Install `epsilon`**: uses `--flake <ref>` / `$EPSILON_BOOTSTRAP_FLAKE`, uploads `--binary <path>` with SHA-256 verification (no Nix required), or reuses an already-installed remote binary.
+3. **Install and start daemon service**: syncs your local mode-`0600` `~/.epsilon/daemon.env` over SSH stdin (never argv) if the remote host does not already have one, preserving any existing remote `daemon.env` unless `--force-env` is passed (override with `--env-file <path>` or skip with `--no-env`).
+4. **Mutual Personal Mesh pairing and QUIC verification**: auto-initializes your local Root CA when uninitialized, pairs both nodes without copying `ca.key` off your owner device, and verifies live mutual mTLS QUIC connectivity (failing closed with non-zero exit and NAT/UDP/relay remediation if verification fails; pass `--no-verify` on restricted networks).
 
-```bash
-epsilon --ssh user@fresh-vm mesh bootstrap \
-  --flake <flake-ref> \
-  --label dev-vm \
-  --tier dev-server \
-  --env-file ~/.epsilon/vm.env
-```
+Unified SSH flags (`--user`, `--port`, `--key`, and opt-in first-contact `--accept-host-key`, which uses `StrictHostKeyChecking=accept-new` so changed keys still fail closed) work directly on `epsilon bootstrap`. You can also pass `--iroh-port <PORT>` (`1..=65535`) and `--direnv auto|on|off`. Legacy `epsilon --ssh user@fresh-vm mesh bootstrap ...` and on-host `epsilon bootstrap --local` (plus `nix --extra-experimental-features 'nix-command flakes' run <flake-ref>#bootstrap -- --env-file /path/to/0600.env`) remain supported.
 
-You can also pass `--iroh-port <PORT>` (`1..=65535`) and `--direnv auto|on|off` to bake those daemon flags into the installed unit, or pass `--dry-run` to preview planned paths before mutating the VM.
-
-Even after bootstrap and pairing succeed, `~/.epsilon/inbound-policy.json` on the VM remains **fail-closed** (`off`) by default so no remote peer can execute work until you opt in explicitly on the receiving host:
+Even after bootstrap and pairing succeed, `~/.epsilon/inbound-policy.json` on the remote host remains **fail-closed** (`off`) by default so no remote peer can execute work until you opt in explicitly on the receiving host:
 
 ```bash
 # On the receiving VM (or over SSH), explicitly allow inbound dispatch from your owner device:
-epsilon policy set --peer <laptop-peer-id> --mode ask
+epsilon policy set --peer <laptop-peer-id> ask
 ```
 
 ### 3. Offline or air-gapped pairing fallback

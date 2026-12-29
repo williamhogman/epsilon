@@ -323,13 +323,17 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Cp(args)) => run_cp_command(&transport, args).await,
         Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args).await,
         Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args).await,
+        Some(Commands::Bootstrap(args)) => {
+            crate::mesh::run_bootstrap(&transport, &endpoints, autostart, ssh_key.as_deref(), args)
+                .await
+        }
         Some(Commands::Pair(args)) => {
             transport.require_local("pair")?;
             run_pair_command(&endpoints, autostart, ssh_key.as_deref(), args).await
         }
         Some(Commands::Coord(args)) => run_coord_command(args).await,
         Some(Commands::Mesh(args)) => {
-            crate::mesh::run_mesh(&transport, &endpoints, autostart, args).await
+            crate::mesh::run_mesh(&transport, &endpoints, autostart, ssh_key.as_deref(), args).await
         }
         Some(Commands::Policy(args)) => {
             crate::policy_inbox::run_policy_command(&transport, args).await

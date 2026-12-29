@@ -45,8 +45,9 @@ use crate::commands::{
 };
 use crate::connect::{DaemonEndpoints, connect_local_daemon};
 use crate::ssh::{
-    connect_ssh_client_with_options, resolve_ssh_key, run_ssh_command_with_stdin,
-    validate_ssh_host, validate_ssh_key_path, validate_ssh_port, validate_ssh_user,
+    connect_ssh_client_with_policy, format_ssh_host_key_hint, is_ssh_host_key_verification_failure,
+    resolve_ssh_key, run_ssh_command_with_policy, validate_ssh_host, validate_ssh_key_path,
+    validate_ssh_port, validate_ssh_user,
 };
 use crate::status::format_transport_cell;
 use crate::transport::DaemonTransport;
@@ -80,13 +81,85 @@ const DEFAULT_PAIR_VERIFY_TIMEOUT_MS: u64 = 5_000;
 /// (`[D59]`: never hardcode any personal repository URL).
 pub const ENV_EPSILON_BOOTSTRAP_FLAKE: &str = "EPSILON_BOOTSTRAP_FLAKE";
 
-/// Timeout for Step 1 remote Nix profile installation (allows cold flake builds on fresh VMs).
+/// Timeout for Step 1 remote host environment probe.
+const REMOTE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Timeout for Step 2 remote Nix profile installation (allows cold flake builds on fresh VMs).
 const REMOTE_NIX_INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Timeout for Step 2 remote `epsilon daemon install` execution.
+/// Timeout for Step 2 direct local binary upload over SSH stdin.
+const REMOTE_BINARY_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Timeout for Step 3 remote `epsilon daemon install` execution.
 const REMOTE_DAEMON_INSTALL_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Constant POSIX shell script executed on the remote VM in Step 1 (`sh -s -- <flake_ref>`).
+/// Maximum local binary size accepted by `epsilon bootstrap <host> --binary <PATH>` (`PR-08`).
+pub const MAX_REMOTE_BOOTSTRAP_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Constant POSIX shell script executed on the remote host in Step 1 (`sh -s`) to detect existing
+/// `epsilon`, Nix availability, OS/arch, and existing `$HOME/.epsilon/daemon.env` (zero secrets,
+/// zero shell interpolation, `PR-08`).
+pub const REMOTE_BOOTSTRAP_PROBE_SCRIPT: &str = r#"set -eu
+PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/bin:$PATH"
+export PATH
+EPSILON_BIN="$(command -v epsilon 2>/dev/null || true)"
+if [ -n "$(command -v nix 2>/dev/null || true)" ]; then
+  HAS_NIX=1
+else
+  HAS_NIX=0
+fi
+REMOTE_OS="$(uname -s 2>/dev/null || printf unknown)"
+REMOTE_ARCH="$(uname -m 2>/dev/null || printf unknown)"
+if [ -f "$HOME/.epsilon/daemon.env" ]; then
+  HAS_REMOTE_ENV=1
+else
+  HAS_REMOTE_ENV=0
+fi
+printf 'EPSILON_BIN=%s\n' "$EPSILON_BIN"
+printf 'HAS_NIX=%s\n' "$HAS_NIX"
+printf 'REMOTE_OS=%s\n' "$REMOTE_OS"
+printf 'REMOTE_ARCH=%s\n' "$REMOTE_ARCH"
+printf 'HAS_REMOTE_ENV=%s\n' "$HAS_REMOTE_ENV"
+"#;
+
+/// Constant POSIX shell script executed on the remote host for `--binary <PATH>` upload.
+///
+/// Reads raw binary bytes strictly from stdin into a private temp file under `$HOME/.local/bin`,
+/// verifies `sha256sum` / `shasum -a 256` against positional `$1` fail-closed, then atomically
+/// installs mode-`0755` `$HOME/.local/bin/epsilon` (`PR-08`, zero Nix required).
+pub const REMOTE_BINARY_INSTALL_SCRIPT: &str = r#"set -eu
+EXPECTED_SHA="$1"
+umask 077
+BIN_DIR="$HOME/.local/bin"
+mkdir -p "$BIN_DIR"
+if command -v mktemp >/dev/null 2>&1; then
+  TMP_BIN="$(mktemp "$BIN_DIR/.epsilon.tmp.XXXXXX")"
+else
+  TMP_BIN="$BIN_DIR/.epsilon.tmp.$$"
+fi
+cleanup() { rm -f "$TMP_BIN"; }
+trap cleanup EXIT INT TERM HUP
+cat > "$TMP_BIN"
+if command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "$TMP_BIN")"
+  ACTUAL_SHA="${ACTUAL_SHA%% *}"
+elif command -v shasum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(shasum -a 256 "$TMP_BIN")"
+  ACTUAL_SHA="${ACTUAL_SHA%% *}"
+else
+  echo "error: neither sha256sum nor shasum found on remote host" >&2
+  exit 127
+fi
+if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+  echo "error: uploaded epsilon binary sha256 mismatch (expected $EXPECTED_SHA, got $ACTUAL_SHA)" >&2
+  exit 1
+fi
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$BIN_DIR/epsilon"
+trap - EXIT INT TERM HUP
+"#;
+
+/// Constant POSIX shell script executed on the remote VM in Step 2 (`sh -s -- <flake_ref>`).
 ///
 /// The validated flake reference is passed strictly as positional parameter `$1` and is never
 /// interpolated into the script text (`PR-08`).
@@ -205,16 +278,20 @@ impl From<BootstrapTrustTierArg> for NodeTrustTier {
 
 #[derive(Debug, Args)]
 pub struct MeshBootstrapArgs {
-    /// Run on-VM local bootstrap (installs systemd service, verifies iroh listener, optionally joins mesh).
-    #[arg(long)]
+    /// Target SSH host (`[user@]host`) for remote push bootstrap (mutually exclusive with `--local` and global `--ssh`).
+    #[arg(value_name = "HOST", conflicts_with = "local")]
+    pub host: Option<String>,
+
+    /// Run on-host local bootstrap (installs daemon service, verifies iroh listener, optionally joins mesh).
+    #[arg(long, conflicts_with = "host")]
     pub local: bool,
 
-    /// Nix flake reference installed on the remote VM via `--ssh` (also accepts `$EPSILON_BOOTSTRAP_FLAKE`).
-    #[arg(long, value_name = "REF")]
+    /// Nix flake reference installed on the remote host (also accepts `$EPSILON_BOOTSTRAP_FLAKE`; mutually exclusive with `--binary`).
+    #[arg(long, value_name = "REF", conflicts_with = "binary")]
     pub flake: Option<String>,
 
-    /// Explicit path to the `epsilon` executable (`--local` mode only; defaults to current executable).
-    #[arg(long, value_name = "PATH")]
+    /// Path to a local `epsilon` executable (uploads over SSH stdin with SHA-256 verification in remote mode, or selects binary in `--local` mode; mutually exclusive with `--flake`).
+    #[arg(long, value_name = "PATH", conflicts_with = "flake")]
     pub binary: Option<PathBuf>,
 
     /// Systemd service scope (`user` or `system`, default: `user`).
@@ -238,14 +315,23 @@ pub struct MeshBootstrapArgs {
     pub direnv: Option<DirenvMode>,
 
     /// Local mode-`0600`/`0400` runtime environment file (outside `/nix/store`) installed onto the target daemon.
-    #[arg(long, value_name = "PATH", conflicts_with = "env_stdin")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "env_stdin",
+        conflicts_with = "no_env"
+    )]
     pub env_file: Option<PathBuf>,
 
     /// Read runtime environment file bytes strictly from stdin (`--local` mode only; mutually exclusive with `--env-file`).
-    #[arg(long, conflicts_with = "env_file")]
+    #[arg(long, conflicts_with = "env_file", conflicts_with = "no_env")]
     pub env_stdin: bool,
 
-    /// Allow overwriting an existing managed `daemon.env` when `--env-file` or `--env-stdin` is supplied.
+    /// Skip syncing local `<home>/daemon.env` to the remote host (mutually exclusive with `--env-file`).
+    #[arg(long, conflicts_with = "env_file", conflicts_with = "env_stdin")]
+    pub no_env: bool,
+
+    /// Allow overwriting an existing managed `daemon.env` when syncing credentials.
     #[arg(long)]
     pub force_env: bool,
 
@@ -273,11 +359,11 @@ pub struct MeshBootstrapArgs {
     #[arg(long, value_name = "PATH")]
     pub owner_cert_file: Option<String>,
 
-    /// Human-friendly label for the remote peer during `--ssh` bootstrap (defaults to sanitized host).
+    /// Human-friendly label for the remote peer during remote bootstrap (defaults to sanitized host).
     #[arg(long, alias = "alias", value_name = "NAME")]
     pub label: Option<String>,
 
-    /// Trust tier assigned to the remote peer during `--ssh` bootstrap (`dev-server` or `ephemeral-vm`, default: `dev-server`).
+    /// Trust tier assigned to the remote peer during remote bootstrap (`dev-server` or `ephemeral-vm`, default: `dev-server`).
     #[arg(long, value_enum, value_name = "TIER")]
     pub tier: Option<BootstrapTrustTierArg>,
 
@@ -289,17 +375,25 @@ pub struct MeshBootstrapArgs {
     #[arg(long = "project", value_name = "SLUG")]
     pub projects: Vec<String>,
 
-    /// Validity window for the issued certificate during `--ssh` bootstrap (default: `30d`, or `24h` for `ephemeral-vm`).
+    /// Validity window for the issued certificate during remote bootstrap (default: `30d`, or `24h` for `ephemeral-vm`).
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
 
-    /// Explicit SSH TCP port (`-p <PORT>`) for `--ssh` bootstrap (`1..=65535`).
-    #[arg(long = "ssh-port", value_name = "PORT")]
+    /// Explicit SSH TCP port (`-p <PORT>`) for remote bootstrap (`1..=65535`).
+    #[arg(long = "port", alias = "ssh-port", value_name = "PORT")]
     pub ssh_port: Option<u16>,
 
-    /// Explicit SSH username (`-l <USER>`) for `--ssh` bootstrap.
-    #[arg(long = "ssh-user", value_name = "USER")]
+    /// Explicit SSH username (`-l <USER>`) for remote bootstrap.
+    #[arg(long = "user", alias = "ssh-user", value_name = "USER")]
     pub ssh_user: Option<String>,
+
+    /// Explicit SSH private identity key path (mode `0600`/`0400`; overrides global `--ssh-key`).
+    #[arg(long = "key", value_name = "PATH")]
+    pub key: Option<PathBuf>,
+
+    /// Opt-in first-contact SSH host key acceptance (`-o StrictHostKeyChecking=accept-new`; changed keys always fail closed).
+    #[arg(long)]
+    pub accept_host_key: bool,
 
     /// Skip live mutual mTLS QUIC connectivity verification after pairing.
     #[arg(long)]
@@ -578,17 +672,58 @@ pub struct MeshRevokeArgs {
 // Top-Level Dispatcher
 // -----------------------------------------------------------------------------
 
+/// Top-level `epsilon bootstrap [HOST]` entrypoint enforcing local daemon control on the local side.
+pub async fn run_bootstrap(
+    transport: &DaemonTransport,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    global_ssh_key: Option<&Path>,
+    cmd: MeshBootstrapArgs,
+) -> CliResult<()> {
+    if cmd.host.is_some() && matches!(transport, DaemonTransport::SshFallback { .. }) {
+        return Err(CliError::Usage(
+            "`epsilon bootstrap` cannot combine positional `<HOST>` with global `--ssh <host>`"
+                .to_owned(),
+        ));
+    }
+    transport.require_local("bootstrap")?;
+    if cmd.local {
+        if global_ssh_key.is_some() {
+            return Err(CliError::Usage(
+                "`--ssh-key` cannot be used with `epsilon bootstrap --local`".to_owned(),
+            ));
+        }
+        return run_mesh_bootstrap_local(endpoints, cmd).await;
+    }
+    if let Some(host) = cmd.host.clone() {
+        let effective_key = cmd.key.as_deref().or(global_ssh_key).map(Path::to_path_buf);
+        return run_mesh_bootstrap_remote(
+            &host,
+            effective_key.as_deref(),
+            endpoints,
+            autostart,
+            cmd,
+        )
+        .await;
+    }
+    Err(CliError::Usage(
+        "`epsilon bootstrap` requires either `<HOST>` (remote push bootstrap) or `--local` (on-host bootstrap)"
+            .to_owned(),
+    ))
+}
+
 pub async fn run_mesh(
     transport: &DaemonTransport,
     endpoints: &DaemonEndpoints,
     autostart: bool,
+    global_ssh_key: Option<&Path>,
     args: MeshArgs,
 ) -> CliResult<()> {
     if let MeshCommands::Pair(cmd) = args.command {
         return route_mesh_pair(transport, endpoints, autostart, cmd).await;
     }
     if let MeshCommands::Bootstrap(cmd) = args.command {
-        return route_mesh_bootstrap(transport, endpoints, autostart, cmd).await;
+        return route_mesh_bootstrap(transport, endpoints, autostart, global_ssh_key, cmd).await;
     }
     if let MeshCommands::Relay(cmd) = args.command {
         return route_mesh_relay(transport, endpoints, autostart, cmd).await;
@@ -2447,6 +2582,7 @@ struct MeshPairSshRequest<'a> {
     ssh_key: Option<&'a Path>,
     ssh_port: Option<u16>,
     ssh_user: Option<&'a str>,
+    accept_host_key: bool,
     label: String,
     tier: NodeTrustTier,
     can_enroll_ephemeral: bool,
@@ -2459,14 +2595,28 @@ struct MeshPairSshRequest<'a> {
 }
 
 /// Reusable audited mutual Personal Mesh pairing over SSH shared by `epsilon --ssh <host> mesh pair`
-/// and `epsilon --ssh <host> mesh bootstrap` (`[D66]`, `[D67]`, `PR-08`).
+/// and `epsilon bootstrap <host>` / `epsilon --ssh <host> mesh bootstrap` (`[D66]`, `[D67]`, `PR-08`).
 async fn perform_mesh_pair_ssh(
     local_client: &epsilon_daemon::RpcClient,
     local_auth: LocalMeshAuthority,
     req: &MeshPairSshRequest<'_>,
 ) -> CliResult<Value> {
-    let remote_conn =
-        connect_ssh_client_with_options(req.host, req.ssh_key, req.ssh_port, req.ssh_user).await?;
+    let remote_conn = connect_ssh_client_with_policy(
+        req.host,
+        req.ssh_key,
+        req.ssh_port,
+        req.ssh_user,
+        req.accept_host_key,
+    )
+    .await
+    .map_err(|err| {
+        let msg = err.to_string();
+        if !req.accept_host_key && is_ssh_host_key_verification_failure(&msg) {
+            CliError::Usage(format!("{msg}\n{}", format_ssh_host_key_hint(req.host)))
+        } else {
+            CliError::Ssh(err)
+        }
+    })?;
     let remote_client = remote_conn.client();
 
     // Query remote `mesh.status` (`ensure_listener: true`) and fail closed on self-pairing,
@@ -2699,6 +2849,7 @@ pub(crate) async fn run_mesh_pair_ssh(
         ssh_key,
         ssh_port: args.ssh_port,
         ssh_user: args.ssh_user.as_deref(),
+        accept_host_key: false,
         label,
         tier,
         can_enroll_ephemeral: args.can_enroll_ephemeral,
@@ -2849,10 +3000,437 @@ fn posix_single_quote(raw: &str) -> String {
     out
 }
 
-/// Build the remote `epsilon daemon install` shell command for Step 2 of remote SSH push bootstrap.
+/// Structured output parsed from [`REMOTE_BOOTSTRAP_PROBE_SCRIPT`] (Step 1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteBootstrapProbe {
+    pub epsilon_bin: Option<String>,
+    pub has_nix: bool,
+    pub remote_os: String,
+    pub remote_arch: String,
+    pub has_remote_env: bool,
+}
+
+/// Parse structured `KEY=VALUE` output produced by [`REMOTE_BOOTSTRAP_PROBE_SCRIPT`] fail-closed.
+pub fn parse_remote_bootstrap_probe(stdout: &str) -> CliResult<RemoteBootstrapProbe> {
+    let mut epsilon_bin: Option<Option<String>> = None;
+    let mut has_nix: Option<bool> = None;
+    let mut remote_os: Option<String> = None;
+    let mut remote_arch: Option<String> = None;
+    let mut has_remote_env: Option<bool> = None;
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if val.chars().any(|c| c == '\0' || c.is_control()) {
+            return Err(CliError::Usage(format!(
+                "remote bootstrap probe returned control characters for '{key}'"
+            )));
+        }
+        match key {
+            "EPSILON_BIN" => {
+                let trimmed = val.trim();
+                epsilon_bin = Some(if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                });
+            }
+            "HAS_NIX" => match val.trim() {
+                "0" => has_nix = Some(false),
+                "1" => has_nix = Some(true),
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "remote bootstrap probe returned invalid HAS_NIX='{other}'"
+                    )));
+                }
+            },
+            "REMOTE_OS" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    remote_os = Some(trimmed.to_owned());
+                }
+            }
+            "REMOTE_ARCH" => {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    remote_arch = Some(trimmed.to_owned());
+                }
+            }
+            "HAS_REMOTE_ENV" => match val.trim() {
+                "0" => has_remote_env = Some(false),
+                "1" => has_remote_env = Some(true),
+                other => {
+                    return Err(CliError::Usage(format!(
+                        "remote bootstrap probe returned invalid HAS_REMOTE_ENV='{other}'"
+                    )));
+                }
+            },
+            _ => {}
+        }
+    }
+
+    let epsilon_bin = epsilon_bin.ok_or_else(|| {
+        CliError::Usage("remote bootstrap probe output missing EPSILON_BIN".to_owned())
+    })?;
+    let has_nix = has_nix.ok_or_else(|| {
+        CliError::Usage("remote bootstrap probe output missing HAS_NIX".to_owned())
+    })?;
+    let remote_os = remote_os.ok_or_else(|| {
+        CliError::Usage("remote bootstrap probe output missing REMOTE_OS".to_owned())
+    })?;
+    let remote_arch = remote_arch.ok_or_else(|| {
+        CliError::Usage("remote bootstrap probe output missing REMOTE_ARCH".to_owned())
+    })?;
+    let has_remote_env = has_remote_env.ok_or_else(|| {
+        CliError::Usage("remote bootstrap probe output missing HAS_REMOTE_ENV".to_owned())
+    })?;
+
+    Ok(RemoteBootstrapProbe {
+        epsilon_bin,
+        has_nix,
+        remote_os,
+        remote_arch,
+        has_remote_env,
+    })
+}
+
+/// Validate a local binary for `epsilon bootstrap <host> --binary <PATH>` fail-closed (regular
+/// non-symlink file, non-empty, within [`MAX_REMOTE_BOOTSTRAP_BINARY_BYTES`]) and return its
+/// raw bytes paired with its lowercase hex SHA-256 digest (`PR-08`).
+pub fn read_validated_bootstrap_binary(path: &Path) -> CliResult<(Vec<u8>, String)> {
+    let meta = fs::symlink_metadata(path).map_err(|err| {
+        CliError::Usage(format!(
+            "cannot inspect `--binary` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' must be a regular file, not a symlink",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() == 0 {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' must not be empty",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_REMOTE_BOOTSTRAP_BINARY_BYTES {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' ({} bytes) exceeds maximum allowed size ({MAX_REMOTE_BOOTSTRAP_BINARY_BYTES} bytes)",
+            path.display(),
+            meta.len()
+        )));
+    }
+    let file = fs::File::open(path).map_err(|err| {
+        CliError::Usage(format!(
+            "cannot open `--binary` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(MAX_REMOTE_BOOTSTRAP_BINARY_BYTES + 1);
+    limited.read_to_end(&mut bytes).map_err(|err| {
+        CliError::Usage(format!(
+            "cannot read `--binary` '{}': {err}",
+            path.display()
+        ))
+    })?;
+    if bytes.is_empty() {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' must not be empty",
+            path.display()
+        )));
+    }
+    if (bytes.len() as u64) > MAX_REMOTE_BOOTSTRAP_BINARY_BYTES {
+        return Err(CliError::Usage(format!(
+            "`--binary` '{}' exceeds maximum allowed size ({MAX_REMOTE_BOOTSTRAP_BINARY_BYTES} bytes)",
+            path.display()
+        )));
+    }
+    let sha256 = epsilon_crypto::sha256_hex(&bytes);
+    Ok((bytes, sha256))
+}
+
+/// Build the constant POSIX remote shell command for `--binary <PATH>` upload, passing the
+/// validated 64-hex-char SHA-256 digest strictly as positional parameter `$1` while binary bytes
+/// stream over SSH stdin (`PR-08`).
+pub fn build_remote_binary_install_command(expected_sha256: &str) -> CliResult<String> {
+    if expected_sha256.len() != 64
+        || !expected_sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CliError::Usage(format!(
+            "invalid SHA-256 digest '{expected_sha256}': expected 64 lowercase hex characters"
+        )));
+    }
+    Ok(format!(
+        "sh -c {} epsilon-install {}",
+        posix_single_quote(REMOTE_BINARY_INSTALL_SCRIPT),
+        posix_single_quote(expected_sha256)
+    ))
+}
+
+/// Selected Step 2 remote install strategy for `epsilon bootstrap <host>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapInstallPlan {
+    /// Path A: Install via Nix flake (`--flake <REF>` or `$EPSILON_BOOTSTRAP_FLAKE`).
+    Flake(String),
+    /// Path B: Direct SHA-256 verified binary upload over SSH stdin (`--binary <PATH>`).
+    Binary { sha256: String },
+    /// Path C fast path: Reuse `epsilon` already installed on the remote host (zero Nix!).
+    ReuseExisting(String),
+}
+
+/// Format an actionable error when default zero-flag `epsilon bootstrap <host>` finds no
+/// preinstalled `epsilon` binary on the remote host.
+pub fn build_missing_remote_epsilon_error(host: &str, probe: &RemoteBootstrapProbe) -> String {
+    let nix_note = if probe.has_nix {
+        "nix was detected on the remote host"
+    } else {
+        "nix was not detected on the remote host"
+    };
+    let mut msg = format!(
+        "`epsilon` is not yet installed on '{host}' (detected {}/{}; {nix_note}).\nChoose one install method and re-run:\n  1. Direct binary upload (no Nix required): epsilon bootstrap {host} --binary <path-to-epsilon>",
+        probe.remote_os, probe.remote_arch
+    );
+    if probe.has_nix {
+        msg.push_str(&format!(
+            "\n  2. Nix flake install:                      epsilon bootstrap {host} --flake <flake-ref>\n     (or export {ENV_EPSILON_BOOTSTRAP_FLAKE}=<flake-ref>)"
+        ));
+    } else {
+        msg.push_str(&format!(
+            "\n  2. Or install Nix on '{host}' and run:      epsilon bootstrap {host} --flake <flake-ref>\n     (or export {ENV_EPSILON_BOOTSTRAP_FLAKE}=<flake-ref>)"
+        ));
+    }
+    msg
+}
+
+/// Resolve Step 2 remote install strategy from explicit CLI flags, ambient
+/// `$EPSILON_BOOTSTRAP_FLAKE`, and the Step 1 [`RemoteBootstrapProbe`] (`[D59]`, `PR-08`).
+pub fn plan_bootstrap_install(
+    host: &str,
+    cli_flake: Option<&str>,
+    binary_sha256: Option<&str>,
+    env_flake: Option<&str>,
+    probe: &RemoteBootstrapProbe,
+) -> CliResult<BootstrapInstallPlan> {
+    if cli_flake.is_some() && binary_sha256.is_some() {
+        return Err(CliError::Usage(
+            "`--flake` and `--binary` are mutually exclusive".to_owned(),
+        ));
+    }
+    if let Some(flake) = cli_flake {
+        validate_flake_ref(flake)?;
+        return Ok(BootstrapInstallPlan::Flake(flake.to_owned()));
+    }
+    if let Some(sha) = binary_sha256 {
+        return Ok(BootstrapInstallPlan::Binary {
+            sha256: sha.to_owned(),
+        });
+    }
+    if let Some(flake) = env_flake.map(str::trim).filter(|s| !s.is_empty()) {
+        validate_flake_ref(flake)?;
+        return Ok(BootstrapInstallPlan::Flake(flake.to_owned()));
+    }
+    if let Some(ref existing_bin) = probe.epsilon_bin {
+        return Ok(BootstrapInstallPlan::ReuseExisting(existing_bin.clone()));
+    }
+    Err(CliError::Usage(build_missing_remote_epsilon_error(
+        host, probe,
+    )))
+}
+
+/// Decision for syncing `daemon.env` to the remote host in Step 3 (`PR-08` no-clobber default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BootstrapEnvSyncPlan {
+    StreamExplicit(PathBuf),
+    StreamLocalDefault(PathBuf),
+    SkipDisabled,
+    PreserveExistingRemote,
+    SkipNoLocalEnv,
+}
+
+/// Pure decision function for Step 3 `daemon.env` streaming with safe no-clobber default.
+pub fn plan_bootstrap_env_sync(
+    explicit_env_file: Option<&Path>,
+    no_env: bool,
+    force_env: bool,
+    has_remote_env: bool,
+    local_default_env_path: &Path,
+    local_default_env_exists: bool,
+) -> BootstrapEnvSyncPlan {
+    if let Some(path) = explicit_env_file {
+        return BootstrapEnvSyncPlan::StreamExplicit(path.to_path_buf());
+    }
+    if no_env {
+        return BootstrapEnvSyncPlan::SkipDisabled;
+    }
+    if has_remote_env && !force_env {
+        return BootstrapEnvSyncPlan::PreserveExistingRemote;
+    }
+    if local_default_env_exists {
+        return BootstrapEnvSyncPlan::StreamLocalDefault(local_default_env_path.to_path_buf());
+    }
+    BootstrapEnvSyncPlan::SkipNoLocalEnv
+}
+
+/// Sanitize a local hostname candidate for automatic Root CA initialization, falling back to
+/// `"owner-device"`.
+pub fn sanitize_owner_device_label(raw: Option<&str>) -> String {
+    let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "owner-device".to_owned();
+    };
+    let mut slug: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.starts_with('-') {
+        slug.remove(0);
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.len() > 64 {
+        slug.truncate(64);
+    }
+    if slug.is_empty() {
+        "owner-device".to_owned()
+    } else {
+        slug
+    }
+}
+
+fn default_bootstrap_owner_label() -> String {
+    let raw = std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| fs::read_to_string("/etc/hostname").ok());
+    sanitize_owner_device_label(raw.as_deref())
+}
+
+/// Build the valid inbound execution policy hint emitted after remote bootstrap (`[D68]`).
+pub fn build_bootstrap_inbound_policy_hint(host: &str, local_peer_id: &str) -> String {
+    format!(
+        "inbound-policy.json remains fail-closed by default; to allow inbound remote dispatch run: epsilon --ssh {host} policy set --peer {local_peer_id} ask"
+    )
+}
+
+/// Build concrete NAT/UDP/relay remediation guidance when post-bootstrap QUIC verification fails.
+pub fn build_quic_verify_remediation(
+    host: &str,
+    label: &str,
+    iroh_port: Option<u16>,
+    verify_error: Option<&str>,
+) -> String {
+    let udp_line = match iroh_port {
+        Some(port) => format!(
+            "  1. Firewall / NAT: allow UDP port {port} inbound/outbound on '{host}' (configured via --iroh-port {port})."
+        ),
+        None => format!(
+            "  1. Firewall / NAT: allow UDP traffic for iroh QUIC on '{host}' (or re-run with `--iroh-port <PORT>` and open that UDP port)."
+        ),
+    };
+    let mut out = String::new();
+    if let Some(err) = verify_error.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push_str(&format!(
+            "QUIC mTLS verification failed for '{label}': {err}\n"
+        ));
+    } else {
+        out.push_str(&format!("QUIC mTLS verification failed for '{label}'.\n"));
+    }
+    out.push_str("Remediation:\n");
+    out.push_str(&udp_line);
+    out.push('\n');
+    out.push_str(
+        "  2. Relay: if direct UDP is blocked by NAT/firewall, configure a relay with `epsilon mesh relay set <domain>` (and ensure `--iroh-relay` is not `local`).\n",
+    );
+    out.push_str(&format!(
+        "  3. Remote daemon: inspect health over SSH with `epsilon --ssh {host} daemon status`.\n"
+    ));
+    out.push_str(&format!(
+        "  4. Offline / restricted network: re-run with `--no-verify` to skip live QUIC verification (`epsilon bootstrap {host} --no-verify`)."
+    ));
+    out
+}
+
+fn emit_stderr_line(line: &str) {
+    let mut stderr = io::stderr();
+    let _ = writeln!(stderr, "{line}");
+    let _ = stderr.flush();
+}
+
+fn enrich_bootstrap_ssh_error(
+    host: &str,
+    accept_host_key: bool,
+    base_msg: String,
+    raw_stderr_or_err: &str,
+) -> CliError {
+    if !accept_host_key && is_ssh_host_key_verification_failure(raw_stderr_or_err) {
+        CliError::Usage(format!("{base_msg}\n{}", format_ssh_host_key_hint(host)))
+    } else {
+        CliError::Usage(base_msg)
+    }
+}
+
+/// Ensure the local daemon has Personal Mesh enrollment authority for remote bootstrap.
 ///
-/// Never places secret environment file contents in argv; secret bytes are streamed strictly via
-/// SSH stdin when `has_env_stdin` is `true` (`PR-08`).
+/// If the local daemon is completely uninitialized (`!initialized && !has_root_ca`), automatically
+/// initializes a Personal Mesh Root CA (`mesh.init`) with a sanitized hostname label (fallback
+/// `"owner-device"`) BEFORE touching the remote host, emitting a 1-line notice on stderr.
+/// Never overwrites an existing Root CA or delegated DevServer certificate (`PR-08`).
+async fn ensure_local_mesh_enrollment_authority_for_bootstrap(
+    local_client: &epsilon_daemon::RpcClient,
+    tier: NodeTrustTier,
+) -> CliResult<(LocalMeshAuthority, bool)> {
+    let local_status = local_client
+        .call("mesh.status", json!({ "ensure_listener": true }))
+        .await?;
+    let local_initialized = local_status["initialized"].as_bool().unwrap_or(false);
+    let local_has_root_ca = local_status["has_root_ca"].as_bool().unwrap_or(false);
+
+    let mut auto_initialized = false;
+    if !local_initialized && !local_has_root_ca {
+        let owner_label = default_bootstrap_owner_label();
+        let _ = local_client
+            .call(
+                "mesh.init",
+                json!({
+                    "label": owner_label,
+                    "ttl_ms": DEFAULT_ROOT_NODE_CERT_TTL_MS,
+                }),
+            )
+            .await?;
+        emit_stderr_line(&format!(
+            "Initialized local Personal Mesh Root CA (label: {owner_label})"
+        ));
+        auto_initialized = true;
+    }
+
+    let auth = verify_local_mesh_enrollment_authority(local_client, tier).await?;
+    Ok((auth, auto_initialized))
+}
+
+/// Build the remote `epsilon daemon install` shell command for Step 3 of remote SSH push bootstrap.
+///
+/// Searches `$HOME/.local/bin` alongside Nix/system paths so `--binary`, `--flake`, and
+/// preinstalled paths all work seamlessly. Never places secret environment file contents in argv;
+/// secret bytes are streamed strictly via SSH stdin when `has_env_stdin` is `true` (`PR-08`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_remote_daemon_install_command(
     service: DaemonServiceScope,
@@ -2871,7 +3449,7 @@ pub fn build_remote_daemon_install_command(
         ));
     }
     let mut cmd = String::from(
-        r#"PATH="$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.local/bin:$PATH" exec epsilon daemon install --service "#,
+        r#"PATH="$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/bin:$PATH" exec epsilon daemon install --service "#,
     );
     cmd.push_str(service.as_str());
     if service == DaemonServiceScope::User {
@@ -2916,6 +3494,7 @@ async fn route_mesh_bootstrap(
     transport: &DaemonTransport,
     endpoints: &DaemonEndpoints,
     autostart: bool,
+    global_ssh_key: Option<&Path>,
     cmd: MeshBootstrapArgs,
 ) -> CliResult<()> {
     match transport {
@@ -2926,9 +3505,20 @@ async fn route_mesh_bootstrap(
                         .to_owned(),
                 ));
             }
+            if cmd.host.is_some() {
+                return Err(CliError::Usage(
+                    "`epsilon mesh bootstrap` cannot combine positional `<HOST>` with global `--ssh <host>`"
+                        .to_owned(),
+                ));
+            }
+            let effective_key = cmd
+                .key
+                .as_deref()
+                .or(identity_key.as_deref())
+                .map(Path::to_path_buf);
             return run_mesh_bootstrap_remote(
                 host,
-                identity_key.as_deref(),
+                effective_key.as_deref(),
                 endpoints,
                 autostart,
                 cmd,
@@ -2941,10 +3531,26 @@ async fn route_mesh_bootstrap(
         DaemonTransport::LocalSocket { .. } => {}
     }
     if cmd.local {
+        if global_ssh_key.is_some() {
+            return Err(CliError::Usage(
+                "`--ssh-key` cannot be used with `mesh bootstrap --local`".to_owned(),
+            ));
+        }
         return run_mesh_bootstrap_local(endpoints, cmd).await;
     }
+    if let Some(host) = cmd.host.clone() {
+        let effective_key = cmd.key.as_deref().or(global_ssh_key).map(Path::to_path_buf);
+        return run_mesh_bootstrap_remote(
+            &host,
+            effective_key.as_deref(),
+            endpoints,
+            autostart,
+            cmd,
+        )
+        .await;
+    }
     Err(CliError::Usage(
-        "`epsilon mesh bootstrap` requires either `--local` (on-VM bootstrap) or `--ssh <host>` (remote push bootstrap)"
+        "`epsilon mesh bootstrap` requires `<HOST>`, `--ssh <host>`, or `--local` (on-host bootstrap)"
             .to_owned(),
     ))
 }
@@ -2970,14 +3576,23 @@ fn reject_remote_only_bootstrap_flags(cmd: &MeshBootstrapArgs) -> CliResult<()> 
         bad.push("--ttl");
     }
     if cmd.ssh_port.is_some() {
-        bad.push("--ssh-port");
+        bad.push("--port/--ssh-port");
     }
     if cmd.ssh_user.is_some() {
-        bad.push("--ssh-user");
+        bad.push("--user/--ssh-user");
+    }
+    if cmd.key.is_some() {
+        bad.push("--key");
+    }
+    if cmd.accept_host_key {
+        bad.push("--accept-host-key");
+    }
+    if cmd.no_env {
+        bad.push("--no-env");
     }
     if !bad.is_empty() {
         return Err(CliError::Usage(format!(
-            "flag(s) {} can only be used with `--ssh <host> mesh bootstrap`, not `--local`",
+            "flag(s) {} can only be used with remote bootstrap (`epsilon bootstrap <host>` or `--ssh <host> mesh bootstrap`), not `--local`",
             bad.join(", ")
         )));
     }
@@ -2986,9 +3601,6 @@ fn reject_remote_only_bootstrap_flags(cmd: &MeshBootstrapArgs) -> CliResult<()> 
 
 fn reject_local_only_bootstrap_flags(cmd: &MeshBootstrapArgs) -> CliResult<()> {
     let mut bad = Vec::new();
-    if cmd.binary.is_some() {
-        bad.push("--binary");
-    }
     if cmd.env_stdin {
         bad.push("--env-stdin");
     }
@@ -3006,7 +3618,7 @@ fn reject_local_only_bootstrap_flags(cmd: &MeshBootstrapArgs) -> CliResult<()> {
     }
     if !bad.is_empty() {
         return Err(CliError::Usage(format!(
-            "flag(s) {} can only be used with `mesh bootstrap --local`, not `--ssh <host>`",
+            "flag(s) {} can only be used with `--local` bootstrap, not remote bootstrap",
             bad.join(", ")
         )));
     }
@@ -3218,7 +3830,7 @@ async fn run_mesh_bootstrap_remote(
         validate_ssh_user(user)?;
         if host.contains('@') {
             return Err(CliError::Usage(
-                "cannot specify both 'user@host' in `--ssh` and explicit `--ssh-user`".to_owned(),
+                "cannot specify both 'user@host' and explicit `--user`/`--ssh-user`".to_owned(),
             ));
         }
     }
@@ -3226,22 +3838,48 @@ async fn run_mesh_bootstrap_remote(
         validate_ssh_key_path(&resolved_key)?;
     }
 
-    let env_flake = std::env::var(ENV_EPSILON_BOOTSTRAP_FLAKE).ok();
-    let flake_ref = resolve_bootstrap_flake_ref(cmd.flake.as_deref(), env_flake.as_deref())?;
+    if cmd.flake.is_some() && cmd.binary.is_some() {
+        return Err(CliError::Usage(
+            "`--flake` and `--binary` are mutually exclusive".to_owned(),
+        ));
+    }
+    if cmd.env_file.is_some() && cmd.no_env {
+        return Err(CliError::Usage(
+            "`--env-file` and `--no-env` are mutually exclusive".to_owned(),
+        ));
+    }
 
-    let env_bytes: Option<Vec<u8>> = match &cmd.env_file {
+    let env_flake = std::env::var(ENV_EPSILON_BOOTSTRAP_FLAKE).ok();
+    if let Some(ref flake) = cmd.flake {
+        validate_flake_ref(flake)?;
+    } else if cmd.binary.is_none()
+        && let Some(flake) = env_flake
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        validate_flake_ref(flake)?;
+    }
+
+    let binary_payload: Option<(Vec<u8>, String)> = match &cmd.binary {
+        Some(path) => Some(read_validated_bootstrap_binary(path)?),
+        None => None,
+    };
+
+    let explicit_env_bytes: Option<Vec<u8>> = match &cmd.env_file {
         Some(path) => Some(read_validated_secret_env_file(path)?),
         None => None,
     };
 
     if cmd.service == DaemonServiceScope::System {
         return Err(CliError::Usage(
-            "`epsilon --ssh <host> mesh bootstrap` supports `--service user` only (SSH attach targets the per-user daemon socket); for a system-wide service run `epsilon mesh bootstrap --local --service system` on the target host"
+            "remote bootstrap supports `--service user` only (SSH attach targets the per-user daemon socket); for a system-wide service run `epsilon bootstrap --local --service system` on the target host"
                 .to_owned(),
         ));
     }
-    let step1_cmd = build_remote_nix_install_command(&flake_ref)?;
-    let remote_install_cmd = build_remote_daemon_install_command(
+
+    // Validate remote daemon install arguments fail-closed before touching the remote host.
+    let _ = build_remote_daemon_install_command(
         cmd.service,
         cmd.no_linger,
         cmd.strict_linger,
@@ -3249,7 +3887,7 @@ async fn run_mesh_bootstrap_remote(
         cmd.iroh_relay.as_deref(),
         cmd.iroh_port,
         cmd.direnv,
-        env_bytes.is_some(),
+        explicit_env_bytes.is_some(),
         cmd.force_env,
     )?;
 
@@ -3282,54 +3920,207 @@ async fn run_mesh_bootstrap_remote(
         },
     };
 
-    // Verify local daemon & Root CA (or delegate cert) authority BEFORE touching the remote VM.
+    // Ensure local daemon & Root CA (auto-initializing only when completely uninitialized)
+    // BEFORE touching the remote host.
     let local_client = connect_local_daemon(endpoints, autostart).await?;
-    let local_auth = verify_local_mesh_enrollment_authority(&local_client, tier).await?;
+    let (local_auth, auto_initialized_local_ca) =
+        ensure_local_mesh_enrollment_authority_for_bootstrap(&local_client, tier).await?;
+    let local_peer_id = local_auth.local_peer_id.clone();
 
-    // Step 1: Remote Nix install (`sh -s -- '<flake_ref>'`, constant POSIX script over stdin).
-    let step1_args = vec![OsString::from(step1_cmd)];
-    let step1_out = run_ssh_command_with_stdin(
+    // Step 1: Fast constant POSIX remote probe (zero shell interpolation, zero secrets).
+    if !cmd.json {
+        emit_stderr_line(&format!("[1/4] Checking remote host '{host}'..."));
+    }
+    let probe_args = vec![OsString::from("sh -s")];
+    let probe_out = run_ssh_command_with_policy(
         host,
         ssh_key,
         cmd.ssh_port,
         cmd.ssh_user.as_deref(),
-        &step1_args,
-        Some(REMOTE_NIX_INSTALL_SCRIPT.as_bytes()),
-        REMOTE_NIX_INSTALL_TIMEOUT,
+        cmd.accept_host_key,
+        &probe_args,
+        Some(REMOTE_BOOTSTRAP_PROBE_SCRIPT.as_bytes()),
+        REMOTE_PROBE_TIMEOUT,
     )
-    .await?;
-    if !step1_out.success {
-        return Err(CliError::Usage(format!(
-            "remote Nix installation failed on '{host}' (exit {:?}): {}",
-            step1_out.status_code,
-            step1_out.stderr.trim()
-        )));
+    .await
+    .map_err(|err| {
+        let raw = err.to_string();
+        enrich_bootstrap_ssh_error(
+            host,
+            cmd.accept_host_key,
+            format!("remote probe failed on '{host}': {raw}"),
+            &raw,
+        )
+    })?;
+    if !probe_out.success {
+        let stderr_trimmed = probe_out.stderr.trim();
+        return Err(enrich_bootstrap_ssh_error(
+            host,
+            cmd.accept_host_key,
+            format!(
+                "remote host probe failed on '{host}' (exit {:?}): {stderr_trimmed}",
+                probe_out.status_code
+            ),
+            stderr_trimmed,
+        ));
+    }
+    let probe = parse_remote_bootstrap_probe(&probe_out.stdout)?;
+
+    // Step 2: Smart remote install strategy (Path A: flake, Path B: direct binary upload, Path C: fast-path reuse).
+    let install_plan = plan_bootstrap_install(
+        host,
+        cmd.flake.as_deref(),
+        binary_payload.as_ref().map(|(_, sha)| sha.as_str()),
+        env_flake.as_deref(),
+        &probe,
+    )?;
+    match &install_plan {
+        BootstrapInstallPlan::Flake(flake_ref) => {
+            if !cmd.json {
+                emit_stderr_line(&format!(
+                    "[2/4] Installing epsilon on '{host}' from Nix flake '{flake_ref}'..."
+                ));
+            }
+            let step2_cmd = build_remote_nix_install_command(flake_ref)?;
+            let step2_args = vec![OsString::from(step2_cmd)];
+            let step2_out = run_ssh_command_with_policy(
+                host,
+                ssh_key,
+                cmd.ssh_port,
+                cmd.ssh_user.as_deref(),
+                cmd.accept_host_key,
+                &step2_args,
+                Some(REMOTE_NIX_INSTALL_SCRIPT.as_bytes()),
+                REMOTE_NIX_INSTALL_TIMEOUT,
+            )
+            .await?;
+            if !step2_out.success {
+                let stderr_trimmed = step2_out.stderr.trim();
+                return Err(enrich_bootstrap_ssh_error(
+                    host,
+                    cmd.accept_host_key,
+                    format!(
+                        "remote Nix installation failed on '{host}' (exit {:?}): {stderr_trimmed}",
+                        step2_out.status_code
+                    ),
+                    stderr_trimmed,
+                ));
+            }
+        }
+        BootstrapInstallPlan::Binary { sha256 } => {
+            let (bytes, _) = binary_payload.as_ref().expect("validated binary payload");
+            if !cmd.json {
+                let short_sha = &sha256[..12];
+                emit_stderr_line(&format!(
+                    "[2/4] Installing epsilon on '{host}' via binary upload (sha256: {short_sha}...)..."
+                ));
+            }
+            let step2_cmd = build_remote_binary_install_command(sha256)?;
+            let step2_args = vec![OsString::from(step2_cmd)];
+            let step2_out = run_ssh_command_with_policy(
+                host,
+                ssh_key,
+                cmd.ssh_port,
+                cmd.ssh_user.as_deref(),
+                cmd.accept_host_key,
+                &step2_args,
+                Some(bytes.as_slice()),
+                REMOTE_BINARY_INSTALL_TIMEOUT,
+            )
+            .await?;
+            if !step2_out.success {
+                let stderr_trimmed = step2_out.stderr.trim();
+                return Err(enrich_bootstrap_ssh_error(
+                    host,
+                    cmd.accept_host_key,
+                    format!(
+                        "remote binary installation failed on '{host}' (exit {:?}): {stderr_trimmed}",
+                        step2_out.status_code
+                    ),
+                    stderr_trimmed,
+                ));
+            }
+        }
+        BootstrapInstallPlan::ReuseExisting(existing_bin) => {
+            if !cmd.json {
+                emit_stderr_line(&format!(
+                    "[2/4] Installing epsilon on '{host}' (reusing existing {existing_bin})..."
+                ));
+            }
+        }
     }
 
-    // Step 2: Remote systemd install + 0600 env streaming strictly over SSH stdin.
-    let step2_args = vec![OsString::from(remote_install_cmd)];
-    let step2_out = run_ssh_command_with_stdin(
+    // Step 3: Safe no-clobber daemon.env sync + remote `epsilon daemon install` (secrets strictly on stdin).
+    let local_default_env_path = endpoints.home_dir.join("daemon.env");
+    let local_default_env_exists = fs::symlink_metadata(&local_default_env_path).is_ok();
+    let env_plan = plan_bootstrap_env_sync(
+        cmd.env_file.as_deref(),
+        cmd.no_env,
+        cmd.force_env,
+        probe.has_remote_env,
+        &local_default_env_path,
+        local_default_env_exists,
+    );
+    let env_bytes: Option<Vec<u8>> = match &env_plan {
+        BootstrapEnvSyncPlan::StreamExplicit(_) => explicit_env_bytes,
+        BootstrapEnvSyncPlan::StreamLocalDefault(path) => {
+            Some(read_validated_secret_env_file(path)?)
+        }
+        BootstrapEnvSyncPlan::PreserveExistingRemote => {
+            emit_stderr_line(
+                "Preserving existing remote daemon.env (pass --force-env to overwrite)",
+            );
+            None
+        }
+        BootstrapEnvSyncPlan::SkipDisabled | BootstrapEnvSyncPlan::SkipNoLocalEnv => None,
+    };
+
+    let remote_install_cmd = build_remote_daemon_install_command(
+        cmd.service,
+        cmd.no_linger,
+        cmd.strict_linger,
+        cmd.model.as_deref(),
+        cmd.iroh_relay.as_deref(),
+        cmd.iroh_port,
+        cmd.direnv,
+        env_bytes.is_some(),
+        cmd.force_env,
+    )?;
+
+    if !cmd.json {
+        emit_stderr_line(&format!(
+            "[3/4] Installing and starting daemon service on '{host}'..."
+        ));
+    }
+    let step3_args = vec![OsString::from(remote_install_cmd)];
+    let step3_out = run_ssh_command_with_policy(
         host,
         ssh_key,
         cmd.ssh_port,
         cmd.ssh_user.as_deref(),
-        &step2_args,
+        cmd.accept_host_key,
+        &step3_args,
         env_bytes.as_deref(),
         REMOTE_DAEMON_INSTALL_TIMEOUT,
     )
     .await?;
-    if !step2_out.success {
-        return Err(CliError::Usage(format!(
-            "remote `epsilon daemon install` failed on '{host}' (exit {:?}): {}",
-            step2_out.status_code,
-            step2_out.stderr.trim()
-        )));
+    if !step3_out.success {
+        let stderr_trimmed = step3_out.stderr.trim();
+        return Err(enrich_bootstrap_ssh_error(
+            host,
+            cmd.accept_host_key,
+            format!(
+                "remote `epsilon daemon install` failed on '{host}' (exit {:?}): {stderr_trimmed}",
+                step3_out.status_code
+            ),
+            stderr_trimmed,
+        ));
     }
     let remote_install_json: Value =
-        serde_json::from_str(step2_out.stdout.trim()).map_err(|err| {
+        serde_json::from_str(step3_out.stdout.trim()).map_err(|err| {
             CliError::Usage(format!(
                 "remote `epsilon daemon install --json` returned invalid JSON ({err}): {}",
-                step2_out.stdout.trim()
+                step3_out.stdout.trim()
             ))
         })?;
     if remote_install_json["service_active"].as_bool() != Some(true) {
@@ -3358,12 +4149,24 @@ async fn run_mesh_bootstrap_remote(
         ))
     })?;
 
-    // Step 3: Mutual Personal Mesh enrollment + live mTLS verification (`ca.key` stays local!).
+    // Step 4: Mutual Personal Mesh enrollment + live mTLS QUIC verification (`ca.key` stays local!).
+    if !cmd.json {
+        if cmd.no_verify {
+            emit_stderr_line(&format!(
+                "[4/4] Pairing and verifying QUIC mTLS with '{host}' (skipping live verify: --no-verify)..."
+            ));
+        } else {
+            emit_stderr_line(&format!(
+                "[4/4] Pairing and verifying QUIC mTLS with '{host}'..."
+            ));
+        }
+    }
     let pair_req = MeshPairSshRequest {
         host,
         ssh_key,
         ssh_port: cmd.ssh_port,
         ssh_user: cmd.ssh_user.as_deref(),
+        accept_host_key: cmd.accept_host_key,
         label,
         tier,
         can_enroll_ephemeral: cmd.can_enroll_ephemeral,
@@ -3382,46 +4185,102 @@ async fn run_mesh_bootstrap_remote(
         )));
     }
 
-    let policy_hint = format!(
-        "inbound-policy.json remains fail-closed by default; to allow inbound remote dispatch run: epsilon --ssh {host} policy set --default ask"
-    );
+    let policy_hint = build_bootstrap_inbound_policy_hint(host, &local_peer_id);
+    let verified = pair_summary["verified"].as_bool().unwrap_or(false);
+    let verify_error = pair_summary["verify_error"].as_str().map(str::to_owned);
+    let remediation = if !cmd.no_verify && !verified {
+        Some(build_quic_verify_remediation(
+            host,
+            &pair_req.label,
+            cmd.iroh_port,
+            verify_error.as_deref(),
+        ))
+    } else {
+        None
+    };
 
     let mut summary = Map::new();
     summary.insert("mode".to_owned(), json!("remote"));
     summary.insert("host".to_owned(), json!(host));
-    summary.insert("flake".to_owned(), json!(flake_ref));
+    match &install_plan {
+        BootstrapInstallPlan::Flake(flake_ref) => {
+            summary.insert("install_strategy".to_owned(), json!("flake"));
+            summary.insert("flake".to_owned(), json!(flake_ref));
+        }
+        BootstrapInstallPlan::Binary { sha256 } => {
+            summary.insert("install_strategy".to_owned(), json!("binary"));
+            summary.insert("binary_sha256".to_owned(), json!(sha256));
+        }
+        BootstrapInstallPlan::ReuseExisting(existing_bin) => {
+            summary.insert("install_strategy".to_owned(), json!("preinstalled"));
+            summary.insert("remote_epsilon_bin".to_owned(), json!(existing_bin));
+        }
+    }
+    summary.insert("probe".to_owned(), serde_json::to_value(&probe)?);
+    summary.insert(
+        "auto_initialized_local_ca".to_owned(),
+        json!(auto_initialized_local_ca),
+    );
     summary.insert("service_scope".to_owned(), json!(cmd.service.as_str()));
     summary.insert("env_streamed".to_owned(), json!(env_bytes.is_some()));
+    summary.insert(
+        "env_preserved".to_owned(),
+        json!(matches!(
+            env_plan,
+            BootstrapEnvSyncPlan::PreserveExistingRemote
+        )),
+    );
     summary.insert("remote_install".to_owned(), remote_install_json);
     summary.insert("pair".to_owned(), pair_summary.clone());
-    summary.insert(
-        "verified".to_owned(),
-        json!(pair_summary["verified"].as_bool().unwrap_or(false)),
-    );
+    summary.insert("verified".to_owned(), json!(verified));
     summary.insert("inbound_policy_hint".to_owned(), json!(policy_hint));
+    if let Some(ref rem) = remediation {
+        summary.insert("remediation".to_owned(), json!(rem));
+    }
     let summary_val = Value::Object(summary);
 
     if cmd.json {
-        return print_json(&summary_val);
+        print_json(&summary_val)?;
+    } else {
+        let install_detail = match &install_plan {
+            BootstrapInstallPlan::Flake(flake_ref) => format!("flake ({flake_ref})"),
+            BootstrapInstallPlan::Binary { sha256 } => {
+                format!("binary (sha256: {})", &sha256[..12])
+            }
+            BootstrapInstallPlan::ReuseExisting(existing_bin) => {
+                format!("preinstalled ({existing_bin})")
+            }
+        };
+        println!(
+            "Bootstrapped and paired remote host '{host}'\n  install: {install_detail}\n  local_peer_id: {}\n  remote_peer_id: {}\n  remote_label: {}\n  trust_tier: {}\n  service_active: true\n  iroh_listening: true\n  verified: {verified}\n  note: {policy_hint}",
+            pair_summary["local_peer_id"].as_str().unwrap_or(""),
+            pair_summary["remote_peer_id"].as_str().unwrap_or(""),
+            pair_summary["remote_label"].as_str().unwrap_or(""),
+            pair_summary["trust_tier"].as_str().unwrap_or(""),
+        );
+        if let Some(ref err) = verify_error {
+            println!("  verify_warning: {err}");
+        }
+        if let Some(ref rem) = remediation {
+            println!("\n{rem}");
+        }
+        println!(
+            "Next steps:\n  epsilon --node {} status\n  export EPSILON_NODE={}",
+            pair_req.label, pair_req.label
+        );
     }
 
-    println!(
-        "Bootstrapped and paired remote VM '{host}'\n  flake: {}\n  local_peer_id: {}\n  remote_peer_id: {}\n  remote_label: {}\n  trust_tier: {}\n  service_active: true\n  iroh_listening: true\n  verified: {}\n  note: {}",
-        flake_ref,
-        pair_summary["local_peer_id"].as_str().unwrap_or(""),
-        pair_summary["remote_peer_id"].as_str().unwrap_or(""),
-        pair_summary["remote_label"].as_str().unwrap_or(""),
-        pair_summary["trust_tier"].as_str().unwrap_or(""),
-        pair_summary["verified"].as_bool().unwrap_or(false),
-        policy_hint,
-    );
-    if let Some(err) = pair_summary["verify_error"].as_str() {
-        println!("  verify_warning: {err}");
+    if !cmd.no_verify && !verified {
+        let detail = verify_error
+            .as_deref()
+            .unwrap_or("live mutual mTLS QUIC verification did not succeed");
+        return Err(CliError::ExitCode {
+            code: 1,
+            message: format!(
+                "remote host '{host}' was bootstrapped and paired, but QUIC mTLS verification failed: {detail}"
+            ),
+        });
     }
-    println!(
-        "Next steps:\n  epsilon --node {} status\n  export EPSILON_NODE={}",
-        pair_req.label, pair_req.label
-    );
     Ok(())
 }
 
@@ -4910,5 +5769,388 @@ mod tests {
         let sanitized = sanitize_default_mesh_label(&long_host).expect("truncated label");
         assert_eq!(sanitized.len(), 64);
         assert!(validate_mesh_label(&sanitized).is_ok());
+    }
+
+    #[test]
+    fn parse_remote_bootstrap_probe_parses_valid_and_rejects_malformed() {
+        let probe = parse_remote_bootstrap_probe(
+            "Welcome banner\nEPSILON_BIN=/home/ops/.local/bin/epsilon\nHAS_NIX=0\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=1\n",
+        )
+        .expect("parse valid probe");
+        assert_eq!(
+            probe,
+            RemoteBootstrapProbe {
+                epsilon_bin: Some("/home/ops/.local/bin/epsilon".to_owned()),
+                has_nix: false,
+                remote_os: "Linux".to_owned(),
+                remote_arch: "x86_64".to_owned(),
+                has_remote_env: true,
+            }
+        );
+
+        let empty_bin = parse_remote_bootstrap_probe(
+            "EPSILON_BIN=\nHAS_NIX=1\nREMOTE_OS=Darwin\nREMOTE_ARCH=arm64\nHAS_REMOTE_ENV=0\n",
+        )
+        .expect("parse probe with empty EPSILON_BIN");
+        assert_eq!(empty_bin.epsilon_bin, None);
+        assert!(empty_bin.has_nix);
+        assert!(!empty_bin.has_remote_env);
+
+        // Missing required keys or invalid booleans fail closed.
+        assert!(
+            parse_remote_bootstrap_probe("EPSILON_BIN=\nHAS_NIX=1\nREMOTE_OS=Linux\n").is_err()
+        );
+        assert!(
+            parse_remote_bootstrap_probe(
+                "EPSILON_BIN=\nHAS_NIX=maybe\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_remote_bootstrap_probe(
+                "EPSILON_BIN=/bin/eps\x07\nHAS_NIX=0\nREMOTE_OS=Linux\nREMOTE_ARCH=x86_64\nHAS_REMOTE_ENV=0\n"
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_bootstrap_probe_script_executes_cleanly_under_posix_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command as StdCommand, Stdio};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_home = tmp.path().join("home");
+        fs::create_dir_all(fake_home.join(".local/bin")).expect("mkdir .local/bin");
+        fs::create_dir_all(fake_home.join(".epsilon")).expect("mkdir .epsilon");
+
+        // Fresh home without epsilon or daemon.env.
+        let mut child = StdCommand::new("sh")
+            .arg("-s")
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh for probe");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(REMOTE_BOOTSTRAP_PROBE_SCRIPT.as_bytes())
+            .expect("write probe script");
+        let out = child.wait_with_output().expect("wait probe");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed = parse_remote_bootstrap_probe(&String::from_utf8_lossy(&out.stdout))
+            .expect("parse fresh probe");
+        assert!(!parsed.has_remote_env);
+        assert!(!parsed.remote_os.is_empty());
+        assert!(!parsed.remote_arch.is_empty());
+
+        // Now add $HOME/.local/bin/epsilon and $HOME/.epsilon/daemon.env.
+        let fake_eps = fake_home.join(".local/bin/epsilon");
+        fs::write(&fake_eps, "#!/bin/sh\nexit 0\n").expect("write fake eps");
+        fs::set_permissions(&fake_eps, fs::Permissions::from_mode(0o755)).expect("chmod");
+        fs::write(fake_home.join(".epsilon/daemon.env"), "FOO=bar\n").expect("write env");
+
+        let mut child2 = StdCommand::new("sh")
+            .arg("-s")
+            .env("HOME", &fake_home)
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sh for second probe");
+        child2
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(REMOTE_BOOTSTRAP_PROBE_SCRIPT.as_bytes())
+            .expect("write probe script");
+        let out2 = child2.wait_with_output().expect("wait second probe");
+        assert!(out2.status.success());
+        let parsed2 = parse_remote_bootstrap_probe(&String::from_utf8_lossy(&out2.stdout))
+            .expect("parse populated probe");
+        assert_eq!(
+            parsed2.epsilon_bin.as_deref(),
+            Some(fake_eps.to_str().unwrap())
+        );
+        assert!(parsed2.has_remote_env);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_binary_install_script_verifies_sha256_atomically_and_rejects_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command as StdCommand, Stdio};
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let bin_src = tmp.path().join("epsilon-local");
+        let payload = b"#!/bin/sh\necho uploaded-epsilon-ok\n";
+        fs::write(&bin_src, payload).expect("write local binary");
+
+        // Validate local binary helper + symlink/empty rejection.
+        let (bytes, sha256) = read_validated_bootstrap_binary(&bin_src).expect("read binary");
+        assert_eq!(bytes, payload);
+        assert_eq!(sha256.len(), 64);
+
+        let sym = tmp.path().join("epsilon-symlink");
+        std::os::unix::fs::symlink(&bin_src, &sym).expect("symlink");
+        assert!(read_validated_bootstrap_binary(&sym).is_err());
+
+        let empty = tmp.path().join("empty-bin");
+        fs::write(&empty, b"").expect("write empty");
+        assert!(read_validated_bootstrap_binary(&empty).is_err());
+        assert!(read_validated_bootstrap_binary(tmp.path()).is_err());
+
+        // Validate command builder rejects malformed digests.
+        assert!(build_remote_binary_install_command("deadbeef").is_err());
+        assert!(build_remote_binary_install_command(&"A".repeat(64)).is_err());
+        let cmd_ok = build_remote_binary_install_command(&sha256).expect("build cmd");
+        assert!(cmd_ok.starts_with("sh -c '"));
+        assert!(cmd_ok.ends_with(&format!("' epsilon-install '{sha256}'")));
+
+        // 1. Mismatched SHA-256 fails closed without leaving target or temp files.
+        let fake_home = tmp.path().join("remote-home");
+        fs::create_dir_all(&fake_home).expect("mkdir home");
+        let wrong_sha = "0".repeat(64);
+        let cmd_bad = build_remote_binary_install_command(&wrong_sha).expect("build bad cmd");
+        let mut child_bad = StdCommand::new("sh")
+            .args(["-c", &cmd_bad])
+            .env("HOME", &fake_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn bad upload");
+        child_bad
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload)
+            .expect("write payload");
+        let out_bad = child_bad.wait_with_output().expect("wait bad upload");
+        assert!(
+            !out_bad.status.success(),
+            "SHA-256 mismatch must fail closed"
+        );
+        assert!(
+            String::from_utf8_lossy(&out_bad.stderr).contains("sha256 mismatch"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out_bad.stderr)
+        );
+        assert!(!fake_home.join(".local/bin/epsilon").exists());
+        let leftovers: Vec<_> = fs::read_dir(fake_home.join(".local/bin"))
+            .expect("read bin dir")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temp file must be cleaned up on mismatch: {leftovers:?}"
+        );
+
+        // 2. Matching SHA-256 installs mode-0755 `$HOME/.local/bin/epsilon` atomically.
+        let mut child_ok = StdCommand::new("sh")
+            .args(["-c", &cmd_ok])
+            .env("HOME", &fake_home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ok upload");
+        child_ok
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload)
+            .expect("write payload");
+        let out_ok = child_ok.wait_with_output().expect("wait ok upload");
+        assert!(
+            out_ok.status.success(),
+            "expected success, stderr: {}",
+            String::from_utf8_lossy(&out_ok.stderr)
+        );
+        let installed = fake_home.join(".local/bin/epsilon");
+        assert_eq!(fs::read(&installed).expect("read installed"), payload);
+        let mode = fs::metadata(&installed).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn plan_bootstrap_install_selects_flake_binary_preinstalled_or_actionable_error() {
+        let probe_with_bin = RemoteBootstrapProbe {
+            epsilon_bin: Some("/home/ops/.local/bin/epsilon".to_owned()),
+            has_nix: false,
+            remote_os: "Linux".to_owned(),
+            remote_arch: "x86_64".to_owned(),
+            has_remote_env: false,
+        };
+        let probe_empty_no_nix = RemoteBootstrapProbe {
+            epsilon_bin: None,
+            has_nix: false,
+            remote_os: "Linux".to_owned(),
+            remote_arch: "aarch64".to_owned(),
+            has_remote_env: false,
+        };
+
+        // Path A: explicit `--flake` and `$EPSILON_BOOTSTRAP_FLAKE`.
+        assert_eq!(
+            plan_bootstrap_install(
+                "vm.example.com",
+                Some("github:example/epsilon"),
+                None,
+                None,
+                &probe_with_bin
+            )
+            .unwrap(),
+            BootstrapInstallPlan::Flake("github:example/epsilon".to_owned())
+        );
+        assert_eq!(
+            plan_bootstrap_install(
+                "vm.example.com",
+                None,
+                None,
+                Some("github:example/env-flake"),
+                &probe_with_bin
+            )
+            .unwrap(),
+            BootstrapInstallPlan::Flake("github:example/env-flake".to_owned())
+        );
+
+        // Path B: explicit `--binary` wins even if ambient `$EPSILON_BOOTSTRAP_FLAKE` is set.
+        let sha = "a".repeat(64);
+        assert_eq!(
+            plan_bootstrap_install(
+                "vm.example.com",
+                None,
+                Some(&sha),
+                Some("github:example/env-flake"),
+                &probe_empty_no_nix
+            )
+            .unwrap(),
+            BootstrapInstallPlan::Binary {
+                sha256: sha.clone()
+            }
+        );
+        // Mutual exclusion between `--flake` and `--binary`.
+        assert!(
+            plan_bootstrap_install(
+                "vm.example.com",
+                Some("github:example/epsilon"),
+                Some(&sha),
+                None,
+                &probe_empty_no_nix
+            )
+            .is_err()
+        );
+
+        // Path C fast path: preinstalled remote binary reused without Nix.
+        assert_eq!(
+            plan_bootstrap_install("vm.example.com", None, None, None, &probe_with_bin).unwrap(),
+            BootstrapInstallPlan::ReuseExisting("/home/ops/.local/bin/epsilon".to_owned())
+        );
+
+        // Path C missing binary: actionable fail-closed error naming OS/arch, Nix status, and next steps.
+        let err = plan_bootstrap_install("vm.example.com", None, None, None, &probe_empty_no_nix)
+            .expect_err("missing remote binary without flags must fail closed")
+            .to_string();
+        assert!(err.contains("Linux/aarch64"), "err: {err}");
+        assert!(err.contains("nix was not detected"), "err: {err}");
+        assert!(err.contains("--binary <path-to-epsilon>"), "err: {err}");
+        assert!(err.contains("--flake <flake-ref>"), "err: {err}");
+        assert!(err.contains(ENV_EPSILON_BOOTSTRAP_FLAKE), "err: {err}");
+    }
+
+    #[test]
+    fn plan_bootstrap_env_sync_covers_no_clobber_matrix() {
+        let local_default = Path::new("/tmp/home/daemon.env");
+        let explicit = Path::new("/tmp/custom.env");
+
+        // Explicit `--env-file` always streams explicit file (no-clobber enforced by remote daemon install unless `--force-env`).
+        assert_eq!(
+            plan_bootstrap_env_sync(Some(explicit), false, false, true, local_default, true),
+            BootstrapEnvSyncPlan::StreamExplicit(explicit.to_path_buf())
+        );
+        // `--no-env` always skips.
+        assert_eq!(
+            plan_bootstrap_env_sync(None, true, true, false, local_default, true),
+            BootstrapEnvSyncPlan::SkipDisabled
+        );
+        // Remote already has daemon.env + `!force_env` -> preserve existing remote!
+        assert_eq!(
+            plan_bootstrap_env_sync(None, false, false, true, local_default, true),
+            BootstrapEnvSyncPlan::PreserveExistingRemote
+        );
+        assert_eq!(
+            plan_bootstrap_env_sync(None, false, false, true, local_default, false),
+            BootstrapEnvSyncPlan::PreserveExistingRemote
+        );
+        // Remote has daemon.env + `force_env` + local exists -> stream local default.
+        assert_eq!(
+            plan_bootstrap_env_sync(None, false, true, true, local_default, true),
+            BootstrapEnvSyncPlan::StreamLocalDefault(local_default.to_path_buf())
+        );
+        // Remote lacks daemon.env + local exists -> stream local default.
+        assert_eq!(
+            plan_bootstrap_env_sync(None, false, false, false, local_default, true),
+            BootstrapEnvSyncPlan::StreamLocalDefault(local_default.to_path_buf())
+        );
+        // Remote lacks daemon.env + no local daemon.env -> skip cleanly.
+        assert_eq!(
+            plan_bootstrap_env_sync(None, false, false, false, local_default, false),
+            BootstrapEnvSyncPlan::SkipNoLocalEnv
+        );
+    }
+
+    #[test]
+    fn policy_hint_and_quic_remediation_and_owner_label_are_valid_and_actionable() {
+        let hint = build_bootstrap_inbound_policy_hint("ops@vm.example.com", "peer-local-123");
+        assert!(
+            hint.contains("epsilon --ssh ops@vm.example.com policy set --peer peer-local-123 ask"),
+            "hint: {hint}"
+        );
+        assert!(
+            !hint.contains("--default"),
+            "invalid --default flag in hint: {hint}"
+        );
+        assert!(
+            !hint.contains("--mode"),
+            "invalid --mode flag in hint: {hint}"
+        );
+
+        let rem_port = build_quic_verify_remediation(
+            "ops@vm.example.com",
+            "vm-01",
+            Some(11204),
+            Some("timed out after 5000ms"),
+        );
+        assert!(rem_port.contains("UDP port 11204"));
+        assert!(rem_port.contains("epsilon mesh relay set <domain>"));
+        assert!(rem_port.contains("epsilon --ssh ops@vm.example.com daemon status"));
+        assert!(rem_port.contains("--no-verify"));
+
+        let rem_default = build_quic_verify_remediation("vm.example.com", "vm", None, None);
+        assert!(rem_default.contains("--iroh-port <PORT>"));
+        assert!(rem_default.contains("epsilon mesh relay set <domain>"));
+        assert!(rem_default.contains("epsilon --ssh vm.example.com daemon status"));
+        assert!(rem_default.contains("--no-verify"));
+
+        assert_eq!(sanitize_owner_device_label(None), "owner-device");
+        assert_eq!(sanitize_owner_device_label(Some("   ")), "owner-device");
+        assert_eq!(sanitize_owner_device_label(Some("---")), "owner-device");
+        assert_eq!(
+            sanitize_owner_device_label(Some("workstation.local")),
+            "workstation.local"
+        );
+        assert_eq!(
+            sanitize_owner_device_label(Some("my laptop!#1")),
+            "my-laptop--1"
+        );
     }
 }

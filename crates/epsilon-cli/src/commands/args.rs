@@ -65,7 +65,7 @@ pub struct Cli {
 Command Groups:
   Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
   Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
-  Mesh & Pairing:     pair, mesh, bus, coord, policy, cp, git-sync
+  Mesh & Pairing:     bootstrap, pair, mesh, bus, coord, policy, cp, git-sync
   Daemon & Models:    daemon, models, cache, file, mcp
   Agent Plumbing:     patch, read, show, artifact, telemetry"
 )]
@@ -670,8 +670,10 @@ pub enum Commands {
     Schedule(ScheduleArgs),
 
     // --- Mesh & Pairing ---
-    /// Pair browsers, SSH servers, and devices into your Personal Mesh (`web`, `ssh`, `device`, `join`).
+    /// Bootstrap a remote host over SSH (or `--local`) with epsilon daemon and Personal Mesh pairing.
     #[command(next_help_heading = "Mesh & Pairing")]
+    Bootstrap(crate::mesh::MeshBootstrapArgs),
+    /// Pair browsers, SSH servers, and devices into your Personal Mesh (`web`, `ssh`, `device`, `join`).
     Pair(super::pair::PairArgs),
     /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
     Mesh(crate::mesh::MeshArgs),
