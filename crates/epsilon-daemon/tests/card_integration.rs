@@ -64,6 +64,23 @@ fn init_git_repo(dir: &std::path::Path) {
     }
 }
 
+struct StubTestModel;
+
+#[async_trait::async_trait]
+impl epsilon_core::ModelClient for StubTestModel {
+    async fn stream_turn(
+        &self,
+        _req: epsilon_core::ModelRequest,
+    ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            epsilon_core::ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )])))
+    }
+}
+
 struct TestNode {
     _tmp: TempDir,
     home_dir: PathBuf,
@@ -82,6 +99,7 @@ impl TestNode {
         let socket_path = home_dir.join("daemon.sock");
         let config = DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false);
         let server = DaemonServer::bind(config).await.expect("bind daemon");
         let running = server.spawn();
@@ -1306,6 +1324,7 @@ async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isola
     let restarted = DaemonServer::bind(
         DaemonConfig::for_home_dir(&home_dir_clone)
             .with_clock(clock)
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false),
     )
     .await
@@ -1665,6 +1684,7 @@ async fn delegated_by_provenance_persists_syncs_and_enforces_anti_impersonation(
     }
     let config_a2 = DaemonConfig::for_home_dir(&node_a.home_dir)
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::new(StubTestModel))
         .with_enable_iroh_inbound_supervisor(false);
     let server_a2 = DaemonServer::bind(config_a2).await.expect("rebind node A");
     node_a.running = Some(server_a2.spawn());
@@ -1859,6 +1879,7 @@ async fn card_triage_rpc_snooze_unsnooze_persistence_and_wake_on_activity() {
     let restarted = DaemonServer::bind(
         DaemonConfig::for_home_dir(&home_dir)
             .with_clock(clock.clone())
+            .with_model(Arc::new(StubTestModel))
             .with_enable_iroh_inbound_supervisor(false),
     )
     .await
@@ -2375,6 +2396,7 @@ async fn scheduler_tick_emits_typed_schedule_fired_and_stall_detected_board_even
 
     let config = DaemonConfig::for_home_dir(&home_dir)
         .with_clock(clock.clone())
+        .with_model(Arc::new(StubTestModel))
         .with_enable_iroh_inbound_supervisor(false);
     let server = DaemonServer::bind(config).await.expect("bind");
     let state = server.state();
@@ -2448,6 +2470,7 @@ async fn card_01_03_05_06_non_swarm_inbox_qualified_ids_triage_and_dedup() {
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
     let cfg = DaemonConfig::for_home_dir(&home)
         .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::new(StubTestModel))
         .with_enable_iroh_inbound_supervisor(false);
     let socket = cfg.socket_path.clone();
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();

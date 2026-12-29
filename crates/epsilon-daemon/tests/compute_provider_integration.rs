@@ -4,6 +4,23 @@ use epsilon_daemon::{DaemonConfig, DaemonState};
 use epsilon_proto::{ModelConfig, RpcRequest};
 use serde_json::json;
 
+struct StubTestModel;
+
+#[async_trait::async_trait]
+impl epsilon_core::ModelClient for StubTestModel {
+    async fn stream_turn(
+        &self,
+        _req: epsilon_core::ModelRequest,
+    ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(
+            epsilon_core::ModelStreamEvent::Done {
+                usage: None,
+                finish_reason: Some("STOP".to_owned()),
+            },
+        )])))
+    }
+}
+
 fn write_compute_json(path: &std::path::Path, content: &str, mode: u32) {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).expect("create config dir");
@@ -55,7 +72,7 @@ async fn daemon_compute_rpc_lifecycle_and_swarm_add_provider_binding() {
         0o600,
     );
 
-    let mut config = DaemonConfig::for_home_dir(home);
+    let mut config = DaemonConfig::for_home_dir(home).with_model(Arc::new(StubTestModel));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -361,7 +378,7 @@ for line in sys.stdin:
         0o600,
     );
 
-    let mut config = DaemonConfig::for_home_dir(home);
+    let mut config = DaemonConfig::for_home_dir(home).with_model(Arc::new(StubTestModel));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -602,7 +619,7 @@ for line in sys.stdin:
         0o600,
     );
 
-    let mut config = DaemonConfig::for_home_dir(home);
+    let mut config = DaemonConfig::for_home_dir(home).with_model(Arc::new(StubTestModel));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -813,7 +830,7 @@ for line in sys.stdin:
         0o600,
     );
 
-    let mut config = DaemonConfig::for_home_dir(home);
+    let mut config = DaemonConfig::for_home_dir(home).with_model(Arc::new(StubTestModel));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     // Daemon MUST still boot cleanly despite failed compute inventory reconciliation!
@@ -1018,7 +1035,7 @@ for line in sys.stdin:
         0o600,
     );
 
-    let mut config = DaemonConfig::for_home_dir(home);
+    let mut config = DaemonConfig::for_home_dir(home).with_model(Arc::new(StubTestModel));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -1237,7 +1254,8 @@ for line in sys.stdin:
     );
 
     let make_config = || {
-        let mut config = DaemonConfig::for_home_dir(home.clone());
+        let mut config =
+            DaemonConfig::for_home_dir(home.clone()).with_model(Arc::new(StubTestModel));
         config.global_config_dir = global_cfg.clone();
         config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
         config
@@ -2372,7 +2390,8 @@ mod box_regressions {
         let worker_sbx_dir = Path::new(&worker_sbx_ws).parent().expect("sandbox dir");
         std::fs::remove_dir_all(worker_sbx_dir).expect("delete worker sandbox dir");
 
-        let mut config3 = DaemonConfig::for_home_dir(home);
+        let mut config3 =
+            DaemonConfig::for_home_dir(home).with_model(Arc::new(super::StubTestModel));
         config3.global_config_dir = global_cfg;
         config3.default_model = ModelConfig::new("gemini-3.1-pro-preview");
         let (state3, _rx3) = DaemonState::initialize(config3)
@@ -2407,7 +2426,8 @@ mod box_regressions {
         init_committed_git_repo(&repo_dir, "README.md", "original\n");
         write_local_compute_cfg(&global_cfg, &sandbox_root, 2);
 
-        let mut config = DaemonConfig::for_home_dir(&home);
+        let mut config =
+            DaemonConfig::for_home_dir(&home).with_model(Arc::new(super::StubTestModel));
         config.global_config_dir = global_cfg;
         config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
         let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -2836,7 +2856,8 @@ mod box_regressions {
         init_committed_git_repo(&repo_dir, "README.md", "base\n");
         write_local_compute_cfg(&global_cfg, &sandbox_root, 2);
 
-        let mut config = DaemonConfig::for_home_dir(&home);
+        let mut config =
+            DaemonConfig::for_home_dir(&home).with_model(Arc::new(super::StubTestModel));
         config.global_config_dir = global_cfg;
         config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
         let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");
@@ -3031,7 +3052,8 @@ mod box_regressions {
         init_committed_git_repo(&repo_b, "README.md", "bind-test\n");
         write_local_compute_cfg(&global_cfg, &sandbox_root, 4);
 
-        let mut config = DaemonConfig::for_home_dir(&home);
+        let mut config =
+            DaemonConfig::for_home_dir(&home).with_model(Arc::new(super::StubTestModel));
         config.global_config_dir = global_cfg;
         config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
         let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");

@@ -2155,7 +2155,9 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
         )
         .with_kill_grace_ms(120),
     );
-    let cfg = DaemonConfig::for_home_dir(&home).with_os_process(Arc::clone(&os_runner));
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(Arc::new(UnconfiguredTestModel))
+        .with_os_process(Arc::clone(&os_runner));
     let daemon = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
     let sock = daemon.socket_path().to_path_buf();
 

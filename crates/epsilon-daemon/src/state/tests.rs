@@ -2594,7 +2594,7 @@ async fn b4_rollback_failed_swarm_add_sandboxes_unbinds_earlier_shards_and_clean
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
     }
 
-    let mut config = DaemonConfig::for_home_dir(&home);
+    let mut config = DaemonConfig::for_home_dir(&home).with_model(Arc::new(StubDoneModelClient));
     config.global_config_dir = global_cfg;
     config.default_model = ModelConfig::new("gemini-3.1-pro-preview");
     let (state, _rx) = DaemonState::initialize(config).await.expect("init daemon");

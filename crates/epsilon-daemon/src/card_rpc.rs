@@ -4096,8 +4096,27 @@ mod tests {
         std::fs::create_dir_all(&home).expect("mkdir home");
         std::fs::create_dir_all(&ws).expect("mkdir ws");
 
+        struct StubTestModel;
+
+        #[async_trait::async_trait]
+        impl epsilon_core::ModelClient for StubTestModel {
+            async fn stream_turn(
+                &self,
+                _req: epsilon_core::ModelRequest,
+            ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+                Ok(Box::pin(futures::stream::iter(vec![Ok(
+                    epsilon_core::ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                )])))
+            }
+        }
+
         let (state, _rx) = DaemonState::initialize(
-            DaemonConfig::for_home_dir(&home).with_clock(Arc::new(FixedTestClock(6_000_000))),
+            DaemonConfig::for_home_dir(&home)
+                .with_clock(Arc::new(FixedTestClock(6_000_000)))
+                .with_model(Arc::new(StubTestModel)),
         )
         .await
         .expect("DaemonState::initialize");

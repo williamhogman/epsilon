@@ -86,7 +86,26 @@ async fn card_01_02_03_05_cli_non_swarm_question_inbox_wait_and_qualified_ids() 
     std::fs::create_dir_all(&repo).expect("repo dir");
     init_git_repo(&repo);
 
-    let cfg = DaemonConfig::for_home_dir(&home).with_enable_iroh_inbound_supervisor(false);
+    struct StubTestModel;
+
+    #[async_trait::async_trait]
+    impl epsilon_core::ModelClient for StubTestModel {
+        async fn stream_turn(
+            &self,
+            _req: epsilon_core::ModelRequest,
+        ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                epsilon_core::ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            )])))
+        }
+    }
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_model(std::sync::Arc::new(StubTestModel))
+        .with_enable_iroh_inbound_supervisor(false);
     let sock = cfg.socket_path.clone();
     let running = DaemonServer::bind(cfg).await.expect("bind daemon").spawn();
 

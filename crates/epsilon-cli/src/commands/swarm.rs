@@ -2557,8 +2557,26 @@ mod tests {
         run_git(&["config", "user.name", "Test"]);
         run_git(&["commit", "--allow-empty", "-q", "-m", "init"]);
 
+        struct StubTestModel;
+
+        #[async_trait::async_trait]
+        impl epsilon_core::ModelClient for StubTestModel {
+            async fn stream_turn(
+                &self,
+                _req: epsilon_core::ModelRequest,
+            ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+                Ok(Box::pin(futures::stream::iter(vec![Ok(
+                    epsilon_core::ModelStreamEvent::Done {
+                        usage: None,
+                        finish_reason: Some("STOP".to_owned()),
+                    },
+                )])))
+            }
+        }
+
         let daemon = epsilon_daemon::DaemonServer::bind(
-            epsilon_daemon::DaemonConfig::for_home_dir(tmp.path().join("home")),
+            epsilon_daemon::DaemonConfig::for_home_dir(tmp.path().join("home"))
+                .with_model(std::sync::Arc::new(StubTestModel)),
         )
         .await
         .expect("bind")
