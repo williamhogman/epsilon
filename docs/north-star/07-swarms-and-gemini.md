@@ -114,9 +114,9 @@ The daemon calls Gemini APIs directly from its host machine `[D19]` behind the
   - Exponential backoff retries on `429` / `5xx` (parameters `"TBD, measure
     first"`) and exact per-turn usage accounting (prompt, cached, thought, and
     output tokens).
-- **Full Gemini API headroom (`[D29]`)**: request/response types map directly
-  to Gemini's native JSON schema (no lowest-common-denominator translation) so
-  explicit `CachedContent` prefix caching (including shared read-only prefixes
-  across swarm workers), File API multimodal uploads, toggleable server-side
-  tools (Google Search grounding, URL context, Code Execution), and
-  Interactions / Batch endpoints integrate cleanly without rewriting the client.
+- **Native Gemini API alignment (`[D29]`, relaxed by `[D92]`)**: request and
+  response types map directly to Gemini's native JSON schema (no
+  lowest-common-denominator translation), preserving streaming thought
+  signatures (`PR-07`), implicit prefix caching, `view_image`, and toggleable
+  server-side tools via provider-neutral CLI `--tool <NAME>` flags while
+  retiring explicit `epsilon cache` and `epsilon file` CLI/RPC plumbing.

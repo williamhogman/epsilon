@@ -196,8 +196,8 @@ pub(super) async fn run_task_command(
     client: &RpcClient,
     is_remote: bool,
     args: TaskArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         TaskCommands::List { session, running } => {
             match task_list(client, session.as_deref(), running, json_out).await? {
@@ -334,8 +334,11 @@ pub(super) async fn run_task_command(
 // Schedule commands
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_schedule_command(client: &RpcClient, args: ScheduleArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub(super) async fn run_schedule_command(
+    client: &RpcClient,
+    args: ScheduleArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         ScheduleCommands::Once {
             duration,
@@ -459,11 +462,12 @@ pub(super) async fn run_mcp_command(
     client: &RpcClient,
     is_remote: bool,
     args: McpArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let workspace_res = resolve_mcp_workspace_path(is_remote, args.cwd.as_deref());
 
     match args.command {
-        McpCommands::Servers { json: json_out } => {
+        McpCommands::Servers => {
             let workspace_path = match workspace_res {
                 Ok(ws) => ws,
                 Err(err) => {
@@ -510,11 +514,7 @@ pub(super) async fn run_mcp_command(
                 }
             }
         }
-        McpCommands::Tools {
-            server,
-            filter,
-            json: json_out,
-        } => {
+        McpCommands::Tools { server, filter } => {
             let workspace_path = match workspace_res {
                 Ok(ws) => ws,
                 Err(err) => {
@@ -561,12 +561,12 @@ pub(super) async fn run_mcp_command(
                 }
             }
         }
-        McpCommands::Call { server, tool, json } => {
+        McpCommands::Call { server, tool, args } => {
             let workspace_path = match workspace_res {
                 Ok(ws) => ws,
                 Err(err) => return Err(emit_mcp_call_error_json(&server, &tool, err)),
             };
-            let arguments = match parse_mcp_call_arguments(json.as_deref()) {
+            let arguments = match parse_mcp_call_arguments(args.as_deref()) {
                 Ok(arguments) => arguments,
                 Err(err) => return Err(emit_mcp_call_error_json(&server, &tool, err)),
             };
@@ -599,10 +599,7 @@ pub(super) async fn run_mcp_command(
                 print_json(&val)?;
             }
         }
-        McpCommands::Restart {
-            server,
-            json: json_out,
-        } => {
+        McpCommands::Restart { server } => {
             let workspace_path = match workspace_res {
                 Ok(ws) => ws,
                 Err(err) => {
@@ -780,34 +777,23 @@ pub(super) async fn open_snapshot(
     })
 }
 
-pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub(super) async fn run_session_command(
+    client: &RpcClient,
+    args: SessionArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         SessionCommands::Tools {
             session,
-            google_search,
-            no_google_search,
-            url_context,
-            no_url_context,
-            code_execution,
-            no_code_execution,
-            cached_content,
-            clear_cached_content,
+            tools,
             persistent,
             no_persistent,
         } => {
             let session_id = resolve_session_id(session)?;
-            let gs = bool_toggle_pair(google_search, no_google_search);
-            let uc = bool_toggle_pair(url_context, no_url_context);
-            let ce = bool_toggle_pair(code_execution, no_code_execution);
+            let resolved_tools = tools.resolve().map_err(CliError::Usage)?;
             let pm = bool_toggle_pair(persistent, no_persistent);
 
-            let has_mutation = gs.is_some()
-                || uc.is_some()
-                || ce.is_some()
-                || pm.is_some()
-                || cached_content.is_some()
-                || clear_cached_content;
+            let has_mutation = resolved_tools.has_any() || pm.is_some();
 
             if !has_mutation {
                 let opened = open_snapshot(client, &session_id, Some(0), None).await?;
@@ -823,13 +809,12 @@ pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -
                     .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
                 {
                     println!(
-                        "session {} model={} search={} url_context={} code_exec={} cache={}",
+                        "session {} model={} search={} url_context={} code_exec={}",
                         session_id,
                         model.model,
                         model.google_search,
                         model.url_context,
                         model.code_execution,
-                        model.cached_content.as_deref().unwrap_or("-"),
                     );
                 } else {
                     print_json(&opened)?;
@@ -839,22 +824,9 @@ pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -
 
             let mut params = json!({ "session_id": session_id });
             if let Some(obj) = params.as_object_mut() {
-                if let Some(v) = gs {
-                    obj.insert("google_search".to_owned(), json!(v));
-                }
-                if let Some(v) = uc {
-                    obj.insert("url_context".to_owned(), json!(v));
-                }
-                if let Some(v) = ce {
-                    obj.insert("code_execution".to_owned(), json!(v));
-                }
+                resolved_tools.apply_to_params(obj);
                 if let Some(v) = pm {
                     obj.insert("persistent_mode".to_owned(), json!(v));
-                }
-                if clear_cached_content {
-                    obj.insert("cached_content".to_owned(), Value::Null);
-                } else if let Some(c) = cached_content {
-                    obj.insert("cached_content".to_owned(), Value::String(c));
                 }
             }
 
@@ -867,13 +839,12 @@ pub(super) async fn run_session_command(client: &RpcClient, args: SessionArgs) -
                 .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
             {
                 println!(
-                    "updated session {} model={} search={} url_context={} code_exec={} cache={}",
+                    "updated session {} model={} search={} url_context={} code_exec={}",
                     session_id,
                     model.model,
                     model.google_search,
                     model.url_context,
                     model.code_execution,
-                    model.cached_content.as_deref().unwrap_or("-"),
                 );
             } else {
                 print_json(&val)?;

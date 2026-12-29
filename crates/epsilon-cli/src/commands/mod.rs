@@ -6,8 +6,9 @@ mod board_v2;
 mod compute;
 pub mod coord;
 mod daemon;
-mod gemini;
+mod models;
 pub mod pair;
+mod patch;
 mod release;
 pub mod service;
 mod session;
@@ -45,8 +46,9 @@ use self::board_v2::run_board_v2_command;
 use self::compute::run_compute_command;
 use self::coord::run_coord_command;
 use self::daemon::run_daemon_command;
-use self::gemini::{run_cache_command, run_file_command, run_models_command, run_patch_command};
+use self::models::run_models_command;
 use self::pair::run_pair_command;
+use self::patch::run_patch_command;
 use self::release::run_release_command;
 use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
 use self::setup::{run_doctor_command, run_init_command, run_setup_command};
@@ -142,6 +144,7 @@ pub type CliResult<T> = Result<T, CliError>;
 pub async fn run_cli(cli: Cli) -> CliResult<()> {
     let endpoints = DaemonEndpoints::resolve(cli.home.as_deref(), cli.sock.as_deref());
     let autostart = !cli.no_autostart;
+    let json_out = cli.json;
     let ssh_key = cli.ssh_key.clone();
     let transport = DaemonTransport::resolve(&cli, endpoints.clone(), autostart)?;
 
@@ -167,24 +170,24 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         }
         Some(Commands::Setup(args)) => {
             transport.require_local("setup")?;
-            run_setup_command(&endpoints, args).await
+            run_setup_command(&endpoints, args, json_out).await
         }
         Some(Commands::Doctor(args)) => {
             transport.require_local("doctor")?;
-            run_doctor_command(&endpoints, args).await
+            run_doctor_command(&endpoints, args, json_out).await
         }
         Some(Commands::Init(args)) => {
             transport.require_local("init")?;
-            run_init_command(&endpoints, autostart, args).await
+            run_init_command(&endpoints, autostart, args, json_out).await
         }
         Some(Commands::Status(args)) => {
             let conn = transport.connect().await?;
-            crate::status::run_status_command(&conn, args).await
+            crate::status::run_status_command(&conn, args, json_out).await
         }
         Some(Commands::Tui(args)) => run_tui_command(transport, args, false).await,
-        Some(Commands::Web(args)) => run_web_command(&transport, args).await,
+        Some(Commands::Web(args)) => run_web_command(&transport, args, json_out).await,
         Some(Commands::Daemon(args)) => {
-            if let Some(DaemonAction::Status(status_args)) = &args.action
+            if let Some(DaemonAction::Status(_)) = &args.action
                 && transport.is_remote_target()
             {
                 if args.model.is_some() {
@@ -209,7 +212,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 }
                 let conn = transport.connect().await?;
                 let info = conn.client().call("daemon.info", json!({})).await?;
-                if status_args.json {
+                if json_out {
                     print_json(&info)?;
                 } else {
                     let summary = crate::status::DaemonInfoSummary::from_value(&info);
@@ -233,7 +236,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             if !matches!(args.action, Some(DaemonAction::Status(_))) {
                 transport.require_local("daemon")?;
             }
-            run_daemon_command(&endpoints, cli.sock.as_deref(), args).await
+            run_daemon_command(&endpoints, cli.sock.as_deref(), args, json_out).await
         }
         Some(Commands::Attach(args)) => {
             transport.require_local("attach")?;
@@ -243,18 +246,21 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             transport.require_local("ssh")?;
             run_ssh_tui_command(args, ssh_key.as_deref()).await
         }
-        Some(Commands::Run(args)) => run_prompt_command(&transport, args).await,
+        Some(Commands::Run(args)) => run_prompt_command(&transport, args, json_out).await,
         Some(Commands::Agent(args)) => {
             let conn = transport.connect().await?;
-            crate::agent::run_agent_command(conn.client(), conn.is_remote(), args).await
+            crate::agent::run_agent_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Session(args)) => {
             let conn = transport.connect().await?;
-            run_session_cli_command(conn.client(), args).await
+            run_session_cli_command(conn.client(), args, json_out).await
         }
+        Some(Commands::Project(ProjectArgs {
+            command: ProjectCommands::Init(init_args),
+        })) => run_init_command(&endpoints, autostart, init_args, json_out).await,
         Some(Commands::Project(args)) => {
             let conn = transport.connect().await?;
-            run_project_command(conn.client(), conn.is_remote(), args).await
+            run_project_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Swarm(args)) => {
             if transport.is_remote_target()
@@ -273,118 +279,123 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 ));
             }
             let conn = transport.connect().await?;
-            run_swarm_command(conn.client(), conn.is_remote(), args).await
+            run_swarm_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::UserAgent(args)) => {
             let conn = transport.connect().await?;
-            run_user_agent_command(conn.client(), args).await
+            run_user_agent_command(conn.client(), args, json_out).await
         }
         Some(Commands::Board(args)) => {
             let conn = transport.connect().await?;
-            run_board_v2_command(conn.client(), args).await
+            run_board_v2_command(conn.client(), args, json_out).await
         }
         Some(Commands::Card(args)) => {
             let conn = transport.connect().await?;
-            crate::card::run_card_command(conn.client(), conn.remote_label(), args).await
+            crate::card::run_card_command(conn.client(), conn.remote_label(), args, json_out).await
         }
         Some(Commands::Task(args)) => {
             let conn = transport.connect().await?;
-            run_task_command(conn.client(), conn.is_remote(), args).await
+            run_task_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Schedule(args)) => {
             let conn = transport.connect().await?;
-            run_schedule_command(conn.client(), args).await
+            run_schedule_command(conn.client(), args, json_out).await
         }
         Some(Commands::Mcp(args)) => {
             let conn = transport.connect().await?;
-            run_mcp_command(conn.client(), conn.is_remote(), args).await
+            run_mcp_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Compute(args)) => match args.command {
             ComputeCommands::Init { path, force } => {
                 transport.require_local("compute init")?;
-                compute::run_compute_init_command(&endpoints, path, force, args.json)
+                compute::run_compute_init_command(&endpoints, path, force, json_out)
             }
             _ => {
                 let conn = transport.connect().await?;
-                run_compute_command(conn.client(), &endpoints, args).await
+                run_compute_command(conn.client(), &endpoints, args, json_out).await
             }
         },
-        Some(Commands::Cache(args)) => {
-            let conn = transport.connect().await?;
-            run_cache_command(conn.client(), args).await
-        }
-        Some(Commands::File(args)) => {
-            let conn = transport.connect().await?;
-            run_file_command(conn.client(), conn.is_remote(), args).await
-        }
         Some(Commands::Models(args)) => {
             let conn = transport.connect().await?;
-            run_models_command(conn.client(), args).await
+            run_models_command(conn.client(), args, json_out).await
         }
         Some(Commands::Show(args)) => {
             let conn = transport
                 .connect()
                 .await
                 .map_err(|err| show::show_exit_4(err.to_string()))?;
-            run_show_command(conn.client(), args).await
+            run_show_command(conn.client(), args, json_out).await
         }
         Some(Commands::Artifact(args)) => {
             let conn = transport
                 .connect()
                 .await
                 .map_err(|err| show::show_exit_4(err.to_string()))?;
-            run_artifact_command(conn.client(), args).await
+            run_artifact_command(conn.client(), args, json_out).await
         }
         Some(Commands::Patch(args)) => {
             transport.require_local("patch")?;
-            run_patch_command(args)
+            run_patch_command(args, json_out)
         }
         Some(Commands::Read(args)) => {
             transport.require_local("read")?;
-            crate::read::run_read_command(args)?;
+            crate::read::run_read_command(args, json_out)?;
             Ok(())
         }
-        Some(Commands::Cp(args)) => run_cp_command(&transport, args).await,
-        Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args).await,
-        Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args).await,
+        Some(Commands::Cp(args)) => run_cp_command(&transport, args, json_out).await,
+        Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args, json_out).await,
+        Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args, json_out).await,
         Some(Commands::Bootstrap(args)) => {
-            crate::mesh::run_bootstrap(&transport, &endpoints, autostart, ssh_key.as_deref(), args)
-                .await
+            crate::mesh::run_bootstrap(
+                &transport,
+                &endpoints,
+                autostart,
+                ssh_key.as_deref(),
+                args,
+                json_out,
+            )
+            .await
         }
         Some(Commands::Pair(args)) => {
             transport.require_local("pair")?;
-            run_pair_command(&endpoints, autostart, ssh_key.as_deref(), args).await
+            run_pair_command(&endpoints, autostart, ssh_key.as_deref(), args, json_out).await
         }
         Some(Commands::Coord(args)) => run_coord_command(args).await,
         Some(Commands::Mesh(args)) => {
-            crate::mesh::run_mesh(&transport, &endpoints, autostart, ssh_key.as_deref(), args).await
+            crate::mesh::run_mesh(
+                &transport,
+                &endpoints,
+                autostart,
+                ssh_key.as_deref(),
+                args,
+                json_out,
+            )
+            .await
         }
         Some(Commands::Policy(args)) => {
-            crate::policy_inbox::run_policy_command(&transport, args).await
+            crate::policy_inbox::run_policy_command(&transport, args, json_out).await
         }
         Some(Commands::Inbox(args)) => {
-            crate::policy_inbox::run_inbox_command(&transport, args).await
+            crate::policy_inbox::run_inbox_command(&transport, args, json_out).await
         }
         Some(Commands::Telemetry(args)) => match args.command {
             crate::telemetry::TelemetryCommands::Contrast(contrast_args) => {
                 transport.require_local("telemetry contrast")?;
-                crate::telemetry::run_telemetry_contrast_offline(contrast_args, args.json)
+                crate::telemetry::run_telemetry_contrast_offline(contrast_args, json_out)
             }
             other => {
                 let conn = transport.connect().await?;
                 crate::telemetry::run_telemetry_command(
                     conn.client(),
-                    crate::telemetry::TelemetryArgs {
-                        json: args.json,
-                        command: other,
-                    },
+                    crate::telemetry::TelemetryArgs { command: other },
+                    json_out,
                 )
                 .await
             }
         },
         Some(Commands::Release(args)) => {
             transport.require_local("release")?;
-            run_release_command(args)
+            run_release_command(args, json_out)
         }
     }
 }
@@ -713,8 +724,8 @@ pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
 async fn run_session_cli_command(
     client: &epsilon_daemon::RpcClient,
     args: SessionCliArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         SessionCliCommands::List { include_system } => {
             let mut params = serde_json::Map::new();
@@ -829,35 +840,21 @@ async fn run_session_cli_command(
         }
         SessionCliCommands::Tools {
             session,
-            google_search,
-            no_google_search,
-            url_context,
-            no_url_context,
-            code_execution,
-            no_code_execution,
-            cached_content,
-            clear_cached_content,
+            tools,
             persistent,
             no_persistent,
         } => {
             run_session_command(
                 client,
                 SessionArgs {
-                    json: json_out,
                     command: SessionCommands::Tools {
                         session,
-                        google_search,
-                        no_google_search,
-                        url_context,
-                        no_url_context,
-                        code_execution,
-                        no_code_execution,
-                        cached_content,
-                        clear_cached_content,
+                        tools,
                         persistent,
                         no_persistent,
                     },
                 },
+                json_out,
             )
             .await
         }
@@ -870,7 +867,6 @@ async fn run_session_cli_command(
             run_session_command(
                 client,
                 SessionArgs {
-                    json: json_out,
                     command: SessionCommands::Compact {
                         session,
                         keep_recent,
@@ -878,6 +874,7 @@ async fn run_session_cli_command(
                         focus,
                     },
                 },
+                json_out,
             )
             .await
         }
@@ -890,7 +887,6 @@ async fn run_session_cli_command(
             run_session_command(
                 client,
                 SessionArgs {
-                    json: json_out,
                     command: SessionCommands::Promote {
                         session_id,
                         swarm,
@@ -898,6 +894,7 @@ async fn run_session_cli_command(
                         project,
                     },
                 },
+                json_out,
             )
             .await
         }

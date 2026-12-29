@@ -32,6 +32,7 @@ pub(super) async fn run_daemon_command(
     endpoints: &DaemonEndpoints,
     explicit_sock: Option<&Path>,
     args: DaemonArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     match args.action {
         Some(DaemonAction::Status(status_args)) => {
@@ -55,7 +56,7 @@ pub(super) async fn run_daemon_command(
                     "`--direnv` cannot be combined with `epsilon daemon status`".to_owned(),
                 ));
             }
-            return run_daemon_status(endpoints, status_args).await;
+            return run_daemon_status(endpoints, status_args, json_out).await;
         }
         Some(DaemonAction::Stop(stop_args)) => {
             if args.model.is_some() {
@@ -113,7 +114,7 @@ pub(super) async fn run_daemon_command(
                 }
                 upgrade_args.direnv = Some(top_direnv);
             }
-            return run_daemon_upgrade(endpoints, upgrade_args).await;
+            return run_daemon_upgrade(endpoints, upgrade_args, json_out).await;
         }
         Some(DaemonAction::UpgradeWorker(worker_args)) => {
             if args.model.is_some() {
@@ -171,8 +172,13 @@ pub(super) async fn run_daemon_command(
                 }
                 install_args.direnv = Some(top_direnv);
             }
-            return super::service::run_daemon_install(endpoints, explicit_sock, install_args)
-                .await;
+            return super::service::run_daemon_install(
+                endpoints,
+                explicit_sock,
+                install_args,
+                json_out,
+            )
+            .await;
         }
         Some(DaemonAction::Uninstall(uninstall_args)) => {
             if args.model.is_some() {
@@ -195,7 +201,7 @@ pub(super) async fn run_daemon_command(
                     "`--direnv` cannot be combined with `epsilon daemon uninstall`".to_owned(),
                 ));
             }
-            return super::service::run_daemon_uninstall(endpoints, uninstall_args).await;
+            return super::service::run_daemon_uninstall(endpoints, uninstall_args, json_out).await;
         }
         None => {}
     }
@@ -798,7 +804,11 @@ pub(super) fn format_daemon_stopped_message(socket_path: &Path) -> String {
     )
 }
 
-async fn run_daemon_status(endpoints: &DaemonEndpoints, args: DaemonStatusArgs) -> CliResult<()> {
+async fn run_daemon_status(
+    endpoints: &DaemonEndpoints,
+    _args: DaemonStatusArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let client = match connect_local_daemon(endpoints, false).await {
         Ok(client) => client,
         Err(crate::connect::ConnectError::DaemonNotRunning { socket_path }) => {
@@ -810,7 +820,7 @@ async fn run_daemon_status(endpoints: &DaemonEndpoints, args: DaemonStatusArgs) 
         Err(err) => return Err(CliError::Connect(err)),
     };
     let info = client.call("daemon.info", json!({})).await?;
-    if args.json {
+    if json_out {
         print_json(&info)?;
     } else {
         println!("{}", format_daemon_status_human(&info));
@@ -1170,7 +1180,11 @@ async fn perform_daemon_upgrade(
     })
 }
 
-async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs) -> CliResult<()> {
+async fn run_daemon_upgrade(
+    endpoints: &DaemonEndpoints,
+    args: DaemonUpgradeArgs,
+    json_out: bool,
+) -> CliResult<()> {
     // Fail closed immediately when called synchronously from inside an active daemon-hosted
     // session targeting the caller's own local daemon (would deadlock `daemon.drain`).
     if !args.detached {
@@ -1268,7 +1282,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
                 DETACHED_CHILD_STRIP_ENV_VARS,
             )?;
 
-            if args.json {
+            if json_out {
                 let summary = json!({
                     "scheduled": true,
                     "binary": target_binary.to_string_lossy(),
@@ -1303,7 +1317,7 @@ async fn run_daemon_upgrade(endpoints: &DaemonEndpoints, args: DaemonUpgradeArgs
         )
         .await?;
 
-        if args.json {
+        if json_out {
             let summary = json!({
                 "old_pid": outcome.old_pid,
                 "new_pid": outcome.new_pid,

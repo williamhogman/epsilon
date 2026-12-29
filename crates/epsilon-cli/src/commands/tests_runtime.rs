@@ -1,7 +1,7 @@
 //! Unit tests for `epsilon` CLI runtime helpers, bounded I/O, TUI hydration, drain, and transfer logic.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use epsilon_proto::{SwarmTreeNode, WorkspaceMode};
 use epsilon_tui::{AppState, ConnectionTarget};
@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 use super::daemon::{
     DrainOutcome, append_upgrade_log, daemon_tracing_use_ansi, drain_running_daemon,
 };
-use super::gemini::load_cache_create_payloads;
 use super::session::read_bounded_tail_lines;
 use super::transfer::{CpDirection, parse_cp_endpoints, parse_single_local_bundle_head};
 use super::tui_web::{hydrate_tui_state, hydrate_tui_state_with_swarm, resolve_web_wasm_source};
@@ -111,7 +110,7 @@ async fn hydrate_tui_state_sets_warning_when_model_is_unconfigured() {
             Some("/tmp/ws".to_owned()),
             None,
             None,
-            &GeminiToolFlags::default(),
+            &ServerToolFlags::default(),
             false,
             None,
         )
@@ -139,173 +138,6 @@ async fn hydrate_tui_state_sets_warning_when_model_is_unconfigured() {
         "expected no startup warning when model_configured is true, got: {:?}",
         configured.status_message
     );
-}
-#[test]
-fn cache_create_payload_loader_enforces_cumulative_bounds_empty_paths_and_regular_files() {
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let small = tmp.path().join("small.txt");
-    fs::write(&small, "123456").expect("write small");
-    let sys_file = tmp.path().join("sys.txt");
-    fs::write(&sys_file, "abcd").expect("write sys");
-
-    // Exact boundary succeeds (4 + 6 + 6 = 16 bytes)
-    let (sys, contents) = load_cache_create_payloads(
-        None,
-        Some(sys_file.to_str().unwrap()),
-        std::slice::from_ref(&small),
-        &["uvwxyz".to_owned()],
-        16,
-        io::empty(),
-    )
-    .expect("exact budget should succeed");
-    assert_eq!(sys.as_deref(), Some("abcd"));
-    assert_eq!(contents, vec![json!("123456"), json!("uvwxyz")]);
-
-    // Cumulative over-budget across --system + --file fails closed with CliError::Usage
-    let over_err = load_cache_create_payloads(
-        Some("12345678901".to_owned()),
-        None,
-        std::slice::from_ref(&small),
-        &[],
-        16,
-        io::empty(),
-    )
-    .expect_err("cumulative --system + --file over budget must fail closed");
-    assert!(
-        matches!(over_err, CliError::Usage(ref msg) if msg.contains("exceeds remaining cache create payload budget")),
-        "unexpected err: {over_err:?}"
-    );
-
-    // Single oversized --system-file fails closed with CliError::Usage
-    let big = tmp.path().join("big.txt");
-    fs::write(&big, "0123456789abcdefX").expect("write big");
-    let sys_big_err =
-        load_cache_create_payloads(None, Some(big.to_str().unwrap()), &[], &[], 16, io::empty())
-            .expect_err("oversized --system-file must fail closed");
-    assert!(
-        matches!(sys_big_err, CliError::Usage(ref msg) if msg.contains("exceeds remaining cache create payload budget")),
-        "unexpected err: {sys_big_err:?}"
-    );
-
-    // Bounded stdin (`--system-file -`): even an infinite reader fails closed promptly!
-    let stdin_over = load_cache_create_payloads(None, Some("-"), &[], &[], 16, io::repeat(b'a'))
-        .expect_err("oversized stdin must fail closed without reading unboundedly");
-    assert!(
-        matches!(stdin_over, CliError::Usage(ref msg) if msg.contains("exceeded remaining cache create payload budget")),
-        "unexpected err: {stdin_over:?}"
-    );
-
-    // Valid bounded stdin succeeds
-    let (stdin_sys, _) = load_cache_create_payloads(
-        None,
-        Some("-"),
-        &[],
-        &[],
-        16,
-        io::Cursor::new(b"hello stdin"),
-    )
-    .expect("bounded stdin should succeed");
-    assert_eq!(stdin_sys.as_deref(), Some("hello stdin"));
-
-    // Empty paths fail closed with CliError::Usage
-    for empty in ["", "   "] {
-        let err_sys = load_cache_create_payloads(None, Some(empty), &[], &[], 16, io::empty())
-            .expect_err("empty --system-file must fail closed");
-        assert!(
-            matches!(err_sys, CliError::Usage(ref msg) if msg.contains("must not be empty")),
-            "unexpected err: {err_sys:?}"
-        );
-
-        let err_file =
-            load_cache_create_payloads(None, None, &[PathBuf::from(empty)], &[], 16, io::empty())
-                .expect_err("empty --file must fail closed");
-        assert!(
-            matches!(err_file, CliError::Usage(ref msg) if msg.contains("must not be empty")),
-            "unexpected err: {err_file:?}"
-        );
-    }
-
-    // Directory fails closed with CliError::Usage
-    let dir_err = load_cache_create_payloads(
-        None,
-        None,
-        &[tmp.path().to_path_buf()],
-        &[],
-        16,
-        io::empty(),
-    )
-    .expect_err("directory --file must fail closed");
-    assert!(
-        matches!(dir_err, CliError::Usage(ref msg) if msg.contains("regular file")),
-        "unexpected err: {dir_err:?}"
-    );
-
-    // Invalid UTF-8 file fails closed with CliError::Usage
-    let non_utf8 = tmp.path().join("bin.dat");
-    fs::write(&non_utf8, [0xFF, 0xFE, 0x00]).expect("write non-utf8");
-    let utf8_err = load_cache_create_payloads(None, None, &[non_utf8], &[], 16, io::empty())
-        .expect_err("non-UTF-8 --file must fail closed");
-    assert!(
-        matches!(utf8_err, CliError::Usage(ref msg) if msg.contains("not valid UTF-8")),
-        "unexpected err: {utf8_err:?}"
-    );
-}
-#[cfg(unix)]
-#[test]
-fn cache_create_payload_loader_rejects_fifo_and_symlink_to_fifo_and_accepts_regular_symlink() {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-
-    let tmp = tempfile::TempDir::new().expect("tempdir");
-    let fifo = tmp.path().join("cache.fifo");
-    let c_fifo = CString::new(fifo.as_os_str().as_bytes()).expect("CString");
-    // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
-    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
-
-    let fifo_link = tmp.path().join("cache-fifo-link");
-    symlink(&fifo, &fifo_link).expect("symlink to fifo");
-
-    for bad_path in [&fifo, &fifo_link] {
-        let err_file = load_cache_create_payloads(
-            None,
-            None,
-            std::slice::from_ref(bad_path),
-            &[],
-            1024,
-            io::empty(),
-        )
-        .expect_err("FIFO --file must fail closed without blocking");
-        assert!(
-            matches!(err_file, CliError::Usage(ref msg) if msg.contains("regular file")),
-            "unexpected err: {err_file:?}"
-        );
-
-        let err_sys = load_cache_create_payloads(
-            None,
-            Some(bad_path.to_str().unwrap()),
-            &[],
-            &[],
-            1024,
-            io::empty(),
-        )
-        .expect_err("FIFO --system-file must fail closed without blocking");
-        assert!(
-            matches!(err_sys, CliError::Usage(ref msg) if msg.contains("regular file")),
-            "unexpected err: {err_sys:?}"
-        );
-    }
-
-    // Symlink to regular file succeeds cleanly
-    let regular = tmp.path().join("regular.txt");
-    fs::write(&regular, "symlinked prefix").expect("write regular");
-    let regular_link = tmp.path().join("regular-link.txt");
-    symlink(&regular, &regular_link).expect("symlink to regular");
-
-    let (_, contents) =
-        load_cache_create_payloads(None, None, &[regular_link], &[], 1024, io::empty())
-            .expect("symlink to regular file should succeed");
-    assert_eq!(contents, vec![json!("symlinked prefix")]);
 }
 #[test]
 fn read_bounded_tail_lines_handles_normal_large_missing_and_non_regular_files() {
@@ -425,7 +257,7 @@ async fn hydrate_tui_state_forwards_persistent_mode_only_when_enabled() {
             Some("/tmp/ws".to_owned()),
             explicit_session,
             None,
-            &GeminiToolFlags::default(),
+            &ServerToolFlags::default(),
             persistent,
             direnv_mode,
         )
@@ -1181,7 +1013,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: None,
@@ -1191,6 +1022,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: true,
                         },
                     },
+                    json_out,
                 )
                 .await
             },
@@ -1219,7 +1051,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: None,
@@ -1229,6 +1060,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: false,
                         },
                     },
+                    json_out,
                 )
                 .await
             },
@@ -1244,7 +1076,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: Some(10),
@@ -1254,6 +1085,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: false,
                         },
                     },
+                    json_out,
                 )
                 .await
             },
@@ -1272,7 +1104,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: Some(99),
@@ -1282,6 +1113,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: false,
                         },
                     },
+                    json_out,
                 )
                 .await
             },
@@ -1305,7 +1137,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
             run_board_v2_command(
                 &client,
                 BoardArgs {
-                    json: json_out,
                     command: BoardCommands::Routing {
                         swarm: Some("sw-synth".to_owned()),
                         seq: None,
@@ -1315,6 +1146,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                         pending_only: false,
                     },
                 },
+                json_out,
             )
             .await
         })
@@ -1332,7 +1164,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: None,
@@ -1342,6 +1173,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: false,
                         },
                     },
+                    json_out,
                 )
                 .await
             },
@@ -1361,7 +1193,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Routing {
                             swarm: Some("sw-synth".to_owned()),
                             seq: None,
@@ -1371,6 +1202,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             pending_only: false,
                         },
                     },
+                    json_out,
                 )
                 .await
             })
@@ -1421,7 +1253,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Post {
                             swarm: Some("sw-synth".to_owned()),
                             from: Some("lead-alpha".to_owned()),
@@ -1439,6 +1270,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             ],
                         },
                     },
+                    json_out,
                 )
                 .await
             })
@@ -1455,7 +1287,6 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                 run_board_v2_command(
                     &client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Post {
                             swarm: Some("sw-synth".to_owned()),
                             from: Some("lead-alpha".to_owned()),
@@ -1470,6 +1301,7 @@ async fn board_routing_and_post_visibility_runtime_mock_rpc() {
                             message: vec!["Handoff for @worker-1\n```\n@worker-2\n```".to_owned()],
                         },
                     },
+                    json_out,
                 )
                 .await
             })
@@ -1559,7 +1391,7 @@ async fn hydrate_tui_state_with_swarm_attaches_coordinator_session_and_subscribe
         None,
         Some("sw-attach"),
         None,
-        &GeminiToolFlags::default(),
+        &ServerToolFlags::default(),
         false,
         None,
     )

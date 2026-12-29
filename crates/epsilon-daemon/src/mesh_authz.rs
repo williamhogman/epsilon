@@ -1629,18 +1629,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::ModelsFilesUpload | DaemonRpcMethod::GeminiFileUpload => {
-                let raw_path = params.get("path").and_then(Value::as_str).ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        format!("{} requires string 'path'", method.as_method_name()),
-                    )
-                })?;
-                let _ = self
-                    .resolve_project_for_canonical_path(raw_path, Some(allowed))
-                    .await?;
-                Ok(())
-            }
+
             DaemonRpcMethod::InboxApprove
             | DaemonRpcMethod::InboxDeny
             | DaemonRpcMethod::InboxRespond

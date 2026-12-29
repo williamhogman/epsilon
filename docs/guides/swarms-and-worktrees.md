@@ -177,7 +177,7 @@ epsilon swarm add maker-auth-alt \
 
 ```bash
 epsilon swarm model maker-auth gpt-5 --swarm auth-refactor
-epsilon swarm model maker-auth gemini-4-neon --no-persistent --google-search --url-context --swarm auth-refactor
+epsilon swarm model maker-auth gemini-4-neon --no-persistent --tool web-search --tool url-context --swarm auth-refactor
 ```
 
 ## Instant CoW worktrees with hyperrepo and git worktree fallback

@@ -571,42 +571,7 @@ pub enum DaemonRpcMethod {
     InboxTriage,
     #[serde(rename = "mesh.gateway.snapshot")]
     MeshGatewaySnapshot,
-    #[serde(rename = "models.cache.create")]
-    ModelsCacheCreate,
-    #[serde(rename = "models.cache.get")]
-    ModelsCacheGet,
-    #[serde(rename = "models.cache.list")]
-    ModelsCacheList,
-    #[serde(rename = "models.cache.update_ttl")]
-    ModelsCacheUpdateTtl,
-    #[serde(rename = "models.cache.delete")]
-    ModelsCacheDelete,
-    #[serde(rename = "models.files.upload")]
-    ModelsFilesUpload,
-    #[serde(rename = "models.files.get")]
-    ModelsFilesGet,
-    #[serde(rename = "models.files.list")]
-    ModelsFilesList,
-    #[serde(rename = "models.files.delete")]
-    ModelsFilesDelete,
-    #[serde(rename = "gemini.cache.create")]
-    GeminiCacheCreate,
-    #[serde(rename = "gemini.cache.get")]
-    GeminiCacheGet,
-    #[serde(rename = "gemini.cache.list")]
-    GeminiCacheList,
-    #[serde(rename = "gemini.cache.update_ttl")]
-    GeminiCacheUpdateTtl,
-    #[serde(rename = "gemini.cache.delete")]
-    GeminiCacheDelete,
-    #[serde(rename = "gemini.file.upload")]
-    GeminiFileUpload,
-    #[serde(rename = "gemini.file.get")]
-    GeminiFileGet,
-    #[serde(rename = "gemini.file.list")]
-    GeminiFileList,
-    #[serde(rename = "gemini.file.delete")]
-    GeminiFileDelete,
+
     #[serde(rename = "telemetry.record_reflection")]
     TelemetryRecordReflection,
     #[serde(rename = "telemetry.synthesize")]
@@ -902,24 +867,6 @@ impl DaemonRpcMethod {
         Self::InboxRespond,
         Self::InboxTriage,
         Self::MeshGatewaySnapshot,
-        Self::ModelsCacheCreate,
-        Self::ModelsCacheGet,
-        Self::ModelsCacheList,
-        Self::ModelsCacheUpdateTtl,
-        Self::ModelsCacheDelete,
-        Self::ModelsFilesUpload,
-        Self::ModelsFilesGet,
-        Self::ModelsFilesList,
-        Self::ModelsFilesDelete,
-        Self::GeminiCacheCreate,
-        Self::GeminiCacheGet,
-        Self::GeminiCacheList,
-        Self::GeminiCacheUpdateTtl,
-        Self::GeminiCacheDelete,
-        Self::GeminiFileUpload,
-        Self::GeminiFileGet,
-        Self::GeminiFileList,
-        Self::GeminiFileDelete,
         Self::TelemetryRecordReflection,
         Self::TelemetrySynthesize,
         Self::TelemetryMarkResolved,
@@ -1103,24 +1050,7 @@ impl DaemonRpcMethod {
             Self::InboxRespond => "inbox.respond",
             Self::InboxTriage => "inbox.triage",
             Self::MeshGatewaySnapshot => "mesh.gateway.snapshot",
-            Self::ModelsCacheCreate => "models.cache.create",
-            Self::ModelsCacheGet => "models.cache.get",
-            Self::ModelsCacheList => "models.cache.list",
-            Self::ModelsCacheUpdateTtl => "models.cache.update_ttl",
-            Self::ModelsCacheDelete => "models.cache.delete",
-            Self::ModelsFilesUpload => "models.files.upload",
-            Self::ModelsFilesGet => "models.files.get",
-            Self::ModelsFilesList => "models.files.list",
-            Self::ModelsFilesDelete => "models.files.delete",
-            Self::GeminiCacheCreate => "gemini.cache.create",
-            Self::GeminiCacheGet => "gemini.cache.get",
-            Self::GeminiCacheList => "gemini.cache.list",
-            Self::GeminiCacheUpdateTtl => "gemini.cache.update_ttl",
-            Self::GeminiCacheDelete => "gemini.cache.delete",
-            Self::GeminiFileUpload => "gemini.file.upload",
-            Self::GeminiFileGet => "gemini.file.get",
-            Self::GeminiFileList => "gemini.file.list",
-            Self::GeminiFileDelete => "gemini.file.delete",
+
             Self::TelemetryRecordReflection => "telemetry.record_reflection",
             Self::TelemetrySynthesize => "telemetry.synthesize",
             Self::TelemetryMarkResolved => "telemetry.mark_resolved",
@@ -1305,24 +1235,7 @@ impl DaemonRpcMethod {
             "inbox.respond" => Some(Self::InboxRespond),
             "inbox.triage" => Some(Self::InboxTriage),
             "mesh.gateway.snapshot" => Some(Self::MeshGatewaySnapshot),
-            "models.cache.create" => Some(Self::ModelsCacheCreate),
-            "models.cache.get" => Some(Self::ModelsCacheGet),
-            "models.cache.list" => Some(Self::ModelsCacheList),
-            "models.cache.update_ttl" => Some(Self::ModelsCacheUpdateTtl),
-            "models.cache.delete" => Some(Self::ModelsCacheDelete),
-            "models.files.upload" => Some(Self::ModelsFilesUpload),
-            "models.files.get" => Some(Self::ModelsFilesGet),
-            "models.files.list" => Some(Self::ModelsFilesList),
-            "models.files.delete" => Some(Self::ModelsFilesDelete),
-            "gemini.cache.create" => Some(Self::GeminiCacheCreate),
-            "gemini.cache.get" => Some(Self::GeminiCacheGet),
-            "gemini.cache.list" => Some(Self::GeminiCacheList),
-            "gemini.cache.update_ttl" => Some(Self::GeminiCacheUpdateTtl),
-            "gemini.cache.delete" => Some(Self::GeminiCacheDelete),
-            "gemini.file.upload" => Some(Self::GeminiFileUpload),
-            "gemini.file.get" => Some(Self::GeminiFileGet),
-            "gemini.file.list" => Some(Self::GeminiFileList),
-            "gemini.file.delete" => Some(Self::GeminiFileDelete),
+
             "telemetry.record_reflection" => Some(Self::TelemetryRecordReflection),
             "telemetry.synthesize" => Some(Self::TelemetrySynthesize),
             "telemetry.mark_resolved" => Some(Self::TelemetryMarkResolved),
@@ -1507,24 +1420,6 @@ impl DaemonRpcMethod {
             | Self::InboxRespond
             | Self::InboxTriage
             | Self::MeshGatewaySnapshot
-            | Self::ModelsCacheCreate
-            | Self::ModelsCacheGet
-            | Self::ModelsCacheList
-            | Self::ModelsCacheUpdateTtl
-            | Self::ModelsCacheDelete
-            | Self::ModelsFilesUpload
-            | Self::ModelsFilesGet
-            | Self::ModelsFilesList
-            | Self::ModelsFilesDelete
-            | Self::GeminiCacheCreate
-            | Self::GeminiCacheGet
-            | Self::GeminiCacheList
-            | Self::GeminiCacheUpdateTtl
-            | Self::GeminiCacheDelete
-            | Self::GeminiFileUpload
-            | Self::GeminiFileGet
-            | Self::GeminiFileList
-            | Self::GeminiFileDelete
             | Self::TelemetryRecordReflection
             | Self::TelemetrySynthesize
             | Self::TelemetryMarkResolved
@@ -2004,7 +1899,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 190);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 172);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -2033,7 +1928,7 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 35);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 62);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 44);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 14);

@@ -125,10 +125,10 @@ epsilon mcp servers --json
 epsilon mcp tools postgres query --json
 
 # Invoke a tool with inline JSON arguments
-epsilon mcp call postgres query --json '{"sql": "SELECT count(*) FROM migrations"}'
+epsilon mcp call postgres query --args '{"sql": "SELECT count(*) FROM migrations"}'
 
 # Or pipe complex JSON payloads cleanly via stdin
-epsilon mcp call docs-search search --json - <<'EOF'
+epsilon mcp call docs-search search --args - <<'EOF'
 {
   "query": "inbound execution policy",
   "limit": 5
@@ -158,59 +158,21 @@ Discover available Gemini models from your configured endpoint with:
 epsilon models --json
 ```
 
-### Native Gemini server-side tools
+### Provider-neutral server-side tools (`--tool`)
 
-When targeting Gemini models, you can enable native server-side grounding and sandbox execution directly via flags supported on `tui`, `ssh`, `run`, `session tools`, `swarm create`, `swarm add`, and `swarm model`:
-
-- `--google-search`: native Google Search grounding.
-- `--url-context`: native URL Context retrieval.
-- `--code-execution`: native Gemini server-side Code Execution.
+Enable or disable provider server-side tools (`web-search` / `google-search`, `url-context`, `code-execution`) across `tui`, `ssh`, `run`, `session tools`, `swarm create`, `swarm add`, and `swarm model` using repeatable `--tool <NAME>` and `--no-tool <NAME>` flags:
 
 ```bash
 # Run a grounded headless lookup
-epsilon run "Compare the latest Rust 2024 edition lints." --google-search --url-context
+epsilon run "Compare the latest Rust 2024 edition lints." --tool web-search --tool url-context
 
-# Toggle native Gemini tools on an existing session or swarm member
-epsilon session tools --session sess-a1b2c3d4 --google-search --code-execution
-epsilon session tools --session sess-a1b2c3d4 --no-code-execution
-epsilon swarm model researcher --google-search --no-url-context --swarm auth-refactor
+# Toggle server-side tools on an existing session or swarm member
+epsilon session tools --session sess-a1b2c3d4 --tool web-search --tool code-execution
+epsilon session tools --session sess-a1b2c3d4 --no-tool code-execution
+epsilon swarm model researcher --tool web-search --no-tool url-context --swarm auth-refactor
 ```
 
-### Explicit prefix caching (`epsilon cache`) and Gemini File API (`epsilon file`)
-
-For model IDs matching `gemini-4-*` or `models/gemini-4-*`, including the default `gemini-4-neon`, `epsilon` omits `cachedContent` from generation requests even when you pass `--cached-content`.
-
-If your endpoint supports explicit caching for `gemini-2.5-pro`, you can request a `CachedContent` resource for a local API schema. Set `--file` to the path of your UTF-8 schema. The optional `--system-file` flag adds system instructions from a separate file.
-
-```bash
-epsilon cache create \
-  --model gemini-2.5-pro \
-  --ttl 3600s \
-  --display-name "api-service-spec" \
-  --file ./docs/api-schema.yaml \
-  --json
-```
-
-To attach the cache, use the same model and replace `cachedContents/example123` with the full `name` from the JSON response. For `gemini-2.5-pro`, `epsilon` includes that name in the request's `cachedContent` field.
-
-```bash
-epsilon run "Summarize the API endpoints in the schema." \
-  --model gemini-2.5-pro \
-  --cached-content cachedContents/example123
-```
-
-The CLI also accepts `--cached-content` on `tui`, `ssh`, `session tools`, `swarm create`, `swarm add`, and `swarm model`. Use `swarm add --no-cached-content` to skip inheritance for a worker or `--clear-cached-content` on `session tools` or `swarm model` to detach a cache.
-
-Find existing resources with `epsilon cache list`. Use the full resource name in `epsilon cache get NAME` to inspect a cache or `epsilon cache ttl NAME 7200s` to change its lifetime. Once no session or worker needs it, you can remove it with `epsilon cache delete NAME`.
-
-For large multimodal inputs (PDFs, audio, video, or high-resolution screenshots), upload them through Gemini's resumable File API:
-
-```bash
-epsilon file upload ./architecture-diagram.png --display-name "arch-diagram" --json
-epsilon file list
-epsilon file get files/example456
-epsilon file delete files/example456
-```
+Implicit prefix caching and the built-in `view_image` tool cover context reuse and multimodal inputs without separate cache or file management commands.
 
 ## Continuous self-reflection flywheel (`epsilon telemetry`)
 

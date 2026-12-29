@@ -87,7 +87,7 @@ Context and CLI discipline:
 - Agents inspect and invoke MCP capabilities through `bash`:
   - `epsilon mcp servers`
   - `epsilon mcp tools <server> [filter]`
-  - `epsilon mcp call <server> <tool> --json '<args>'` (or JSON on stdin)
+  - `epsilon mcp call <server> <tool> --args '<args>'` (or JSON on stdin)
 - If an MCP server crashes, hangs past its timeout (`"TBD, measure first"`), or
   returns malformed JSON, the daemon marks that server unhealthy, restarts it
   on demand, and returns a structured non-zero error to `bash` without

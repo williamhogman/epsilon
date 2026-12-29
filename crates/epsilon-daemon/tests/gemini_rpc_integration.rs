@@ -421,7 +421,7 @@ fn loopback_gemini_client(base_url: &str) -> Arc<GeminiClient> {
 }
 
 #[tokio::test]
-async fn models_list_cache_and_file_apis_roundtrip_via_loopback_gemini_mock() {
+async fn models_list_roundtrips_via_loopback_gemini_mock_and_fails_closed_when_unconfigured() {
     let mock = MockGeminiServer::start().await;
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("home");
@@ -443,110 +443,41 @@ async fn models_list_cache_and_file_apis_roundtrip_via_loopback_gemini_mock() {
     assert_eq!(models[0]["name"], json!("models/gemini-2.5-pro"));
     assert_eq!(models[1]["name"], json!("models/gemini-2.5-flash"));
 
-    // 2. gemini.cache.create -> get -> list -> update_ttl -> delete.
-    let created_cache = client
-        .call(
-            "gemini.cache.create",
-            json!({
-                "model": "gemini-2.5-pro",
-                "display_name": "repo-prefix",
-                "system_instruction": "Read-only architecture digest",
-                "contents": ["File A contents", "File B contents"],
-                "ttl": "3600s"
-            }),
-        )
-        .await
-        .expect("gemini.cache.create");
-    assert_eq!(created_cache["name"], json!("cachedContents/cache-001"));
-    assert_eq!(created_cache["model"], json!("models/gemini-2.5-pro"));
-
-    let fetched_cache = client
-        .call(
-            "gemini.cache.get",
-            json!({ "name": "cachedContents/cache-001" }),
-        )
-        .await
-        .expect("gemini.cache.get");
-    assert_eq!(fetched_cache["name"], json!("cachedContents/cache-001"));
-
-    let listed_caches = client
-        .call("gemini.cache.list", json!({ "page_size": 10 }))
-        .await
-        .expect("gemini.cache.list");
-    assert_eq!(listed_caches["cachedContents"].as_array().unwrap().len(), 1);
-
-    let updated_cache = client
-        .call(
-            "gemini.cache.update_ttl",
-            json!({ "name": "cachedContents/cache-001", "ttl": "7200s" }),
-        )
-        .await
-        .expect("gemini.cache.update_ttl");
-    assert_eq!(updated_cache["expireTime"], json!("2026-12-12T03:00:00Z"));
-
-    let deleted_cache = client
-        .call(
-            "gemini.cache.delete",
-            json!({ "name": "cachedContents/cache-001" }),
-        )
-        .await
-        .expect("gemini.cache.delete");
-    assert_eq!(deleted_cache["deleted"], json!(true));
-
-    // 3. gemini.file.upload (magic-byte PNG detection + markdown extension) -> get -> list -> delete.
-    let png_path = tmp.path().join("diagram.bin");
-    std::fs::write(&png_path, b"\x89PNG\r\n\x1a\nfake-png-data").expect("write png");
-
-    let uploaded_png = client
-        .call(
-            "gemini.file.upload",
-            json!({
-                "path": png_path.to_string_lossy(),
-                "display_name": "arch-diagram"
-            }),
-        )
-        .await
-        .expect("gemini.file.upload png");
-    assert_eq!(uploaded_png["name"], json!("files/file-001"));
-    assert_eq!(uploaded_png["mimeType"], json!("image/png"));
-
-    let md_path = tmp.path().join("notes.md");
-    std::fs::write(&md_path, "# Notes\nHello world\n").expect("write md");
-    let uploaded_md = client
-        .call(
-            "gemini.file.upload",
-            json!({ "path": md_path.to_string_lossy() }),
-        )
-        .await
-        .expect("gemini.file.upload md");
-    assert_eq!(uploaded_md["mimeType"], json!("text/markdown"));
-
-    let fetched_file = client
-        .call("gemini.file.get", json!({ "name": "files/file-001" }))
-        .await
-        .expect("gemini.file.get");
-    assert_eq!(fetched_file["state"], json!("ACTIVE"));
-
-    let listed_files = client
-        .call("gemini.file.list", json!({}))
-        .await
-        .expect("gemini.file.list");
-    assert_eq!(listed_files["files"].as_array().unwrap().len(), 1);
-
-    let deleted_file = client
-        .call("gemini.file.delete", json!({ "name": "files/file-001" }))
-        .await
-        .expect("gemini.file.delete");
-    assert_eq!(deleted_file["deleted"], json!(true));
-
+    // 2. Retired cache/file RPCs fail closed with METHOD_NOT_FOUND (`[D92]`).
+    for retired in [
+        "models.cache.create",
+        "models.cache.get",
+        "models.cache.list",
+        "models.cache.update_ttl",
+        "models.cache.delete",
+        "models.files.upload",
+        "models.files.get",
+        "models.files.list",
+        "models.files.delete",
+        "gemini.cache.create",
+        "gemini.cache.get",
+        "gemini.cache.list",
+        "gemini.cache.update_ttl",
+        "gemini.cache.delete",
+        "gemini.file.upload",
+        "gemini.file.get",
+        "gemini.file.list",
+        "gemini.file.delete",
+    ] {
+        let err = client
+            .call(retired, json!({}))
+            .await
+            .expect_err(&format!("{retired} must be retired ([D92])"));
+        match err {
+            RpcClientError::Rpc { code, .. } => {
+                assert_eq!(code, epsilon_proto::RpcError::METHOD_NOT_FOUND, "{retired}");
+            }
+            other => panic!("expected METHOD_NOT_FOUND for {retired}, got {other:?}"),
+        }
+    }
     daemon.shutdown().await.expect("shutdown");
-}
 
-#[tokio::test]
-async fn gemini_rest_rpcs_fail_closed_when_unconfigured_and_file_upload_enforces_bounds() {
-    let tmp = TempDir::new().expect("tempdir");
-
-    // A. Daemon with only a non-Gemini ModelClient -> all Gemini REST RPCs fail closed with MODEL_ERROR.
+    // 3. Daemon without configured providers fails closed on models.list with MODEL_ERROR.
     let home_unconf = tmp.path().join("home-unconf");
     let cfg_unconf =
         DaemonConfig::for_home_dir(&home_unconf).with_model(Arc::new(DummyModelClient));
@@ -555,84 +486,21 @@ async fn gemini_rest_rpcs_fail_closed_when_unconfigured_and_file_upload_enforces
         .await
         .expect("connect");
 
-    for (method, params) in [
-        ("models.list", json!({})),
-        ("gemini.cache.list", json!({})),
-        ("gemini.cache.get", json!({ "name": "cachedContents/x" })),
-        ("gemini.file.list", json!({})),
-        ("gemini.file.upload", json!({ "path": "/nonexistent" })),
-    ] {
-        let err = client_unconf
-            .call(method, params)
-            .await
-            .expect_err(&format!(
-                "{method} should fail closed when GeminiClient is absent"
-            ));
-        match err {
-            RpcClientError::Rpc { code, message, .. } => {
-                assert_eq!(
-                    code,
-                    error_codes::MODEL_ERROR,
-                    "{method} returned unexpected code {code}: {message}"
-                );
-            }
-            other => panic!("expected RpcError for {method}, got {other:?}"),
+    let err = client_unconf
+        .call("models.list", json!({}))
+        .await
+        .expect_err("models.list should fail closed when no provider client is configured");
+    match err {
+        RpcClientError::Rpc { code, message, .. } => {
+            assert_eq!(
+                code,
+                error_codes::MODEL_ERROR,
+                "models.list returned unexpected code {code}: {message}"
+            );
         }
+        other => panic!("expected RpcError for models.list, got {other:?}"),
     }
     daemon_unconf.shutdown().await.expect("shutdown");
-
-    // B. Bounded upload size + regular file + unknown binary MIME fail-closed checks.
-    let mock = MockGeminiServer::start().await;
-    let home_bounded = tmp.path().join("home-bounded");
-    let cfg_bounded = DaemonConfig::for_home_dir(&home_bounded)
-        .with_gemini_client(loopback_gemini_client(mock.base_url()))
-        .with_max_file_upload_bytes(16);
-    let daemon_bounded = DaemonServer::bind(cfg_bounded).await.expect("bind").spawn();
-    let client = RpcClient::connect_unix(daemon_bounded.socket_path())
-        .await
-        .expect("connect");
-
-    let oversized = tmp.path().join("big.txt");
-    std::fs::write(&oversized, vec![b'a'; 32]).expect("write big");
-    let err = client
-        .call(
-            "gemini.file.upload",
-            json!({ "path": oversized.to_string_lossy() }),
-        )
-        .await
-        .expect_err("oversized file must fail closed");
-    assert!(
-        err.to_string().contains("exceeds maximum allowed size"),
-        "unexpected err: {err}"
-    );
-
-    let dir_err = client
-        .call(
-            "gemini.file.upload",
-            json!({ "path": tmp.path().to_string_lossy() }),
-        )
-        .await
-        .expect_err("directory upload must fail closed");
-    assert!(
-        dir_err.to_string().contains("regular file"),
-        "unexpected err: {dir_err}"
-    );
-
-    let binary_unknown = tmp.path().join("mystery.dat");
-    std::fs::write(&binary_unknown, [0x00, 0x01, 0xFE, 0xFF]).expect("write mystery");
-    let mime_err = client
-        .call(
-            "gemini.file.upload",
-            json!({ "path": binary_unknown.to_string_lossy() }),
-        )
-        .await
-        .expect_err("unknown binary without explicit mime_type must fail closed");
-    assert!(
-        mime_err.to_string().contains("MIME type"),
-        "unexpected err: {mime_err}"
-    );
-
-    daemon_bounded.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -953,154 +821,4 @@ async fn swarm_shared_cached_content_inherits_across_workers_and_survives_restar
 
         daemon.shutdown().await.expect("shutdown 2");
     }
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn gemini_file_upload_rejects_fifo_and_symlink_to_fifo_without_blocking_and_accepts_regular_symlink()
- {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::symlink;
-    use std::time::Duration;
-
-    let mock = MockGeminiServer::start().await;
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home-fifo");
-    let cfg = DaemonConfig::for_home_dir(&home)
-        .with_gemini_client(loopback_gemini_client(mock.base_url()));
-    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
-    let client = RpcClient::connect_unix(daemon.socket_path())
-        .await
-        .expect("connect");
-
-    // 1. Create a real FIFO via mkfifo(2) with no writer (an unbounded open(O_RDONLY) would hang).
-    let fifo_path = tmp.path().join("blocked.fifo");
-    let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).expect("CString fifo");
-    // SAFETY: c_fifo is a valid NUL-terminated path pointer for mkfifo(2).
-    let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
-    assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
-
-    let fifo_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.call(
-            "gemini.file.upload",
-            json!({ "path": fifo_path.to_string_lossy() }),
-        ),
-    )
-    .await
-    .expect("gemini.file.upload on FIFO must not block")
-    .expect_err("FIFO upload must fail closed");
-    match fifo_err {
-        RpcClientError::Rpc { code, message, .. } => {
-            assert_eq!(code, epsilon_proto::RpcError::INVALID_PARAMS);
-            assert!(
-                message.contains("regular file"),
-                "unexpected FIFO error message: {message}"
-            );
-        }
-        other => panic!("expected Rpc error for FIFO, got {other:?}"),
-    }
-
-    // 2. Create a symlink pointing to that FIFO; must also fail closed promptly without hanging.
-    let fifo_link = tmp.path().join("link-to-fifo");
-    symlink(&fifo_path, &fifo_link).expect("symlink to fifo");
-    let link_fifo_err = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.call(
-            "gemini.file.upload",
-            json!({ "path": fifo_link.to_string_lossy() }),
-        ),
-    )
-    .await
-    .expect("gemini.file.upload on symlink-to-FIFO must not block")
-    .expect_err("symlink-to-FIFO upload must fail closed");
-    match link_fifo_err {
-        RpcClientError::Rpc { code, message, .. } => {
-            assert_eq!(code, epsilon_proto::RpcError::INVALID_PARAMS);
-            assert!(
-                message.contains("regular file"),
-                "unexpected symlink-to-FIFO error message: {message}"
-            );
-        }
-        other => panic!("expected Rpc error for symlink-to-FIFO, got {other:?}"),
-    }
-
-    // Zero HTTP calls should have reached the mock Gemini server from the rejected non-regular files.
-    assert!(
-        mock.requests().is_empty(),
-        "rejected FIFO uploads must not call Gemini HTTP: {:?}",
-        mock.requests()
-    );
-
-    // 3. A symlink pointing to a regular file must still succeed cleanly.
-    let target_file = tmp.path().join("real.txt");
-    std::fs::write(&target_file, b"hello via symlink").expect("write real file");
-    let regular_link = tmp.path().join("link-to-real.txt");
-    symlink(&target_file, &regular_link).expect("symlink to regular file");
-
-    let uploaded = tokio::time::timeout(
-        Duration::from_secs(2),
-        client.call(
-            "gemini.file.upload",
-            json!({ "path": regular_link.to_string_lossy() }),
-        ),
-    )
-    .await
-    .expect("gemini.file.upload on regular symlink timed out")
-    .expect("symlink to regular file should upload cleanly");
-    assert_eq!(uploaded["mimeType"], json!("text/plain"));
-    assert_eq!(uploaded["sizeBytes"], json!("17"));
-
-    daemon.shutdown().await.expect("shutdown");
-}
-
-#[tokio::test]
-async fn gemini_cache_create_rejects_out_of_scope_and_malformed_models_before_http() {
-    let mock = MockGeminiServer::start().await;
-    let tmp = TempDir::new().expect("tempdir");
-    let home = tmp.path().join("home-model-norm");
-    let cfg = DaemonConfig::for_home_dir(&home)
-        .with_gemini_client(loopback_gemini_client(mock.base_url()));
-    let daemon = DaemonServer::bind(cfg).await.expect("bind").spawn();
-    let client = RpcClient::connect_unix(daemon.socket_path())
-        .await
-        .expect("connect");
-
-    for bad_model in [
-        "projects/other/locations/us-central1/publishers/google/models/gemini-2.5-pro",
-        "models/",
-        "../gemini-2.5-pro",
-        "foo/bar",
-        "models/gemini-2.5-pro?x=1",
-    ] {
-        let err = client
-            .call(
-                "gemini.cache.create",
-                json!({
-                    "model": bad_model,
-                    "contents": ["hello"]
-                }),
-            )
-            .await
-            .expect_err(&format!("expected model '{bad_model}' to fail closed"));
-        match err {
-            RpcClientError::Rpc { code, .. } => {
-                assert_eq!(
-                    code,
-                    epsilon_proto::RpcError::INVALID_PARAMS,
-                    "unexpected code for '{bad_model}': {err:?}"
-                );
-            }
-            other => panic!("expected Rpc error for '{bad_model}', got {other:?}"),
-        }
-    }
-
-    assert!(
-        mock.requests().is_empty(),
-        "rejected cache.create requests must not reach Gemini HTTP: {:?}",
-        mock.requests()
-    );
-
-    daemon.shutdown().await.expect("shutdown");
 }

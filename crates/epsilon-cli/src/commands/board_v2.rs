@@ -84,8 +84,11 @@ pub(super) fn resolve_cli_board_sender(
     }
 }
 
-pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub(super) async fn run_board_v2_command(
+    client: &RpcClient,
+    args: BoardArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         BoardCommands::Post {
             swarm,
@@ -292,7 +295,6 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                 return run_board_command_legacy(
                     client,
                     BoardArgs {
-                        json: json_out,
                         command: BoardCommands::Tail {
                             swarm,
                             since,
@@ -302,6 +304,7 @@ pub(super) async fn run_board_v2_command(client: &RpcClient, args: BoardArgs) ->
                             open_only,
                         },
                     },
+                    json_out,
                 )
                 .await;
             }
@@ -1122,9 +1125,9 @@ mod tests {
             "--json",
         ])
         .expect("board resolve parses");
+        assert!(resolve.json);
         match resolve.command {
             Some(Commands::Board(BoardArgs {
-                json: true,
                 command:
                     BoardCommands::Resolve {
                         op_id,
@@ -1181,9 +1184,9 @@ mod tests {
             "--json",
         ])
         .expect("board routing parses");
+        assert!(routing.json);
         match routing.command {
             Some(Commands::Board(BoardArgs {
-                json: true,
                 command:
                     BoardCommands::Routing {
                         swarm,
@@ -1208,10 +1211,10 @@ mod tests {
             "epsilon", "board", "routing", "--swarm", "sw-synth", "--seq", "12",
         ])
         .expect("board routing --seq parses");
+        assert!(!routing_seq.json);
         assert!(matches!(
             routing_seq.command,
             Some(Commands::Board(BoardArgs {
-                json: false,
                 command: BoardCommands::Routing {
                     seq: Some(12),
                     since: None,

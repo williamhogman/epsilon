@@ -42,10 +42,6 @@ pub struct TelemetryContrastArgs {
 /// Arguments for `epsilon telemetry`.
 #[derive(Debug, Args)]
 pub struct TelemetryArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: TelemetryCommands,
 }
@@ -389,8 +385,8 @@ fn format_contrast_human_summary(report: &ContrastReport) -> String {
 pub(crate) async fn run_telemetry_command(
     client: &RpcClient,
     args: TelemetryArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         TelemetryCommands::Sessions {
             project,
@@ -902,6 +898,8 @@ mod tests {
 
     #[derive(Debug, Parser)]
     struct WrapperCli {
+        #[arg(long, global = true)]
+        json: bool,
         #[command(flatten)]
         telemetry: TelemetryArgs,
     }
@@ -920,7 +918,7 @@ mod tests {
             "--json",
         ])
         .expect("parse calibrate args");
-        assert!(parsed.telemetry.json);
+        assert!(parsed.json);
         match parsed.telemetry.command {
             TelemetryCommands::Calibrate {
                 project,
@@ -936,7 +934,7 @@ mod tests {
 
         let bare = WrapperCli::try_parse_from(["telemetry", "calibrate"])
             .expect("parse bare calibrate args");
-        assert!(!bare.telemetry.json);
+        assert!(!bare.json);
         assert!(matches!(
             bare.telemetry.command,
             TelemetryCommands::Calibrate {

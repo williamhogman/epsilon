@@ -60,8 +60,8 @@ pub(super) async fn run_swarm_command(
     client: &RpcClient,
     is_remote: bool,
     args: SwarmArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         SwarmCommands::Create {
             title,
@@ -69,7 +69,7 @@ pub(super) async fn run_swarm_command(
             project,
             id,
             model,
-            gemini_tools,
+            tools,
             persistent,
             stall_timeout_ms,
             direnv,
@@ -121,13 +121,7 @@ pub(super) async fn run_swarm_command(
                 if let Some(m) = model {
                     obj.insert("coordinator_model".to_owned(), Value::String(m));
                 }
-                gemini_tools.insert_enabled_into(obj, false);
-                if let Some(shared_cache) = gemini_tools.cached_content {
-                    obj.insert(
-                        "shared_cached_content".to_owned(),
-                        Value::String(shared_cache),
-                    );
-                }
+                tools.apply_to_params(obj);
                 if persistent {
                     obj.insert("persistent_mode".to_owned(), json!(true));
                 }
@@ -324,8 +318,7 @@ pub(super) async fn run_swarm_command(
             workspace_dir,
             fork,
             model,
-            gemini_tools,
-            no_cached_content,
+            tools,
             persistent,
             no_persistent,
             ephemeral,
@@ -382,10 +375,7 @@ pub(super) async fn run_swarm_command(
                 if let Some(m) = model {
                     obj.insert("model".to_owned(), Value::String(m));
                 }
-                gemini_tools.insert_enabled_into(obj, true);
-                if no_cached_content {
-                    obj.insert("cached_content".to_owned(), Value::Null);
-                }
+                tools.apply_to_params(obj);
                 if let Some(enabled) = bool_toggle_pair(persistent, no_persistent) {
                     obj.insert("persistent_mode".to_owned(), json!(enabled));
                 }
@@ -441,14 +431,7 @@ pub(super) async fn run_swarm_command(
         SwarmCommands::Model {
             name,
             model,
-            google_search,
-            no_google_search,
-            url_context,
-            no_url_context,
-            code_execution,
-            no_code_execution,
-            cached_content,
-            clear_cached_content,
+            tools,
             persistent,
             no_persistent,
             swarm,
@@ -456,20 +439,11 @@ pub(super) async fn run_swarm_command(
         } => {
             let swarm_id = resolve_swarm_id(swarm)?;
             let requester_name = resolve_requester(requester, &swarm_id);
-            let gs = bool_toggle_pair(google_search, no_google_search);
-            let uc = bool_toggle_pair(url_context, no_url_context);
-            let ce = bool_toggle_pair(code_execution, no_code_execution);
+            let resolved_tools = tools.resolve().map_err(CliError::Usage)?;
             let pm = bool_toggle_pair(persistent, no_persistent);
-            if model.is_none()
-                && gs.is_none()
-                && uc.is_none()
-                && ce.is_none()
-                && pm.is_none()
-                && cached_content.is_none()
-                && !clear_cached_content
-            {
+            if model.is_none() && !resolved_tools.has_any() && pm.is_none() {
                 return Err(CliError::Usage(
-                    "`epsilon swarm model` requires a model identifier or at least one tool/cache/persistent flag"
+                    "`epsilon swarm model` requires a model identifier or at least one tool/persistent flag"
                         .to_owned(),
                 ));
             }
@@ -482,22 +456,9 @@ pub(super) async fn run_swarm_command(
                 if let Some(m) = model {
                     obj.insert("model".to_owned(), Value::String(m));
                 }
-                if let Some(v) = gs {
-                    obj.insert("google_search".to_owned(), json!(v));
-                }
-                if let Some(v) = uc {
-                    obj.insert("url_context".to_owned(), json!(v));
-                }
-                if let Some(v) = ce {
-                    obj.insert("code_execution".to_owned(), json!(v));
-                }
+                resolved_tools.apply_to_params(obj);
                 if let Some(v) = pm {
                     obj.insert("persistent_mode".to_owned(), json!(v));
-                }
-                if clear_cached_content {
-                    obj.insert("cached_content".to_owned(), Value::Null);
-                } else if let Some(c) = cached_content {
-                    obj.insert("cached_content".to_owned(), Value::String(c));
                 }
             }
             let val = client.call("swarm.model", params).await?;
@@ -508,13 +469,12 @@ pub(super) async fn run_swarm_command(
                 .and_then(|v| serde_json::from_value::<SwarmMember>(v.clone()).ok())
             {
                 println!(
-                    "updated {} model -> {} (search={} url_context={} code_exec={} cache={})",
+                    "updated {} model -> {} (search={} url_context={} code_exec={})",
                     member.name,
                     member.model.model,
                     member.model.google_search,
                     member.model.url_context,
                     member.model.code_execution,
-                    member.model.cached_content.as_deref().unwrap_or("-"),
                 );
             } else {
                 print_json(&val)?;
@@ -1271,9 +1231,12 @@ pub(super) async fn run_project_command(
     client: &RpcClient,
     is_remote: bool,
     args: ProjectArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
+        ProjectCommands::Init(_) => {
+            unreachable!("ProjectCommands::Init is dispatched directly via run_init_command")
+        }
         ProjectCommands::Add {
             path,
             slug,
@@ -1832,8 +1795,8 @@ async fn call_cos(
 pub(super) async fn run_user_agent_command(
     client: &RpcClient,
     args: UserAgentArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         UserAgentCommands::List { include_disabled } => {
             let val = call_cos(
@@ -2145,8 +2108,11 @@ pub(super) async fn run_user_agent_command(
 // Board commands
 // -----------------------------------------------------------------------------
 
-pub(super) async fn run_board_command_legacy(client: &RpcClient, args: BoardArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub(super) async fn run_board_command_legacy(
+    client: &RpcClient,
+    args: BoardArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         BoardCommands::Post {
             swarm,
@@ -2508,9 +2474,9 @@ mod tests {
             "--json",
         ])
         .expect("project create --remote parses");
+        assert!(cli.json);
         match cli.command {
             Some(Commands::Project(ProjectArgs {
-                json: true,
                 command:
                     ProjectCommands::Create {
                         slug, repo, remote, ..
@@ -2536,9 +2502,9 @@ mod tests {
             "--json",
         ])
         .expect("project resolve-slug parses");
+        assert!(cli2.json);
         match cli2.command {
             Some(Commands::Project(ProjectArgs {
-                json: true,
                 command: ProjectCommands::ResolveSlug { repo, remote, slug },
             })) => {
                 assert_eq!(repo, PathBuf::from("/work/app"));
@@ -2708,7 +2674,6 @@ mod tests {
             &client,
             false,
             SwarmArgs {
-                json: true,
                 command: SwarmCommands::Wait {
                     swarm: Some(swarm_id),
                     members: vec!["w1".to_owned()],
@@ -2716,6 +2681,7 @@ mod tests {
                     any: false,
                 },
             },
+            true,
         )
         .await
         .expect_err("SwarmCommands::Wait must fail when non-ephemeral w1 was killed");

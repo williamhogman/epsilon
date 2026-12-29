@@ -22,7 +22,6 @@ use crate::transfer::{
 use super::{
     DEFAULT_AUTO_COMPACT_KEEP_RECENT, DEFAULT_AUTO_COMPACT_PROMPT_TOKENS, DEFAULT_MODEL_NAME,
     DEFAULT_SCHEDULER_TICK_MS, DEFAULT_TRANSIENT_RETRY_BASE_BACKOFF_MS,
-    MAX_GEMINI_FILE_UPLOAD_BYTES,
 };
 
 /// Default candidate loopback WebSocket listener ports tried in order on `127.0.0.1`
@@ -55,7 +54,7 @@ pub struct DaemonConfig {
     pub transient_retry_base_backoff_ms: u64,
     pub stream_watchdog_config: StreamWatchdogConfig,
     pub stream_watchdog_config_explicit: bool,
-    pub max_file_upload_bytes: usize,
+
     pub max_transfer_bytes: u64,
     pub max_concurrent_transfers: usize,
     pub transfer_idle_timeout_ms: u64,
@@ -118,7 +117,6 @@ impl fmt::Debug for DaemonConfig {
                 &self.transient_retry_base_backoff_ms,
             )
             .field("stream_watchdog_config", &self.stream_watchdog_config)
-            .field("max_file_upload_bytes", &self.max_file_upload_bytes)
             .field("max_transfer_bytes", &self.max_transfer_bytes)
             .field("max_concurrent_transfers", &self.max_concurrent_transfers)
             .field("transfer_idle_timeout_ms", &self.transfer_idle_timeout_ms)
@@ -187,7 +185,7 @@ impl DaemonConfig {
                 std::env::var(k).ok()
             }),
             stream_watchdog_config_explicit: false,
-            max_file_upload_bytes: MAX_GEMINI_FILE_UPLOAD_BYTES,
+
             max_transfer_bytes: DEFAULT_MAX_TRANSFER_BYTES,
             max_concurrent_transfers: MAX_CONCURRENT_TRANSFERS,
             transfer_idle_timeout_ms: DEFAULT_TRANSFER_IDLE_TIMEOUT_MS,
@@ -337,11 +335,6 @@ impl DaemonConfig {
         self
     }
 
-    pub fn with_max_file_upload_bytes(mut self, max_bytes: usize) -> Self {
-        self.max_file_upload_bytes = max_bytes;
-        self
-    }
-
     pub fn with_max_transfer_bytes(mut self, max_bytes: u64) -> Self {
         self.max_transfer_bytes = max_bytes;
         self
@@ -419,11 +412,7 @@ impl DaemonConfig {
                 "daemon scheduler_tick_ms must be >= 1".to_owned(),
             ));
         }
-        if self.max_file_upload_bytes == 0 {
-            return Err(CoreError::InvalidState(
-                "daemon max_file_upload_bytes must be >= 1".to_owned(),
-            ));
-        }
+
         if self.max_transfer_bytes == 0 {
             return Err(CoreError::InvalidState(
                 "daemon max_transfer_bytes must be >= 1".to_owned(),

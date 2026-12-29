@@ -32,36 +32,8 @@ const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
 pub const DEFAULT_CARD_AWAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Arguments for `epsilon card`.
-#[derive(Debug, Subcommand)]
-pub enum CardTriageCommands {
-    /// Attach an advisory pre-triage recommendation (`<= 280` chars) without changing card state.
-    Recommend {
-        /// Target card ID (bare or `<scope>:<card_id>`).
-        card_id: String,
-        /// Concise recommendation text (`<= 280` chars).
-        #[arg(long, value_name = "TEXT")]
-        recommendation: String,
-        /// Optional target swarm ID.
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Optional target scope ID.
-        #[arg(long, value_name = "SCOPE")]
-        scope: Option<String>,
-        /// Actor identity (defaults to `$EPSILON_AGENT`, else `user`).
-        #[arg(long, value_name = "NAME")]
-        from: Option<String>,
-        /// Optional delegation provenance chain.
-        #[arg(long, value_name = "CHAIN")]
-        delegated_by: Option<String>,
-    },
-}
-
 #[derive(Debug, Args)]
 pub struct CardArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: CardCommands,
 }
@@ -210,11 +182,6 @@ pub enum CardCommands {
         /// Target remote Personal Mesh peer by `PeerId` or node label.
         #[arg(long, value_name = "PEER_ID|LABEL")]
         node: Option<String>,
-    },
-    /// Advisory card triage subcommands (`epsilon card triage recommend ...`).
-    Triage {
-        #[command(subcommand)]
-        command: CardTriageCommands,
     },
     /// Attach an advisory pre-triage recommendation to a Card without changing its state.
     Recommend {
@@ -1008,8 +975,8 @@ pub async fn run_card_command(
     client: &RpcClient,
     remote_label: Option<&str>,
     args: CardArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         CardCommands::Ask {
             swarm,
@@ -1462,18 +1429,7 @@ pub async fn run_card_command(
                 }
             }
         }
-        CardCommands::Triage {
-            command:
-                CardTriageCommands::Recommend {
-                    card_id,
-                    recommendation,
-                    swarm,
-                    scope,
-                    from,
-                    delegated_by,
-                },
-        }
-        | CardCommands::Recommend {
+        CardCommands::Recommend {
             card_id,
             recommendation,
             swarm,
@@ -1884,27 +1840,25 @@ mod tests {
             "option?",
         ])
         .expect("parse card ask");
+        assert!(cli.json);
         match cli.command {
-            Some(Commands::Card(card_args)) => {
-                assert!(card_args.json);
-                match card_args.command {
-                    CardCommands::Ask {
-                        swarm,
-                        choices,
-                        wait,
-                        timeout,
-                        prompt,
-                        ..
-                    } => {
-                        assert_eq!(swarm.as_deref(), Some("sw-1"));
-                        assert_eq!(choices, vec!["a=Option A", "b=Option B"]);
-                        assert!(wait);
-                        assert_eq!(timeout.as_deref(), Some("15s"));
-                        assert_eq!(prompt, vec!["Which", "option?"]);
-                    }
-                    other => panic!("expected Ask, got {other:?}"),
+            Some(Commands::Card(card_args)) => match card_args.command {
+                CardCommands::Ask {
+                    swarm,
+                    choices,
+                    wait,
+                    timeout,
+                    prompt,
+                    ..
+                } => {
+                    assert_eq!(swarm.as_deref(), Some("sw-1"));
+                    assert_eq!(choices, vec!["a=Option A", "b=Option B"]);
+                    assert!(wait);
+                    assert_eq!(timeout.as_deref(), Some("15s"));
+                    assert_eq!(prompt, vec!["Which", "option?"]);
                 }
-            }
+                other => panic!("expected Ask, got {other:?}"),
+            },
             other => panic!("expected Card command, got {other:?}"),
         }
 
@@ -1969,7 +1923,7 @@ mod tests {
             RpcClient::connect_io(reader, writer).with_default_caller_token(Some("test".into()));
         let mut calls = Vec::new();
         let (result, ()) = tokio::join!(
-            async move { run_card_command(&rpc, None, cmd).await },
+            async move { run_card_command(&rpc, None, cmd, false).await },
             async {
                 let (reader, mut writer) = tokio::io::split(server);
                 let mut lines = BufReader::new(reader).lines();

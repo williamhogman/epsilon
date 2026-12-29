@@ -90,10 +90,6 @@ pub struct ShowArgs {
     #[arg(long)]
     pub pin: bool,
 
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
-
     /// Workspace-relative file paths with optional `:START[-END]` 1-indexed line anchor.
     #[arg(value_name = "PATH[:START[-END]]")]
     pub paths: Vec<String>,
@@ -102,10 +98,6 @@ pub struct ShowArgs {
 /// CLI arguments for `epsilon artifact`.
 #[derive(Debug, Args)]
 pub struct ArtifactArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: ArtifactCommands,
 }
@@ -735,7 +727,7 @@ pub(crate) async fn publish_path_for_presentation(
 }
 
 /// Execute `epsilon show`.
-pub async fn run_show_command(client: &RpcClient, args: ShowArgs) -> CliResult<()> {
+pub async fn run_show_command(client: &RpcClient, args: ShowArgs, json_out: bool) -> CliResult<()> {
     let env = ShowEnv::from_process();
     let target = resolve_show_target_from(&args, &env)?;
 
@@ -931,7 +923,7 @@ pub async fn run_show_command(client: &RpcClient, args: ShowArgs) -> CliResult<(
             })
             .collect();
 
-        if args.json {
+        if json_out {
             json_cards.push(json!({
                 "card_id": card_id,
                 "scope_id": target.scope_id,
@@ -969,7 +961,7 @@ pub async fn run_show_command(client: &RpcClient, args: ShowArgs) -> CliResult<(
         }
     }
 
-    if args.json {
+    if json_out {
         if json_cards.len() == 1 {
             print_json(&json_cards[0])?;
         } else {
@@ -1179,8 +1171,11 @@ fn save_artifact(
 }
 
 /// Execute `epsilon artifact {publish,stat,get,list,pin,unpin,gc}`.
-pub async fn run_artifact_command(client: &RpcClient, args: ArtifactArgs) -> CliResult<()> {
-    let json_out = args.json;
+pub async fn run_artifact_command(
+    client: &RpcClient,
+    args: ArtifactArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         ArtifactCommands::Publish {
             path,
@@ -1529,7 +1524,6 @@ mod tests {
             stdin: false,
             name: None,
             pin: false,
-            json: false,
             paths: vec!["report.md".to_owned()],
         }
     }
@@ -1557,16 +1551,16 @@ mod tests {
                 assert_eq!(args.to, vec!["@user"]);
                 assert!(args.live);
                 assert!(args.pin);
-                assert!(args.json);
+                assert!(cli.json);
             }
             other => panic!("expected Show, got {other:?}"),
         }
 
         let cli_art = parse_cli_from(["epsilon", "artifact", "gc", "--dry-run", "--json"])
             .expect("parse epsilon artifact gc");
+        assert!(cli_art.json);
         match cli_art.command {
             Some(Commands::Artifact(args)) => {
-                assert!(args.json);
                 assert!(matches!(
                     args.command,
                     ArtifactCommands::Gc { dry_run: true }
@@ -1703,7 +1697,7 @@ mod tests {
             requests
         };
         tokio::join!(
-            async move { run_artifact_command(&client, args).await },
+            async move { run_artifact_command(&client, args, false).await },
             serve
         )
     }

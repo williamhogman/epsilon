@@ -69,21 +69,13 @@ pub enum BusCommands {
 }
 
 #[derive(Debug, Args)]
-pub struct BusIdArgs {
-    /// Emit exact JSON response from `mesh.bus.id`.
-    #[arg(long)]
-    pub json: bool,
-}
+pub struct BusIdArgs {}
 
 #[derive(Debug, Args)]
 pub struct BusKeygenArgs {
     /// Write the generated 64-character hex swarm key atomically (`0600`) to this path instead of stdout.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
-
-    /// Emit machine-readable JSON output.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -144,10 +136,6 @@ pub struct BusCertIssueArgs {
     /// Write the signed join certificate JSON atomically (`0600`) to this path.
     #[arg(long, value_name = "PATH")]
     pub out: Option<PathBuf>,
-
-    /// Emit exact JSON response from `mesh.cert.issue`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -181,10 +169,6 @@ pub struct BusCertVerifyArgs {
     /// Explicit 64-character lowercase hex swarm CA public key (defaults to local swarm CA).
     #[arg(long, value_name = "HEX")]
     pub ca_pubkey: Option<String>,
-
-    /// Emit exact JSON response from `mesh.cert.verify`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -227,10 +211,6 @@ pub struct BusRendezvousAnnounceArgs {
     /// Announcement TTL (optional; integer ms or humantime, defaults to daemon 15m).
     #[arg(long, value_name = "DURATION")]
     pub ttl: Option<String>,
-
-    /// Emit exact JSON response from `mesh.rendezvous.announce`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -242,10 +222,6 @@ pub struct BusRendezvousDiscoverArgs {
     /// Target swarm ID (defaults to `$EPSILON_SWARM`).
     #[arg(long, value_name = "ID")]
     pub swarm: Option<String>,
-
-    /// Emit exact JSON response from `mesh.rendezvous.discover`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 #[derive(Args)]
@@ -295,10 +271,6 @@ pub struct BusRendezvousPostArgs {
     /// Read raw plaintext payload bytes from file path (or `-` for stdin).
     #[arg(long, value_name = "PATH")]
     pub file: Option<String>,
-
-    /// Emit exact JSON response from `mesh.rendezvous.post`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for BusRendezvousPostArgs {
@@ -315,7 +287,6 @@ impl fmt::Debug for BusRendezvousPostArgs {
                 &self.payload_b64.as_ref().map(|_| "<redacted>"),
             )
             .field("file", &self.file)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -369,10 +340,6 @@ pub struct BusRendezvousPollArgs {
     /// Print base64 payloads instead of decoded UTF-8 text in human output mode.
     #[arg(long)]
     pub raw: bool,
-
-    /// Emit exact JSON response from `mesh.rendezvous.poll`.
-    #[arg(long)]
-    pub json: bool,
 }
 
 impl fmt::Debug for BusRendezvousPollArgs {
@@ -385,7 +352,6 @@ impl fmt::Debug for BusRendezvousPollArgs {
             .field("key_env", &self.key_env)
             .field("after_seq", &self.after_seq)
             .field("raw", &self.raw)
-            .field("json", &self.json)
             .finish()
     }
 }
@@ -419,10 +385,6 @@ pub struct BusServeRendezvousArgs {
     /// Maximum concurrent TCP connections served simultaneously.
     #[arg(long, value_name = "N")]
     pub max_concurrent_connections: Option<usize>,
-
-    /// Emit single-line JSON readiness metadata (`{"addr": "...", "base_url": "..."}`).
-    #[arg(long)]
-    pub json: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -488,30 +450,34 @@ struct BusRendezvousPollResponse {
 // Top-Level Dispatcher
 // -----------------------------------------------------------------------------
 
-pub async fn run_bus(transport: &DaemonTransport, args: BusArgs) -> CliResult<()> {
+pub async fn run_bus(transport: &DaemonTransport, args: BusArgs, json_out: bool) -> CliResult<()> {
     match args.command {
-        BusCommands::Id(sub) => run_bus_id(transport, sub).await,
+        BusCommands::Id(sub) => run_bus_id(transport, sub, json_out).await,
         BusCommands::Keygen(sub) => {
             transport.require_local("bus keygen")?;
-            run_bus_keygen(sub)
+            run_bus_keygen(sub, json_out)
         }
         BusCommands::Cert(cert) => match cert.command {
-            BusCertCommands::Issue(sub) => run_bus_cert_issue(transport, sub).await,
-            BusCertCommands::Verify(sub) => run_bus_cert_verify(transport, sub).await,
+            BusCertCommands::Issue(sub) => run_bus_cert_issue(transport, sub, json_out).await,
+            BusCertCommands::Verify(sub) => run_bus_cert_verify(transport, sub, json_out).await,
         },
         BusCommands::Rendezvous(rv) => match rv.command {
             BusRendezvousCommands::Announce(sub) => {
-                run_bus_rendezvous_announce(transport, sub).await
+                run_bus_rendezvous_announce(transport, sub, json_out).await
             }
             BusRendezvousCommands::Discover(sub) => {
-                run_bus_rendezvous_discover(transport, sub).await
+                run_bus_rendezvous_discover(transport, sub, json_out).await
             }
-            BusRendezvousCommands::Post(sub) => run_bus_rendezvous_post(transport, sub).await,
-            BusRendezvousCommands::Poll(sub) => run_bus_rendezvous_poll(transport, sub).await,
+            BusRendezvousCommands::Post(sub) => {
+                run_bus_rendezvous_post(transport, sub, json_out).await
+            }
+            BusRendezvousCommands::Poll(sub) => {
+                run_bus_rendezvous_poll(transport, sub, json_out).await
+            }
         },
         BusCommands::ServeRendezvous(sub) => {
             transport.require_local("bus serve-rendezvous")?;
-            run_bus_serve_rendezvous(sub).await
+            run_bus_serve_rendezvous(sub, json_out).await
         }
     }
 }
@@ -520,10 +486,14 @@ pub async fn run_bus(transport: &DaemonTransport, args: BusArgs) -> CliResult<()
 // Subcommand Implementations
 // -----------------------------------------------------------------------------
 
-async fn run_bus_id(transport: &DaemonTransport, args: BusIdArgs) -> CliResult<()> {
+async fn run_bus_id(
+    transport: &DaemonTransport,
+    _args: BusIdArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let conn = transport.connect().await?;
     let val = conn.client().call("mesh.bus.id", json!({})).await?;
-    if args.json {
+    if json_out {
         return print_json(&val);
     }
     let resp: BusIdResponse = serde_json::from_value(val)?;
@@ -534,7 +504,7 @@ async fn run_bus_id(transport: &DaemonTransport, args: BusIdArgs) -> CliResult<(
     Ok(())
 }
 
-fn run_bus_keygen(args: BusKeygenArgs) -> CliResult<()> {
+fn run_bus_keygen(args: BusKeygenArgs, json_out: bool) -> CliResult<()> {
     let key = SwarmKey::try_generate()?;
     let key_hex = encode_lower_hex(key.as_bytes());
     drop(key);
@@ -547,7 +517,7 @@ fn run_bus_keygen(args: BusKeygenArgs) -> CliResult<()> {
         drop(file_buf);
         drop(key_hex);
 
-        if args.json {
+        if json_out {
             let payload = json!({
                 "key_path": out_path.to_string_lossy(),
             });
@@ -560,7 +530,7 @@ fn run_bus_keygen(args: BusKeygenArgs) -> CliResult<()> {
     }
 
     let mut out = io::stdout().lock();
-    if args.json {
+    if json_out {
         let mut line = ZeroizingString(String::with_capacity(key_hex.0.len() + 16));
         line.0.push_str("{\"key_hex\":\"");
         line.0.push_str(&key_hex.0);
@@ -577,7 +547,11 @@ fn run_bus_keygen(args: BusKeygenArgs) -> CliResult<()> {
     Ok(())
 }
 
-async fn run_bus_cert_issue(transport: &DaemonTransport, args: BusCertIssueArgs) -> CliResult<()> {
+async fn run_bus_cert_issue(
+    transport: &DaemonTransport,
+    args: BusCertIssueArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
     let peer_id = PeerId::parse(args.peer).map_err(CliError::Usage)?;
     let project = match args.project {
@@ -620,7 +594,7 @@ async fn run_bus_cert_issue(transport: &DaemonTransport, args: BusCertIssueArgs)
         write_private_file_atomic(out_path, cert_json.as_bytes(), "join cert")?;
     }
 
-    if args.json {
+    if json_out {
         return print_json(&val);
     }
 
@@ -645,6 +619,7 @@ async fn run_bus_cert_issue(transport: &DaemonTransport, args: BusCertIssueArgs)
 async fn run_bus_cert_verify(
     transport: &DaemonTransport,
     args: BusCertVerifyArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
     let transport_peer = PeerId::parse(args.transport_peer).map_err(CliError::Usage)?;
@@ -712,7 +687,7 @@ async fn run_bus_cert_verify(
         ));
     }
 
-    if args.json {
+    if json_out {
         return print_json(&val);
     }
 
@@ -730,6 +705,7 @@ async fn run_bus_cert_verify(
 async fn run_bus_rendezvous_announce(
     transport: &DaemonTransport,
     args: BusRendezvousAnnounceArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
     let ttl_ms = match args.ttl {
@@ -763,7 +739,7 @@ async fn run_bus_rendezvous_announce(
         .client()
         .call("mesh.rendezvous.announce", Value::Object(params))
         .await?;
-    if args.json {
+    if json_out {
         return print_json(&val);
     }
 
@@ -785,6 +761,7 @@ async fn run_bus_rendezvous_announce(
 async fn run_bus_rendezvous_discover(
     transport: &DaemonTransport,
     args: BusRendezvousDiscoverArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm)?;
     let conn = transport.connect().await?;
@@ -798,7 +775,7 @@ async fn run_bus_rendezvous_discover(
             }),
         )
         .await?;
-    if args.json {
+    if json_out {
         return print_json(&val);
     }
 
@@ -827,10 +804,11 @@ async fn run_bus_rendezvous_discover(
 async fn run_bus_rendezvous_post(
     transport: &DaemonTransport,
     mut args: BusRendezvousPostArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm.take())?;
     let url = std::mem::take(&mut args.url);
-    let json_mode = args.json;
+    let json_mode = json_out;
 
     // Fail closed if both `--key-file -` and `--file -` attempt to consume stdin.
     if args.key_file.as_deref() == Some("-") && args.file.as_deref() == Some("-") {
@@ -876,12 +854,13 @@ async fn run_bus_rendezvous_post(
 async fn run_bus_rendezvous_poll(
     transport: &DaemonTransport,
     mut args: BusRendezvousPollArgs,
+    json_out: bool,
 ) -> CliResult<()> {
     let swarm_id = resolve_swarm_id(args.swarm.take())?;
     let url = std::mem::take(&mut args.url);
     let after_seq = args.after_seq;
     let raw_mode = args.raw;
-    let json_mode = args.json;
+    let json_mode = json_out;
 
     let key_hex = load_swarm_key_hex(
         args.key_hex.take(),
@@ -948,7 +927,7 @@ async fn run_bus_rendezvous_poll(
     Ok(())
 }
 
-async fn run_bus_serve_rendezvous(args: BusServeRendezvousArgs) -> CliResult<()> {
+async fn run_bus_serve_rendezvous(args: BusServeRendezvousArgs, json_out: bool) -> CliResult<()> {
     let mut config = RendezvousServerConfig::default();
     if let Some(addr) = args.bind {
         config.bind_addr = addr;
@@ -979,7 +958,7 @@ async fn run_bus_serve_rendezvous(args: BusServeRendezvousArgs) -> CliResult<()>
 
     {
         let mut out = io::stdout().lock();
-        if args.json {
+        if json_out {
             let payload = json!({
                 "addr": addr.to_string(),
                 "base_url": base_url,
@@ -1550,7 +1529,6 @@ mod tests {
             text: Some("super-secret-plaintext".to_owned()),
             payload_b64: Some("c2VjcmV0".to_owned()),
             file: None,
-            json: false,
         };
         let post_dbg = format!("{post:?}");
         assert!(post_dbg.contains("<redacted>"));
@@ -1566,7 +1544,6 @@ mod tests {
             key_env: None,
             after_seq: Some(7),
             raw: false,
-            json: true,
         };
         let poll_dbg = format!("{poll:?}");
         assert!(poll_dbg.contains("<redacted>"));

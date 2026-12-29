@@ -81,52 +81,6 @@ pub const LAYER_NAMESPACE_MAP: &[LayerNamespaceAlias] = &[
         canonical: "mesh.rendezvous.post",
         layer: ArchitectureLayer::MeshTransport,
     },
-    // Layer 2: Execution / Provider-Agnostic Model Assets (`gemini.*` -> `models.*`) & `session.set_tools`
-    LayerNamespaceAlias {
-        legacy: "gemini.cache.create",
-        canonical: "models.cache.create",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.cache.get",
-        canonical: "models.cache.get",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.cache.list",
-        canonical: "models.cache.list",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.cache.update_ttl",
-        canonical: "models.cache.update_ttl",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.cache.delete",
-        canonical: "models.cache.delete",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.file.upload",
-        canonical: "models.files.upload",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.file.get",
-        canonical: "models.files.get",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.file.list",
-        canonical: "models.files.list",
-        layer: ArchitectureLayer::Execution,
-    },
-    LayerNamespaceAlias {
-        legacy: "gemini.file.delete",
-        canonical: "models.files.delete",
-        layer: ArchitectureLayer::Execution,
-    },
     // Layer 2: Deprecated `session.set_tools` alias folded into `session.set_model` (ADR 0021 OPP-13)
     LayerNamespaceAlias {
         legacy: "session.set_tools",
@@ -147,7 +101,7 @@ pub const TRACKED_DEPRECATED_SHIMS: &[&str] = &["mesh.rendezvous.poll"];
 const TRACKED_LEGACY_SHIM_COUNT: usize = LAYER_NAMESPACE_MAP.len() + TRACKED_DEPRECATED_SHIMS.len();
 
 /// Lock-free, zero-token `AtomicU64` invocation counters for every legacy RPC shim
-/// (`bus.*`, `gemini.*`, `session.set_tools`, and tracked deprecated shims, ADR 0021 OPP-13).
+/// (`bus.*`, `session.set_tools`, and tracked deprecated shims, ADR 0021 OPP-13).
 #[derive(Debug)]
 pub struct LegacyShimCounters {
     counts: [AtomicU64; TRACKED_LEGACY_SHIM_COUNT],
@@ -372,87 +326,6 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         self.rpc_dispatch_poll(params).await
     }
-
-    // -------------------------------------------------------------------------
-    // Layer 2 (Execution): Canonical `models.cache.*` and `models.files.*`
-    // -------------------------------------------------------------------------
-
-    /// **Layer 2 (Execution)** — Create a provider-managed context cache entry for reusable prompt
-    /// prefixes.
-    ///
-    /// Fails closed when no compatible caching provider is configured or parameters are invalid
-    /// (`PR-08`). Backwards-compatible shim: `gemini.cache.create` (`PR-02`).
-    pub(crate) async fn rpc_models_cache_create(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_cache_create(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Fetch metadata for a provider-managed context cache entry.
-    ///
-    /// Fails closed on unknown/malformed cache identifiers or unconfigured provider (`PR-08`).
-    /// Backwards-compatible shim: `gemini.cache.get` (`PR-02`).
-    pub(crate) async fn rpc_models_cache_get(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_cache_get(params).await
-    }
-
-    /// **Layer 2 (Execution)** — List provider-managed context cache entries.
-    ///
-    /// Fails closed when no compatible caching provider is configured (`PR-08`).
-    /// Backwards-compatible shim: `gemini.cache.list` (`PR-02`).
-    pub(crate) async fn rpc_models_cache_list(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_cache_list(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Update the expiration TTL of an existing provider-managed context
-    /// cache entry.
-    ///
-    /// Fails closed on invalid cache names/TTL parameters or unconfigured provider (`PR-08`).
-    /// Backwards-compatible shim: `gemini.cache.update_ttl` (`PR-02`).
-    pub(crate) async fn rpc_models_cache_update_ttl(
-        &self,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        self.rpc_gemini_cache_update_ttl(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Delete a provider-managed context cache entry.
-    ///
-    /// Fails closed on invalid cache identifiers or unconfigured provider (`PR-08`).
-    /// Backwards-compatible shim: `gemini.cache.delete` (`PR-02`).
-    pub(crate) async fn rpc_models_cache_delete(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_cache_delete(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Upload a bounded local file into the provider-managed file store.
-    ///
-    /// Enforces `MAX_GEMINI_FILE_UPLOAD_BYTES` and fails closed on invalid paths or unconfigured
-    /// provider (`[D29]`, `PR-08`). Backwards-compatible shim: `gemini.file.upload` (`PR-02`).
-    pub(crate) async fn rpc_models_files_upload(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_file_upload(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Retrieve metadata for a provider-managed uploaded file.
-    ///
-    /// Fails closed on invalid file identifiers or unconfigured provider (`PR-08`).
-    /// Backwards-compatible shim: `gemini.file.get` (`PR-02`).
-    pub(crate) async fn rpc_models_files_get(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_file_get(params).await
-    }
-
-    /// **Layer 2 (Execution)** — List files in the provider-managed file store.
-    ///
-    /// Fails closed when no compatible file-store provider is configured (`PR-08`).
-    /// Backwards-compatible shim: `gemini.file.list` (`PR-02`).
-    pub(crate) async fn rpc_models_files_list(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_file_list(params).await
-    }
-
-    /// **Layer 2 (Execution)** — Delete a file from the provider-managed file store.
-    ///
-    /// Fails closed on invalid file identifiers or unconfigured provider (`PR-08`).
-    /// Backwards-compatible shim: `gemini.file.delete` (`PR-02`).
-    pub(crate) async fn rpc_models_files_delete(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_gemini_file_delete(params).await
-    }
 }
 
 #[cfg(test)]
@@ -492,22 +365,14 @@ mod tests {
                     assert!(entry.canonical.starts_with("mesh."));
                 }
                 ArchitectureLayer::Execution => {
-                    assert!(
-                        entry.legacy.starts_with("gemini.cache.")
-                            || entry.legacy.starts_with("gemini.file.")
-                            || entry.legacy == "session.set_tools"
-                    );
-                    assert!(
-                        entry.canonical.starts_with("models.cache.")
-                            || entry.canonical.starts_with("models.files.")
-                            || entry.canonical == "session.set_model"
-                    );
+                    assert_eq!(entry.legacy, "session.set_tools");
+                    assert_eq!(entry.canonical, "session.set_model");
                 }
                 other => panic!("unexpected layer in alias table: {other:?}"),
             }
         }
 
-        assert_eq!(LAYER_NAMESPACE_MAP.len(), 16);
+        assert_eq!(LAYER_NAMESPACE_MAP.len(), 7);
         assert_eq!(
             canonical_rpc_alias("session.set_tools"),
             Some("session.set_model")
@@ -526,30 +391,28 @@ mod tests {
 
         assert!(counters.record("bus.id"));
         assert!(counters.record("bus.id"));
-        assert!(counters.record("gemini.cache.list"));
         assert!(counters.record("session.set_tools"));
         assert!(counters.record("mesh.rendezvous.poll"));
 
-        // Canonical methods and retired poll RPCs are NOT tracked as legacy shims.
+        // Canonical methods and retired RPCs are NOT tracked as legacy shims.
         assert!(!counters.record("mesh.bus.id"));
         assert!(!counters.record("session.set_model"));
+        assert!(!counters.record("gemini.cache.list"));
         assert!(!counters.record("bus.rendezvous.poll"));
         assert!(!counters.record("mesh.gateway.poll"));
         assert!(!counters.record("dispatch.poll"));
         assert!(!counters.record("inbox.poll_remote"));
 
         assert_eq!(counters.count("bus.id"), 2);
-        assert_eq!(counters.count("gemini.cache.list"), 1);
         assert_eq!(counters.count("session.set_tools"), 1);
         assert_eq!(counters.count("mesh.rendezvous.poll"), 1);
         assert_eq!(counters.count("session.set_model"), 0);
 
         let val = counters.to_json();
-        assert_eq!(val["total"], json!(5));
+        assert_eq!(val["total"], json!(4));
         assert_eq!(val["removal_threshold"], json!("TBD, measure first"));
         assert_eq!(val["counts"]["bus.id"], json!(2));
         assert_eq!(val["counts"]["session.set_tools"], json!(1));
-        assert_eq!(val["counts"]["gemini.cache.list"], json!(1));
         assert_eq!(val["counts"]["mesh.rendezvous.poll"], json!(1));
     }
 }

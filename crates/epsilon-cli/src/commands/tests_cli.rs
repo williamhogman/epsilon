@@ -83,7 +83,7 @@ fn daemon_cli_parses_foreground_and_stop_subcommand() {
                 assert_eq!(u.drain_timeout, "45s");
                 assert!(u.force);
                 assert_eq!(u.model.as_deref(), Some("gpt-5.4"));
-                assert!(u.json);
+                assert!(upgrade.json);
                 assert!(!u.detached);
                 assert!(!u.no_revive);
                 assert!(u.revive_session.is_none());
@@ -373,81 +373,41 @@ fn daemon_upgrade_detached_flags_worker_roundtrip_and_self_guard() {
     );
 }
 #[test]
-fn gemini_feature_cli_flags_and_subcommands_parse_cleanly() {
+fn server_tool_cli_flags_and_subcommands_parse_cleanly() {
     let prompt = Cli::try_parse_from([
         "epsilon",
         "prompt",
-        "--google-search",
-        "--url-context",
-        "--code-execution",
-        "--cached-content",
-        "cachedContents/c1",
+        "--tool",
+        "web-search",
+        "--tool",
+        "url-context",
+        "--tool",
+        "code-execution",
         "hello",
     ])
-    .expect("parse prompt alias with tool flags");
+    .expect("parse prompt alias with server tool flags");
     match prompt.command {
         Some(Commands::Run(args)) => {
             assert_eq!(args.prompt, "hello");
-            assert!(args.gemini_tools.google_search);
-            assert!(args.gemini_tools.url_context);
-            assert!(args.gemini_tools.code_execution);
-            assert_eq!(
-                args.gemini_tools.cached_content.as_deref(),
-                Some("cachedContents/c1")
-            );
+            assert!(args.tools.has(ServerTool::WebSearch));
+            assert!(args.tools.has(ServerTool::UrlContext));
+            assert!(args.tools.has(ServerTool::CodeExecution));
         }
         other => panic!("expected Run command, got {other:?}"),
     }
 
-    let tui = Cli::try_parse_from([
-        "epsilon",
-        "tui",
-        "--google-search",
-        "--cached-content",
-        "cachedContents/c2",
-    ])
-    .expect("parse tui with tool flags");
+    let tui = Cli::try_parse_from(["epsilon", "tui", "--tool", "web-search"])
+        .expect("parse tui with server tool flags");
     match tui.command {
         Some(Commands::Tui(args)) => {
-            assert!(args.gemini_tools.google_search);
-            assert_eq!(
-                args.gemini_tools.cached_content.as_deref(),
-                Some("cachedContents/c2")
-            );
+            assert!(args.tools.has(ServerTool::WebSearch));
+            assert!(!args.tools.has(ServerTool::CodeExecution));
         }
         other => panic!("expected Tui command, got {other:?}"),
     }
 
     assert!(Cli::try_parse_from(["epsilon", "models", "--json"]).is_ok());
-    assert!(
-        Cli::try_parse_from([
-            "epsilon",
-            "cache",
-            "create",
-            "--model",
-            "gemini-2.5-pro",
-            "--ttl",
-            "3600s",
-            "--display-name",
-            "repo",
-            "--file",
-            "README.md",
-        ])
-        .is_ok()
-    );
-    assert!(
-        Cli::try_parse_from([
-            "epsilon",
-            "file",
-            "upload",
-            "diagram.png",
-            "--mime-type",
-            "image/png",
-            "--display-name",
-            "diag",
-        ])
-        .is_ok()
-    );
+    assert!(Cli::try_parse_from(["epsilon", "file", "list"]).is_err());
     assert!(
         Cli::try_parse_from([
             "epsilon",
@@ -455,11 +415,17 @@ fn gemini_feature_cli_flags_and_subcommands_parse_cleanly() {
             "tools",
             "--session",
             "sess-1",
-            "--google-search",
-            "--no-code-execution",
+            "--tool",
+            "web-search",
+            "--no-tool",
+            "code-execution",
         ])
         .is_ok()
     );
+    // Retired provider-branded flags and `cache` subcommand fail closed.
+    assert!(Cli::try_parse_from(["epsilon", "run", "--google-search", "hi"]).is_err());
+    assert!(Cli::try_parse_from(["epsilon", "run", "--cached-content", "c1", "hi"]).is_err());
+    assert!(Cli::try_parse_from(["epsilon", "cache", "list"]).is_err());
 }
 #[test]
 fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
@@ -555,29 +521,30 @@ fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
         "--json",
     ])
     .expect("parse all flags placed after message");
+    assert!(
+        post_message_flags.json,
+        "--json after message must be parsed"
+    );
     match post_message_flags.command {
-        Some(Commands::Board(args)) => {
-            assert!(args.json, "--json after message must be parsed");
-            match args.command {
-                BoardCommands::Post {
-                    swarm,
-                    from,
-                    to,
-                    urgent,
-                    file,
-                    message,
-                    ..
-                } => {
-                    assert_eq!(swarm.as_deref(), Some("other"));
-                    assert_eq!(from.as_deref(), Some("w1"));
-                    assert_eq!(to, vec!["@coordinator"]);
-                    assert!(urgent);
-                    assert!(file.is_none());
-                    assert_eq!(message, vec!["Done"]);
-                }
-                other => panic!("expected BoardCommands::Post, got {other:?}"),
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post {
+                swarm,
+                from,
+                to,
+                urgent,
+                file,
+                message,
+                ..
+            } => {
+                assert_eq!(swarm.as_deref(), Some("other"));
+                assert_eq!(from.as_deref(), Some("w1"));
+                assert_eq!(to, vec!["@coordinator"]);
+                assert!(urgent);
+                assert!(file.is_none());
+                assert_eq!(message, vec!["Done"]);
             }
-        }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
         other => panic!("expected Board command, got {other:?}"),
     }
 
@@ -669,17 +636,15 @@ fn board_cli_ergonomics_tail_limit_aliases_and_hyphen_post() {
     ])
     .expect("parse board post starting with ---");
     assert_eq!(hr_post.sock.as_deref(), Some(Path::new("/tmp/eps.sock")));
+    assert!(hr_post.json);
     match hr_post.command {
-        Some(Commands::Board(args)) => {
-            assert!(args.json);
-            match args.command {
-                BoardCommands::Post { to, message, .. } => {
-                    assert_eq!(to, vec!["@coordinator"]);
-                    assert_eq!(message, vec!["---\nsection\n---"]);
-                }
-                other => panic!("expected BoardCommands::Post, got {other:?}"),
+        Some(Commands::Board(args)) => match args.command {
+            BoardCommands::Post { to, message, .. } => {
+                assert_eq!(to, vec!["@coordinator"]);
+                assert_eq!(message, vec!["---\nsection\n---"]);
             }
-        }
+            other => panic!("expected BoardCommands::Post, got {other:?}"),
+        },
         other => panic!("expected Board command, got {other:?}"),
     }
 
@@ -752,11 +717,11 @@ fn task_cancel_and_kill_preserve_task_id_and_json() {
     for verb in ["kill", "cancel"] {
         let cli = parse_cli_from(["epsilon", "task", verb, "task-0193c210", "--json"])
             .unwrap_or_else(|err| panic!("task {verb} failed: {err}"));
+        assert!(cli.json);
         assert!(matches!(
             cli.command,
             Some(Commands::Task(TaskArgs {
                 command: TaskCommands::Kill { id },
-                json: true,
             })) if id == "task-0193c210"
         ));
     }
@@ -834,12 +799,12 @@ async fn swarm_add_forwards_only_explicit_persistent_mode() {
             &[
                 "--no-persistent",
                 "--model=gemini-4-neon",
-                "--google-search",
-                "--no-cached-content",
+                "--tool",
+                "web-search",
             ],
             json!({
                 "persistent_mode": false, "model": "gemini-4-neon",
-                "google_search": true, "cached_content": null,
+                "google_search": true,
             }),
         ),
     ];
@@ -867,7 +832,7 @@ async fn swarm_add_forwards_only_explicit_persistent_mode() {
         let (reader, writer) = tokio::io::split(client);
         let rpc = RpcClient::connect_io(reader, writer);
         let (result, ()) = tokio::join!(
-            async move { run_swarm_command(&rpc, false, args).await },
+            async move { run_swarm_command(&rpc, false, args, false).await },
             async move {
                 let (reader, mut writer) = tokio::io::split(server);
                 let mut lines = BufReader::new(reader).lines();
@@ -1045,10 +1010,10 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
 
     let cli_tree = parse_cli_from(["epsilon", "swarm", "tree", "--swarm", "sw-1", "--json"])
         .expect("swarm tree parses");
+    assert!(cli_tree.json);
     assert!(matches!(
         cli_tree.command,
         Some(Commands::Swarm(SwarmArgs {
-            json: true,
             command: SwarmCommands::Tree { swarm: Some(ref s) },
         })) if s == "sw-1"
     ));
@@ -1143,6 +1108,7 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
 #[test]
 fn web_cli_parses_defaults_and_flags() {
     let cli_default = parse_cli_from(["epsilon", "web"]).expect("web defaults parse");
+    assert!(!cli_default.json);
     assert!(matches!(
         cli_default.command,
         Some(Commands::Web(WebArgs {
@@ -1151,7 +1117,6 @@ fn web_cli_parses_defaults_and_flags() {
             open: false,
             no_open: false,
             allow_missing_wasm: false,
-            json: false,
             allow_relays: ref relays,
             allow_any_wss: false,
         })) if relays.is_empty()
@@ -1172,6 +1137,7 @@ fn web_cli_parses_defaults_and_flags() {
         "--allow-any-wss",
     ])
     .expect("web flags parse");
+    assert!(cli_flags.json);
     assert!(matches!(
         cli_flags.command,
         Some(Commands::Web(WebArgs {
@@ -1180,7 +1146,6 @@ fn web_cli_parses_defaults_and_flags() {
             open: true,
             no_open: false,
             allow_missing_wasm: true,
-            json: true,
             allow_relays: ref relays,
             allow_any_wss: true,
         })) if p == Path::new("/tmp/custom.wasm") && relays == &["wss://relay.example.com"]
@@ -1478,7 +1443,7 @@ fn clap_parses_iroh_relay_and_mesh_pair_ssh_and_cert_modes_without_conflict() {
             assert_eq!(p.ssh_port, Some(2222));
             assert_eq!(p.ssh_user.as_deref(), Some("ops"));
             assert!(!p.no_verify);
-            assert!(p.json);
+            assert!(pair_ssh.json);
         }
         other => panic!("expected Mesh Pair, got {other:?}"),
     }
@@ -1568,9 +1533,9 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         "--json",
     ])
     .expect("parse telemetry sessions");
+    assert!(sessions_cli.json);
     match sessions_cli.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json: true,
             command:
                 crate::telemetry::TelemetryCommands::Sessions {
                     project,
@@ -1597,9 +1562,9 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         "10",
     ])
     .expect("parse telemetry reflections");
+    assert!(!refl_cli.json);
     match refl_cli.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json: false,
             command:
                 crate::telemetry::TelemetryCommands::Reflections {
                     project,
@@ -1634,9 +1599,9 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         "--json",
     ])
     .expect("parse telemetry record");
+    assert!(rec_cli.json);
     match rec_cli.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json: true,
             command:
                 crate::telemetry::TelemetryCommands::Record {
                     session,
@@ -1669,9 +1634,9 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         "--json",
     ])
     .expect("parse telemetry synthesize");
+    assert!(synth_cli.json);
     match synth_cli.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json: true,
             command: crate::telemetry::TelemetryCommands::Synthesize { project, limit, .. },
         })) => {
             assert_eq!(project.as_deref(), Some("epsilon"));
@@ -1712,9 +1677,9 @@ fn telemetry_and_project_reflect_cli_subcommands_parse() {
         "--json",
     ])
     .expect("parse project update --reflect");
+    assert!(proj_update.json);
     match proj_update.command {
         Some(Commands::Project(ProjectArgs {
-            json: true,
             command: ProjectCommands::Update { slug, reflect, .. },
         })) => {
             assert_eq!(slug, "epsilon");
@@ -1730,21 +1695,23 @@ fn parses_daemon_status_and_hidden_swarm_aliases() {
     Cli::command().debug_assert();
 
     let status_plain = parse_cli_from(["epsilon", "daemon", "status"]).expect("daemon status");
+    assert!(!status_plain.json);
     match status_plain.command {
         Some(Commands::Daemon(DaemonArgs {
-            action: Some(DaemonAction::Status(DaemonStatusArgs { json })),
+            action: Some(DaemonAction::Status(DaemonStatusArgs {})),
             ..
-        })) => assert!(!json),
+        })) => {}
         other => panic!("unexpected parse for daemon status: {other:?}"),
     }
 
     let status_json =
         parse_cli_from(["epsilon", "daemon", "status", "--json"]).expect("daemon status --json");
+    assert!(status_json.json);
     match status_json.command {
         Some(Commands::Daemon(DaemonArgs {
-            action: Some(DaemonAction::Status(DaemonStatusArgs { json })),
+            action: Some(DaemonAction::Status(DaemonStatusArgs {})),
             ..
-        })) => assert!(json),
+        })) => {}
         other => panic!("unexpected parse for daemon status --json: {other:?}"),
     }
 
@@ -1865,10 +1832,10 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
         DaemonTransport::resolve_from(&st, None, ep.clone(), true).unwrap(),
         DaemonTransport::LocalSocket { .. }
     ));
+    assert!(st.json);
     match st.command {
         Some(Commands::Status(args)) => {
             assert!(args.all_nodes);
-            assert!(args.json);
         }
         other => panic!("unexpected status parse: {other:?}"),
     }
@@ -2254,37 +2221,35 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
             "--json",
         ])
         .unwrap_or_else(|e| panic!("agent spawn --workspace {raw_mode} failed: {e}"));
+        assert!(cli.json);
         match cli.command {
-            Some(Commands::Agent(args)) => {
-                assert!(args.json);
-                match args.command {
-                    AgentCommands::Spawn(spawn) => {
-                        assert_eq!(spawn.workspace, expected);
-                        assert_eq!(spawn.name.as_deref(), Some("chief-of-staff"));
-                        assert_eq!(
-                            spawn.skills,
-                            vec!["builtin:chief-of-staff", "global:review"]
-                        );
-                        assert_eq!(spawn.pin.as_deref(), Some("dev-box"));
-                        assert_eq!(spawn.parent.as_deref(), Some("mesh"));
-                        assert_eq!(spawn.project.as_deref(), Some("epsilon"));
-                        assert!(spawn.persistent);
-                        assert!(spawn.no_start);
+            Some(Commands::Agent(args)) => match args.command {
+                AgentCommands::Spawn(spawn) => {
+                    assert_eq!(spawn.workspace, expected);
+                    assert_eq!(spawn.name.as_deref(), Some("chief-of-staff"));
+                    assert_eq!(
+                        spawn.skills,
+                        vec!["builtin:chief-of-staff", "global:review"]
+                    );
+                    assert_eq!(spawn.pin.as_deref(), Some("dev-box"));
+                    assert_eq!(spawn.parent.as_deref(), Some("mesh"));
+                    assert_eq!(spawn.project.as_deref(), Some("epsilon"));
+                    assert!(spawn.persistent);
+                    assert!(spawn.no_start);
 
-                        let payload = build_agent_spawn_params(&spawn).expect("build payload");
-                        assert_eq!(payload["kind"], "solo");
-                        assert_eq!(payload["workspace_mode"], raw_mode);
-                        assert_eq!(
-                            payload["skills"],
-                            serde_json::json!(["builtin:chief-of-staff", "global:review"])
-                        );
-                        assert_eq!(payload["pinned_node"], "dev-box");
-                        assert_eq!(payload["persistent_mode"], true);
-                        assert_eq!(payload["start"], false);
-                    }
-                    other => panic!("expected AgentCommands::Spawn, got {other:?}"),
+                    let payload = build_agent_spawn_params(&spawn).expect("build payload");
+                    assert_eq!(payload["kind"], "solo");
+                    assert_eq!(payload["workspace_mode"], raw_mode);
+                    assert_eq!(
+                        payload["skills"],
+                        serde_json::json!(["builtin:chief-of-staff", "global:review"])
+                    );
+                    assert_eq!(payload["pinned_node"], "dev-box");
+                    assert_eq!(payload["persistent_mode"], true);
+                    assert_eq!(payload["start"], false);
                 }
-            }
+                other => panic!("expected AgentCommands::Spawn, got {other:?}"),
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
     }
@@ -2357,41 +2322,39 @@ fn parses_card_snooze_and_remote_card_respond_and_formats_node_label() {
     ])
     .expect("card snooze");
     assert!(snooze.node.is_none());
+    assert!(snooze.json);
     match snooze.command {
-        Some(Commands::Card(args)) => {
-            assert!(args.json);
-            match args.command {
-                CardCommands::Snooze {
-                    card_id,
-                    until,
+        Some(Commands::Card(args)) => match args.command {
+            CardCommands::Snooze {
+                card_id,
+                until,
+                unsnooze,
+                no_wake_on_activity,
+                node,
+            } => {
+                assert_eq!(card_id, "card-42");
+                assert_eq!(until.as_deref(), Some("2h"));
+                assert!(!unsnooze);
+                assert!(no_wake_on_activity);
+                assert_eq!(node.as_deref(), Some("gpu-box"));
+                let peer = PeerId::from("peer-gpu");
+                let payload = build_card_snooze_params(
+                    &card_id,
+                    until.as_deref(),
                     unsnooze,
                     no_wake_on_activity,
-                    node,
-                } => {
-                    assert_eq!(card_id, "card-42");
-                    assert_eq!(until.as_deref(), Some("2h"));
-                    assert!(!unsnooze);
-                    assert!(no_wake_on_activity);
-                    assert_eq!(node.as_deref(), Some("gpu-box"));
-                    let peer = PeerId::from("peer-gpu");
-                    let payload = build_card_snooze_params(
-                        &card_id,
-                        until.as_deref(),
-                        unsnooze,
-                        no_wake_on_activity,
-                        Some(&peer),
-                        now,
-                    )
-                    .expect("build snooze payload");
-                    assert_eq!(payload["card_id"], "card-42");
-                    assert_eq!(payload["snoozed_until_ms"], now + 7_200_000);
-                    assert_eq!(payload["wake_on_activity"], false);
-                    assert_eq!(payload["actor"], "user");
-                    assert_eq!(payload["peer_id"], "peer-gpu");
-                }
-                other => panic!("expected Snooze, got {other:?}"),
+                    Some(&peer),
+                    now,
+                )
+                .expect("build snooze payload");
+                assert_eq!(payload["card_id"], "card-42");
+                assert_eq!(payload["snoozed_until_ms"], now + 7_200_000);
+                assert_eq!(payload["wake_on_activity"], false);
+                assert_eq!(payload["actor"], "user");
+                assert_eq!(payload["peer_id"], "peer-gpu");
             }
-        }
+            other => panic!("expected Snooze, got {other:?}"),
+        },
         other => panic!("expected Card, got {other:?}"),
     }
 
@@ -2501,7 +2464,8 @@ fn mesh_first_transport_allows_mutating_commands_enforces_policy_d68_and_env_pre
             "tools",
             "--session",
             "s1",
-            "--google-search",
+            "--tool",
+            "web-search",
         ][..],
         &["epsilon", "--node", "gpu", "task", "kill", "task-1"][..],
         &["epsilon", "--node", "gpu", "inbox", "approve", "appr-1"][..],
@@ -2788,31 +2752,29 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
         "-reply-text",
     ])
     .expect("remote card respond ssh argv must parse");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Card(card_args)) => {
-            assert!(card_args.json);
-            match card_args.command {
-                CardCommands::Respond {
-                    card_id,
-                    swarm,
-                    from,
-                    delegated_by,
-                    choices,
-                    action,
-                    text,
-                    ..
-                } => {
-                    assert_eq!(card_id, "-card-id");
-                    assert_eq!(swarm.as_deref(), Some("sw-1"));
-                    assert_eq!(from.as_deref(), Some("chief-of-staff"));
-                    assert_eq!(delegated_by.as_deref(), Some("user"));
-                    assert_eq!(choices, vec!["-opt-a"]);
-                    assert_eq!(action.as_deref(), Some("-approve"));
-                    assert_eq!(text, vec!["-reply-text"]);
-                }
-                other => panic!("expected CardCommands::Respond, got {other:?}"),
+        Some(Commands::Card(card_args)) => match card_args.command {
+            CardCommands::Respond {
+                card_id,
+                swarm,
+                from,
+                delegated_by,
+                choices,
+                action,
+                text,
+                ..
+            } => {
+                assert_eq!(card_id, "-card-id");
+                assert_eq!(swarm.as_deref(), Some("sw-1"));
+                assert_eq!(from.as_deref(), Some("chief-of-staff"));
+                assert_eq!(delegated_by.as_deref(), Some("user"));
+                assert_eq!(choices, vec!["-opt-a"]);
+                assert_eq!(action.as_deref(), Some("-approve"));
+                assert_eq!(text, vec!["-reply-text"]);
             }
-        }
+            other => panic!("expected CardCommands::Respond, got {other:?}"),
+        },
         other => panic!("expected Commands::Card, got {other:?}"),
     }
 
@@ -2828,25 +2790,23 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
         "card-9",
     ])
     .expect("remote card snooze ssh argv must parse");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Card(card_args)) => {
-            assert!(card_args.json);
-            match card_args.command {
-                CardCommands::Snooze {
-                    card_id,
-                    until,
-                    unsnooze,
-                    no_wake_on_activity,
-                    ..
-                } => {
-                    assert_eq!(card_id, "card-9");
-                    assert_eq!(until.as_deref(), Some("1700000060000"));
-                    assert!(!unsnooze);
-                    assert!(no_wake_on_activity);
-                }
-                other => panic!("expected CardCommands::Snooze, got {other:?}"),
+        Some(Commands::Card(card_args)) => match card_args.command {
+            CardCommands::Snooze {
+                card_id,
+                until,
+                unsnooze,
+                no_wake_on_activity,
+                ..
+            } => {
+                assert_eq!(card_id, "card-9");
+                assert_eq!(until.as_deref(), Some("1700000060000"));
+                assert!(!unsnooze);
+                assert!(no_wake_on_activity);
             }
-        }
+            other => panic!("expected CardCommands::Snooze, got {other:?}"),
+        },
         other => panic!("expected Commands::Card, got {other:?}"),
     }
 
@@ -2861,20 +2821,18 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
         "appr-1",
     ])
     .expect("remote inbox approve ssh argv must parse");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Inbox(inbox_args)) => {
-            assert!(inbox_args.json);
-            match inbox_args.command {
-                InboxCommands::Approve {
-                    approval_id,
-                    for_swarm,
-                } => {
-                    assert_eq!(approval_id, "appr-1");
-                    assert!(for_swarm);
-                }
-                other => panic!("expected InboxCommands::Approve, got {other:?}"),
+        Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
+            InboxCommands::Approve {
+                approval_id,
+                for_swarm,
+            } => {
+                assert_eq!(approval_id, "appr-1");
+                assert!(for_swarm);
             }
-        }
+            other => panic!("expected InboxCommands::Approve, got {other:?}"),
+        },
         other => panic!("expected Commands::Inbox, got {other:?}"),
     }
 
@@ -2889,20 +2847,18 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
         "appr-1",
     ])
     .expect("remote inbox deny ssh argv must parse");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Inbox(inbox_args)) => {
-            assert!(inbox_args.json);
-            match inbox_args.command {
-                InboxCommands::Deny {
-                    approval_id,
-                    reason,
-                } => {
-                    assert_eq!(approval_id, "appr-1");
-                    assert_eq!(reason.as_deref(), Some("--injected-flag"));
-                }
-                other => panic!("expected InboxCommands::Deny, got {other:?}"),
+        Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
+            InboxCommands::Deny {
+                approval_id,
+                reason,
+            } => {
+                assert_eq!(approval_id, "appr-1");
+                assert_eq!(reason.as_deref(), Some("--injected-flag"));
             }
-        }
+            other => panic!("expected InboxCommands::Deny, got {other:?}"),
+        },
         other => panic!("expected Commands::Inbox, got {other:?}"),
     }
 }
@@ -2927,17 +2883,15 @@ fn cli_parses_inbox_pair_mobile_and_rejects_retired_mobile_bridge() {
         "--json",
     ])
     .expect("parse pair-mobile");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Inbox(inbox_args)) => {
-            assert!(inbox_args.json);
-            match inbox_args.command {
-                InboxCommands::PairMobile(args) => {
-                    assert!(args.generate_key);
-                    assert_eq!(args.swarm, "sw-mobile");
-                }
-                other => panic!("expected PairMobile, got {other:?}"),
+        Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
+            InboxCommands::PairMobile(args) => {
+                assert!(args.generate_key);
+                assert_eq!(args.swarm, "sw-mobile");
             }
-        }
+            other => panic!("expected PairMobile, got {other:?}"),
+        },
         other => panic!("expected Commands::Inbox, got {other:?}"),
     }
 }
@@ -2946,22 +2900,20 @@ fn cli_parses_inbox_pair_mobile_and_rejects_retired_mobile_bridge() {
 fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_system() {
     let cli = parse_cli_from(["epsilon", "swarm", "archive", "sw-old", "--json"])
         .expect("parse swarm archive");
+    assert!(cli.json);
     match cli.command {
-        Some(Commands::Swarm(sw)) => {
-            assert!(sw.json);
-            match sw.command {
-                SwarmCommands::Archive {
-                    swarm_id,
-                    unarchive,
-                    force,
-                } => {
-                    assert_eq!(swarm_id, "sw-old");
-                    assert!(!unarchive);
-                    assert!(!force);
-                }
-                other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+        Some(Commands::Swarm(sw)) => match sw.command {
+            SwarmCommands::Archive {
+                swarm_id,
+                unarchive,
+                force,
+            } => {
+                assert_eq!(swarm_id, "sw-old");
+                assert!(!unarchive);
+                assert!(!force);
             }
-        }
+            other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+        },
         other => panic!("expected Commands::Swarm, got {other:?}"),
     }
 
@@ -3079,7 +3031,7 @@ fn cli_parses_daemon_install_and_uninstall_flags() {
                 assert_eq!(inst.user.as_deref(), Some("epsilon"));
                 assert_eq!(inst.group.as_deref(), Some("epsilon"));
                 assert!(inst.dry_run);
-                assert!(inst.json);
+                assert!(cli.json);
             }
             other => panic!("expected DaemonAction::Install, got {other:?}"),
         },
@@ -3116,7 +3068,7 @@ fn cli_parses_daemon_install_and_uninstall_flags() {
                 assert_eq!(un.service, DaemonServiceScope::User);
                 assert!(un.purge_env);
                 assert!(un.dry_run);
-                assert!(un.json);
+                assert!(cli.json);
             }
             other => panic!("expected DaemonAction::Uninstall, got {other:?}"),
         },
@@ -3148,7 +3100,7 @@ fn cli_parses_mesh_bootstrap_local_and_remote_ssh_and_rejects_global_node() {
                 assert_eq!(b.iroh_relay.as_deref(), Some("local"));
                 assert!(b.strict_linger);
                 assert!(b.dry_run);
-                assert!(b.json);
+                assert!(local.json);
             }
             other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
         },
@@ -3188,7 +3140,7 @@ fn cli_parses_mesh_bootstrap_local_and_remote_ssh_and_rejects_global_node() {
                 assert_eq!(b.env_file.as_deref(), Some(Path::new("/tmp/secrets.env")));
                 assert!(b.force_env);
                 assert_eq!(b.ssh_port, Some(2222));
-                assert!(b.json);
+                assert!(remote.json);
             }
             other => panic!("expected MeshCommands::Bootstrap, got {other:?}"),
         },
@@ -3605,7 +3557,7 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
             assert_eq!(args.max_lines, Some(150));
             assert_eq!(args.max_bytes, Some(8192));
             assert!(!args.raw);
-            assert!(args.json);
+            assert!(cli.json);
             assert_eq!(args.paths, vec!["src/lib.rs:1-40,210-260", "src/main.rs"]);
         }
         other => panic!("expected Commands::Read, got {other:?}"),
@@ -3723,24 +3675,22 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
         "--json",
     ])
     .expect("parse swarm wait");
+    assert!(wait_cli.json);
     match wait_cli.command {
-        Some(Commands::Swarm(args)) => {
-            assert!(args.json);
-            match args.command {
-                SwarmCommands::Wait {
-                    swarm,
-                    members,
-                    timeout_ms,
-                    any,
-                } => {
-                    assert_eq!(swarm.as_deref(), Some("sw-1"));
-                    assert_eq!(members, vec!["a".to_owned(), "b".to_owned()]);
-                    assert_eq!(timeout_ms, Some(5000));
-                    assert!(any);
-                }
-                other => panic!("expected SwarmCommands::Wait, got {other:?}"),
+        Some(Commands::Swarm(args)) => match args.command {
+            SwarmCommands::Wait {
+                swarm,
+                members,
+                timeout_ms,
+                any,
+            } => {
+                assert_eq!(swarm.as_deref(), Some("sw-1"));
+                assert_eq!(members, vec!["a".to_owned(), "b".to_owned()]);
+                assert_eq!(timeout_ms, Some(5000));
+                assert!(any);
             }
-        }
+            other => panic!("expected SwarmCommands::Wait, got {other:?}"),
+        },
         other => panic!("expected Commands::Swarm, got {other:?}"),
     }
 
@@ -3870,15 +3820,16 @@ fn onboarding_and_project_update_cli_args_parse_cleanly() {
             assert!(args.no_register_project);
             assert!(args.init);
             assert!(args.skip_verify);
-            assert!(args.json);
+            assert!(setup.json);
         }
         other => panic!("expected Setup, got {other:?}"),
     }
 
     let doctor = Cli::try_parse_from(["epsilon", "doctor", "--json"]).expect("parse doctor");
+    assert!(doctor.json);
     assert!(matches!(
         doctor.command,
-        Some(Commands::Doctor(DoctorArgs { json: true }))
+        Some(Commands::Doctor(DoctorArgs {}))
     ));
 
     let init = Cli::try_parse_from([
@@ -3890,12 +3841,12 @@ fn onboarding_and_project_update_cli_args_parse_cleanly() {
         "--json",
     ])
     .expect("init");
+    assert!(init.json);
     assert!(matches!(
         init.command,
         Some(Commands::Init(InitArgs {
             force: true,
             no_register: true,
-            json: true,
             ..
         }))
     ));
@@ -4254,12 +4205,11 @@ fn telemetry_contrast_cli_parses_rejects_remote_and_evaluates_offline() {
         "--strict-exit",
     ])
     .expect("parse telemetry contrast --markdown --strict-exit");
+    assert!(!parsed_md.json);
     match &parsed_md.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json,
             command: crate::telemetry::TelemetryCommands::Contrast(c),
         })) => {
-            assert!(!json);
             assert_eq!(c.file, "trial.json");
             assert!(c.markdown);
             assert!(c.strict_exit);
@@ -4269,12 +4219,11 @@ fn telemetry_contrast_cli_parses_rejects_remote_and_evaluates_offline() {
 
     let parsed_json_stdin = parse_cli_from(["epsilon", "telemetry", "contrast", "-", "--json"])
         .expect("parse telemetry contrast - --json");
+    assert!(parsed_json_stdin.json);
     match &parsed_json_stdin.command {
         Some(Commands::Telemetry(crate::telemetry::TelemetryArgs {
-            json,
             command: crate::telemetry::TelemetryCommands::Contrast(c),
         })) => {
-            assert!(*json);
             assert_eq!(c.file, "-");
             assert!(!c.markdown);
             assert!(!c.strict_exit);
@@ -4606,7 +4555,7 @@ fn cli_parses_top_level_bootstrap_unified_flags_and_enforces_mutual_exclusions()
             assert!(b.no_env);
             assert_eq!(b.label.as_deref(), Some("dev-vm"));
             assert_eq!(b.tier, Some(crate::mesh::BootstrapTrustTierArg::DevServer));
-            assert!(b.json);
+            assert!(remote.json);
         }
         other => panic!("expected Commands::Bootstrap, got {other:?}"),
     }
@@ -4619,7 +4568,7 @@ fn cli_parses_top_level_bootstrap_unified_flags_and_enforces_mutual_exclusions()
             assert!(b.local);
             assert!(b.host.is_none());
             assert!(b.dry_run);
-            assert!(b.json);
+            assert!(local.json);
         }
         other => panic!("expected Commands::Bootstrap, got {other:?}"),
     }
@@ -4711,5 +4660,34 @@ fn cli_parses_top_level_bootstrap_unified_flags_and_enforces_mutual_exclusions()
             .and_then(|t| t.require_local("bootstrap"))
             .is_err(),
         "global --ssh must fail closed on top-level bootstrap"
+    );
+}
+
+#[test]
+fn cli_global_json_works_before_and_after_subcommands_and_cache_is_retired() {
+    // Global `--json` works both before and after subcommand arguments without clap conflicts.
+    for argv in [
+        vec!["epsilon", "--json", "status"],
+        vec!["epsilon", "status", "--json"],
+        vec!["epsilon", "--json", "mcp", "servers"],
+        vec!["epsilon", "mcp", "servers", "--json"],
+        vec!["epsilon", "--json", "models"],
+        vec!["epsilon", "models", "--json"],
+        vec!["epsilon", "--json", "board", "list"],
+        vec!["epsilon", "board", "list", "--json"],
+        vec!["epsilon", "--json", "daemon", "status"],
+        vec!["epsilon", "daemon", "status", "--json"],
+    ] {
+        let parsed =
+            parse_cli_from(&argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert!(parsed.json, "expected global json=true for {argv:?}");
+    }
+
+    // `epsilon cache` is retired from the public CLI surface.
+    let err = parse_cli_from(["epsilon", "cache", "list"])
+        .expect_err("retired `epsilon cache` subcommand must be rejected");
+    assert!(
+        err.to_string().contains("cache"),
+        "expected clap error mentioning `cache`, got: {err}"
     );
 }

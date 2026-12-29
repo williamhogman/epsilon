@@ -19,10 +19,6 @@ use crate::commands::{
 /// Arguments for `epsilon agent`.
 #[derive(Debug, Args)]
 pub struct AgentArgs {
-    /// Emit machine-readable JSON output.
-    #[arg(long, global = true)]
-    pub json: bool,
-
     #[command(subcommand)]
     pub command: AgentCommands,
 }
@@ -350,8 +346,8 @@ pub async fn run_agent_command(
     client: &RpcClient,
     is_remote: bool,
     args: AgentArgs,
+    json_out: bool,
 ) -> CliResult<()> {
-    let json_out = args.json;
     match args.command {
         AgentCommands::List {
             kind,
@@ -803,48 +799,42 @@ mod tests {
             "--json",
         ])
         .expect("agent list parses");
+        assert!(cli_list.json);
         match cli_list.command {
-            Some(Commands::Agent(args)) => {
-                assert!(args.json);
-                match args.command {
-                    AgentCommands::List {
-                        kind,
-                        swarm,
-                        project,
-                    } => {
-                        assert_eq!(kind.as_deref(), Some("swarm_member"));
-                        assert_eq!(swarm.as_deref(), Some("sw-1"));
-                        assert_eq!(project.as_deref(), Some("epsilon"));
-                    }
-                    other => panic!("expected List, got {other:?}"),
+            Some(Commands::Agent(args)) => match args.command {
+                AgentCommands::List {
+                    kind,
+                    swarm,
+                    project,
+                } => {
+                    assert_eq!(kind.as_deref(), Some("swarm_member"));
+                    assert_eq!(swarm.as_deref(), Some("sw-1"));
+                    assert_eq!(project.as_deref(), Some("epsilon"));
                 }
-            }
+                other => panic!("expected List, got {other:?}"),
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
 
         let cli_get = parse_cli_from(["epsilon", "agent", "get", "user-agent", "--json"])
             .expect("agent get parses");
+        assert!(cli_get.json);
         match cli_get.command {
-            Some(Commands::Agent(args)) => {
-                assert!(args.json);
-                match args.command {
-                    AgentCommands::Get { agent_id } => assert_eq!(agent_id, "user-agent"),
-                    other => panic!("expected Get, got {other:?}"),
-                }
-            }
+            Some(Commands::Agent(args)) => match args.command {
+                AgentCommands::Get { agent_id } => assert_eq!(agent_id, "user-agent"),
+                other => panic!("expected Get, got {other:?}"),
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
 
         let cli_tree = parse_cli_from(["epsilon", "agent", "tree", "--swarm", "sw-1"])
             .expect("agent tree parses");
+        assert!(!cli_tree.json);
         match cli_tree.command {
-            Some(Commands::Agent(args)) => {
-                assert!(!args.json);
-                match args.command {
-                    AgentCommands::Tree { swarm } => assert_eq!(swarm.as_deref(), Some("sw-1")),
-                    other => panic!("expected Tree, got {other:?}"),
-                }
-            }
+            Some(Commands::Agent(args)) => match args.command {
+                AgentCommands::Tree { swarm } => assert_eq!(swarm.as_deref(), Some("sw-1")),
+                other => panic!("expected Tree, got {other:?}"),
+            },
             other => panic!("expected Agent, got {other:?}"),
         }
     }
@@ -903,7 +893,7 @@ mod tests {
         let (reader, writer) = tokio::io::split(client);
         let rpc = RpcClient::connect_io(reader, writer);
         let (result, bytes) = tokio::join!(
-            async move { run_agent_command(&rpc, is_remote, args).await },
+            async move { run_agent_command(&rpc, is_remote, args, false).await },
             async move { peer.read(&mut [0]).await.expect("inspect RPC stream") },
         );
         assert_eq!(bytes, 0, "unexpected RPC for {reason}");
@@ -954,7 +944,6 @@ mod tests {
         ] {
             let flags: Vec<_> = skills.into_iter().flat_map(|s| ["--skill", s]).collect();
             let args = AgentArgs {
-                json: true,
                 command: AgentCommands::Spawn(pinned_user_agent(&flags)),
             };
             assert_no_spawn_rpc(args, false, "--skill").await;

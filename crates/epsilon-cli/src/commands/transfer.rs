@@ -446,7 +446,11 @@ pub(super) fn parse_cp_endpoints<'a>(src: &'a str, dst: &'a str) -> CliResult<Cp
     }
 }
 
-pub(super) async fn run_cp_command(transport: &DaemonTransport, args: CpArgs) -> CliResult<()> {
+pub(super) async fn run_cp_command(
+    transport: &DaemonTransport,
+    args: CpArgs,
+    json_out: bool,
+) -> CliResult<()> {
     let chunk_size = resolve_chunk_size(args.chunk_size)?;
     let direction = parse_cp_endpoints(&args.src, &args.dst)?;
 
@@ -494,7 +498,7 @@ pub(super) async fn run_cp_command(transport: &DaemonTransport, args: CpArgs) ->
             let summary =
                 upload_bytes_chunked(conn.client(), &workspace, remote_rel, &bytes, chunk_size)
                     .await?;
-            if args.json {
+            if json_out {
                 print_json(&json!({
                     "direction": "upload",
                     "transfer_id": summary.transfer_id,
@@ -522,7 +526,7 @@ pub(super) async fn run_cp_command(transport: &DaemonTransport, args: CpArgs) ->
             let summary =
                 download_bytes_chunked(conn.client(), &workspace, remote_rel, chunk_size).await?;
             write_local_file_atomic(local_dst, &summary.payload)?;
-            if args.json {
+            if json_out {
                 print_json(&json!({
                     "direction": "download",
                     "workspace": workspace,
@@ -622,6 +626,7 @@ async fn ensure_local_git_repo(repo_dir: &Path) -> CliResult<()> {
 pub(super) async fn run_git_sync_command(
     transport: &DaemonTransport,
     args: GitSyncArgs,
+    json: bool,
 ) -> CliResult<()> {
     match args.command {
         GitSyncCommands::Push {
@@ -630,7 +635,6 @@ pub(super) async fn run_git_sync_command(
             branch,
             repo,
             chunk_size,
-            json,
         } => {
             validate_git_ref(&git_ref).map_err(|err| CliError::Usage(err.message))?;
             let chunk_size = resolve_chunk_size(chunk_size)?;
@@ -745,7 +749,6 @@ pub(super) async fn run_git_sync_command(
             branch,
             repo,
             chunk_size,
-            json,
         } => {
             validate_git_ref(&git_ref).map_err(|err| CliError::Usage(err.message))?;
             let explicit_branch = match branch {

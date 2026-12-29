@@ -1,9 +1,7 @@
 //! Native direct Gemini REST/SSE client implementing `epsilon_core::ModelClient` (ADR 0009, PR-07).
 
 pub mod auth;
-pub mod cache;
 pub mod client;
-pub mod files;
 pub mod models;
 pub mod sse;
 pub mod wire;
@@ -16,15 +14,8 @@ pub use auth::{
     ENV_GOOGLE_OAUTH_ACCESS_TOKEN, GcloudAdcTokenProvider, GeminiAuth, QUOTA_PROJECT_HEADER,
     StaticTokenProvider, TokenProvider,
 };
-pub use cache::{
-    CachedContent, CachedContentUsageMetadata, CreateCachedContentRequest,
-    ListCachedContentsResponse, UpdateCachedContentRequest,
-};
 pub use client::{
     GeminiClient, HttpTransportConfig, RetryPolicy, is_retryable_status, parse_retry_after,
-};
-pub use files::{
-    GeminiFile, GeminiFileState, ListFilesResponse, UploadFileMetadata, UploadFileRequest,
 };
 pub use models::{GeminiModelInfo, ListModelsResponse, MAX_MODEL_LIST_PAGES};
 pub use sse::{MAX_SSE_EVENT_BYTES, SseFrame, SseParser};
