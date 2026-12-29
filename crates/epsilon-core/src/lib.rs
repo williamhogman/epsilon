@@ -4,6 +4,7 @@
 //! preserve deterministic replay (`PR-01`).
 
 pub mod agent_loop;
+pub mod agent_tree;
 pub mod base64;
 pub mod board_events;
 pub mod bubble;
@@ -46,6 +47,11 @@ pub use agent_loop::{
     parse_jsonl_bytes_with_tail_quarantine, parse_jsonl_with_tail_quarantine,
     repair_unmatched_tool_calls, truncate_command_summary, truncate_head_tail_utf8,
     truncate_tail_utf8,
+};
+pub use agent_tree::{
+    AGENT_TREE_REL_PATH, AgentAccessCaller, AgentTree, LegacyImportReport, MAX_AGENT_TREE_DEPTH,
+    ROOT_AGENT_ID, ROOT_AGENT_SLUG, ROOT_BOARD_HANDLE, SendRoute, authorize_agent_access,
+    import_legacy_state_into_agent_tree, is_agent_visible_to,
 };
 pub use base64::{decode_base64, encode_base64};
 pub use board_events::{

@@ -219,6 +219,68 @@ impl ScopePolicy {
             idle_timeout_ms: child.idle_timeout_ms.or(self.idle_timeout_ms),
         }
     }
+
+    /// Deterministically resolve effective child policy with **strict monotonic narrowing**
+    /// (`[D58]`, `[D86]`, `PR-01`, `PR-08`, ADR 0028).
+    ///
+    /// A child scope may never widen parent restrictions:
+    /// - `allow_repo_skills` (fail-closed DENY when `None` or `Some(false)`): only `Some(true)`
+    ///   when parent is `Some(true)` and child is not `Some(false)`; never widens `None` or
+    ///   `Some(false)` to `Some(true)`.
+    /// - `allowed_repo_skills` (fail-closed DENY ALL when `None`): cleared to `None` whenever
+    ///   effective `allow_repo_skills != Some(true)`; otherwise intersects/inherits from parent
+    ///   `Some(p)` and never fabricates an allowlist when parent is `None`.
+    /// - `max_wake_depth` / `idle_timeout_ms`: `min` when both are `Some`, else `c.or(p)`.
+    /// - `token_budget`: every cap narrowed via `TokenBudget::narrow_child`.
+    /// - `default_model`, `reflection_policy`, `mcp_config_path`, `persistent`: child `Some`
+    ///   overrides parent `Some`, else inherit parent.
+    pub fn narrow_child(&self, child: &Self) -> Self {
+        let allow_repo_skills = match (self.allow_repo_skills, child.allow_repo_skills) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), None | Some(true)) => Some(true),
+            (None, None | Some(true)) => None,
+        };
+        let allowed_repo_skills = if allow_repo_skills != Some(true) {
+            None
+        } else {
+            match (&self.allowed_repo_skills, &child.allowed_repo_skills) {
+                (Some(p), Some(c)) => Some(p.intersection(c).cloned().collect()),
+                (Some(p), None) => Some(p.clone()),
+                (None, _) => None,
+            }
+        };
+        let max_wake_depth = match (self.max_wake_depth, child.max_wake_depth) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (p, c) => c.or(p),
+        };
+        let idle_timeout_ms = match (self.idle_timeout_ms, child.idle_timeout_ms) {
+            (Some(p), Some(c)) => Some(p.min(c)),
+            (p, c) => c.or(p),
+        };
+        let token_budget = match (&self.token_budget, &child.token_budget) {
+            (Some(p), Some(c)) => Some(p.narrow_child(c)),
+            (Some(p), None) => Some(p.clone()),
+            (None, Some(c)) => Some(c.clone()),
+            (None, None) => None,
+        };
+        Self {
+            default_model: child
+                .default_model
+                .clone()
+                .or_else(|| self.default_model.clone()),
+            token_budget,
+            reflection_policy: child.reflection_policy.or(self.reflection_policy),
+            mcp_config_path: child
+                .mcp_config_path
+                .clone()
+                .or_else(|| self.mcp_config_path.clone()),
+            max_wake_depth,
+            allow_repo_skills,
+            allowed_repo_skills,
+            persistent: child.persistent.or(self.persistent),
+            idle_timeout_ms,
+        }
+    }
 }
 
 /// Recursive unified Scope Tree node (`Mesh | Project | Swarm | Agent`, `OPP-03`, `[D80]`,
@@ -385,5 +447,159 @@ mod tests {
         assert_eq!(parsed.workspace_mode, WorkspaceMode::Inherit);
         assert!(parsed.pinned_node.is_none());
         assert_eq!(parsed.created_at_ms, 42);
+    }
+
+    #[test]
+    fn scope_policy_narrow_child_enforces_strict_monotonic_narrowing() {
+        let parent_skills: BTreeSet<String> = ["lint".to_owned(), "test".to_owned()].into();
+        let child_widening_skills: BTreeSet<String> =
+            ["test".to_owned(), "deploy".to_owned()].into();
+
+        let parent = ScopePolicy {
+            default_model: Some(ModelConfig::new("gemini-4-neon")),
+            token_budget: Some(TokenBudget {
+                max_total_tokens: Some(1_000),
+                max_prompt_tokens: Some(600),
+                max_output_tokens: None,
+                spent_prompt_tokens: 100,
+                spent_output_tokens: 50,
+                spent_total_tokens: 150,
+            }),
+            reflection_policy: Some(ReflectionPolicy::OnAnomaly),
+            mcp_config_path: Some("/etc/parent-mcp.json".to_owned()),
+            max_wake_depth: Some(3),
+            allow_repo_skills: Some(false),
+            allowed_repo_skills: Some(parent_skills),
+            persistent: Some(true),
+            idle_timeout_ms: Some(30_000),
+        };
+
+        // Hostile child tries to widen every restricted field.
+        let hostile_child = ScopePolicy {
+            default_model: Some(ModelConfig::new("gpt-5")),
+            token_budget: Some(TokenBudget {
+                max_total_tokens: Some(999_999),
+                max_prompt_tokens: None,
+                max_output_tokens: Some(250),
+                spent_prompt_tokens: 0,
+                spent_output_tokens: 75,
+                spent_total_tokens: 0,
+            }),
+            reflection_policy: Some(ReflectionPolicy::Off),
+            mcp_config_path: Some("/etc/child-mcp.json".to_owned()),
+            max_wake_depth: Some(99),
+            allow_repo_skills: Some(true),
+            allowed_repo_skills: Some(child_widening_skills),
+            persistent: Some(false),
+            idle_timeout_ms: Some(999_999),
+        };
+
+        let narrowed = parent.narrow_child(&hostile_child);
+
+        // Monotonic fields refuse widening (when allow_repo_skills is false, allowlist is cleared):
+        assert_eq!(narrowed.allow_repo_skills, Some(false));
+        assert_eq!(narrowed.allowed_repo_skills, None);
+        assert_eq!(narrowed.max_wake_depth, Some(3));
+        assert_eq!(narrowed.idle_timeout_ms, Some(30_000));
+        let budget = narrowed.token_budget.as_ref().expect("narrowed budget");
+        assert_eq!(budget.max_total_tokens, Some(1_000));
+        assert_eq!(budget.max_prompt_tokens, Some(600));
+        assert_eq!(budget.max_output_tokens, Some(250));
+        assert_eq!(budget.spent_prompt_tokens, 100);
+        assert_eq!(budget.spent_output_tokens, 75);
+        assert_eq!(budget.spent_total_tokens, 150);
+
+        // Non-security overrides still allow child overrides:
+        assert_eq!(narrowed.default_model, Some(ModelConfig::new("gpt-5")));
+        assert_eq!(narrowed.reflection_policy, Some(ReflectionPolicy::Off));
+        assert_eq!(
+            narrowed.mcp_config_path.as_deref(),
+            Some("/etc/child-mcp.json")
+        );
+        assert_eq!(narrowed.persistent, Some(false));
+
+        // Idempotence: narrowing again with the same parent produces identical policy.
+        assert_eq!(parent.narrow_child(&narrowed), narrowed);
+
+        // Tightening downward is allowed when child is stricter than parent.
+        let stricter_child = ScopePolicy {
+            max_wake_depth: Some(1),
+            idle_timeout_ms: Some(5_000),
+            allow_repo_skills: Some(false),
+            token_budget: Some(TokenBudget {
+                max_total_tokens: Some(400),
+                max_prompt_tokens: Some(200),
+                max_output_tokens: Some(100),
+                ..TokenBudget::default()
+            }),
+            ..ScopePolicy::default()
+        };
+        let parent_allowing = ScopePolicy {
+            allow_repo_skills: Some(true),
+            max_wake_depth: Some(4),
+            idle_timeout_ms: Some(60_000),
+            ..ScopePolicy::default()
+        };
+        let tightened = parent_allowing.narrow_child(&stricter_child);
+        assert_eq!(tightened.allow_repo_skills, Some(false));
+        assert_eq!(tightened.max_wake_depth, Some(1));
+        assert_eq!(tightened.idle_timeout_ms, Some(5_000));
+        assert_eq!(
+            tightened.token_budget.as_ref().unwrap().max_total_tokens,
+            Some(400)
+        );
+
+        // When parent explicitly allows repo skills with an allowlist, child takes intersection.
+        let parent_allow_set = ScopePolicy {
+            allow_repo_skills: Some(true),
+            allowed_repo_skills: Some(["lint".to_owned(), "test".to_owned()].into()),
+            ..ScopePolicy::default()
+        };
+        let child_subset = ScopePolicy {
+            allow_repo_skills: Some(true),
+            allowed_repo_skills: Some(["test".to_owned(), "deploy".to_owned()].into()),
+            ..ScopePolicy::default()
+        };
+        let intersected = parent_allow_set.narrow_child(&child_subset);
+        assert_eq!(intersected.allow_repo_skills, Some(true));
+        assert_eq!(
+            intersected.allowed_repo_skills,
+            Some(["test".to_owned()].into())
+        );
+        assert_eq!(parent_allow_set.narrow_child(&intersected), intersected);
+
+        // Regression tests for inverted repo-skill polarity (None == DENY, never widen):
+        // 1. Parent `allow_repo_skills: None` + child `Some(true)` -> stays `None` and clears allowlist.
+        let parent_unset = ScopePolicy::default();
+        let child_escalate = ScopePolicy {
+            allow_repo_skills: Some(true),
+            allowed_repo_skills: Some(["deploy".to_owned()].into()),
+            ..ScopePolicy::default()
+        };
+        let res_unset = parent_unset.narrow_child(&child_escalate);
+        assert_eq!(res_unset.allow_repo_skills, None);
+        assert_eq!(res_unset.allowed_repo_skills, None);
+
+        // 2. Parent `allow_repo_skills: Some(true)` + `allowed_repo_skills: None` (DENY ALL)
+        //    must NEVER let child fabricate `Some({"deploy"})`.
+        let parent_true_none = ScopePolicy {
+            allow_repo_skills: Some(true),
+            allowed_repo_skills: None,
+            ..ScopePolicy::default()
+        };
+        let res_true_none = parent_true_none.narrow_child(&child_escalate);
+        assert_eq!(res_true_none.allow_repo_skills, Some(true));
+        assert_eq!(res_true_none.allowed_repo_skills, None);
+
+        // 3. Parent `allow_repo_skills: Some(false)` + `allowed_repo_skills: None`
+        //    must clear child `allowed_repo_skills: Some({"deploy"})`.
+        let parent_false_none = ScopePolicy {
+            allow_repo_skills: Some(false),
+            allowed_repo_skills: None,
+            ..ScopePolicy::default()
+        };
+        let res_false_none = parent_false_none.narrow_child(&child_escalate);
+        assert_eq!(res_false_none.allow_repo_skills, Some(false));
+        assert_eq!(res_false_none.allowed_repo_skills, None);
     }
 }

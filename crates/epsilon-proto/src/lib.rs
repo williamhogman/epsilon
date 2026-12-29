@@ -30,9 +30,11 @@ pub mod tool;
 pub mod user_agent;
 
 pub use agent::{
-    AgentDisposition, AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode, BlockReason,
+    AGENT_TREE_SCHEMA_VERSION, AgentDisposition, AgentId, AgentKind, AgentLifecycleState,
+    AgentNode, AgentRecord, AgentTreeNode, AgentTreeSnapshot, BlockReason, BoardBinding,
     DrainInterruptPhase, DrainPhase, DrainPolicy, DrainSnapshot, InboxItem, InboxItemKind,
-    SideEffectSafety, TerminalKind, WaitReason,
+    LiveTurnPhase, MAX_AGENT_SLUG_LEN, PrivacyBoundary, SideEffectSafety, TerminalKind, WaitReason,
+    validate_agent_slug,
 };
 pub use artifact::{
     ArtifactBlobMeta, ArtifactBlobRef, ArtifactEntry, ArtifactGcParams, ArtifactGcReport,

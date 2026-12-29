@@ -172,6 +172,28 @@ impl TokenBudget {
         }
         None
     }
+
+    /// Monotonically narrow a child [`TokenBudget`] against this parent budget (`[D58]`,
+    /// `PR-08`, ADR 0028).
+    ///
+    /// A child can tighten any `max_*` cap (`min`), or add a cap where the parent had none,
+    /// but can NEVER raise or erase a parent cap or lower cumulative `spent_*` counters.
+    pub fn narrow_child(&self, child: &Self) -> Self {
+        fn narrow_cap(parent: Option<u64>, child: Option<u64>) -> Option<u64> {
+            match (parent, child) {
+                (Some(p), Some(c)) => Some(p.min(c)),
+                (p, c) => c.or(p),
+            }
+        }
+        Self {
+            max_total_tokens: narrow_cap(self.max_total_tokens, child.max_total_tokens),
+            max_prompt_tokens: narrow_cap(self.max_prompt_tokens, child.max_prompt_tokens),
+            max_output_tokens: narrow_cap(self.max_output_tokens, child.max_output_tokens),
+            spent_prompt_tokens: self.spent_prompt_tokens.max(child.spent_prompt_tokens),
+            spent_output_tokens: self.spent_output_tokens.max(child.spent_output_tokens),
+            spent_total_tokens: self.spent_total_tokens.max(child.spent_total_tokens),
+        }
+    }
 }
 
 /// Discriminant between a git-backed code `Repo` project and a repo-less Life `Area` space
