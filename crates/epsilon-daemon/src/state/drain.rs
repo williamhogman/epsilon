@@ -3,7 +3,6 @@
 //! and startup session resumption (`[D63]`, `[D35]`, `#7 §4.1–§4.2`, `F2-C7`, `F2-C8`, `LB-5`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -3145,49 +3144,15 @@ fn sanitize_salvage_name(raw: &str) -> String {
 fn write_drain_revive_manifest_sync(
     home_dir: &Path,
     final_path: &Path,
-    seq: u64,
+    _seq: u64,
     created_at_ms: u64,
     entries: &[DrainReviveEntry],
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(home_dir)?;
     let manifest = DrainReviveManifest {
         version: DRAIN_REVIVE_SCHEMA_VERSION,
         created_at_ms,
         entries: entries.to_vec(),
     };
-    let payload = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| std::io::Error::other(format!("serialize drain manifest: {err}")))?;
-
-    let tmp_name = format!(".{DRAIN_REVIVE_FILENAME}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = home_dir.join(tmp_name);
-
-    let write_result = (|| -> std::io::Result<()> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            let f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?;
-            std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
-            f
-        };
-        #[cfg(not(unix))]
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, final_path)?;
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_result
+    crate::private_io::write_private_json_atomic(home_dir, final_path, &manifest)
+        .map_err(|err| std::io::Error::other(err.to_string()))
 }

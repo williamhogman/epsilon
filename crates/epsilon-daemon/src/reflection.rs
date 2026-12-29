@@ -6,11 +6,10 @@
 //! - `reflections.jsonl`: append-only `ReflectionRecord` outcomes (`nothing_notable` or `defects_found`)
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_core::reflection::{
     BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CausalProvenanceRegistry,
@@ -43,7 +42,10 @@ use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
-use crate::mesh_rpc::ensure_private_dir_created;
+use crate::private_io::{
+    append_private_jsonl_line, open_readonly_regular_no_follow, read_private_json_or_default,
+    write_private_json_atomic, write_private_json_compact_atomic, write_private_jsonl_atomic,
+};
 use crate::state::{
     DaemonState, PendingSessionWork, error_codes, map_core_err, parse_optional_params,
     parse_params, project_key_for_workspace, validate_id_slug,
@@ -62,8 +64,6 @@ const MAX_REFLECTION_STATE_BYTES: usize = 2 * 1024 * 1024;
 /// Serialized compactly (`serde_json::to_vec`) so multiple full 4,096-entry subscriptions with
 /// 64-hex `PeerId`s and `delivered_op_meta` always persist and reload cleanly across restarts.
 const MAX_SUBSCRIPTION_CURSORS_BYTES: usize = 16 * 1024 * 1024;
-
-static TELEMETRY_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum bytes read from `skills/self-reflect/SKILL.md` when briefing a reflector (`PR-08`).
 const MAX_REFLECT_SKILL_BYTES: usize = 32 * 1024;
@@ -3125,60 +3125,6 @@ fn truncate_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn ensure_non_symlink_regular_or_missing(path: &Path) -> CoreResult<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing to access symlink telemetry file '{}'",
-                    path.display()
-                )));
-            }
-            if !meta.is_file() {
-                return Err(CoreError::InvalidState(format!(
-                    "expected regular telemetry file at '{}'",
-                    path.display()
-                )));
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CoreError::Io(format!(
-            "failed to inspect telemetry file '{}': {err}",
-            path.display()
-        ))),
-    }
-}
-
-fn open_readonly_no_follow(path: &Path) -> CoreResult<fs::File> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let file = opts.open(path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to open telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    let meta = file.metadata().map_err(|err| {
-        CoreError::Io(format!(
-            "failed to stat telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(CoreError::InvalidState(format!(
-            "telemetry path '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    Ok(file)
-}
-
 /// Decode valid UTF-8 from `raw` bounded to at most `max_bytes`, truncating strictly on a
 /// UTF-8 character boundary (never mid-character) and failing closed (`None`) on invalid UTF-8
 /// (`PR-08`). Callers should read up to `max_bytes + 4` bytes so any multi-byte character
@@ -3236,346 +3182,18 @@ fn read_trusted_self_reflect_skill(root: &Path, max_bytes: usize) -> Option<Stri
     if file_meta.file_type().is_symlink() || !file_meta.is_file() {
         return None;
     }
-    let file = open_readonly_no_follow(&candidate).ok()?;
+    let file = open_readonly_regular_no_follow(&candidate).ok()??;
     let mut raw = Vec::new();
     let read_cap = max_bytes.saturating_add(4);
     file.take(read_cap as u64).read_to_end(&mut raw).ok()?;
     decode_utf8_prefix_bounded(&raw, max_bytes)
 }
 
-/// Fsync a non-symlink directory fd so newly created or renamed directory entries are crash-durable.
-fn sync_dir(dir: &Path) -> CoreResult<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        let dir_file = opts.open(dir).map_err(|err| {
-            CoreError::Io(format!(
-                "failed to open telemetry directory '{}' for fsync: {err}",
-                dir.display()
-            ))
-        })?;
-        dir_file.sync_all().map_err(|err| {
-            CoreError::Io(format!(
-                "failed to fsync telemetry directory '{}': {err}",
-                dir.display()
-            ))
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
-}
-
-/// Append one compact JSONL line to a private `0600` non-symlink file inside a `0700` dir (`PR-08`).
-pub(crate) fn append_private_jsonl_line<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    value: &T,
-) -> CoreResult<()> {
-    ensure_private_dir_created(dir)?;
-    let existed = ensure_non_symlink_regular_or_missing(path)?;
-
-    let mut line = serde_json::to_string(value).map_err(|err| {
-        CoreError::InvalidEntry(format!("serialize telemetry JSONL failed: {err}"))
-    })?;
-    line.push('\n');
-
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts.open(path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to open telemetry file '{}' for append: {err}",
-            path.display()
-        ))
-    })?;
-    let meta = file.metadata().map_err(|err| {
-        CoreError::Io(format!(
-            "failed to stat telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    if !meta.is_file() {
-        return Err(CoreError::InvalidState(format!(
-            "telemetry path '{}' is not a regular file",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o777 != 0o600 {
-            let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-        }
-    }
-
-    file.write_all(line.as_bytes()).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to append to telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    file.flush().map_err(|err| {
-        CoreError::Io(format!(
-            "failed to flush telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    file.sync_data().map_err(|err| {
-        CoreError::Io(format!(
-            "failed to sync telemetry file '{}': {err}",
-            path.display()
-        ))
-    })?;
-    if !existed {
-        sync_dir(path.parent().unwrap_or(dir))?;
-    }
-    Ok(())
-}
-
-/// Read all JSONL entries from a private non-symlink file with bounded size (`PR-08`).
 pub(crate) fn read_private_jsonl_lines<T: DeserializeOwned>(
     dir: &Path,
     path: &Path,
 ) -> CoreResult<Vec<T>> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing to traverse symlink telemetry directory '{}'",
-                    dir.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::InvalidState(format!(
-                    "expected telemetry directory at '{}'",
-                    dir.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(CoreError::Io(format!(
-                "failed to inspect telemetry directory '{}': {err}",
-                dir.display()
-            )));
-        }
-    }
-
-    if !ensure_non_symlink_regular_or_missing(path)? {
-        return Ok(Vec::new());
-    }
-
-    let file = open_readonly_no_follow(path)?;
-    let mut raw = Vec::new();
-    file.take((MAX_TELEMETRY_FILE_BYTES + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|err| {
-            CoreError::Io(format!(
-                "failed to read telemetry file '{}': {err}",
-                path.display()
-            ))
-        })?;
-    if raw.len() > MAX_TELEMETRY_FILE_BYTES {
-        return Err(CoreError::InvalidState(format!(
-            "telemetry file '{}' exceeds max {MAX_TELEMETRY_FILE_BYTES} bytes",
-            path.display()
-        )));
-    }
-    let text = String::from_utf8(raw).map_err(|err| {
-        CoreError::InvalidState(format!(
-            "telemetry file '{}' is not valid UTF-8: {err}",
-            path.display()
-        ))
-    })?;
-
-    let mut out = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: T = serde_json::from_str(trimmed).map_err(|err| {
-            CoreError::InvalidState(format!(
-                "corrupt JSONL line {} in '{}': {err}",
-                idx + 1,
-                path.display()
-            ))
-        })?;
-        out.push(parsed);
-    }
-    Ok(out)
-}
-
-/// Atomically persist `bytes` to a private `0600` non-symlink file via temp file + `sync_all` +
-/// `rename` + parent-directory `fsync` inside a `0700` directory (`PR-08`).
-fn write_private_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> CoreResult<()> {
-    ensure_private_dir_created(dir)?;
-    let _ = ensure_non_symlink_regular_or_missing(path)?;
-
-    let base = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-        .unwrap_or("telemetry");
-    let seq = TELEMETRY_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = dir.join(format!(".{base}.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed to create temp telemetry file '{}': {err}",
-            tmp_path.display()
-        ))
-    })?;
-    if let Err(err) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CoreError::Io(format!(
-            "failed to write temp telemetry file '{}': {err}",
-            tmp_path.display()
-        )));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CoreError::Io(format!(
-            "failed to commit telemetry file '{}': {err}",
-            path.display()
-        )));
-    }
-    sync_dir(path.parent().unwrap_or(dir))?;
-    Ok(())
-}
-
-/// Crash-safe atomic rewrite of a private `0600` JSONL file (`PR-08`).
-pub(crate) fn write_private_jsonl_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    rows: &[T],
-) -> CoreResult<()> {
-    let mut buf = Vec::new();
-    for row in rows {
-        let line = serde_json::to_string(row).map_err(|err| {
-            CoreError::InvalidEntry(format!("serialize telemetry JSONL failed: {err}"))
-        })?;
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-    }
-    write_private_bytes_atomic(dir, path, &buf)
-}
-
-/// Read a private non-symlink JSON file (bounded by `max_bytes`, fail-closed on symlink or corrupt
-/// JSON) returning `T::default()` when missing (`PR-08`).
-pub(crate) fn read_private_json_or_default<T: DeserializeOwned + Default>(
-    dir: &Path,
-    path: &Path,
-    max_bytes: usize,
-) -> CoreResult<T> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::InvalidState(format!(
-                    "refusing to traverse symlink telemetry directory '{}'",
-                    dir.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(CoreError::InvalidState(format!(
-                    "expected telemetry directory at '{}'",
-                    dir.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(T::default()),
-        Err(err) => {
-            return Err(CoreError::Io(format!(
-                "failed to inspect telemetry directory '{}': {err}",
-                dir.display()
-            )));
-        }
-    }
-
-    if !ensure_non_symlink_regular_or_missing(path)? {
-        return Ok(T::default());
-    }
-
-    let file = open_readonly_no_follow(path)?;
-    let mut raw = Vec::new();
-    file.take((max_bytes + 1) as u64)
-        .read_to_end(&mut raw)
-        .map_err(|err| {
-            CoreError::Io(format!(
-                "failed to read telemetry JSON '{}': {err}",
-                path.display()
-            ))
-        })?;
-    if raw.len() > max_bytes {
-        return Err(CoreError::InvalidState(format!(
-            "telemetry JSON '{}' exceeds max {max_bytes} bytes",
-            path.display()
-        )));
-    }
-    serde_json::from_slice(&raw).map_err(|err| {
-        CoreError::InvalidState(format!(
-            "corrupt telemetry JSON in '{}': {err}",
-            path.display()
-        ))
-    })
-}
-
-/// Crash-safe atomic write of a private `0600` JSON file (`PR-08`).
-pub(crate) fn write_private_json_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    value: &T,
-) -> CoreResult<()> {
-    let mut bytes = serde_json::to_vec_pretty(value).map_err(|err| {
-        CoreError::InvalidEntry(format!("serialize telemetry JSON failed: {err}"))
-    })?;
-    bytes.push(b'\n');
-    write_private_bytes_atomic(dir, path, &bytes)
-}
-
-/// Crash-safe atomic write of a compact private `0600` JSON file bounded by `max_bytes` (`PR-08`).
-pub(crate) fn write_private_json_compact_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    value: &T,
-    max_bytes: usize,
-) -> CoreResult<()> {
-    let mut bytes = serde_json::to_vec(value).map_err(|err| {
-        CoreError::InvalidEntry(format!("serialize telemetry JSON failed: {err}"))
-    })?;
-    bytes.push(b'\n');
-    if bytes.len() > max_bytes {
-        return Err(CoreError::InvalidState(format!(
-            "refusing to write oversized telemetry JSON '{}' ({} bytes > max {max_bytes} bytes)",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    write_private_bytes_atomic(dir, path, &bytes)
+    crate::private_io::read_private_jsonl_lines(dir, path, MAX_TELEMETRY_FILE_BYTES as u64)
 }
 
 fn merge_session_and_turn_provenance(

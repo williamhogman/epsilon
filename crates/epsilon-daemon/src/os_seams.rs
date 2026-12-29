@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,11 +16,11 @@ use epsilon_core::{
     DEFAULT_BASH_TAIL_MAX_BYTES, ProcessRunner, RngSource, WorkspaceFs, should_open_bash_stdin,
     truncate_tail_utf8,
 };
-use epsilon_proto::{DirenvMode, EntryId, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
+use epsilon_proto::{DirenvMode, SessionId, StreamChannel, TaskId, TaskInfo, TaskState};
 
 use crate::direnv::{DirenvConfig, DirenvDelta, DirenvResolution, OsDirenvResolver};
+use crate::private_io;
 use futures::channel::mpsc::UnboundedSender;
-use serde::{Deserialize, Serialize};
 use tokio::fs::{self, File, OpenOptions};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
@@ -245,7 +245,6 @@ impl RngSource for SystemRng {
 /// fsync on new file creation while failing closed on symlinks.
 #[derive(Debug, Default)]
 pub struct OsWorkspaceFs {
-    tmp_counter: AtomicU64,
     append_locks: StdMutex<BTreeMap<String, Arc<AsyncMutex<()>>>>,
 }
 
@@ -264,139 +263,6 @@ impl OsWorkspaceFs {
                 .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
         )
     }
-
-    /// Atomically persist a [`DurableManifest`] under this `OsWorkspaceFs`'s per-path lock
-    /// using private `0600` + `O_NOFOLLOW` + `sync_data()` + parent-dir `fsync` (`ADR 0021`).
-    pub async fn write_durable_manifest(
-        &self,
-        path: &str,
-        manifest: &DurableManifest,
-    ) -> CoreResult<()> {
-        let lock = self.lock_for_path(path);
-        let _guard = lock.lock().await;
-        write_durable_manifest(Path::new(path), manifest).await
-    }
-
-    /// Read and validate a [`DurableManifest`] under this `OsWorkspaceFs`'s per-path lock
-    /// using `O_NOFOLLOW` (`ADR 0021`, `PR-08`).
-    pub async fn read_durable_manifest(&self, path: &str) -> CoreResult<DurableManifest> {
-        let lock = self.lock_for_path(path);
-        let _guard = lock.lock().await;
-        read_durable_manifest(Path::new(path)).await
-    }
-}
-
-/// Maximum serialized byte size accepted when reading a [`DurableManifest`] (`PR-08`).
-const MAX_DURABLE_MANIFEST_BYTES: u64 = 1024 * 1024;
-
-/// Atomic durable manifest binding `(session_head, memory_blob_sha256, lease_epoch)` together
-/// so power loss or process crashes can never tear session tip, durable memory hash, and
-/// active-writer lease epoch (`ADR 0021`, `OPP-11`, `PR-02`, `PR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DurableManifest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_head: Option<EntryId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_blob_sha256: Option<String>,
-    pub lease_epoch: u64,
-}
-
-impl DurableManifest {
-    /// Fail-closed structural validation (`PR-08`).
-    pub fn validate(&self) -> CoreResult<()> {
-        if let Some(ref head) = self.session_head {
-            let s = head.as_str();
-            if s.trim().is_empty() || s.chars().any(|c| c == '\0' || c.is_control()) {
-                return Err(CoreError::InvalidEntry(
-                    "durable manifest session_head must be non-empty without control characters"
-                        .to_owned(),
-                ));
-            }
-        }
-        if let Some(ref sha) = self.memory_blob_sha256
-            && (sha.len() != 64 || !sha.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
-        {
-            return Err(CoreError::InvalidEntry(
-                "durable manifest memory_blob_sha256 must be exactly 64 lowercase hex characters"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// Atomically persist a [`DurableManifest`] using private `0600` mode, `O_NOFOLLOW`,
-/// `sync_data()`, atomic rename, and parent-directory `fsync` (`ADR 0021`, `PR-08`).
-pub async fn write_durable_manifest(path: &Path, manifest: &DurableManifest) -> CoreResult<()> {
-    manifest.validate()?;
-    let path_str = path.to_string_lossy();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-        .ok_or_else(|| CoreError::Io(format!("{path_str}: invalid manifest file name")))?;
-    ensure_parent_dir(path).await?;
-
-    let mut payload = serde_json::to_vec(manifest)
-        .map_err(|err| CoreError::InvalidEntry(format!("serialize durable manifest: {err}")))?;
-    payload.push(b'\n');
-
-    let parent = non_empty_parent(path);
-    let nonce = rand::random::<u64>();
-    let tmp_path = parent.join(format!(
-        ".{file_name}.manifest-tmp-{}-{nonce:016x}",
-        std::process::id()
-    ));
-
-    write_bytes_via_tmp(path, &tmp_path, &payload).await
-}
-
-/// Read and validate a [`DurableManifest`] fail-closed using `O_NOFOLLOW` so symlinks are
-/// rejected without traversal (`ADR 0021`, `PR-08`).
-pub async fn read_durable_manifest(path: &Path) -> CoreResult<DurableManifest> {
-    let path_str = path.to_string_lossy();
-    let exists = reject_symlink_or_non_regular(path).await?;
-    if !exists {
-        return Err(CoreError::NotFound(path_str.into_owned()));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(path)
-        .await
-        .map_err(|err| map_fs_err(&path_str, err))?;
-
-    let meta = file
-        .metadata()
-        .await
-        .map_err(|err| map_fs_err(&path_str, err))?;
-    if !meta.is_file() {
-        return Err(CoreError::Io(format!(
-            "{path_str}: manifest target is not a regular file"
-        )));
-    }
-    if meta.len() > MAX_DURABLE_MANIFEST_BYTES {
-        return Err(CoreError::InvalidEntry(format!(
-            "{path_str}: durable manifest size ({} bytes) exceeds max {MAX_DURABLE_MANIFEST_BYTES}",
-            meta.len()
-        )));
-    }
-
-    let mut buf = Vec::with_capacity(meta.len() as usize);
-    file.read_to_end(&mut buf)
-        .await
-        .map_err(|err| map_fs_err(&path_str, err))?;
-
-    let manifest: DurableManifest = serde_json::from_slice(&buf).map_err(|err| {
-        CoreError::InvalidEntry(format!("{path_str}: corrupt durable manifest JSON: {err}"))
-    })?;
-    manifest.validate()?;
-    Ok(manifest)
 }
 
 fn map_fs_err(path: &str, err: std::io::Error) -> CoreError {
@@ -404,187 +270,6 @@ fn map_fs_err(path: &str, err: std::io::Error) -> CoreError {
         CoreError::NotFound(path.to_owned())
     } else {
         CoreError::Io(format!("{path}: {err}"))
-    }
-}
-
-fn non_empty_parent(path: &Path) -> &Path {
-    path.parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."))
-}
-
-async fn ensure_parent_dir(path: &Path) -> CoreResult<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).await.map_err(|err| {
-            CoreError::Io(format!("create_dir_all '{}': {err}", parent.display()))
-        })?;
-    }
-    Ok(())
-}
-
-/// Reject any symlink (live or dangling) or non-regular file at `path`.
-/// Returns `Ok(true)` if an existing regular file is present, `Ok(false)` if missing.
-async fn reject_symlink_or_non_regular(path: &Path) -> CoreResult<bool> {
-    match fs::symlink_metadata(path).await {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Io(format!(
-                    "{}: refusing to follow symlink",
-                    path.display()
-                )));
-            }
-            if !meta.file_type().is_file() {
-                return Err(CoreError::Io(format!(
-                    "{}: target is not a regular file",
-                    path.display()
-                )));
-            }
-            Ok(true)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CoreError::Io(format!(
-            "symlink_metadata '{}': {err}",
-            path.display()
-        ))),
-    }
-}
-
-async fn sync_parent_dir(target: &Path) -> CoreResult<()> {
-    let parent = non_empty_parent(target);
-    #[cfg(unix)]
-    {
-        let mut opts = OpenOptions::new();
-        opts.read(true);
-        opts.custom_flags(libc::O_DIRECTORY);
-        let dir = opts.open(parent).await.map_err(|err| {
-            CoreError::Io(format!(
-                "open parent dir '{}' for fsync: {err}",
-                parent.display()
-            ))
-        })?;
-        dir.sync_all().await.map_err(|err| {
-            CoreError::Io(format!("fsync parent dir '{}': {err}", parent.display()))
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = parent;
-    }
-    Ok(())
-}
-
-async fn write_bytes_via_tmp(target: &Path, tmp_path: &Path, data: &[u8]) -> CoreResult<()> {
-    reject_symlink_or_non_regular(target).await?;
-
-    // Fail closed if `tmp_path` already exists (including a pre-planted symlink).
-    // Because `create_new(true)` + `O_NOFOLLOW` fails atomically without opening an existing
-    // entry, we return immediately without unlinking a path we did not create.
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        opts.mode(0o600);
-        opts.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = opts
-        .open(tmp_path)
-        .await
-        .map_err(|err| CoreError::Io(format!("open temp file '{}': {err}", tmp_path.display())))?;
-
-    let write_and_rename = async {
-        let meta = file.metadata().await.map_err(|err| {
-            CoreError::Io(format!("stat temp file '{}': {err}", tmp_path.display()))
-        })?;
-        if !meta.is_file() {
-            return Err(CoreError::Io(format!(
-                "temp file '{}' is not a regular file",
-                tmp_path.display()
-            )));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o777 != 0o600 {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .await
-                    .map_err(|err| {
-                        CoreError::Io(format!(
-                            "chmod 0600 temp file '{}': {err}",
-                            tmp_path.display()
-                        ))
-                    })?;
-            }
-        }
-        file.write_all(data).await.map_err(|err| {
-            CoreError::Io(format!("write temp file '{}': {err}", tmp_path.display()))
-        })?;
-        file.flush().await.map_err(|err| {
-            CoreError::Io(format!("flush temp file '{}': {err}", tmp_path.display()))
-        })?;
-        file.sync_all().await.map_err(|err| {
-            CoreError::Io(format!(
-                "sync_all temp file '{}': {err}",
-                tmp_path.display()
-            ))
-        })?;
-        drop(file);
-
-        // Re-verify target is not a symlink immediately prior to rename.
-        reject_symlink_or_non_regular(target).await?;
-
-        fs::rename(tmp_path, target).await.map_err(|err| {
-            CoreError::Io(format!(
-                "rename '{}' -> '{}': {err}",
-                tmp_path.display(),
-                target.display()
-            ))
-        })?;
-        Ok(())
-    }
-    .await;
-
-    if let Err(err) = write_and_rename {
-        let _ = fs::remove_file(tmp_path).await;
-        return Err(err);
-    }
-
-    sync_parent_dir(target).await
-}
-
-/// Open `target` for private `0600` append without following symlinks, returning `(file, created_new)`.
-async fn open_append_no_follow(target: &Path, path: &str) -> CoreResult<(File, bool)> {
-    let mut existing_opts = OpenOptions::new();
-    existing_opts.write(true).append(true);
-    #[cfg(unix)]
-    {
-        existing_opts.custom_flags(libc::O_NOFOLLOW);
-    }
-
-    match existing_opts.open(target).await {
-        Ok(file) => Ok((file, false)),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut create_opts = OpenOptions::new();
-            create_opts.write(true).append(true).create_new(true);
-            #[cfg(unix)]
-            {
-                create_opts.mode(0o600);
-                create_opts.custom_flags(libc::O_NOFOLLOW);
-            }
-            match create_opts.open(target).await {
-                Ok(file) => Ok((file, true)),
-                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                    let file = existing_opts
-                        .open(target)
-                        .await
-                        .map_err(|e| map_fs_err(path, e))?;
-                    Ok((file, false))
-                }
-                Err(create_err) => Err(map_fs_err(path, create_err)),
-            }
-        }
-        Err(err) => Err(map_fs_err(path, err)),
     }
 }
 
@@ -601,26 +286,21 @@ impl WorkspaceFs for OsWorkspaceFs {
     }
 
     async fn write_bytes(&self, path: &str, data: &[u8]) -> CoreResult<()> {
-        let target = Path::new(path);
-        let file_name = target
+        let target = PathBuf::from(path);
+        target
             .file_name()
             .and_then(|n| n.to_str())
             .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
             .ok_or_else(|| CoreError::Io(format!("{path}: invalid target file name")))?;
-        ensure_parent_dir(target).await?;
 
         let path_lock = self.lock_for_path(path);
         let _guard = path_lock.lock().await;
-
-        let parent = non_empty_parent(target);
-        let seq = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
-        let nonce = rand::random::<u64>();
-        let tmp_path = parent.join(format!(
-            ".{file_name}.tmp-{}-{seq}-{nonce:016x}",
-            std::process::id()
-        ));
-
-        write_bytes_via_tmp(target, &tmp_path, data).await
+        let payload = data.to_vec();
+        tokio::task::spawn_blocking(move || {
+            private_io::write_private_bytes_atomic_creating_parents(&target, &payload)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("write_bytes join error: {err}")))?
     }
 
     async fn append_line(&self, path: &str, line: &str) -> CoreResult<()> {
@@ -630,48 +310,15 @@ impl WorkspaceFs for OsWorkspaceFs {
             ));
         }
 
-        let target = Path::new(path);
-        ensure_parent_dir(target).await?;
-
         let path_lock = self.lock_for_path(path);
         let _guard = path_lock.lock().await;
-
-        reject_symlink_or_non_regular(target).await?;
-        let (mut file, created_new) = open_append_no_follow(target, path).await?;
-
-        let meta = file.metadata().await.map_err(|err| map_fs_err(path, err))?;
-        if !meta.is_file() {
-            return Err(CoreError::Io(format!(
-                "{path}: target is not a regular file"
-            )));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o777 != 0o600 {
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .await
-                    .map_err(|err| map_fs_err(path, err))?;
-            }
-        }
-
-        let mut buf = Vec::with_capacity(line.len() + 1);
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-
-        file.write_all(&buf)
-            .await
-            .map_err(|err| map_fs_err(path, err))?;
-        file.flush().await.map_err(|err| map_fs_err(path, err))?;
-        file.sync_data()
-            .await
-            .map_err(|err| map_fs_err(path, err))?;
-        drop(file);
-
-        if created_new {
-            sync_parent_dir(target).await?;
-        }
-        Ok(())
+        let target = PathBuf::from(path);
+        let line_bytes = line.as_bytes().to_vec();
+        tokio::task::spawn_blocking(move || {
+            private_io::append_private_line(None, &target, &line_bytes)
+        })
+        .await
+        .map_err(|err| CoreError::Io(format!("append_line join error: {err}")))?
     }
 
     async fn exists(&self, path: &str) -> CoreResult<bool> {
@@ -711,47 +358,11 @@ impl WorkspaceFs for OsWorkspaceFs {
         fs::remove_file(target)
             .await
             .map_err(|err| map_fs_err(path, err))?;
-        sync_parent_dir(target).await?;
+        let parent = private_io::non_empty_parent(target).to_path_buf();
+        tokio::task::spawn_blocking(move || private_io::sync_dir(&parent))
+            .await
+            .map_err(|err| CoreError::Io(format!("sync_dir join error: {err}")))??;
         Ok(())
-    }
-}
-
-/// Extract `(exit_code, signal)` from a process [`ExitStatus`].
-///
-/// Normal exits yield `(Some(code), None)`. On Unix, signal terminations yield
-/// `(Some(128 + sig), Some(sig))` per POSIX convention so callers never confuse signal death
-/// with exit code `0`.
-#[cfg(test)]
-pub(crate) fn exit_status_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<i32>) {
-    if let Some(code) = status.code() {
-        return (Some(code), None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::ExitStatusExt;
-        if let Some(sig) = status.signal() {
-            return (Some(128 + sig), Some(sig));
-        }
-    }
-    (None, None)
-}
-
-/// Map common POSIX signal numbers to canonical symbolic names for diagnostic footers.
-#[cfg(test)]
-pub(crate) fn signal_name(sig: i32) -> &'static str {
-    match sig {
-        1 => "SIGHUP",
-        2 => "SIGINT",
-        3 => "SIGQUIT",
-        4 => "SIGILL",
-        6 => "SIGABRT",
-        8 => "SIGFPE",
-        9 => "SIGKILL",
-        11 => "SIGSEGV",
-        13 => "SIGPIPE",
-        14 => "SIGALRM",
-        15 => "SIGTERM",
-        _ => "SIG?",
     }
 }
 
@@ -1388,7 +999,7 @@ impl OsProcessRunner {
                 ))
             })?;
         }
-        ensure_private_dir_0700_no_follow(root)?;
+        private_io::ensure_private_dir_0700(root)?;
 
         let safe = sanitize_session_tmp_component(session_id);
         let target = root.join(&safe);
@@ -1399,7 +1010,7 @@ impl OsProcessRunner {
                 target.display()
             )));
         }
-        ensure_private_dir_0700_no_follow(&target)?;
+        private_io::ensure_private_dir_0700(&target)?;
         Ok(Some(target))
     }
 
@@ -2478,7 +2089,13 @@ fn disambiguated_log_path(base_path: &str, attempt: u32) -> String {
 /// execution can NEVER silently clobber an earlier spill log even if `call_id` or an RNG sequence
 /// repeats (`OUT-02`).
 async fn create_unique_log_file(base_path: &str) -> CoreResult<(File, String)> {
-    ensure_parent_dir(Path::new(base_path)).await?;
+    if let Some(parent) = Path::new(base_path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).await.map_err(|err| {
+            CoreError::Io(format!("create_dir_all '{}': {err}", parent.display()))
+        })?;
+    }
     for attempt in 0..=10_000u32 {
         let candidate = disambiguated_log_path(base_path, attempt);
         match OpenOptions::new()
@@ -2662,95 +2279,6 @@ fn sanitize_session_tmp_component(session_id: &SessionId) -> String {
     } else {
         out
     }
-}
-
-fn ensure_private_dir_0700_no_follow(path: &Path) -> CoreResult<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CoreError::Io(format!(
-                    "refusing to follow symlink for private directory '{}'",
-                    path.display()
-                )));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(CoreError::Io(format!(
-                    "expected directory at '{}', found non-directory",
-                    path.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(path) {
-                Ok(()) => {}
-                Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {}
-                Err(create_err) => {
-                    return Err(CoreError::Io(format!(
-                        "create private directory '{}': {create_err}",
-                        path.display()
-                    )));
-                }
-            }
-        }
-        Err(err) => {
-            return Err(CoreError::Io(format!(
-                "symlink_metadata '{}': {err}",
-                path.display()
-            )));
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-            CoreError::Io(format!(
-                "directory path '{}' contains interior NUL byte",
-                path.display()
-            ))
-        })?;
-        // SAFETY: `c_path` is a valid NUL-terminated path; `O_NOFOLLOW | O_DIRECTORY` fails closed
-        // with `ELOOP` / `ENOTDIR` if a symlink or non-directory was swapped in concurrently.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            let err = std::io::Error::last_os_error();
-            return Err(CoreError::Io(format!(
-                "open private directory '{}' without following symlinks: {err}",
-                path.display()
-            )));
-        }
-        // SAFETY: `fd` is a live open directory descriptor owned by this scope.
-        let chmod_rc = unsafe { libc::fchmod(fd, 0o700) };
-        let chmod_err = if chmod_rc != 0 {
-            Some(std::io::Error::last_os_error())
-        } else {
-            None
-        };
-        // SAFETY: closing owned `fd` exactly once.
-        unsafe {
-            libc::close(fd);
-        }
-        if let Some(err) = chmod_err {
-            return Err(CoreError::Io(format!(
-                "chmod 0700 private directory '{}': {err}",
-                path.display()
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 /// Returns `true` iff `pgid` is a valid dedicated child process group safe to signal (`F1-C3`):
@@ -4015,8 +3543,7 @@ mod tests {
         let good_target = dir.path().join("good.txt");
         let tmp_link = dir.path().join(".good.txt.tmp-planted");
         symlink(&victim, &tmp_link).expect("plant tmp symlink");
-        write_bytes_via_tmp(&good_target, &tmp_link, b"payload")
-            .await
+        private_io::write_private_bytes_via_tmp(&good_target, &tmp_link, b"payload")
             .expect_err("symlinked temp path must fail closed");
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert!(!good_target.exists());
@@ -4114,114 +3641,25 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn durable_manifest_atomic_roundtrip_enforces_0600_no_follow_and_validation() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let fs_seam = OsWorkspaceFs::new();
-        let manifest_path = dir.path().join("scope-1/manifest.json");
-        let manifest_str = manifest_path.to_str().unwrap();
-
-        let m1 = DurableManifest {
-            session_head: Some(EntryId::from("ent-001")),
-            memory_blob_sha256: Some("a".repeat(64)),
-            lease_epoch: 1,
-        };
-        fs_seam
-            .write_durable_manifest(manifest_str, &m1)
-            .await
-            .expect("write durable manifest");
-
-        let meta = std::fs::symlink_metadata(&manifest_path).expect("stat manifest");
-        assert_eq!(
-            meta.permissions().mode() & 0o777,
-            0o600,
-            "durable manifest must have mode 0600"
-        );
-
-        let loaded = fs_seam
-            .read_durable_manifest(manifest_str)
-            .await
-            .expect("read durable manifest");
-        assert_eq!(loaded, m1);
-
-        // Atomic update advances head, memory sha, and lease epoch with zero leftover tmp files.
-        let m2 = DurableManifest {
-            session_head: Some(EntryId::from("ent-002")),
-            memory_blob_sha256: Some("b".repeat(64)),
-            lease_epoch: 2,
-        };
-        fs_seam
-            .write_durable_manifest(manifest_str, &m2)
-            .await
-            .expect("atomic update manifest");
-        assert_eq!(
-            fs_seam
-                .read_durable_manifest(manifest_str)
-                .await
-                .expect("read updated manifest"),
-            m2
-        );
-        let dir_entries: Vec<String> = std::fs::read_dir(manifest_path.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        assert_eq!(dir_entries, vec!["manifest.json".to_owned()]);
-
-        // Invalid sha256 fails closed without writing.
-        let bad_sha = DurableManifest {
-            session_head: Some(EntryId::from("ent-003")),
-            memory_blob_sha256: Some("not-a-sha256".to_owned()),
-            lease_epoch: 3,
-        };
-        assert!(
-            fs_seam
-                .write_durable_manifest(manifest_str, &bad_sha)
-                .await
-                .is_err()
-        );
-        assert_eq!(
-            fs_seam.read_durable_manifest(manifest_str).await.unwrap(),
-            m2
-        );
-
-        // Live symlink fails closed on both read and write.
-        let link_path = dir.path().join("scope-1/manifest-link.json");
-        symlink(&manifest_path, &link_path).expect("create symlink");
-        let link_str = link_path.to_str().unwrap();
-        assert!(fs_seam.read_durable_manifest(link_str).await.is_err());
-        assert!(fs_seam.write_durable_manifest(link_str, &m2).await.is_err());
-
-        // Missing file maps cleanly to CoreError::NotFound.
-        let missing = dir.path().join("scope-1/does-not-exist.json");
-        let err = fs_seam
-            .read_durable_manifest(missing.to_str().unwrap())
-            .await
-            .expect_err("missing manifest must return NotFound");
-        assert!(matches!(err, CoreError::NotFound(_)), "err={err}");
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn exit_status_code_and_signal_maps_normal_and_posix_signal_exits() {
+    fn exit_code_and_signal_maps_normal_and_posix_signal_exits() {
         use std::os::unix::process::ExitStatusExt;
 
         let ok = ExitStatus::from_raw(0);
-        assert_eq!(exit_status_code_and_signal(&ok), (Some(0), None));
+        assert_eq!(exit_code_and_signal(&ok), (0, None));
 
         let code42 = ExitStatus::from_raw(42 << 8);
-        assert_eq!(exit_status_code_and_signal(&code42), (Some(42), None));
+        assert_eq!(exit_code_and_signal(&code42), (42, None));
 
         let sigkill = ExitStatus::from_raw(9);
-        assert_eq!(exit_status_code_and_signal(&sigkill), (Some(137), Some(9)));
-        assert_eq!(signal_name(9), "SIGKILL");
+        assert_eq!(exit_code_and_signal(&sigkill), (137, Some(9)));
+        assert_eq!(unix_signal_name(9), Some("SIGKILL"));
 
         let sigterm = ExitStatus::from_raw(15);
-        assert_eq!(exit_status_code_and_signal(&sigterm), (Some(143), Some(15)));
-        assert_eq!(signal_name(15), "SIGTERM");
-        assert_eq!(signal_name(11), "SIGSEGV");
-        assert_eq!(signal_name(999), "SIG?");
+        assert_eq!(exit_code_and_signal(&sigterm), (143, Some(15)));
+        assert_eq!(unix_signal_name(15), Some("SIGTERM"));
+        assert_eq!(unix_signal_name(11), Some("SIGSEGV"));
+        assert_eq!(unix_signal_name(999), None);
     }
 
     #[cfg(unix)]

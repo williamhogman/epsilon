@@ -79,13 +79,6 @@ pub use params::{error_codes, map_core_err, mesh_rpc_error};
 pub(crate) use params::{map_serde_err, parse_optional_params, parse_params, validate_id_slug};
 pub(crate) use rpc_swarm::WakeupGuard;
 
-/// Retained strictly to avoid `dead_code` on `rpc_session.rs::extract_last_assistant_text`
-/// while `rpc_session.rs` remains untouched in this slice.
-#[doc(hidden)]
-pub fn _legacy_extract_last_assistant_text_unused(tree: &SessionTree) -> String {
-    rpc_session::extract_last_assistant_text(tree)
-}
-
 /// Environment variable name carrying a daemon-minted 32-byte CSPRNG hex caller token for
 /// server-side agent provenance authentication (`#7 §3.2`, `F2-C4`).
 pub const ENV_EPSILON_CALLER_TOKEN: &str = "EPSILON_CALLER_TOKEN";
@@ -2336,21 +2329,11 @@ impl DaemonState {
 
     /// Deprecated `session.set_tools` alias routed directly onto canonical `session.set_model`
     /// (ADR 0021 OPP-13).
-    async fn rpc_session_set_tools_alias(
+    pub(super) async fn rpc_session_set_tools_alias(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
         self.rpc_session_set_model(params).await
-    }
-
-    /// Retained strictly to avoid `dead_code` on `rpc_session.rs::rpc_session_set_tools` until
-    /// Wave 2A removes the obsolete duplicate handler.
-    #[doc(hidden)]
-    pub async fn _legacy_session_set_tools_unused(
-        self: &Arc<Self>,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        self.rpc_session_set_tools(params).await
     }
 
     /// Exhaustive read-only dispatcher exclusively backing `ALPN_RPC_PROXY` (`[D68]`, `PR-08`,
@@ -6138,53 +6121,20 @@ pub(super) fn validate_project_config_path_param(
     Ok(norm)
 }
 
+const MAX_SESSION_SANDBOXES_JSON_BYTES: u64 = 4 * 1024 * 1024;
+
 async fn load_persisted_session_sandboxes(
     path: &std::path::Path,
     compute_registry: &epsilon_compute::ComputeRegistry,
     logs_dir: &std::path::Path,
     remote_task_exit_tx: mpsc::UnboundedSender<TaskInfo>,
 ) -> CoreResult<BTreeMap<SessionId, crate::compute_rpc::SessionSandboxEntry>> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
-        Err(err) => {
-            return Err(CoreError::Io(format!(
-                "failed inspecting persisted session sandbox bindings '{}': {err}",
-                path.display()
-            )));
-        }
+    let parent = crate::private_io::non_empty_parent(path);
+    let Some(parsed): Option<BTreeMap<String, epsilon_proto::SandboxHandle>> =
+        crate::private_io::read_private_json(parent, path, MAX_SESSION_SANDBOXES_JSON_BYTES)?
+    else {
+        return Ok(BTreeMap::new());
     };
-    if meta.file_type().is_symlink() {
-        return Err(CoreError::InvalidEntry(format!(
-            "persisted session sandbox bindings '{}' must not be a symlink",
-            path.display()
-        )));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o077 != 0 {
-            return Err(CoreError::InvalidEntry(format!(
-                "persisted session sandbox bindings '{}' has insecure permissions {:04o}; expected 0600",
-                path.display(),
-                mode
-            )));
-        }
-    }
-    let raw = std::fs::read_to_string(path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed reading persisted session sandbox bindings '{}': {err}",
-            path.display()
-        ))
-    })?;
-    let parsed: BTreeMap<String, epsilon_proto::SandboxHandle> = serde_json::from_str(&raw)
-        .map_err(|err| {
-            CoreError::InvalidEntry(format!(
-                "malformed persisted session sandbox bindings '{}': {err}",
-                path.display()
-            ))
-        })?;
     let mut restored = BTreeMap::new();
     for (sid_str, handle) in parsed {
         epsilon_core::validate_sandbox_handle(&handle, &handle.provider, None, None)?;
@@ -6270,56 +6220,8 @@ fn persist_session_sandboxes_atomic(
     path: &std::path::Path,
     bindings: &BTreeMap<String, epsilon_proto::SandboxHandle>,
 ) -> CoreResult<()> {
-    use std::io::Write as _;
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            CoreError::Io(format!(
-                "failed creating directory '{}' for session sandbox bindings: {err}",
-                parent.display()
-            ))
-        })?;
-    }
-    let payload = serde_json::to_string_pretty(bindings).map_err(|err| {
-        CoreError::InvalidEntry(format!(
-            "failed serializing session sandbox bindings: {err}"
-        ))
-    })?;
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path).map_err(|err| {
-        CoreError::Io(format!(
-            "failed creating temp session sandbox bindings '{}': {err}",
-            tmp_path.display()
-        ))
-    })?;
-    if let Err(err) = file
-        .write_all(payload.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(CoreError::Io(format!(
-            "failed writing temp session sandbox bindings '{}': {err}",
-            tmp_path.display()
-        )));
-    }
-    drop(file);
-    std::fs::rename(&tmp_path, path).map_err(|err| {
-        let _ = std::fs::remove_file(&tmp_path);
-        CoreError::Io(format!(
-            "failed committing session sandbox bindings '{}': {err}",
-            path.display()
-        ))
-    })?;
-    Ok(())
+    let parent = crate::private_io::non_empty_parent(path);
+    crate::private_io::write_private_json_atomic(parent, path, bindings)
 }
 
 #[cfg(test)]

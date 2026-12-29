@@ -378,22 +378,6 @@ pub(super) struct SessionSetModelParams {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct SessionSetToolsParams {
-    pub(super) session_id: SessionId,
-    #[serde(default)]
-    pub(super) google_search: Option<bool>,
-    #[serde(default)]
-    pub(super) url_context: Option<bool>,
-    #[serde(default)]
-    pub(super) code_execution: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    pub(super) cached_content: Option<Option<String>>,
-    #[serde(default)]
-    pub(super) persistent_mode: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
 pub(super) struct TaskStatusParams {
     pub(super) task_id: TaskId,
 }

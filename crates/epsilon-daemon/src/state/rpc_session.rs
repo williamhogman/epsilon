@@ -13,11 +13,11 @@ use epsilon_core::{
     validate_spawn_provenance,
 };
 use epsilon_proto::{
-    AgentKind, AgentLifecycleState, AgentRecord, AssistantPart, BootSkillSnapshot,
-    CausalProvenance, CosRecord, DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo,
-    MemberState, ModelConfig, PeerId, PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode,
-    ScopePolicy, SessionEntry, SessionId, SessionState, SkillNamespace, SkillRef, SwarmId, TaskId,
-    TaskInfo, TaskState, UserAgentPlacement, WorkspaceMode,
+    AgentKind, AgentLifecycleState, AgentRecord, BootSkillSnapshot, CausalProvenance, CosRecord,
+    DaemonEvent, EntryId, EntryKind, EventScope, McpServerInfo, MemberState, ModelConfig, PeerId,
+    PromptMode, RpcError, ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionEntry, SessionId,
+    SessionState, SkillNamespace, SkillRef, SwarmId, TaskId, TaskInfo, TaskState,
+    UserAgentPlacement, WorkspaceMode,
 };
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -28,9 +28,9 @@ use super::params::{
     ModelInput, OptionalSessionIdParams, ScheduleCancelParams, ScheduleCreateParams,
     SessionCancelParams, SessionCompactParams, SessionCreateParams, SessionIdParams,
     SessionListParams, SessionOpenParams, SessionPromoteParams, SessionPromptParams,
-    SessionSetModelParams, SessionSetToolsParams, SessionSwitchBranchParams, TaskIdParams,
-    TaskInputParams, TaskListParams, TaskStatusParams, apply_model_tool_overrides, error_codes,
-    map_core_err, map_serde_err, parse_optional_params, parse_params, resolve_updated_model_config,
+    SessionSetModelParams, SessionSwitchBranchParams, TaskIdParams, TaskInputParams,
+    TaskListParams, TaskStatusParams, apply_model_tool_overrides, error_codes, map_core_err,
+    map_serde_err, parse_optional_params, parse_params, resolve_updated_model_config,
     validate_id_slug, validate_model_config_rpc,
 };
 use super::{
@@ -1984,65 +1984,6 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_session_set_tools(
-        self: &Arc<Self>,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        let params: SessionSetToolsParams = parse_params(params)?;
-        validate_id_slug("session_id", params.session_id.as_str())?;
-        if params.google_search.is_none()
-            && params.url_context.is_none()
-            && params.code_execution.is_none()
-            && params.cached_content.is_none()
-            && params.persistent_mode.is_none()
-        {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "session.set_tools requires at least one of google_search, url_context, code_execution, cached_content, or persistent_mode",
-            ));
-        }
-
-        let record = self
-            .ensure_session_loaded(&params.session_id)
-            .await
-            .map_err(map_core_err)?;
-
-        let mut agent = self.try_acquire_idle_agent(&record, "update tools")?;
-        let model = resolve_updated_model_config(
-            agent.model_config(),
-            None,
-            params.google_search,
-            params.url_context,
-            params.code_execution,
-            params.cached_content,
-            params.persistent_mode,
-        )?;
-        self.validate_ephemeral_persistent_exclusion(&record, &model)
-            .await?;
-        let cos_id_opt = self
-            .assert_cos_model_writable_locked(&params.session_id)
-            .await?;
-        let entry = agent.set_model(model.clone()).await.map_err(map_core_err)?;
-        self.flush_session_events(&record).await;
-        {
-            let mut snap = record
-                .snapshot
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            snap.summary.model = model.clone();
-        }
-        if let Some(ref cos_id) = cos_id_opt {
-            self.sync_cos_model_locked(cos_id, &model).await?;
-        }
-        drop(agent);
-
-        Ok(json!({
-            "session_id": params.session_id,
-            "model": model,
-            "entry": entry,
-        }))
-    }
-
     /// Return `Ok(Some(cos_id))` if `session_id` belongs to ANY persistent CoS instance
     /// (`user-agent` or `cos.<slug>`), enforcing active home-writer fencing when pinned to a
     /// 64-hex Ed25519 PeerId (`PR-08`), or `Ok(None)` for all other sessions.
@@ -3377,36 +3318,4 @@ fn derive_scope_id_for_session(session_id: &SessionId) -> ScopeId {
         sanitized.truncate(epsilon_proto::MAX_SCOPE_ID_LEN);
     }
     ScopeId::from(sanitized)
-}
-
-pub(super) fn extract_last_assistant_text(tree: &SessionTree) -> String {
-    let Ok(branch) = tree.active_branch() else {
-        return String::new();
-    };
-    for entry in branch.iter().rev() {
-        if let EntryKind::AssistantTurn { parts, .. } = &entry.kind {
-            let mut out = String::new();
-            for part in parts {
-                match part {
-                    AssistantPart::Text { text, .. } => out.push_str(text),
-                    AssistantPart::ExecutableCode { language, code, .. } => {
-                        out.push_str(&epsilon_proto::render_executable_code_display(
-                            language, code,
-                        ));
-                    }
-                    AssistantPart::CodeExecutionResult {
-                        outcome, output, ..
-                    } => {
-                        out.push_str(&epsilon_proto::render_code_execution_result_display(
-                            outcome,
-                            output.as_deref(),
-                        ));
-                    }
-                    AssistantPart::Thought { .. } | AssistantPart::ToolCall(_) => {}
-                }
-            }
-            return out;
-        }
-    }
-    String::new()
 }

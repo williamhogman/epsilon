@@ -1209,7 +1209,7 @@ async fn self_referential_mutating_agent_rpcs_fail_closed_during_active_turn() {
 
     let set_tools_err = tokio::time::timeout(
         Duration::from_secs(1),
-        state.rpc_session_set_tools(json!({
+        state.rpc_session_set_tools_alias(json!({
             "session_id": solo_sid,
             "google_search": true,
         })),
