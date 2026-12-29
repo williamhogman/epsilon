@@ -325,7 +325,7 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
         Some(Commands::Bus(args)) => crate::bus::run_bus(&transport, args).await,
         Some(Commands::Pair(args)) => {
             transport.require_local("pair")?;
-            run_pair_command(&endpoints, autostart, args).await
+            run_pair_command(&endpoints, autostart, ssh_key.as_deref(), args).await
         }
         Some(Commands::Coord(args)) => run_coord_command(args).await,
         Some(Commands::Mesh(args)) => {

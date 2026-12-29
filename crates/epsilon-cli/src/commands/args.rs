@@ -670,7 +670,7 @@ pub enum Commands {
     Schedule(ScheduleArgs),
 
     // --- Mesh & Pairing ---
-    /// Pair browser and device clients into your Personal Mesh (`epsilon pair web`).
+    /// Pair browsers, SSH servers, and devices into your Personal Mesh (`web`, `ssh`, `device`, `join`).
     #[command(next_help_heading = "Mesh & Pairing")]
     Pair(super::pair::PairArgs),
     /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
