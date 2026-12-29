@@ -1,6 +1,6 @@
-//! Fail-closed error taxonomy for `epsilon-coord` (ADR 0027).
+//! Fail-closed error taxonomy for `trustless-coord`.
 
-use epsilon_crypto::CryptoError;
+use mesh_crypto::CryptoError;
 use thiserror::Error;
 
 /// Result alias for coordinator operations.

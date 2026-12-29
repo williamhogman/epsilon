@@ -19,15 +19,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use epsilon_crypto::sha256_hex;
+use http::header::HeaderValue;
+#[cfg(feature = "server")]
 use http::header::{
     CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HeaderName,
-    HeaderValue, IF_NONE_MATCH, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    IF_NONE_MATCH, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
+#[cfg(feature = "server")]
 use http::{HeaderMap, Method, Response, StatusCode};
+#[cfg(feature = "server")]
 use http_body_util::Full;
+use mesh_crypto::sha256_hex;
 use url::Url;
 
+use crate::brand::CoordBrandConfig;
 use crate::error::{CoordError, CoordResult};
 
 /// Default loopback WebSocket base port permitted in hosted UI `connect-src` (`P`, `P+1`, `P+2`).
@@ -42,9 +47,13 @@ pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
 /// Canonical client blind-relay WebSocket path advertised via `GET /v1/info`.
 pub const RELAY_CLIENT_WS_PATH: &str = "/v1/relay/client/ws";
 
+#[cfg(feature = "server")]
 const COOP_HEADER: HeaderName = HeaderName::from_static("cross-origin-opener-policy");
+#[cfg(feature = "server")]
 const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+#[cfg(feature = "server")]
 const PERMISSIONS_POLICY_HEADER: HeaderName = HeaderName::from_static("permissions-policy");
+#[cfg(feature = "server")]
 const SERVICE_WORKER_ALLOWED_HEADER: HeaderName = HeaderName::from_static("service-worker-allowed");
 
 /// Strict browser Permissions-Policy applied to all static UI responses.
@@ -278,17 +287,8 @@ const ALLOWLISTED_ASSETS: &[AllowlistedAssetSpec] = &[
         required: true,
         require_wasm_magic: false,
     },
-    AllowlistedAssetSpec {
-        route_path: "/epsilon_web_ui.wasm",
-        rel_path: "epsilon_web_ui.wasm",
-        content_type: "application/wasm",
-        cache_control: "no-cache",
-        csp_override: None,
-        service_worker_allowed: None,
-        required: true,
-        require_wasm_magic: true,
-    },
-    // Optional PWA / icon / manifest assets
+    // Optional PWA / icon / manifest assets (the required WASM asset is added dynamically from
+    // `CoordBrandConfig::wasm_asset_filename`).
     AllowlistedAssetSpec {
         route_path: "/favicon.ico",
         rel_path: "favicon.ico",
@@ -381,16 +381,107 @@ const ALLOWLISTED_ASSETS: &[AllowlistedAssetSpec] = &[
     },
 ];
 
-/// In-memory pre-verified static UI bundle served by `epsilon-coord --serve-ui`.
+/// In-memory pre-verified static UI bundle served by `--serve-ui`.
 #[derive(Debug, Clone)]
 pub struct UiStaticBundle {
-    assets: BTreeMap<&'static str, PreloadedAsset>,
+    assets: BTreeMap<String, PreloadedAsset>,
     main_csp: HeaderValue,
 }
 
+fn load_single_asset(
+    canonical_root: &Path,
+    spec: &AllowlistedAssetSpec,
+) -> CoordResult<Option<PreloadedAsset>> {
+    let rel_path = spec.rel_path;
+    let candidate = canonical_root.join(rel_path);
+    match fs::symlink_metadata(&candidate) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if spec.required {
+                return Err(CoordError::InvalidInput(format!(
+                    "missing required --serve-ui asset '{rel_path}'"
+                )));
+            }
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(CoordError::InvalidInput(format!(
+                "cannot inspect --serve-ui asset '{rel_path}': {err}"
+            )));
+        }
+        Ok(_) => {}
+    }
+
+    // Canonicalize target and verify containment within canonical_root (blocks symlink escapes).
+    let canonical_file = fs::canonicalize(&candidate).map_err(|e| {
+        CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' cannot be canonicalized: {e}"
+        ))
+    })?;
+    if !canonical_file.starts_with(canonical_root) {
+        return Err(CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' escapes root directory via symlink"
+        )));
+    }
+
+    let meta = fs::metadata(&canonical_file).map_err(|e| {
+        CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' cannot be stat'd: {e}"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' is not a regular file"
+        )));
+    }
+    if meta.len() > MAX_STATIC_ASSET_BYTES as u64 {
+        return Err(CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' exceeds max size {} bytes ({} bytes)",
+            MAX_STATIC_ASSET_BYTES,
+            meta.len()
+        )));
+    }
+
+    let raw_bytes = fs::read(&canonical_file).map_err(|e| {
+        CoordError::InvalidInput(format!("failed to read --serve-ui asset '{rel_path}': {e}"))
+    })?;
+    if raw_bytes.len() > MAX_STATIC_ASSET_BYTES {
+        return Err(CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' exceeds max size {} bytes",
+            MAX_STATIC_ASSET_BYTES
+        )));
+    }
+    if spec.require_wasm_magic && (raw_bytes.len() < 4 || raw_bytes[..4] != WASM_MAGIC) {
+        return Err(CoordError::InvalidInput(format!(
+            "--serve-ui asset '{rel_path}' has invalid WebAssembly magic header (expected \\0asm)"
+        )));
+    }
+
+    let etag = format!("\"sha256-{}\"", sha256_hex(&raw_bytes));
+    Ok(Some(PreloadedAsset {
+        bytes: Arc::new(Bytes::from(raw_bytes)),
+        etag,
+        content_type: spec.content_type,
+        cache_control: spec.cache_control,
+        csp_override: spec.csp_override,
+        service_worker_allowed: spec.service_worker_allowed,
+    }))
+}
+
 impl UiStaticBundle {
-    /// Load and strictly validate all allowlisted UI assets from `dir` at startup.
+    /// Load and strictly validate all allowlisted UI assets from `dir` at startup using
+    /// [`CoordBrandConfig::EPSILON_DEFAULT`].
     pub fn load_from_dir(dir: &Path, cfg: &UiServeConfig) -> CoordResult<Self> {
+        Self::load_from_dir_with_brand(dir, cfg, &CoordBrandConfig::EPSILON_DEFAULT)
+    }
+
+    /// Load and strictly validate all allowlisted UI assets from `dir` at startup using an
+    /// explicit [`CoordBrandConfig`] (parameterizing the required WASM asset filename).
+    pub fn load_from_dir_with_brand(
+        dir: &Path,
+        cfg: &UiServeConfig,
+        brand: &CoordBrandConfig,
+    ) -> CoordResult<Self> {
+        brand.validate()?;
         let csp_str = cfg.build_csp()?;
         let main_csp = HeaderValue::from_str(&csp_str).map_err(|e| {
             CoordError::InvalidInput(format!("failed to encode hosted UI CSP header: {e}"))
@@ -417,92 +508,22 @@ impl UiStaticBundle {
 
         let mut assets = BTreeMap::new();
         for spec in ALLOWLISTED_ASSETS {
-            let candidate = canonical_root.join(spec.rel_path);
-            match fs::symlink_metadata(&candidate) {
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    if spec.required {
-                        return Err(CoordError::InvalidInput(format!(
-                            "missing required --serve-ui asset '{}'",
-                            spec.rel_path
-                        )));
-                    }
-                    continue;
-                }
-                Err(err) => {
-                    return Err(CoordError::InvalidInput(format!(
-                        "cannot inspect --serve-ui asset '{}': {err}",
-                        spec.rel_path
-                    )));
-                }
-                Ok(_) => {}
+            if let Some(asset) = load_single_asset(&canonical_root, spec)? {
+                assets.insert(spec.route_path.to_owned(), asset);
             }
-
-            // Canonicalize target and verify containment within canonical_root (blocks symlink escapes).
-            let canonical_file = fs::canonicalize(&candidate).map_err(|e| {
-                CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' cannot be canonicalized: {e}",
-                    spec.rel_path
-                ))
-            })?;
-            if !canonical_file.starts_with(&canonical_root) {
-                return Err(CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' escapes root directory via symlink",
-                    spec.rel_path
-                )));
-            }
-
-            let meta = fs::metadata(&canonical_file).map_err(|e| {
-                CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' cannot be stat'd: {e}",
-                    spec.rel_path
-                ))
-            })?;
-            if !meta.is_file() {
-                return Err(CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' is not a regular file",
-                    spec.rel_path
-                )));
-            }
-            if meta.len() > MAX_STATIC_ASSET_BYTES as u64 {
-                return Err(CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' exceeds max size {} bytes ({} bytes)",
-                    spec.rel_path,
-                    MAX_STATIC_ASSET_BYTES,
-                    meta.len()
-                )));
-            }
-
-            let raw_bytes = fs::read(&canonical_file).map_err(|e| {
-                CoordError::InvalidInput(format!(
-                    "failed to read --serve-ui asset '{}': {e}",
-                    spec.rel_path
-                ))
-            })?;
-            if raw_bytes.len() > MAX_STATIC_ASSET_BYTES {
-                return Err(CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' exceeds max size {} bytes",
-                    spec.rel_path, MAX_STATIC_ASSET_BYTES
-                )));
-            }
-            if spec.require_wasm_magic && (raw_bytes.len() < 4 || raw_bytes[..4] != WASM_MAGIC) {
-                return Err(CoordError::InvalidInput(format!(
-                    "--serve-ui asset '{}' has invalid WebAssembly magic header (expected \\0asm)",
-                    spec.rel_path
-                )));
-            }
-
-            let etag = format!("\"sha256-{}\"", sha256_hex(&raw_bytes));
-            assets.insert(
-                spec.route_path,
-                PreloadedAsset {
-                    bytes: Arc::new(Bytes::from(raw_bytes)),
-                    etag,
-                    content_type: spec.content_type,
-                    cache_control: spec.cache_control,
-                    csp_override: spec.csp_override,
-                    service_worker_allowed: spec.service_worker_allowed,
-                },
-            );
+        }
+        let wasm_spec = AllowlistedAssetSpec {
+            route_path: "",
+            rel_path: brand.wasm_asset_filename,
+            content_type: "application/wasm",
+            cache_control: "no-cache",
+            csp_override: None,
+            service_worker_allowed: None,
+            required: true,
+            require_wasm_magic: true,
+        };
+        if let Some(wasm_asset) = load_single_asset(&canonical_root, &wasm_spec)? {
+            assets.insert(format!("/{}", brand.wasm_asset_filename), wasm_asset);
         }
 
         Ok(Self { assets, main_csp })
@@ -521,6 +542,7 @@ impl UiStaticBundle {
     /// Serve an allowlisted static UI `GET` or `HEAD` request entirely from memory.
     ///
     /// Returns `None` for any path outside the strict allowlist or non-`GET`/`HEAD` methods.
+    #[cfg(feature = "server")]
     pub fn serve_request(
         &self,
         method: &Method,
@@ -571,6 +593,7 @@ impl UiStaticBundle {
     }
 }
 
+#[cfg(feature = "server")]
 fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
     req_headers
         .get_all(IF_NONE_MATCH)
@@ -583,6 +606,7 @@ fn if_none_match_matches(req_headers: &HeaderMap, etag: &str) -> bool {
         })
 }
 
+#[cfg(feature = "server")]
 fn apply_ui_security_headers(
     headers: &mut HeaderMap,
     main_csp: &HeaderValue,

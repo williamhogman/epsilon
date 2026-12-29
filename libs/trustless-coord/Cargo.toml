@@ -1,0 +1,38 @@
+[package]
+name = "trustless-coord"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Brand-neutral zero-knowledge global coordination server, blind E2EE relay, SPAKE2 pairing broker, and multi-coordinator failover client"
+
+[features]
+default = ["server", "client"]
+server = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "dep:tokio-tungstenite"]
+client = ["dep:reqwest", "dep:n0-dns-resolver", "dep:tokio-tungstenite", "tokio-tungstenite/__rustls-tls", "dep:rustls"]
+
+[dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
+hex = { version = "0.4", default-features = false, features = ["alloc"] }
+http = { workspace = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+mesh-crypto = { workspace = true }
+mesh-wire = { workspace = true }
+n0-dns-resolver = { version = "0.1", optional = true }
+rand = { workspace = true }
+reqwest = { workspace = true, optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ssrf-http = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true, optional = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+rand_chacha = { workspace = true }
+tempfile = { workspace = true }

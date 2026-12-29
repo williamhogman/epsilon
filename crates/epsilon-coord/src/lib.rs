@@ -1,32 +1,186 @@
 //! Trustless Global Coordinator (`epsilon-coord`) and cross-CA Multiplayer Foundation (ADR 0027).
 //!
+//! Thin Epsilon-branded wrapper over the standalone Layer-3 [`trustless_coord`] crate plus
+//! Epsilon's cross-CA [`multiplayer`] module.
+//!
 //! Hard Trustless Invariant: a hostile or compromised coordinator can only degrade availability,
 //! never confidentiality, authenticity, or authorization.
 
 #![forbid(unsafe_code)]
 
-pub mod auth;
-pub mod client;
-pub mod config;
-pub mod directory;
-pub mod discovery;
-pub mod error;
-pub mod http_hardening;
-pub mod mailbox;
 pub mod multiplayer;
-pub mod pairing;
-pub mod relay;
-pub mod server;
-pub mod ui_static;
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+pub use trustless_coord::{
+    brand, client, config, directory, discovery, error, http_hardening, mailbox, pairing, relay,
+    ui_static,
+};
+
+/// Epsilon-specialized coordinator authentication module enforcing strict
+/// [`epsilon_proto::ProjectSlug`] validation on `SignedNodeCert::allowed_projects`.
+pub mod auth {
+    use epsilon_crypto::ProtocolDomain;
+    use epsilon_proto::ProjectSlug;
+    use http::HeaderMap;
+
+    pub use trustless_coord::auth::{
+        CertVerifier, HEADER_NODE_CERT, HEADER_NODE_ID, HEADER_POW, HEADER_PUBKEY_HEX,
+        HEADER_SIGNATURE, HEADER_TIMESTAMP_MS, MeshCaCertVerifier, RateLimiter, ScopeValidatorFn,
+        TokenBucket, authorize_request_with, build_auth_headers, build_auth_headers_with_brand,
+        canonical_auth_payload, canonical_auth_payload_with_brand, leading_zero_bits, pow_digest,
+        pow_digest_with_brand, solve_pow, solve_pow_with_brand, verify_pow_header,
+        verify_pow_header_with_brand, verify_private_auth_with,
+    };
+    use trustless_coord::brand::CoordBrandConfig;
+    use trustless_coord::config::{HostingMode, PrivateModeConfig};
+    use trustless_coord::error::CoordResult;
+
+    /// Epsilon-specialized client authentication strategy parameterized with [`ProjectSlug`].
+    pub type CoordAuth = trustless_coord::CoordAuth<ProjectSlug>;
+
+    fn validate_epsilon_project_slug(scope: &str) -> Result<(), String> {
+        if ProjectSlug::is_valid(scope) {
+            Ok(())
+        } else {
+            Err(format!("invalid epsilon project slug '{scope}'"))
+        }
+    }
+
+    /// Build a [`MeshCaCertVerifier`] using [`ProtocolDomain::EPSILON_DEFAULT`] and strict
+    /// [`ProjectSlug::is_valid`] enforcement on `allowed_projects`.
+    pub const fn epsilon_cert_verifier() -> MeshCaCertVerifier {
+        MeshCaCertVerifier::with_domain_and_scope_validator(
+            ProtocolDomain::EPSILON_DEFAULT,
+            validate_epsilon_project_slug,
+        )
+    }
+
+    /// Verify Private mode request credentials fail-closed using Epsilon's default brand and
+    /// strict [`ProjectSlug`] certificate scope enforcement.
+    pub fn verify_private_auth(
+        cfg: &PrivateModeConfig,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body_bytes: &[u8],
+        now_ms: u64,
+    ) -> CoordResult<()> {
+        verify_private_auth_with(
+            cfg,
+            &CoordBrandConfig::EPSILON_DEFAULT,
+            &epsilon_cert_verifier(),
+            headers,
+            method,
+            path,
+            body_bytes,
+            now_ms,
+        )
+    }
+
+    /// Gate an incoming HTTP/WS request according to [`HostingMode`] using Epsilon's default
+    /// brand and strict [`ProjectSlug`] certificate scope enforcement.
+    #[allow(clippy::too_many_arguments)]
+    pub fn authorize_request(
+        mode: &HostingMode,
+        rate_limiter: &mut RateLimiter,
+        client_key: &str,
+        headers: &HeaderMap,
+        method: &str,
+        path: &str,
+        body_bytes: &[u8],
+        now_ms: u64,
+    ) -> CoordResult<()> {
+        authorize_request_with(
+            mode,
+            &CoordBrandConfig::EPSILON_DEFAULT,
+            &epsilon_cert_verifier(),
+            rate_limiter,
+            client_key,
+            headers,
+            method,
+            path,
+            body_bytes,
+            now_ms,
+        )
+    }
+}
+
+/// Epsilon-branded coordinator server module enforcing strict [`epsilon_proto::ProjectSlug`]
+/// certificate validation by default.
+pub mod server {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+
+    use epsilon_crypto::Clock;
+    use trustless_coord::auth::CertVerifier;
+    use trustless_coord::config::CoordServerConfig;
+    use trustless_coord::error::CoordResult;
+
+    use crate::auth::epsilon_cert_verifier;
+
+    /// Running handle for an `epsilon-coord` server instance.
+    pub struct CoordServerHandle(trustless_coord::CoordServerHandle);
+
+    impl CoordServerHandle {
+        /// Bind and start an `epsilon-coord` server on `config.bind_addr`, enforcing strict
+        /// [`epsilon_proto::ProjectSlug`] certificate validation on Private-mode CA auth.
+        pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
+            let inner = trustless_coord::CoordServerHandle::bind_with_cert_verifier(
+                config,
+                clock,
+                Arc::new(epsilon_cert_verifier()),
+            )
+            .await?;
+            Ok(Self(inner))
+        }
+
+        /// Bind and start an `epsilon-coord` server with an explicit custom [`CertVerifier`].
+        pub async fn bind_with_cert_verifier(
+            config: CoordServerConfig,
+            clock: Arc<dyn Clock>,
+            cert_verifier: Arc<dyn CertVerifier>,
+        ) -> CoordResult<Self> {
+            let inner = trustless_coord::CoordServerHandle::bind_with_cert_verifier(
+                config,
+                clock,
+                cert_verifier,
+            )
+            .await?;
+            Ok(Self(inner))
+        }
+
+        /// Return the actual bound socket address (useful when binding `127.0.0.1:0`).
+        pub fn local_addr(&self) -> SocketAddr {
+            self.0.local_addr()
+        }
+
+        /// Return the number of currently active blind-relay streams in the hub.
+        pub fn active_relay_streams(&self) -> usize {
+            self.0.active_relay_streams()
+        }
+
+        /// Return the `http://...` base URL of this server.
+        pub fn base_url(&self) -> String {
+            self.0.base_url()
+        }
+
+        /// Return the `ws://...` URL for a given path (e.g. `/v1/relay/client/ws`).
+        pub fn ws_url(&self, path: &str) -> String {
+            self.0.ws_url(path)
+        }
+
+        /// Gracefully shut down the server and await its accept loop.
+        pub async fn shutdown(self) {
+            self.0.shutdown().await;
+        }
+    }
+}
 
 pub use auth::{
-    CoordAuth, RateLimiter, TokenBucket, authorize_request, build_auth_headers,
-    canonical_auth_payload, leading_zero_bits, pow_digest, solve_pow, verify_pow_header,
-    verify_private_auth,
+    CertVerifier, CoordAuth, MeshCaCertVerifier, RateLimiter, TokenBucket, authorize_request,
+    build_auth_headers, canonical_auth_payload, epsilon_cert_verifier, leading_zero_bits,
+    pow_digest, solve_pow, verify_pow_header, verify_private_auth,
 };
+pub use brand::CoordBrandConfig;
 pub use client::{CompletedPairing, CoordClient, MultiCoordClient};
 pub use config::{
     COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, DEFAULT_MAX_BODY_BYTES,
@@ -80,49 +234,110 @@ pub use relay::{
     RelayOp, hash_slot_claim_token,
 };
 pub use server::CoordServerHandle;
+pub use trustless_coord::{ManualClock, SystemClock};
 pub use ui_static::{
     DEFAULT_UI_LOOPBACK_PORT, FAVICON_SVG_CSP, MAX_STATIC_ASSET_BYTES, PERMISSIONS_POLICY_UI,
     PreloadedAsset, RELAY_CLIENT_WS_PATH, UiServeConfig, UiStaticBundle, WASM_MAGIC,
     validate_relay_origin,
 };
 
-/// Production wall-clock implementation of [`epsilon_crypto::Clock`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClock;
+#[cfg(test)]
+mod tests {
+    use epsilon_crypto::{ED25519_KEY_LEN, Ed25519KeyPair};
+    use epsilon_proto::{NodeCertClaims, NodeTrustTier, ProjectSlug};
+    use http::HeaderMap;
+    use http::header::{HeaderName, HeaderValue};
 
-impl epsilon_crypto::Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0)
-    }
-}
+    use super::*;
 
-/// Deterministic controllable clock for adversarial and expiry testing.
-#[derive(Debug)]
-pub struct ManualClock {
-    now_ms: AtomicU64,
-}
+    #[test]
+    fn epsilon_verify_private_auth_enforces_strict_project_slug_syntax() {
+        let ca = Ed25519KeyPair::from_secret_bytes(&[0x71; ED25519_KEY_LEN]);
+        let node = Ed25519KeyPair::from_secret_bytes(&[0x72; ED25519_KEY_LEN]);
+        let now_ms = 1_750_000_000_000u64;
 
-impl ManualClock {
-    pub fn new(initial_ms: u64) -> Self {
-        Self {
-            now_ms: AtomicU64::new(initial_ms),
-        }
-    }
+        let mut priv_cfg = PrivateModeConfig::default();
+        priv_cfg.allow_ca_pubkey(ca.public_key_hex());
 
-    pub fn set_ms(&self, ms: u64) {
-        self.now_ms.store(ms, Ordering::SeqCst);
-    }
+        let build_headers_for_slug = |slug: &str| -> HeaderMap {
+            let claims = NodeCertClaims {
+                cert_id: format!("cert-{slug}"),
+                peer_id: node.peer_id(),
+                label: "dev".to_owned(),
+                trust_tier: NodeTrustTier::DevServer,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec![ProjectSlug::from(slug)],
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 60_000,
+                delegation_depth: 0,
+                issuer_cert_id: None,
+            };
+            let cert = epsilon_crypto::authz::issue_root_node_cert(claims.clone(), &ca)
+                .unwrap_or_else(|_| {
+                    let mut bad_cert = epsilon_proto::SignedNodeCert {
+                        claims,
+                        issuer_public_key_hex: ca.public_key_hex(),
+                        signature_hex: String::new(),
+                        delegation_chain: None,
+                    };
+                    let payload = epsilon_crypto::canonical_node_cert_payload(&bad_cert);
+                    bad_cert.signature_hex = ca.sign_bytes(&payload);
+                    bad_cert
+                });
+            let pairs = build_auth_headers(
+                &CoordAuth::NodeCert {
+                    cert,
+                    keypair: node.clone(),
+                },
+                "GET",
+                "/v1/dir/test",
+                b"",
+                now_ms,
+            )
+            .expect("build headers");
+            let mut map = HeaderMap::new();
+            for (k, v) in pairs {
+                map.insert(
+                    HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_str(&v).unwrap(),
+                );
+            }
+            map
+        };
 
-    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
-        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst) + delta_ms
-    }
-}
+        let ok_headers = build_headers_for_slug("valid-proj_1");
+        verify_private_auth(
+            &priv_cfg,
+            &ok_headers,
+            "GET",
+            "/v1/dir/test",
+            b"",
+            now_ms + 10,
+        )
+        .expect("valid ProjectSlug cert should pass");
 
-impl epsilon_crypto::Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms.load(Ordering::SeqCst)
+        let bad_headers = build_headers_for_slug("../escape");
+        // Generic trustless_coord accepts non-whitespace strings, while Epsilon MUST reject!
+        trustless_coord::verify_private_auth(
+            &priv_cfg,
+            &bad_headers,
+            "GET",
+            "/v1/dir/test",
+            b"",
+            now_ms + 10,
+        )
+        .expect("generic trustless_coord accepts non-whitespace scope string");
+        assert!(
+            verify_private_auth(
+                &priv_cfg,
+                &bad_headers,
+                "GET",
+                "/v1/dir/test",
+                b"",
+                now_ms + 10
+            )
+            .is_err(),
+            "epsilon_coord::verify_private_auth MUST reject invalid ProjectSlug fail-closed"
+        );
     }
 }

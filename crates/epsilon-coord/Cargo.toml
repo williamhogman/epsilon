@@ -14,35 +14,26 @@ name = "epsilon-coord"
 path = "src/main.rs"
 
 [dependencies]
-base64 = { workspace = true }
-bytes = { workspace = true }
 clap = { workspace = true }
-curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "digest", "precomputed-tables", "zeroize"] }
 epsilon-crypto = { workspace = true }
 epsilon-proto = { workspace = true }
-futures = { workspace = true }
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
 http = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+trustless-coord = { workspace = true }
+
+[dev-dependencies]
+bytes = { workspace = true }
+futures = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
-n0-dns-resolver = "0.1"
-rand = { workspace = true }
-reqwest = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-sha2 = { version = "0.10", default-features = false }
-ssrf-http = { workspace = true }
-subtle = { workspace = true }
-thiserror = { workspace = true }
-tokio = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
-tracing = { workspace = true }
-tracing-subscriber = { workspace = true }
-url = { workspace = true }
-zeroize = { version = "1", default-features = false, features = ["alloc"] }
-
-[dev-dependencies]
 rand_chacha = { workspace = true }
+reqwest = { workspace = true }
 tempfile = { workspace = true }
+tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }

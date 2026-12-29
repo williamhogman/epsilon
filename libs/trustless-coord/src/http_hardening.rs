@@ -5,6 +5,7 @@
 //! `reqwest::Client` / WebSocket TCP+TLS helpers, and bounded streaming body reads to the
 //! standalone [`ssrf_http`] crate while mapping [`ssrf_http::SsrfError`] into [`CoordError`].
 
+#[cfg(feature = "client")]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -82,12 +83,14 @@ pub async fn connect_hardened_ws_tcp(
 
 /// Build a production `rustls::ClientConfig` backed by `webpki-roots` and the `ring` crypto
 /// provider for outbound `wss://` WebSocket connections.
+#[cfg(feature = "client")]
 pub fn build_ws_rustls_config() -> CoordResult<Arc<rustls::ClientConfig>> {
     ssrf_http::build_ws_rustls_config().map_err(map_ssrf_err)
 }
 
 /// Build a hardened `reqwest::Client` with zero redirects, [`SafeDnsResolver`], `.no_proxy()`,
 /// and an explicit request timeout.
+#[cfg(feature = "client")]
 pub fn build_hardened_http_client(
     timeout: Duration,
     allow_loopback: bool,
@@ -98,6 +101,7 @@ pub fn build_hardened_http_client(
 }
 
 /// Read an HTTP response body strictly bounded to `max_bytes` via streaming `chunk().await`.
+#[cfg(feature = "client")]
 pub async fn read_bounded_response_body(
     resp: reqwest::Response,
     max_bytes: usize,

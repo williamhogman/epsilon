@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use epsilon_crypto::{Ed25519KeyPair, Ed25519Verifier, sha256_hex};
-use epsilon_proto::PeerId;
+use mesh_crypto::{Ed25519KeyPair, Ed25519Verifier, sha256_hex};
+use mesh_wire::PeerId;
 use serde::{Deserialize, Serialize};
 
 use crate::config::DirectoryLimits;

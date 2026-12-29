@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use epsilon_crypto::Clock;
 use futures::{SinkExt, StreamExt};
 use http::{HeaderMap, Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
@@ -14,6 +13,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use mesh_crypto::Clock;
 use rand::TryRngCore;
 use rand::rngs::OsRng;
 use serde::Serialize;
@@ -26,13 +26,11 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::warn;
 
-use crate::auth::{RateLimiter, authorize_request};
+use crate::auth::{CertVerifier, MeshCaCertVerifier, RateLimiter, authorize_request_with};
 use crate::config::OpenModeConfig;
-use crate::config::{
-    COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip,
-};
+use crate::config::{CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip};
 use crate::directory::{DirectoryStore, NodeAnnouncement};
-use crate::discovery::{WELL_KNOWN_EPSILON_PATH, WELL_KNOWN_EPSILON_VERSION, WellKnownEpsilonDoc};
+use crate::discovery::{WELL_KNOWN_EPSILON_VERSION, WellKnownEpsilonDoc};
 use crate::error::{CoordError, CoordResult};
 use crate::mailbox::{MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope};
 use crate::pairing::{
@@ -48,6 +46,7 @@ const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
 
 struct SharedState {
     config: CoordServerConfig,
+    cert_verifier: Arc<dyn CertVerifier>,
     clock: Arc<dyn Clock>,
     rate_limiter: Mutex<RateLimiter>,
     directory: Mutex<DirectoryStore>,
@@ -59,7 +58,7 @@ struct SharedState {
     shutdown_tx: broadcast::Sender<()>,
 }
 
-/// Running handle for an `epsilon-coord` server instance.
+/// Running handle for a `trustless-coord` server instance.
 pub struct CoordServerHandle {
     addr: SocketAddr,
     relay_hub: Arc<RelayHub>,
@@ -68,8 +67,20 @@ pub struct CoordServerHandle {
 }
 
 impl CoordServerHandle {
-    /// Bind and start an `epsilon-coord` server on `config.bind_addr`.
+    /// Bind and start a coordinator server on `config.bind_addr` using the default
+    /// [`MeshCaCertVerifier`] configured with `config.brand.crypto_domain`.
     pub async fn bind(config: CoordServerConfig, clock: Arc<dyn Clock>) -> CoordResult<Self> {
+        let cert_verifier: Arc<dyn CertVerifier> =
+            Arc::new(MeshCaCertVerifier::with_domain(config.brand.crypto_domain));
+        Self::bind_with_cert_verifier(config, clock, cert_verifier).await
+    }
+
+    /// Bind and start a coordinator server on `config.bind_addr` using a custom [`CertVerifier`].
+    pub async fn bind_with_cert_verifier(
+        config: CoordServerConfig,
+        clock: Arc<dyn Clock>,
+        cert_verifier: Arc<dyn CertVerifier>,
+    ) -> CoordResult<Self> {
         config.validate()?;
         let well_known_coords = config.effective_well_known_coords()?;
         let well_known_json = if well_known_coords.is_empty() {
@@ -84,9 +95,10 @@ impl CoordServerHandle {
             Some(Bytes::from(encoded))
         };
         let ui_bundle = match config.ui_serve.dir.as_deref() {
-            Some(dir) => Some(Arc::new(UiStaticBundle::load_from_dir(
+            Some(dir) => Some(Arc::new(UiStaticBundle::load_from_dir_with_brand(
                 dir,
                 &config.ui_serve,
+                &config.brand,
             )?)),
             None => None,
         };
@@ -112,6 +124,7 @@ impl CoordServerHandle {
             well_known_json,
             rate_limiter: Mutex::new(RateLimiter::default()),
             config,
+            cert_verifier,
             clock,
             shutdown_tx: shutdown_tx.clone(),
         });
@@ -355,7 +368,7 @@ fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
         HostingMode::Private(_) => (None, None),
     };
     CoordServerInfo {
-        protocol_version: COORD_PROTOCOL_VERSION.to_owned(),
+        protocol_version: cfg.brand.protocol_version.to_owned(),
         hosting_mode: cfg.hosting_mode.label().to_owned(),
         pow_difficulty_bits,
         pow_ttl_ms,
@@ -411,8 +424,10 @@ fn check_auth(
         .rate_limiter
         .lock()
         .map_err(|_| CoordError::Transport("rate limiter lock poisoned".to_owned()))?;
-    authorize_request(
+    authorize_request_with(
         &state.config.hosting_mode,
+        &state.config.brand,
+        state.cert_verifier.as_ref(),
         &mut limiter,
         &client_key,
         headers,
@@ -451,7 +466,7 @@ async fn handle_request(
     // Static bare-domain discovery document (`GET /.well-known/epsilon.json`): serves strictly
     // `{"v":1,"coords":[...]}` when configured via `--public-domain` or `--well-known-coord`,
     // otherwise fail-closed `404`.
-    if path == WELL_KNOWN_EPSILON_PATH {
+    if path == state.config.brand.well_known_path {
         if let Err(err) = check_static_ui_rate_limit(&state, peer_addr, &headers, now_ms) {
             return Ok(error_response(&err));
         }
@@ -806,19 +821,24 @@ fn handle_relay_daemon_ws_upgrade(
     now_ms: u64,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Resp {
-    if let Err(err) = epsilon_crypto::validate_slot_id(&slot_id) {
+    if let Err(err) = mesh_crypto::validate_slot_id(&slot_id) {
         return error_response(&CoordError::InvalidInput(err.to_string()));
     }
     if let Err(err) = check_relay_rate_limit(&state, peer_addr, req.headers(), now_ms) {
         return error_response(&err);
     }
-    let already_authenticated =
-        match check_relay_upgrade_headers(&state.config.hosting_mode, req.headers(), &path, now_ms)
-        {
-            Ok(flag) => flag,
-            Err(err) => return error_response(&err),
-        };
-    let header_claim_hash = match parse_claim_token_header(req.headers()) {
+    let already_authenticated = match check_relay_upgrade_headers(
+        &state.config.hosting_mode,
+        &state.config.brand,
+        state.cert_verifier.as_ref(),
+        req.headers(),
+        &path,
+        now_ms,
+    ) {
+        Ok(flag) => flag,
+        Err(err) => return error_response(&err),
+    };
+    let header_claim_hash = match parse_claim_token_header(req.headers(), &state.config.brand) {
         Ok(hash) => hash,
         Err(err) => return error_response(&err),
     };
@@ -837,6 +857,8 @@ fn handle_relay_daemon_ws_upgrade(
     let on_upgrade = hyper::upgrade::on(req);
     let hub = Arc::clone(&state.relay_hub);
     let hosting_mode = state.config.hosting_mode.clone();
+    let brand = state.config.brand;
+    let cert_verifier = Arc::clone(&state.cert_verifier);
     let clock = Arc::clone(&state.clock);
     let shutdown_rx = state.shutdown_tx.subscribe();
 
@@ -848,6 +870,8 @@ fn handle_relay_daemon_ws_upgrade(
                     upgraded,
                     hub,
                     hosting_mode,
+                    brand,
+                    cert_verifier,
                     clock,
                     slot_id,
                     path,
@@ -883,12 +907,17 @@ fn handle_relay_client_ws_upgrade(
     if let Err(err) = check_relay_rate_limit(&state, peer_addr, req.headers(), now_ms) {
         return error_response(&err);
     }
-    let already_authenticated =
-        match check_relay_upgrade_headers(&state.config.hosting_mode, req.headers(), &path, now_ms)
-        {
-            Ok(flag) => flag,
-            Err(err) => return error_response(&err),
-        };
+    let already_authenticated = match check_relay_upgrade_headers(
+        &state.config.hosting_mode,
+        &state.config.brand,
+        state.cert_verifier.as_ref(),
+        req.headers(),
+        &path,
+        now_ms,
+    ) {
+        Ok(flag) => flag,
+        Err(err) => return error_response(&err),
+    };
     let Some(ws_key) = req
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
@@ -904,6 +933,8 @@ fn handle_relay_client_ws_upgrade(
     let on_upgrade = hyper::upgrade::on(req);
     let hub = Arc::clone(&state.relay_hub);
     let hosting_mode = state.config.hosting_mode.clone();
+    let brand = state.config.brand;
+    let cert_verifier = Arc::clone(&state.cert_verifier);
     let clock = Arc::clone(&state.clock);
     let shutdown_rx = state.shutdown_tx.subscribe();
 
@@ -915,6 +946,8 @@ fn handle_relay_client_ws_upgrade(
                     upgraded,
                     hub,
                     hosting_mode,
+                    brand,
+                    cert_verifier,
                     clock,
                     path,
                     already_authenticated,

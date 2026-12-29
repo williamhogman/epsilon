@@ -7,11 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use epsilon_crypto::{
+use mesh_crypto::{
     CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair,
     Ed25519Verifier, EnvelopeCipher, decode_base64, encode_base64, sha256_hex,
 };
-use epsilon_proto::PeerId;
+use mesh_wire::PeerId;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, broadcast};

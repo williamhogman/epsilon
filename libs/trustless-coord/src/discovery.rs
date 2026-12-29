@@ -13,24 +13,31 @@
 //!   `<= 16 KiB` streaming body cap, `<= 5s` timeout).
 
 use std::collections::BTreeSet;
+#[cfg(feature = "client")]
 use std::sync::Arc;
+#[cfg(feature = "client")]
 use std::time::Duration;
 
+#[cfg(feature = "client")]
 use futures::future::BoxFuture;
+#[cfg(feature = "client")]
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "client")]
 use url::{Host, Url};
 
+use crate::brand::CoordBrandConfig;
 use crate::config::CoordServerInfo;
 use crate::error::{CoordError, CoordResult};
+use crate::http_hardening::{DISCOVERY_MAX_BODY_BYTES, validate_http_target_url};
+#[cfg(feature = "client")]
 use crate::http_hardening::{
-    DISCOVERY_MAX_BODY_BYTES, DISCOVERY_TIMEOUT, SafeDnsResolver, build_hardened_http_client,
-    read_bounded_response_body, validate_http_target_url,
+    DISCOVERY_TIMEOUT, SafeDnsResolver, build_hardened_http_client, read_bounded_response_body,
 };
 use crate::ui_static::validate_relay_origin;
 
-/// Well-known discovery document path.
-pub const WELL_KNOWN_EPSILON_PATH: &str = "/.well-known/epsilon.json";
+/// Default well-known discovery document path.
+pub const WELL_KNOWN_EPSILON_PATH: &str = CoordBrandConfig::EPSILON_DEFAULT.well_known_path;
 
 /// Schema version for `/.well-known/epsilon.json`.
 pub const WELL_KNOWN_EPSILON_VERSION: u32 = 1;
@@ -87,23 +94,27 @@ pub struct DiscoveryResult {
 }
 
 /// Injectable async DNS TXT lookup seam so discovery tests run 100% deterministically offline.
+#[cfg(feature = "client")]
 pub trait TxtLookup: Send + Sync {
     fn lookup_txt<'a>(&'a self, fqdn: &'a str) -> BoxFuture<'a, CoordResult<Vec<String>>>;
 }
 
 /// Production DNS TXT resolver backed by `n0-dns-resolver` bounded by `<= 5s` timeout.
+#[cfg(feature = "client")]
 #[derive(Clone)]
 pub struct N0DnsTxtLookup {
     resolver: Arc<n0_dns_resolver::DnsResolver>,
     timeout: Duration,
 }
 
+#[cfg(feature = "client")]
 impl Default for N0DnsTxtLookup {
     fn default() -> Self {
         Self::new(DISCOVERY_TIMEOUT)
     }
 }
 
+#[cfg(feature = "client")]
 impl N0DnsTxtLookup {
     pub fn new(timeout: Duration) -> Self {
         let clamped = timeout
@@ -116,6 +127,7 @@ impl N0DnsTxtLookup {
     }
 }
 
+#[cfg(feature = "client")]
 impl TxtLookup for N0DnsTxtLookup {
     fn lookup_txt<'a>(&'a self, fqdn: &'a str) -> BoxFuture<'a, CoordResult<Vec<String>>> {
         let fqdn_owned = fqdn.to_owned();
@@ -163,6 +175,7 @@ impl TxtLookup for N0DnsTxtLookup {
 ///
 /// [`DiscoveryConfig::default`] is strictly production-hardened: `https://`-only,
 /// `allow_loopback = false`, timeout `<= 5s`, max body `<= 16 KiB`.
+#[cfg(feature = "client")]
 #[derive(Clone)]
 pub struct DiscoveryConfig {
     pub allow_loopback: bool,
@@ -174,8 +187,11 @@ pub struct DiscoveryConfig {
     /// Optional explicit origin override (strictly loopback test mode) so tests can pass a bare
     /// domain like `example.test` while targeting a local loopback HTTP test server.
     pub loopback_domain_origin_override: Option<String>,
+    /// Wire-level brand configuration (well-known path, DNS TXT label & version).
+    pub brand: CoordBrandConfig,
 }
 
+#[cfg(feature = "client")]
 impl Default for DiscoveryConfig {
     fn default() -> Self {
         Self {
@@ -186,10 +202,12 @@ impl Default for DiscoveryConfig {
             txt_lookup: Arc::new(N0DnsTxtLookup::default()),
             dns_resolver: None,
             loopback_domain_origin_override: None,
+            brand: CoordBrandConfig::EPSILON_DEFAULT,
         }
     }
 }
 
+#[cfg(feature = "client")]
 impl DiscoveryConfig {
     /// Explicit test/dev constructor enabling loopback `http://127.0.0.1:<port>` or
     /// `http://[::1]:<port>` discovery with an injectable [`TxtLookup`] mock.
@@ -202,6 +220,7 @@ impl DiscoveryConfig {
             txt_lookup,
             dns_resolver: None,
             loopback_domain_origin_override: None,
+            brand: CoordBrandConfig::EPSILON_DEFAULT,
         }
     }
 
@@ -215,6 +234,12 @@ impl DiscoveryConfig {
     /// Attach a custom [`SafeDnsResolver`] (e.g. with deterministic override for rebinding tests).
     pub fn with_dns_resolver(mut self, resolver: Arc<SafeDnsResolver>) -> Self {
         self.dns_resolver = Some(resolver);
+        self
+    }
+
+    /// Configure a custom [`CoordBrandConfig`] for well-known path and DNS TXT discovery.
+    pub fn with_brand(mut self, brand: CoordBrandConfig) -> Self {
+        self.brand = brand;
         self
     }
 }
@@ -391,14 +416,10 @@ pub fn parse_well_known_epsilon_json(
     dedup_and_validate_coords(&doc.coords, allow_http_loopback)
 }
 
-/// Strictly parse `_epsilon.<domain>` DNS TXT record values (`"v=eps1 coord=https://..."`).
-///
-/// Fails closed if:
-/// - Any record contains unknown keys (e.g. `pk=`, `ca=`, `release_pubkey=`, etc.) or bad version,
-/// - Zero coordinator origins or more than 2 coordinator origins are present,
-/// - Any coordinator origin fails strict `https://` origin validation.
-pub fn parse_epsilon_txt_records(
+/// Strictly parse DNS TXT record values (`"<brand.dns_txt_version> coord=https://..."`).
+pub fn parse_txt_records_with_brand(
     records: &[String],
+    brand: &CoordBrandConfig,
     allow_http_loopback: bool,
 ) -> CoordResult<Vec<String>> {
     if records.is_empty() {
@@ -420,36 +441,41 @@ pub fn parse_epsilon_txt_records(
         }
         let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
         if tokens.is_empty() {
-            return Err(CoordError::InvalidInput(
-                "empty _epsilon DNS TXT record".to_owned(),
-            ));
-        }
-        if tokens[0] != "v=eps1" {
             return Err(CoordError::InvalidInput(format!(
-                "invalid _epsilon DNS TXT record header '{}' (expected 'v=eps1')",
-                tokens[0]
+                "empty {} DNS TXT record",
+                brand.dns_txt_label
+            )));
+        }
+        if tokens[0] != brand.dns_txt_version {
+            return Err(CoordError::InvalidInput(format!(
+                "invalid {} DNS TXT record header '{}' (expected '{}')",
+                brand.dns_txt_label, tokens[0], brand.dns_txt_version
             )));
         }
         if tokens.len() < 2 {
-            return Err(CoordError::InvalidInput(
-                "_epsilon DNS TXT record missing coord=<origin> entry".to_owned(),
-            ));
+            return Err(CoordError::InvalidInput(format!(
+                "{} DNS TXT record missing coord=<origin> entry",
+                brand.dns_txt_label
+            )));
         }
         for tok in &tokens[1..] {
             let Some(val) = tok.strip_prefix("coord=") else {
                 return Err(CoordError::InvalidInput(format!(
-                    "disallowed or unrecognized _epsilon DNS TXT tag '{tok}' (only 'coord=<origin>' is permitted)"
+                    "disallowed or unrecognized {} DNS TXT tag '{tok}' (only 'coord=<origin>' is permitted)",
+                    brand.dns_txt_label
                 )));
             };
             if val.is_empty() {
-                return Err(CoordError::InvalidInput(
-                    "empty coord= value in _epsilon DNS TXT record".to_owned(),
-                ));
+                return Err(CoordError::InvalidInput(format!(
+                    "empty coord= value in {} DNS TXT record",
+                    brand.dns_txt_label
+                )));
             }
             coords.push(val.to_owned());
             if coords.len() > MAX_DISCOVERED_COORDS {
                 return Err(CoordError::InvalidInput(format!(
-                    "_epsilon DNS TXT records specify more than {MAX_DISCOVERED_COORDS} coordinators"
+                    "{} DNS TXT records specify more than {MAX_DISCOVERED_COORDS} coordinators",
+                    brand.dns_txt_label
                 )));
             }
         }
@@ -458,6 +484,24 @@ pub fn parse_epsilon_txt_records(
     dedup_and_validate_coords(&coords, allow_http_loopback)
 }
 
+/// Strictly parse `_epsilon.<domain>` DNS TXT record values (`"v=eps1 coord=https://..."`).
+///
+/// Fails closed if:
+/// - Any record contains unknown keys (e.g. `pk=`, `ca=`, `release_pubkey=`, etc.) or bad version,
+/// - Zero coordinator origins or more than 2 coordinator origins are present,
+/// - Any coordinator origin fails strict `https://` origin validation.
+pub fn parse_epsilon_txt_records(
+    records: &[String],
+    allow_http_loopback: bool,
+) -> CoordResult<Vec<String>> {
+    parse_txt_records_with_brand(
+        records,
+        &CoordBrandConfig::EPSILON_DEFAULT,
+        allow_http_loopback,
+    )
+}
+
+#[cfg(feature = "client")]
 async fn hardened_get(
     client: &reqwest::Client,
     url: &str,
@@ -481,6 +525,7 @@ async fn hardened_get(
     Ok((status, bytes))
 }
 
+#[cfg(feature = "client")]
 async fn probe_coord_v1_info(
     client: &reqwest::Client,
     origin: &str,
@@ -506,6 +551,7 @@ async fn probe_coord_v1_info(
     Ok((status, None))
 }
 
+#[cfg(feature = "client")]
 fn resolve_domain_and_origin(
     raw_domain: &str,
     cfg: &DiscoveryConfig,
@@ -554,7 +600,9 @@ fn resolve_domain_and_origin(
 /// 3. Probe live `GET <coord>/v1/info` on each discovered coordinator (`1..=2`) with ZERO
 ///    recursive delegation chaining. Requires at least the primary coordinator (`coords[0]`) to
 ///    return HTTP `200` with a valid [`CoordServerInfo`].
+#[cfg(feature = "client")]
 pub async fn discover_domain(domain: &str, cfg: &DiscoveryConfig) -> CoordResult<DiscoveryResult> {
+    cfg.brand.validate()?;
     let timeout = cfg.timeout.min(DISCOVERY_TIMEOUT);
     let max_body = cfg.max_body_bytes.min(DISCOVERY_MAX_BODY_BYTES);
     if timeout.is_zero() || max_body == 0 {
@@ -605,8 +653,8 @@ pub async fn discover_domain(domain: &str, cfg: &DiscoveryConfig) -> CoordResult
         });
     }
 
-    // Step 2a: `GET <domain_origin>/.well-known/epsilon.json`.
-    let wk_url = format!("{domain_origin}{WELL_KNOWN_EPSILON_PATH}");
+    // Step 2a: `GET <domain_origin><brand.well_known_path>`.
+    let wk_url = format!("{domain_origin}{}", cfg.brand.well_known_path);
     let (wk_status, wk_bytes) = hardened_get(
         &client,
         &wk_url,
@@ -620,16 +668,17 @@ pub async fn discover_domain(domain: &str, cfg: &DiscoveryConfig) -> CoordResult
         let coords = parse_well_known_epsilon_json(&wk_bytes, cfg.allow_http_loopback)?;
         (DiscoverySource::WellKnownJson, coords)
     } else if wk_status == StatusCode::NOT_FOUND {
-        // Step 2b: Perform ONE DNS TXT lookup on `_epsilon.<domain>`.
-        let txt_fqdn = format!("_epsilon.{normalized_domain}");
+        // Step 2b: Perform ONE DNS TXT lookup on `<brand.dns_txt_label>.<domain>`.
+        let txt_fqdn = format!("{}.{normalized_domain}", cfg.brand.dns_txt_label);
         let records = cfg.txt_lookup.lookup_txt(&txt_fqdn).await?;
-        let coords = parse_epsilon_txt_records(&records, cfg.allow_http_loopback)?;
+        let coords = parse_txt_records_with_brand(&records, &cfg.brand, cfg.allow_http_loopback)?;
         (DiscoverySource::DnsTxt, coords)
     } else {
         return Err(CoordError::HttpStatus {
             status: wk_status.as_u16(),
             message: format!(
-                "/.well-known/epsilon.json probe for '{normalized_domain}' returned HTTP {wk_status} (DNS TXT fallback only allowed on 404)"
+                "{} probe for '{normalized_domain}' returned HTTP {wk_status} (DNS TXT fallback only allowed on 404)",
+                cfg.brand.well_known_path
             ),
         });
     };
