@@ -17,14 +17,14 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_core::{
-    CoreResult, ExternalUnixIpc, FileLockWait, LockHolderState, PipeEndpoint, PressureSample,
-    PressureScope, ProcessIdentity, ProcessNodeSample, ProcessTreeSample, SocketEndpoint,
-    ThreadRunState, ThreadSample, WorktreeLivenessInspector,
+use crate::classifier::{
+    ExternalUnixIpc, FileLockWait, LockHolderState, PipeEndpoint, PressureSample, PressureScope,
+    ProcessIdentity, ProcessNodeSample, ProcessTreeSample, SocketEndpoint, ThreadRunState,
+    ThreadSample, WorktreeLivenessInspector,
 };
-use epsilon_proto::{
-    ProcessWorktreeHold, Sampled, SessionId, SignalCompleteness, UnavailableReason,
-    WorktreeHoldKind, WorktreeLivenessCheck,
+use crate::types::{
+    ExplicitWaitHint, GraceSnooze, LivenessError, ProcessWorktreeHold, Sampled, SignalCompleteness,
+    UnavailableReason, WorktreeHoldKind, WorktreeLivenessCheck,
 };
 
 /// Maximum threads sampled per PID per tick (`F1-M1`, TBD, measure first).
@@ -823,8 +823,8 @@ pub struct LinuxSampleRequest {
     pub daemon_stdin_pipe: Option<PipeEndpoint>,
     pub raw_output_bytes: u64,
     pub meaningful_output_bytes: u64,
-    pub explicit_wait_hint: Option<epsilon_proto::ExplicitWaitHint>,
-    pub grace_snooze: Option<epsilon_proto::GraceSnooze>,
+    pub explicit_wait_hint: Option<ExplicitWaitHint>,
+    pub grace_snooze: Option<GraceSnooze>,
     pub now_ms: u64,
 }
 
@@ -1613,7 +1613,7 @@ impl LinuxWorktreeLivenessInspector {
         *self.tracked_tasks.lock().unwrap_or_else(|p| p.into_inner()) = tasks;
     }
 
-    pub fn check_path(&self, worktree_root: &str) -> CoreResult<WorktreeLivenessCheck> {
+    pub fn check_path(&self, worktree_root: &str) -> Result<WorktreeLivenessCheck, LivenessError> {
         use std::os::unix::fs::MetadataExt;
 
         let root_path = Path::new(worktree_root);
@@ -1820,11 +1820,13 @@ impl LinuxWorktreeLivenessInspector {
 }
 
 impl WorktreeLivenessInspector for LinuxWorktreeLivenessInspector {
-    fn check_worktree_in_use(
+    type Error = LivenessError;
+
+    fn check_worktree_in_use_str(
         &self,
         worktree_root: &str,
-        _session_id: &SessionId,
-    ) -> CoreResult<WorktreeLivenessCheck> {
+        _session_id: &str,
+    ) -> Result<WorktreeLivenessCheck, LivenessError> {
         self.check_path(worktree_root)
     }
 }

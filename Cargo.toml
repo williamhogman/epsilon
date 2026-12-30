@@ -9,6 +9,7 @@ members = [
     "libs/mesh-crypto",
     "libs/trustless-coord",
     "libs/noise-ws-tunnel",
+    "libs/proc-liveness",
     "crates/epsilon-proto",
     "crates/epsilon-iui",
     "crates/epsilon-crypto",
@@ -45,6 +46,7 @@ mesh-wire = { path = "libs/mesh-wire" }
 mesh-crypto = { path = "libs/mesh-crypto" }
 trustless-coord = { path = "libs/trustless-coord" }
 noise-ws-tunnel = { path = "libs/noise-ws-tunnel" }
+proc-liveness = { path = "libs/proc-liveness" }
 epsilon-proto = { path = "crates/epsilon-proto" }
 epsilon-iui = { path = "crates/epsilon-iui" }
 epsilon-crypto = { path = "crates/epsilon-crypto" }

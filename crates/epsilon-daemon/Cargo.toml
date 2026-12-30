@@ -27,6 +27,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
 noise-ws-tunnel = { workspace = true, features = ["server"] }
+proc-liveness = { workspace = true, features = ["os"] }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { workspace = true }

@@ -1095,6 +1095,7 @@ dependencies = [
  "epsilon-crypto",
  "epsilon-proto",
  "futures",
+ "proc-liveness",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1137,6 +1138,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "noise-ws-tunnel",
+ "proc-liveness",
  "rand 0.9.5",
  "rustls",
  "serde",
@@ -1263,6 +1265,7 @@ name = "epsilon-proto"
 version = "0.1.0"
 dependencies = [
  "mesh-wire",
+ "proc-liveness",
  "qr-pure",
  "serde",
  "serde_json",
@@ -2379,9 +2382,9 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libredox"
@@ -3230,6 +3233,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353e1ca18966c16d9deb1c69278edbc5f194139612772bd9537af60ac231e1e6"
 dependencies = [
  "elliptic-curve",
+]
+
+[[package]]
+name = "proc-liveness"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -348,15 +348,17 @@ impl FakeWorktreeLivenessInspector {
 }
 
 impl WorktreeLivenessInspector for FakeWorktreeLivenessInspector {
-    fn check_worktree_in_use(
+    type Error = CoreError;
+
+    fn check_worktree_in_use_str(
         &self,
         worktree_root: &str,
-        session_id: &SessionId,
+        session_id: &str,
     ) -> CoreResult<WorktreeLivenessCheck> {
         self.calls
             .lock()
             .expect("worktree calls lock")
-            .push((worktree_root.to_owned(), session_id.clone()));
+            .push((worktree_root.to_owned(), SessionId::from(session_id)));
         let mut guard = self.responses.lock().expect("worktree responses lock");
         Ok(guard
             .get_mut(worktree_root)

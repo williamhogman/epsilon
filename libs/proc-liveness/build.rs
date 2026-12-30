@@ -1,5 +1,8 @@
+include!("macos_libproc_abi_fallback.rs");
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=macos_libproc_abi_fallback.rs");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if target_os != "macos" {
@@ -8,9 +11,19 @@ fn main() {
 
     let out_dir =
         std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR must be set by Cargo"));
+    let rs_out = out_dir.join("macos_libproc_abi.rs");
+
+    let host = std::env::var("HOST").unwrap_or_default();
+    if !host.contains("apple-darwin") {
+        // Cross-compiling for macOS from a non-macOS host: emit the deterministic static
+        // Darwin LP64 (arm64/x86_64) libproc ABI table instead of trying to run a macOS binary.
+        std::fs::write(&rs_out, MACOS_LIBPROC_ABI_FALLBACK)
+            .expect("write static fallback macos_libproc_abi.rs");
+        return;
+    }
+
     let c_src = out_dir.join("probe_libproc.c");
     let bin_path = out_dir.join("probe_libproc");
-    let rs_out = out_dir.join("macos_libproc_abi.rs");
 
     let probe_source = r#"
 #include <libproc.h>

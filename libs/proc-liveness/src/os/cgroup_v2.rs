@@ -430,7 +430,7 @@ impl CgroupV2Manager {
                 if let Ok(stat) = super::linux_proc::read_proc_stat(pid) {
                     if stat.state_char == 'T' {
                         let (tracer, _) = super::linux_proc::read_proc_status_fields(pid);
-                        if tracer == epsilon_proto::Sampled::Available(0) {
+                        if tracer == crate::types::Sampled::Available(0) {
                             let _ = super::linux_proc::pidfd_send_verified_signal(
                                 pid,
                                 stat.starttime,

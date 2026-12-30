@@ -75,3 +75,12 @@ impl From<epsilon_crypto::CryptoError> for CoreError {
         }
     }
 }
+
+impl From<proc_liveness::LivenessError> for CoreError {
+    fn from(err: proc_liveness::LivenessError) -> Self {
+        match err {
+            proc_liveness::LivenessError::Process(msg) => CoreError::Process(msg),
+            proc_liveness::LivenessError::Io(msg) => CoreError::Io(msg),
+        }
+    }
+}

@@ -853,36 +853,7 @@ pub trait McpClient: Send + Sync {
     async fn restart_server(&self, server: &str) -> CoreResult<McpServerInfo>;
 }
 
-/// Verified descendant signal target ordered deepest-leaf-first for graduated teardown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct SignalTarget {
-    pub identity: crate::liveness::ProcessIdentity,
-    pub pgid: i32,
-    pub depth: u32,
-}
-
-/// Outcome of a verified `SIGTERM` or `SIGKILL` tree signaling pass.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignalDeliveryOutcome {
-    #[serde(default)]
-    pub signaled_pids: Vec<u32>,
-    /// PIDs skipped because kernel `start_token` changed (PID reuse prevented!).
-    #[serde(default)]
-    pub skipped_reused_pids: Vec<u32>,
-    #[serde(default)]
-    pub surviving_pids: Vec<u32>,
-    /// Subset of `surviving_pids` stuck in uninterruptible kernel sleep (`STAT D`, **F1-H6**).
-    #[serde(default)]
-    pub d_state_survivor_pids: Vec<u32>,
-}
-
-/// Outcome of Level-4 post-kill stdout/stderr pipe-leak check.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PipeLeakCheckOutcome {
-    pub drained_cleanly: bool,
-    #[serde(default)]
-    pub leaked_pipe_pids: Vec<u32>,
-}
+pub use proc_liveness::{PipeLeakCheckOutcome, SignalDeliveryOutcome, SignalTarget};
 
 /// Cross-platform OS process-tree telemetry sampler seam (Proposed ADR 0026, `PR-01`).
 ///

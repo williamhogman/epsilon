@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 mesh-wire = { workspace = true }
+proc-liveness = { workspace = true }
 qr-pure = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
