@@ -169,6 +169,54 @@ pub struct StoredMailboxEnvelope {
     pub envelope: SealedMailboxEnvelope,
 }
 
+/// Server-sequenced wrapper around a [`SealedMailboxEnvelopeV2`] (ADR 0029).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredMailboxEnvelopeV2 {
+    pub server_seq: u64,
+    pub received_at_ms: u64,
+    pub envelope_v2: SealedMailboxEnvelopeV2,
+}
+
+/// Wire union of v1 and v2 stored mailbox envelopes streamed over `/v1/mailbox/{id}/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredMailboxItem {
+    V1(StoredMailboxEnvelope),
+    V2(StoredMailboxEnvelopeV2),
+}
+
+impl StoredMailboxItem {
+    pub fn server_seq(&self) -> u64 {
+        match self {
+            Self::V1(s) => s.server_seq,
+            Self::V2(s) => s.server_seq,
+        }
+    }
+
+    pub fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::V1(s) => s.envelope.expires_at_ms,
+            Self::V2(s) => s.envelope_v2.expires_at_ms,
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        match self {
+            Self::V1(s) => envelope_byte_size(&s.envelope),
+            Self::V2(s) => envelope_v2_byte_size(&s.envelope_v2),
+        }
+    }
+}
+
+/// Wire input union accepted by `POST /v1/mailbox/{mailbox_id}` (both v1 and v2 envelopes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MailboxEnvelopeInput {
+    V2(SealedMailboxEnvelopeV2),
+    V1(SealedMailboxEnvelope),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MailboxPushResponse {
@@ -183,6 +231,8 @@ pub struct MailboxPollResponse {
     pub mailbox_id: String,
     pub latest_server_seq: u64,
     pub envelopes: Vec<StoredMailboxEnvelope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub envelopes_v2: Vec<StoredMailboxEnvelopeV2>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +241,8 @@ pub struct MailboxHeadsResponse {
     pub mailbox_id: String,
     pub latest_server_seq: u64,
     pub heads: Vec<SignedMailboxHead>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blinded_heads: Vec<BlindedMailboxHead>,
 }
 
 fn push_len(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -1020,12 +1072,14 @@ struct PersistedMailboxSnapshot {
 struct PersistedMailboxBucket {
     next_server_seq: u64,
     envelopes: Vec<StoredMailboxEnvelope>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    envelopes_v2: Vec<StoredMailboxEnvelopeV2>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     write_claim_hash_hex: Option<String>,
 }
 
 struct TrackedMailboxEnvelope {
-    stored: StoredMailboxEnvelope,
+    stored: StoredMailboxItem,
     sender_client_key: Option<String>,
 }
 
@@ -1036,12 +1090,15 @@ struct MailboxBucket {
     owner_client_key: Option<String>,
     write_claim_hash: Option<[u8; 32]>,
     notify: Arc<Notify>,
-    broadcast: broadcast::Sender<StoredMailboxEnvelope>,
+    broadcast: broadcast::Sender<StoredMailboxItem>,
+    broadcast_v1: broadcast::Sender<StoredMailboxEnvelope>,
 }
 
 impl MailboxBucket {
     fn new(broadcast_capacity: usize) -> Self {
-        let (broadcast, _) = broadcast::channel(broadcast_capacity.clamp(16, 64));
+        let cap = broadcast_capacity.clamp(16, 64);
+        let (broadcast, _) = broadcast::channel(cap);
+        let (broadcast_v1, _) = broadcast::channel(cap);
         Self {
             next_server_seq: 1,
             envelopes: VecDeque::new(),
@@ -1050,15 +1107,26 @@ impl MailboxBucket {
             write_claim_hash: None,
             notify: Arc::new(Notify::new()),
             broadcast,
+            broadcast_v1,
         }
     }
 
     fn latest_server_seq(&self) -> u64 {
         self.next_server_seq.saturating_sub(1)
     }
+
+    fn has_active_subscribers(&self) -> bool {
+        self.broadcast.receiver_count() > 0 || self.broadcast_v1.receiver_count() > 0
+    }
 }
 
 fn envelope_byte_size(env: &SealedMailboxEnvelope) -> usize {
+    serde_json::to_vec(env)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX)
+}
+
+fn envelope_v2_byte_size(env: &SealedMailboxEnvelopeV2) -> usize {
     serde_json::to_vec(env)
         .map(|v| v.len())
         .unwrap_or(usize::MAX)
@@ -1116,16 +1184,26 @@ impl MailboxStore {
                 arr.copy_from_slice(&bytes);
                 bucket.write_claim_hash = Some(arr);
             }
+            let mut restored: Vec<StoredMailboxItem> = Vec::new();
             for stored in persisted.envelopes {
                 if stored.envelope.expires_at_ms > now_ms {
-                    let sz = envelope_byte_size(&stored.envelope);
-                    bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
-                    self.total_bytes = self.total_bytes.saturating_add(sz);
-                    bucket.envelopes.push_back(TrackedMailboxEnvelope {
-                        stored,
-                        sender_client_key: None,
-                    });
+                    restored.push(StoredMailboxItem::V1(stored));
                 }
+            }
+            for stored in persisted.envelopes_v2 {
+                if stored.envelope_v2.expires_at_ms > now_ms {
+                    restored.push(StoredMailboxItem::V2(stored));
+                }
+            }
+            restored.sort_by_key(StoredMailboxItem::server_seq);
+            for item in restored {
+                let sz = item.byte_size();
+                bucket.total_bytes = bucket.total_bytes.saturating_add(sz);
+                self.total_bytes = self.total_bytes.saturating_add(sz);
+                bucket.envelopes.push_back(TrackedMailboxEnvelope {
+                    stored: item,
+                    sender_client_key: None,
+                });
             }
             if !bucket.envelopes.is_empty() {
                 self.mailboxes.insert(mailbox_id, bucket);
@@ -1146,18 +1224,24 @@ impl MailboxStore {
         }
         let mut mailboxes = BTreeMap::new();
         for (id, bucket) in &self.mailboxes {
-            let unexpired: Vec<StoredMailboxEnvelope> = bucket
-                .envelopes
-                .iter()
-                .filter(|entry| entry.stored.envelope.expires_at_ms > now_ms)
-                .map(|entry| entry.stored.clone())
-                .collect();
-            if !unexpired.is_empty() {
+            let mut unexpired_v1 = Vec::new();
+            let mut unexpired_v2 = Vec::new();
+            for entry in &bucket.envelopes {
+                if entry.stored.expires_at_ms() <= now_ms {
+                    continue;
+                }
+                match &entry.stored {
+                    StoredMailboxItem::V1(s) => unexpired_v1.push(s.clone()),
+                    StoredMailboxItem::V2(s) => unexpired_v2.push(s.clone()),
+                }
+            }
+            if !unexpired_v1.is_empty() || !unexpired_v2.is_empty() {
                 mailboxes.insert(
                     id.clone(),
                     PersistedMailboxBucket {
                         next_server_seq: bucket.next_server_seq,
-                        envelopes: unexpired,
+                        envelopes: unexpired_v1,
+                        envelopes_v2: unexpired_v2,
                         write_claim_hash_hex: bucket.write_claim_hash.map(hex::encode),
                     },
                 );
@@ -1192,9 +1276,8 @@ impl MailboxStore {
         for (id, bucket) in &mut self.mailboxes {
             let mut removed_bytes = 0usize;
             bucket.envelopes.retain(|entry| {
-                if entry.stored.envelope.expires_at_ms <= now_ms {
-                    removed_bytes =
-                        removed_bytes.saturating_add(envelope_byte_size(&entry.stored.envelope));
+                if entry.stored.expires_at_ms() <= now_ms {
+                    removed_bytes = removed_bytes.saturating_add(entry.stored.byte_size());
                     false
                 } else {
                     true
@@ -1209,7 +1292,7 @@ impl MailboxStore {
         for id in empty_ids {
             // Keep bucket if active WS subscribers OR HTTP long-poll waiters exist; otherwise remove.
             if let Some(bucket) = self.mailboxes.get(&id)
-                && bucket.broadcast.receiver_count() == 0
+                && !bucket.has_active_subscribers()
                 && Arc::strong_count(&bucket.notify) <= 1
             {
                 self.mailboxes.remove(&id);
@@ -1227,41 +1310,102 @@ impl MailboxStore {
         self.push_with_context(mailbox_id, envelope, now_ms, None, None)
     }
 
-    /// Push a sealed encrypted envelope with per-client-key quota isolation and optional
+    /// Push a sealed encrypted v1 envelope with per-client-key quota isolation and optional
     /// SHA-256 write-claim pinning (ADR 0029).
-    ///
-    /// Security invariant: NEVER evicts envelopes from unrelated mailboxes when global or
-    /// per-client quotas are reached; fails closed with [`CoordError::QuotaExceeded`].
     pub fn push_with_context(
         &mut self,
         mailbox_id: &str,
-        mut envelope: SealedMailboxEnvelope,
+        envelope: SealedMailboxEnvelope,
+        now_ms: u64,
+        client_key: Option<&str>,
+        write_claim_hash: Option<[u8; 32]>,
+    ) -> CoordResult<MailboxPushResponse> {
+        self.push_item_with_context(
+            mailbox_id,
+            MailboxEnvelopeInput::V1(envelope),
+            now_ms,
+            client_key,
+            write_claim_hash,
+        )
+    }
+
+    /// Push a sealed encrypted v2 envelope (padded + blinded head) with per-client-key quota
+    /// isolation and optional SHA-256 write-claim pinning (ADR 0029).
+    pub fn push_v2_with_context(
+        &mut self,
+        mailbox_id: &str,
+        envelope: SealedMailboxEnvelopeV2,
+        now_ms: u64,
+        client_key: Option<&str>,
+        write_claim_hash: Option<[u8; 32]>,
+    ) -> CoordResult<MailboxPushResponse> {
+        self.push_item_with_context(
+            mailbox_id,
+            MailboxEnvelopeInput::V2(envelope),
+            now_ms,
+            client_key,
+            write_claim_hash,
+        )
+    }
+
+    /// Push either a v1 or v2 sealed mailbox envelope with uniform multi-tenant isolation,
+    /// write-claim pinning, ring-buffer eviction, WS broadcast, and atomic persistence (ADR 0029).
+    ///
+    /// Security invariant: NEVER evicts envelopes from unrelated mailboxes when global or
+    /// per-client quotas are reached; fails closed with [`CoordError::QuotaExceeded`].
+    pub fn push_item_with_context(
+        &mut self,
+        mailbox_id: &str,
+        input: MailboxEnvelopeInput,
         now_ms: u64,
         client_key: Option<&str>,
         write_claim_hash: Option<[u8; 32]>,
     ) -> CoordResult<MailboxPushResponse> {
         validate_mailbox_id(mailbox_id)?;
-        if envelope.mailbox_id != mailbox_id {
+        let (env_mailbox_id, expires_at_ms, env_size) = match &input {
+            MailboxEnvelopeInput::V1(env) => (
+                env.mailbox_id.as_str(),
+                env.expires_at_ms,
+                envelope_byte_size(env),
+            ),
+            MailboxEnvelopeInput::V2(env) => {
+                if env.version != 2 {
+                    return Err(CoordError::InvalidInput(format!(
+                        "unsupported SealedMailboxEnvelopeV2 version: {}",
+                        env.version
+                    )));
+                }
+                if env.blinded_head.mailbox_id != mailbox_id {
+                    return Err(CoordError::InvalidInput(
+                        "envelope_v2 blinded_head mailbox_id does not match route mailbox_id"
+                            .to_owned(),
+                    ));
+                }
+                (
+                    env.mailbox_id.as_str(),
+                    env.expires_at_ms,
+                    envelope_v2_byte_size(env),
+                )
+            }
+        };
+        if env_mailbox_id != mailbox_id {
             return Err(CoordError::InvalidInput(
                 "envelope mailbox_id does not match route mailbox_id".to_owned(),
             ));
         }
-        if envelope.expires_at_ms <= now_ms {
+        if expires_at_ms <= now_ms {
             return Err(CoordError::Expired {
-                expires_at_ms: envelope.expires_at_ms,
+                expires_at_ms,
                 now_ms,
             });
         }
-        // Clamp TTL strictly to server cap (note: client signs expires_at_ms in AAD, so reject if > max_ttl_ms).
         let max_expiry = now_ms.saturating_add(self.limits.max_ttl_ms);
-        if envelope.expires_at_ms > max_expiry {
+        if expires_at_ms > max_expiry {
             return Err(CoordError::QuotaExceeded(format!(
                 "envelope TTL exceeds coordinator max_ttl_ms ({} ms)",
                 self.limits.max_ttl_ms
             )));
         }
-
-        let env_size = envelope_byte_size(&envelope);
         if env_size > self.limits.max_envelope_bytes
             || env_size > self.limits.max_bytes_per_mailbox
             || env_size > self.limits.max_total_bytes
@@ -1287,8 +1431,7 @@ impl MailboxStore {
             }
         }
 
-        // 2. Enforce global and per-client mailbox count caps when creating a new mailbox
-        //    OR claiming an unowned mailbox (e.g. restored from disk or created without client_key).
+        // 2. Enforce global and per-client mailbox count caps.
         let is_new_mailbox = !self.mailboxes.contains_key(mailbox_id);
         let needs_client_ownership = self
             .mailboxes
@@ -1312,8 +1455,7 @@ impl MailboxStore {
             }
         }
 
-        // 3. Dry-run per-mailbox ring-buffer eviction to compute exact global & per-client net
-        //    bytes added before mutating.
+        // 3. Dry-run per-mailbox ring-buffer eviction to compute net bytes before mutating.
         let (self_evict_bytes, self_evict_bytes_for_ck) =
             if let Some(bucket) = self.mailboxes.get(mailbox_id) {
                 let mut rem_count = bucket.envelopes.len();
@@ -1326,7 +1468,7 @@ impl MailboxStore {
                     {
                         break;
                     }
-                    let sz = envelope_byte_size(&item.stored.envelope);
+                    let sz = item.stored.byte_size();
                     rem_count = rem_count.saturating_sub(1);
                     rem_bytes = rem_bytes.saturating_sub(sz);
                     evicted_bytes = evicted_bytes.saturating_add(sz);
@@ -1354,16 +1496,14 @@ impl MailboxStore {
             ));
         }
 
-        // 5. Fail-closed per-client-key total byte cap charged strictly by per-envelope
-        //    `sender_client_key` across ALL mailboxes (prevents 2-IP cross-push bypass and
-        //    post-restart `owner_client_key == None` under-accounting).
+        // 5. Fail-closed per-client-key total byte cap.
         if let Some(ck) = client_key {
             let client_bytes: usize = self
                 .mailboxes
                 .values()
                 .flat_map(|b| b.envelopes.iter())
                 .filter(|e| e.sender_client_key.as_deref() == Some(ck))
-                .map(|e| envelope_byte_size(&e.stored.envelope))
+                .map(|e| e.stored.byte_size())
                 .sum();
             if client_bytes
                 .saturating_sub(self_evict_bytes_for_ck)
@@ -1378,9 +1518,6 @@ impl MailboxStore {
 
         // 6. Apply per-mailbox ring-buffer eviction on the target mailbox ONLY.
         let broadcast_cap = self.broadcast_capacity();
-        let expires_at_ms = envelope.expires_at_ms;
-        envelope.mailbox_id = mailbox_id.to_owned();
-
         let bucket = self
             .mailboxes
             .entry(mailbox_id.to_owned())
@@ -1401,7 +1538,7 @@ impl MailboxStore {
             || bucket.total_bytes.saturating_add(env_size) > self.limits.max_bytes_per_mailbox
         {
             if let Some(evicted) = bucket.envelopes.pop_front() {
-                let evicted_sz = envelope_byte_size(&evicted.stored.envelope);
+                let evicted_sz = evicted.stored.byte_size();
                 bucket.total_bytes = bucket.total_bytes.saturating_sub(evicted_sz);
                 self.total_bytes = self.total_bytes.saturating_sub(evicted_sz);
             } else {
@@ -1412,19 +1549,34 @@ impl MailboxStore {
         let server_seq = bucket.next_server_seq;
         bucket.next_server_seq += 1;
 
-        let stored = StoredMailboxEnvelope {
-            server_seq,
-            received_at_ms: now_ms,
-            envelope,
+        let stored_item = match input {
+            MailboxEnvelopeInput::V1(mut envelope) => {
+                envelope.mailbox_id = mailbox_id.to_owned();
+                let s = StoredMailboxEnvelope {
+                    server_seq,
+                    received_at_ms: now_ms,
+                    envelope,
+                };
+                let _ = bucket.broadcast_v1.send(s.clone());
+                StoredMailboxItem::V1(s)
+            }
+            MailboxEnvelopeInput::V2(mut envelope_v2) => {
+                envelope_v2.mailbox_id = mailbox_id.to_owned();
+                StoredMailboxItem::V2(StoredMailboxEnvelopeV2 {
+                    server_seq,
+                    received_at_ms: now_ms,
+                    envelope_v2,
+                })
+            }
         };
         bucket.envelopes.push_back(TrackedMailboxEnvelope {
-            stored: stored.clone(),
+            stored: stored_item.clone(),
             sender_client_key: client_key.map(str::to_owned),
         });
         bucket.total_bytes = bucket.total_bytes.saturating_add(env_size);
         self.total_bytes = self.total_bytes.saturating_add(env_size);
 
-        let _ = bucket.broadcast.send(stored);
+        let _ = bucket.broadcast.send(stored_item);
         bucket.notify.notify_waiters();
 
         self.persist_snapshot(now_ms)?;
@@ -1456,6 +1608,7 @@ impl MailboxStore {
                         mailbox_id: mailbox_id.to_owned(),
                         latest_server_seq: 0,
                         envelopes: Vec::new(),
+                        envelopes_v2: Vec::new(),
                     },
                     None,
                 ));
@@ -1489,16 +1642,22 @@ impl MailboxStore {
                 }
                 b
             });
-        let envelopes: Vec<StoredMailboxEnvelope> = bucket
-            .envelopes
-            .iter()
-            .filter(|e| e.stored.server_seq > after_seq && e.stored.envelope.expires_at_ms > now_ms)
-            .map(|e| e.stored.clone())
-            .collect();
+        let mut envelopes = Vec::new();
+        let mut envelopes_v2 = Vec::new();
+        for entry in &bucket.envelopes {
+            if entry.stored.server_seq() <= after_seq || entry.stored.expires_at_ms() <= now_ms {
+                continue;
+            }
+            match &entry.stored {
+                StoredMailboxItem::V1(s) => envelopes.push(s.clone()),
+                StoredMailboxItem::V2(s) => envelopes_v2.push(s.clone()),
+            }
+        }
         let resp = MailboxPollResponse {
             mailbox_id: mailbox_id.to_owned(),
             latest_server_seq: bucket.latest_server_seq(),
             envelopes,
+            envelopes_v2,
         };
         let notify = create_waiter.then(|| Arc::clone(&bucket.notify));
         Ok((resp, notify))
@@ -1529,6 +1688,59 @@ impl MailboxStore {
     /// Subscribe to a mailbox for WebSocket live delivery, returning backlog (`server_seq > after_seq`)
     /// plus a live broadcast receiver. Enforces both `max_mailboxes` and `max_mailboxes_per_client`
     /// before inserting a new waiter bucket.
+    /// Subscribe to a mailbox for WebSocket live delivery of both v1 and v2 items.
+    pub fn subscribe_ws_items_for_client(
+        &mut self,
+        mailbox_id: &str,
+        after_seq: u64,
+        now_ms: u64,
+        client_key: Option<&str>,
+    ) -> CoordResult<(
+        Vec<StoredMailboxItem>,
+        broadcast::Receiver<StoredMailboxItem>,
+    )> {
+        validate_mailbox_id(mailbox_id)?;
+        self.prune_expired(now_ms);
+        if !self.mailboxes.contains_key(mailbox_id) {
+            if self.mailboxes.len() >= self.limits.max_mailboxes {
+                return Err(CoordError::QuotaExceeded(
+                    "coordinator max_mailboxes quota reached".to_owned(),
+                ));
+            }
+            if let Some(ck) = client_key {
+                let owned_count = self
+                    .mailboxes
+                    .values()
+                    .filter(|b| b.owner_client_key.as_deref() == Some(ck))
+                    .count();
+                if owned_count >= self.limits.max_mailboxes_per_client {
+                    return Err(CoordError::QuotaExceeded(
+                        "per-client max_mailboxes_per_client quota reached".to_owned(),
+                    ));
+                }
+            }
+        }
+        let broadcast_cap = self.broadcast_capacity();
+        let bucket = self
+            .mailboxes
+            .entry(mailbox_id.to_owned())
+            .or_insert_with(|| {
+                let mut b = MailboxBucket::new(broadcast_cap);
+                if let Some(ck) = client_key {
+                    b.owner_client_key = Some(ck.to_owned());
+                }
+                b
+            });
+        let rx = bucket.broadcast.subscribe();
+        let backlog: Vec<StoredMailboxItem> = bucket
+            .envelopes
+            .iter()
+            .filter(|e| e.stored.server_seq() > after_seq && e.stored.expires_at_ms() > now_ms)
+            .map(|e| e.stored.clone())
+            .collect();
+        Ok((backlog, rx))
+    }
+
     pub fn subscribe_ws_for_client(
         &mut self,
         mailbox_id: &str,
@@ -1571,12 +1783,15 @@ impl MailboxStore {
                 }
                 b
             });
-        let rx = bucket.broadcast.subscribe();
+        let rx = bucket.broadcast_v1.subscribe();
         let backlog: Vec<StoredMailboxEnvelope> = bucket
             .envelopes
             .iter()
-            .filter(|e| e.stored.server_seq > after_seq && e.stored.envelope.expires_at_ms > now_ms)
-            .map(|e| e.stored.clone())
+            .filter(|e| e.stored.server_seq() > after_seq && e.stored.expires_at_ms() > now_ms)
+            .filter_map(|e| match &e.stored {
+                StoredMailboxItem::V1(s) => Some(s.clone()),
+                StoredMailboxItem::V2(_) => None,
+            })
             .collect();
         Ok((backlog, rx))
     }
@@ -1594,7 +1809,8 @@ impl MailboxStore {
         self.subscribe_ws_for_client(mailbox_id, after_seq, now_ms, None)
     }
 
-    /// Return the latest [`SignedMailboxHead`] per sender currently held in `mailbox_id`.
+    /// Return the latest [`SignedMailboxHead`] (v1) and [`BlindedMailboxHead`] (v2) per sender
+    /// currently held in `mailbox_id`.
     pub fn heads(&mut self, mailbox_id: &str, now_ms: u64) -> CoordResult<MailboxHeadsResponse> {
         validate_mailbox_id(mailbox_id)?;
         self.prune_expired(now_ms);
@@ -1603,28 +1819,45 @@ impl MailboxStore {
                 mailbox_id: mailbox_id.to_owned(),
                 latest_server_seq: 0,
                 heads: Vec::new(),
+                blinded_heads: Vec::new(),
             });
         };
         let mut latest_by_sender: BTreeMap<String, SignedMailboxHead> = BTreeMap::new();
+        let mut latest_blinded: BTreeMap<String, BlindedMailboxHead> = BTreeMap::new();
         for entry in &bucket.envelopes {
-            let stored = &entry.stored;
-            if stored.envelope.expires_at_ms <= now_ms {
+            if entry.stored.expires_at_ms() <= now_ms {
                 continue;
             }
-            let head = &stored.envelope.signed_head;
-            let key = head.sender_node_id.as_str().to_owned();
-            let replace = latest_by_sender
-                .get(&key)
-                .map(|cur| head.causal_seq >= cur.causal_seq)
-                .unwrap_or(true);
-            if replace {
-                latest_by_sender.insert(key, head.clone());
+            match &entry.stored {
+                StoredMailboxItem::V1(stored) => {
+                    let head = &stored.envelope.signed_head;
+                    let key = head.sender_node_id.as_str().to_owned();
+                    let replace = latest_by_sender
+                        .get(&key)
+                        .map(|cur| head.causal_seq >= cur.causal_seq)
+                        .unwrap_or(true);
+                    if replace {
+                        latest_by_sender.insert(key, head.clone());
+                    }
+                }
+                StoredMailboxItem::V2(stored) => {
+                    let head = &stored.envelope_v2.blinded_head;
+                    let key = head.sender_tag.clone();
+                    let replace = latest_blinded
+                        .get(&key)
+                        .map(|cur| head.causal_seq >= cur.causal_seq)
+                        .unwrap_or(true);
+                    if replace {
+                        latest_blinded.insert(key, head.clone());
+                    }
+                }
             }
         }
         Ok(MailboxHeadsResponse {
             mailbox_id: mailbox_id.to_owned(),
             latest_server_seq: bucket.latest_server_seq(),
             heads: latest_by_sender.into_values().collect(),
+            blinded_heads: latest_blinded.into_values().collect(),
         })
     }
 

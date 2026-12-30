@@ -12,8 +12,8 @@ pub mod multiplayer;
 pub mod relay_ux;
 
 pub use trustless_coord::{
-    brand, client, config, directory, discovery, error, http_hardening, mailbox, pairing, relay,
-    snapshot, ui_static,
+    brand, client, config, directory, discovery, error, http_hardening, mailbox, pairing, push,
+    relay, snapshot, ui_static,
 };
 
 /// Epsilon-specialized coordinator authentication module enforcing strict
@@ -117,6 +117,7 @@ pub mod server {
     use trustless_coord::auth::CertVerifier;
     use trustless_coord::config::CoordServerConfig;
     use trustless_coord::error::CoordResult;
+    use trustless_coord::push::PushDispatcher;
 
     use crate::auth::epsilon_cert_verifier;
 
@@ -148,6 +149,23 @@ pub mod server {
                 cert_verifier,
             )
             .await?;
+            Ok(Self(inner))
+        }
+
+        /// Bind and start an `epsilon-coord` server with an explicit [`PushDispatcher`].
+        pub async fn bind_with_push_dispatcher(
+            config: CoordServerConfig,
+            clock: Arc<dyn Clock>,
+            push_dispatcher: Arc<dyn PushDispatcher>,
+        ) -> CoordResult<Self> {
+            let inner =
+                trustless_coord::CoordServerHandle::bind_with_cert_verifier_and_push_dispatcher(
+                    config,
+                    clock,
+                    Arc::new(epsilon_cert_verifier()),
+                    push_dispatcher,
+                )
+                .await?;
             Ok(Self(inner))
         }
 
@@ -195,9 +213,9 @@ pub use config::{
     DEFAULT_RELAY_INITIAL_CREDITS, DEFAULT_RELAY_MAX_CREDITS,
     DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES, DirectoryLimits, HostingMode,
     MAX_CONFIGURABLE_PIN_ATTEMPTS, MAX_PAIR_ATTEMPTS, MAX_PAIR_TTL_MS, MIN_PAIR_TTL_MS,
-    MIN_PIN_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig,
-    RelayStreamLimits, SnapshotLimits, extract_client_ip, read_access_token_file,
-    resolve_access_token, resolve_storage_path,
+    MIN_PIN_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig,
+    PushCapabilities, PushConfig, PushLimits, RelayConfig, RelayStreamLimits, SnapshotLimits,
+    extract_client_ip, read_access_token_file, resolve_access_token, resolve_storage_path,
 };
 pub use directory::{
     BatchDirectoryRequest, BatchDirectoryResponse, DirectoryEpochTracker, DirectoryStore,
@@ -221,11 +239,12 @@ pub use http_hardening::{
 };
 pub use mailbox::{
     BlindedHeadChainVerifier, BlindedMailboxHead, HEADER_WRITE_CLAIM, HeadChainVerifier,
-    MAILBOX_V2_CIPHERTEXT_BUCKETS, MailboxEnvelopePayload, MailboxHeadsResponse,
-    MailboxPayloadKind, MailboxPollResponse, MailboxPushResponse, MailboxStore,
-    SealedMailboxEnvelope, SealedMailboxEnvelopeV2, SignedMailboxHead, StoredMailboxEnvelope,
-    derive_blinded_mailbox_id, derive_blinded_sender_tag, open_mailbox_envelope,
-    open_mailbox_envelope_v2, seal_mailbox_envelope, seal_mailbox_envelope_v2, validate_mailbox_id,
+    MAILBOX_V2_CIPHERTEXT_BUCKETS, MailboxEnvelopeInput, MailboxEnvelopePayload,
+    MailboxHeadsResponse, MailboxPayloadKind, MailboxPollResponse, MailboxPushResponse,
+    MailboxStore, SealedMailboxEnvelope, SealedMailboxEnvelopeV2, SignedMailboxHead,
+    StoredMailboxEnvelope, StoredMailboxEnvelopeV2, StoredMailboxItem, derive_blinded_mailbox_id,
+    derive_blinded_sender_tag, open_mailbox_envelope, open_mailbox_envelope_v2,
+    seal_mailbox_envelope, seal_mailbox_envelope_v2, validate_mailbox_id,
 };
 pub use multiplayer::{
     ActiveSwarmMember, MultiplayerAction, SignedSwarmRequest, SwarmAccessPolicy,
@@ -240,18 +259,31 @@ pub use pairing::{
     canonicalize_pin, generate_mobile_pin, open_pair_confirm_frame, seal_pair_confirm_frame,
     validate_slot_id,
 };
+pub use push::{
+    ApnsUpstream, BlindApnsForwardRequest, BlindApnsForwardResponse, BlindApnsForwarder,
+    DispatchOutcome, HEADER_PUSH_CLAIM, HEADER_PUSH_TRIGGER, HttpPushDispatcher,
+    MAX_APNS_PAYLOAD_BYTES, MAX_PUSH_CIPHERTEXT_BYTES, NoopPushDispatcher, PushDispatcher,
+    PushStore, PushTarget, PushType, PushUrgency, RegisterPushTopicRequest,
+    RegisterPushTopicResponse, TriggerPlan, TriggerPushRequest, TriggerPushResponse,
+    build_blind_apns_payload_json, canonical_origin, is_allowed_web_push_host,
+    serve_blind_apns_forwarder_request, validate_apns_device_token_hex, validate_push_secret_token,
+    validate_push_target, validate_push_topic_id, validate_trigger_request,
+};
 pub use relay::{
     HEADER_RELAY_CLAIM, RELAY_HEADER_LEN, RelayAuthFrame, RelayErrorCode, RelayFrame,
     RelayGoodbyeReason, RelayHub, RelayOp, RelaySlotState, hash_slot_claim_token,
 };
 pub use relay_ux::{
-    ActiveFocusPointerV1, EncryptedUiSnapshotV1, FleetPeerEntry, FleetRouteCache,
-    LocalNodeRouteState, MAX_ACTIVE_FOCUS_POINTER_BYTES, NodeLifecycleState, PowerClass,
-    PresenceBeaconV1, ProtocolVersionRange, RelayPrivacyTier, RouteDecision, ScopeSyncWatermark,
-    SnapshotAgentNode, SnapshotAttentionItem, SubtreePlacementHint, SubtreeRole,
-    filter_focus_for_tier, filter_focus_for_tier_a, filter_presence_for_tier,
-    filter_presence_for_tier_a, filter_ui_snapshot_for_tier, filter_ui_snapshot_for_tier_a,
-    path_matches_sealed_project, resolve_best_node_for_path, scope_matches_sealed_project,
+    ActiveFocusPointerV1, CommandAckStatus, CommandAckV1, EncryptedUiSnapshotV1, FleetPeerEntry,
+    FleetRouteCache, LocalNodeRouteState, MAX_ACTIVE_FOCUS_POINTER_BYTES, NodeLifecycleState,
+    PUSH_ALERT_VERSION, PowerClass, PresenceBeaconV1, ProtocolVersionRange, PushAlertAction,
+    PushAlertKind, PushAlertPlaintextV1, RelayPrivacyTier, RouteDecision, SEALED_PUSH_BODY,
+    SEALED_PUSH_TITLE, ScopeSyncWatermark, SealedPushEnvelope, SnapshotAgentNode,
+    SnapshotAttentionItem, SubtreePlacementHint, SubtreeRole, filter_focus_for_tier,
+    filter_focus_for_tier_a, filter_presence_for_tier, filter_presence_for_tier_a,
+    filter_ui_snapshot_for_tier, filter_ui_snapshot_for_tier_a, open_epsilon_push_alert,
+    path_matches_sealed_project, push_alert_matches_sealed_project, resolve_best_node_for_path,
+    scope_matches_sealed_project, seal_epsilon_push_alert, seal_epsilon_push_alert_with_nonce,
     sealed_project_slugs,
 };
 pub use server::CoordServerHandle;

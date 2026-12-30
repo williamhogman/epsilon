@@ -14,6 +14,7 @@ pub mod error;
 pub mod keys;
 pub mod noise_ik;
 pub mod pairing;
+pub mod push;
 pub mod release_manifest;
 pub mod rendezvous;
 pub mod rendezvous_v2;
@@ -61,6 +62,19 @@ pub use pairing::{
     format_pairing_uri_v3, format_sas_display, normalize_rendezvous_v2_url, parse_pairing_uri_v3,
     verify_host_proof_mac_ct, verify_joiner_proof_mac_ct, verify_sas_code_ct,
 };
+pub use push::{
+    MAX_PUSH_ENVELOPE_INNER_BYTES, MAX_VAPID_CLAIM_STR_LEN, OpenedPushPayload, PUSH_ALERT_VERSION,
+    PUSH_ENVELOPE_AAD_DOMAIN, PUSH_ENVELOPE_PADDING_BUCKETS, PUSH_ENVELOPE_VERSION,
+    PushAlertAction, PushAlertKind, PushAlertPlaintextV1, SEALED_PUSH_BODY, SEALED_PUSH_TITLE,
+    SealedPushEnvelope, VAPID_DEFAULT_EXP_SECS, VAPID_ES256_SIG_LEN, VAPID_MAX_EXP_SECS,
+    VAPID_UNCOMPRESSED_PUBKEY_LEN, VapidClaims, VapidKeyPair, build_vapid_authorization_header,
+    build_vapid_jwt, canonical_push_payload_sig_bytes, derive_mesh_push_secret,
+    derive_push_aead_key, derive_push_collapse_tag, derive_push_topic_id, is_strict_32_lower_hex,
+    open_push_alert, open_push_envelope, push_envelope_aad, seal_push_alert_with_nonce,
+    seal_push_envelope_with_nonce, verify_vapid_jwt,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use push::{seal_push_alert, seal_push_envelope};
 pub use release_manifest::{
     MAX_PWA_ASSET_PATH_LEN, MAX_PWA_RELEASE_FILES, MAX_PWA_RELEASE_VERSION_LEN,
     OPTIONAL_PWA_RELEASE_FILES, PWA_RELEASE_MANIFEST_DOMAIN, PwaReleaseManifest,

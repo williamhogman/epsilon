@@ -31,13 +31,17 @@ use crate::http_hardening::{
 };
 use crate::mailbox::{
     HeadChainVerifier, MailboxHeadsResponse, MailboxPollResponse, MailboxPushResponse,
-    SealedMailboxEnvelope, StoredMailboxEnvelope,
+    SealedMailboxEnvelope, SealedMailboxEnvelopeV2, StoredMailboxEnvelope, StoredMailboxEnvelopeV2,
+    StoredMailboxItem,
 };
 use crate::pairing::{
     CreatePairSlotRequest, CreatePairSlotResponse, PairConfirmAction, PairIdentityProof, PairRole,
     PairSlotPollResponse, Spake2Host, Spake2Joiner, SubmitPairAttemptRequest,
     SubmitPairAttemptResponse, SubmitPairConfirmRequest, open_pair_confirm_frame_with_domain,
     seal_pair_confirm_frame_with_domain,
+};
+use crate::push::{
+    RegisterPushTopicRequest, RegisterPushTopicResponse, TriggerPushRequest, TriggerPushResponse,
 };
 use crate::snapshot::{
     SealedSnapshotRecord, SnapshotHead, SnapshotHeadTracker, SnapshotStateResponse,
@@ -918,6 +922,43 @@ impl CoordClient {
         Ok(ws)
     }
 
+    /// Push a v2 padded/blinded [`SealedMailboxEnvelopeV2`] to `POST /v1/mailbox/{mailbox_id}`.
+    pub async fn push_mailbox_v2(
+        &self,
+        envelope: &SealedMailboxEnvelopeV2,
+    ) -> CoordResult<MailboxPushResponse> {
+        self.push_mailbox_v2_with_claim(envelope, None).await
+    }
+
+    /// Push a v2 padded/blinded [`SealedMailboxEnvelopeV2`] with optional write-claim pinning.
+    pub async fn push_mailbox_v2_with_claim(
+        &self,
+        envelope: &SealedMailboxEnvelopeV2,
+        write_claim_token: Option<&str>,
+    ) -> CoordResult<MailboxPushResponse> {
+        let path = format!("/v1/mailbox/{}", envelope.mailbox_id);
+        let body =
+            serde_json::to_vec(envelope).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra: Vec<(&str, &str)> = match write_claim_token {
+            Some(tok) => vec![(self.brand.header_write_claim, tok)],
+            None => Vec::new(),
+        };
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::POST,
+                &path,
+                None,
+                body,
+                &extra,
+                self.default_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
     /// Read the next [`StoredMailboxEnvelope`] text frame from an open mailbox WebSocket stream.
     pub async fn next_ws_envelope(
         ws: &mut tokio_tungstenite::WebSocketStream<
@@ -937,6 +978,126 @@ impl CoordClient {
             }
         }
         Ok(None)
+    }
+
+    /// Read the next [`StoredMailboxEnvelopeV2`] text frame from an open mailbox WebSocket stream.
+    pub async fn next_ws_envelope_v2(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> CoordResult<Option<StoredMailboxEnvelopeV2>> {
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|e| CoordError::Transport(e.to_string()))?;
+            match msg {
+                Message::Text(text) => {
+                    let stored: StoredMailboxEnvelopeV2 = serde_json::from_str(text.as_str())
+                        .map_err(|e| CoordError::Serialization(e.to_string()))?;
+                    return Ok(Some(stored));
+                }
+                Message::Close(_) => return Ok(None),
+                _ => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Read the next v1 or v2 [`StoredMailboxItem`] text frame from an open mailbox WebSocket.
+    pub async fn next_ws_item(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> CoordResult<Option<StoredMailboxItem>> {
+        while let Some(msg) = ws.next().await {
+            let msg = msg.map_err(|e| CoordError::Transport(e.to_string()))?;
+            match msg {
+                Message::Text(text) => {
+                    let item: StoredMailboxItem = serde_json::from_str(text.as_str())
+                        .map_err(|e| CoordError::Serialization(e.to_string()))?;
+                    return Ok(Some(item));
+                }
+                Message::Close(_) => return Ok(None),
+                _ => continue,
+            }
+        }
+        Ok(None)
+    }
+
+    // --- Tier A Blind Push Registry (ADR 0029 `[D89]`) ---
+
+    /// Register or refresh a push target under `push_topic_id` (`PUT /v1/push/topics/{id}`).
+    pub async fn register_push_topic(
+        &self,
+        push_topic_id: &str,
+        claim_token: &str,
+        req: &RegisterPushTopicRequest,
+    ) -> CoordResult<RegisterPushTopicResponse> {
+        let path = format!("/v1/push/topics/{push_topic_id}");
+        let body = serde_json::to_vec(req).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra = [(self.brand.header_push_claim, claim_token)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::PUT,
+                &path,
+                None,
+                body,
+                &extra,
+                self.default_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    /// Unregister `push_topic_id` (`DELETE /v1/push/topics/{id}`).
+    pub async fn unregister_push_topic(
+        &self,
+        push_topic_id: &str,
+        claim_token: &str,
+    ) -> CoordResult<()> {
+        let path = format!("/v1/push/topics/{push_topic_id}");
+        let extra = [(self.brand.header_push_claim, claim_token)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::DELETE,
+                &path,
+                None,
+                Vec::new(),
+                &extra,
+                self.default_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        Ok(())
+    }
+
+    /// Trigger an opaque E2EE push or zero-content wake poke (`POST /v1/push/topics/{id}/trigger`).
+    pub async fn trigger_push_topic(
+        &self,
+        push_topic_id: &str,
+        trigger_secret: &str,
+        req: &TriggerPushRequest,
+    ) -> CoordResult<TriggerPushResponse> {
+        let path = format!("/v1/push/topics/{push_topic_id}/trigger");
+        let body = serde_json::to_vec(req).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra = [(self.brand.header_push_trigger, trigger_secret)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::POST,
+                &path,
+                None,
+                body,
+                &extra,
+                self.default_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
     }
 }
 
@@ -1485,6 +1646,71 @@ impl MultiCoordClient {
                         latest_head.causal_seq
                     ));
                 }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        Err(CoordError::AllCoordinatorsFailed(errors))
+    }
+
+    /// Register a push topic across all healthy coordinators (succeeds if at least one accepts).
+    pub async fn register_push_topic(
+        &self,
+        push_topic_id: &str,
+        claim_token: &str,
+        req: &RegisterPushTopicRequest,
+    ) -> CoordResult<RegisterPushTopicResponse> {
+        let mut last_ok = None;
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client
+                .register_push_topic(push_topic_id, claim_token, req)
+                .await
+            {
+                Ok(resp) => last_ok = Some(resp),
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        last_ok.ok_or(CoordError::AllCoordinatorsFailed(errors))
+    }
+
+    /// Unregister a push topic across all reachable coordinators (succeeds if at least one succeeds).
+    pub async fn unregister_push_topic(
+        &self,
+        push_topic_id: &str,
+        claim_token: &str,
+    ) -> CoordResult<()> {
+        let mut succeeded = false;
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client
+                .unregister_push_topic(push_topic_id, claim_token)
+                .await
+            {
+                Ok(()) => succeeded = true,
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if succeeded {
+            Ok(())
+        } else {
+            Err(CoordError::AllCoordinatorsFailed(errors))
+        }
+    }
+
+    /// Trigger a push topic on the first healthy coordinator (failing over cleanly on error).
+    pub async fn trigger_push_topic(
+        &self,
+        push_topic_id: &str,
+        trigger_secret: &str,
+        req: &TriggerPushRequest,
+    ) -> CoordResult<TriggerPushResponse> {
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client
+                .trigger_push_topic(push_topic_id, trigger_secret, req)
+                .await
+            {
+                Ok(resp) => return Ok(resp),
                 Err(e) => errors.push(format!("{}: {e}", client.base_url())),
             }
         }

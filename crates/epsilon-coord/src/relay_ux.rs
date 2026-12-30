@@ -4,6 +4,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use epsilon_crypto::keys::{
+    CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, Ed25519KeyPair,
+};
+pub use epsilon_crypto::push::{
+    PUSH_ALERT_VERSION, PushAlertAction, PushAlertKind, PushAlertPlaintextV1, SEALED_PUSH_BODY,
+    SEALED_PUSH_TITLE, SealedPushEnvelope,
+};
 use epsilon_proto::{PeerId, ProjectRecord, ProjectSlug};
 use serde::{Deserialize, Serialize};
 use trustless_coord::directory::NodeAnnouncement;
@@ -579,4 +586,145 @@ pub fn resolve_best_node_for_path(
             },
         },
     }
+}
+
+// ============================================================================
+// Epsilon E2EE Push Alert Sealing / Opening + `SEC-11` Defense-in-Depth
+// ============================================================================
+
+/// Check whether a [`PushAlertPlaintextV1`] references any `SEC-11` `Sealed` project using the
+/// normalized `relay_ux` matcher (case, `\`, `.`, fail-closed `..`, and `:`, `/`, `.` scopes).
+pub fn push_alert_matches_sealed_project(
+    alert: &PushAlertPlaintextV1,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+) -> bool {
+    if alert.project_sealed {
+        return true;
+    }
+    if let Some(ref slug) = alert.project_slug
+        && slug_matches_sealed(slug, sealed_projects)
+    {
+        return true;
+    }
+    if let Some(ref path) = alert.tree_path
+        && path_matches_sealed_project(path, sealed_projects)
+    {
+        return true;
+    }
+    if let Some(ref swarm) = alert.swarm_id
+        && scope_matches_sealed_project(swarm, sealed_projects)
+    {
+        return true;
+    }
+    false
+}
+
+/// Daemon-side push alert sealer: checks `sealed_projects` with our normalized `SEC-11` matcher
+/// BEFORE signing & sealing, replacing `title`/`subtitle`/`body` with generic non-sensitive
+/// placeholders whenever the project is `Sealed`, then signs with `sender_keypair` and seals
+/// into a fixed-bucket padded [`SealedPushEnvelope`].
+#[allow(clippy::too_many_arguments)]
+pub fn seal_epsilon_push_alert(
+    alert: &PushAlertPlaintextV1,
+    push_topic_id: &str,
+    push_epoch: u64,
+    collapse_tag_hex: &str,
+    push_aead_key: &[u8; CHACHA20_POLY1305_KEY_LEN],
+    sender_keypair: &Ed25519KeyPair,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+) -> CoordResult<SealedPushEnvelope> {
+    let mut prepared = alert.clone();
+    if push_alert_matches_sealed_project(&prepared, sealed_projects) {
+        prepared.apply_sealed_redaction();
+    }
+    epsilon_crypto::push::seal_push_alert(
+        &prepared,
+        push_topic_id,
+        push_epoch,
+        collapse_tag_hex,
+        push_aead_key,
+        sender_keypair,
+        sealed_projects,
+    )
+    .map_err(CoordError::Crypto)
+}
+
+/// Deterministic explicit-nonce variant of [`seal_epsilon_push_alert`].
+#[allow(clippy::too_many_arguments)]
+pub fn seal_epsilon_push_alert_with_nonce(
+    alert: &PushAlertPlaintextV1,
+    push_topic_id: &str,
+    push_epoch: u64,
+    collapse_tag_hex: &str,
+    push_aead_key: &[u8; CHACHA20_POLY1305_KEY_LEN],
+    sender_keypair: &Ed25519KeyPair,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+    nonce: &[u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> CoordResult<SealedPushEnvelope> {
+    let mut prepared = alert.clone();
+    if push_alert_matches_sealed_project(&prepared, sealed_projects) {
+        prepared.apply_sealed_redaction();
+    }
+    epsilon_crypto::push::seal_push_alert_with_nonce(
+        &prepared,
+        push_topic_id,
+        push_epoch,
+        collapse_tag_hex,
+        push_aead_key,
+        sender_keypair,
+        sealed_projects,
+        nonce,
+    )
+    .map_err(CoordError::Crypto)
+}
+
+/// Client / iOS NSE push alert opener: decrypts AEAD, verifies Ed25519 signatures against
+/// `known_peer_pubkeys_hex`, enforces `now_ms < expires_at_ms`, and re-enforces `SEC-11`
+/// redaction fail-closed whenever `project_sealed == true` or `sealed_projects` matches.
+pub fn open_epsilon_push_alert(
+    envelope: &SealedPushEnvelope,
+    push_aead_key: &[u8; CHACHA20_POLY1305_KEY_LEN],
+    known_peer_pubkeys_hex: &[String],
+    sealed_projects: Option<&BTreeSet<ProjectSlug>>,
+    now_ms: u64,
+) -> CoordResult<PushAlertPlaintextV1> {
+    let mut opened = epsilon_crypto::push::open_push_alert(
+        envelope,
+        push_aead_key,
+        known_peer_pubkeys_hex,
+        sealed_projects,
+        now_ms,
+    )
+    .map_err(CoordError::Crypto)?;
+
+    if let Some(sealed) = sealed_projects
+        && push_alert_matches_sealed_project(&opened, sealed)
+    {
+        opened.apply_sealed_redaction();
+    }
+    Ok(opened)
+}
+
+// ============================================================================
+// Offline `epsilon send` Command Receipt (`CommandAckV1`, ADR 0029)
+// ============================================================================
+
+/// Delivery outcome for an offline-queued `PendingIntentKind::AgentSend` command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommandAckStatus {
+    Delivered,
+    Duplicate,
+    Rejected { reason: String },
+}
+
+/// Signed/encrypted snapshot-delta receipt emitted when a daemon drains an offline command
+/// (`PendingIntentKind::AgentSend`) on wake (ADR 0029).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandAckV1 {
+    pub intent_id: String,
+    pub idempotency_key: String,
+    pub status: CommandAckStatus,
+    pub acked_at_ms: u64,
 }

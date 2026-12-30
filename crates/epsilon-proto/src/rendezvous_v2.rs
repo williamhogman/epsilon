@@ -34,6 +34,18 @@ pub const MAX_OFFLINE_PROMPT_BYTES: usize = 8 * 1024;
 /// Maximum UTF-8 byte length for offline card/board body payloads (`CardRespond`, `BoardPost`).
 pub const MAX_OFFLINE_CARD_BODY_BYTES: usize = 4 * 1024;
 
+/// Maximum UTF-8 byte length for `PendingIntentKind::AgentSend.target_agent_path`.
+pub const MAX_OFFLINE_AGENT_PATH_BYTES: usize = 256;
+
+/// Maximum byte length for `PendingIntentKind::AgentSend.idempotency_key`.
+pub const MAX_OFFLINE_IDEMPOTENCY_KEY_LEN: usize = 128;
+
+/// Maximum number of encrypted blob capability strings attached to an offline `AgentSend`.
+pub const MAX_OFFLINE_ATTACHMENT_CAPS: usize = 16;
+
+/// Maximum byte length per `AgentSend` attachment capability token.
+pub const MAX_OFFLINE_ATTACHMENT_CAP_LEN: usize = 256;
+
 const MAX_APPROVAL_OP_SUMMARY_BYTES: usize = 256;
 const MAX_APPROVAL_REASON_BYTES: usize = 512;
 const MAX_ID_LEN: usize = 128;
@@ -218,6 +230,13 @@ pub enum PendingIntentKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         urgent: bool,
     },
+    AgentSend {
+        target_agent_path: String,
+        idempotency_key: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachment_caps: Vec<String>,
+    },
 }
 
 impl PendingIntentKind {
@@ -274,6 +293,21 @@ impl PendingIntentKind {
                 write_len_prefixed_str(buf, body);
                 if *urgent {
                     buf.push(1);
+                }
+            }
+            Self::AgentSend {
+                target_agent_path,
+                idempotency_key,
+                body,
+                attachment_caps,
+            } => {
+                buf.push(5);
+                write_len_prefixed_str(buf, target_agent_path);
+                write_len_prefixed_str(buf, idempotency_key);
+                write_len_prefixed_str(buf, body);
+                buf.extend_from_slice(&(attachment_caps.len() as u64).to_be_bytes());
+                for cap in attachment_caps {
+                    write_len_prefixed_str(buf, cap);
                 }
             }
         }
@@ -353,6 +387,54 @@ impl PendingIntentKind {
                     validate_no_ws_token("mention", mention, MAX_ID_LEN)?;
                 }
                 validate_bounded_text("board_post.body", body, MAX_OFFLINE_CARD_BODY_BYTES, true)
+            }
+            Self::AgentSend {
+                target_agent_path,
+                idempotency_key,
+                body,
+                attachment_caps,
+            } => {
+                validate_no_ws_token(
+                    "agent_send.target_agent_path",
+                    target_agent_path,
+                    MAX_OFFLINE_AGENT_PATH_BYTES,
+                )?;
+                let normalized_path = target_agent_path.replace('\\', "/");
+                if normalized_path.split('/').any(|seg| seg == "..") {
+                    return Err(
+                        "invalid agent_send.target_agent_path: '..' traversal segments are forbidden"
+                            .to_owned(),
+                    );
+                }
+                if normalized_path
+                    .split('/')
+                    .all(|seg| seg.is_empty() || seg == ".")
+                {
+                    return Err(
+                        "invalid agent_send.target_agent_path: must reference a concrete agent path"
+                            .to_owned(),
+                    );
+                }
+                validate_id(
+                    "agent_send.idempotency_key",
+                    idempotency_key,
+                    MAX_OFFLINE_IDEMPOTENCY_KEY_LEN,
+                )?;
+                validate_bounded_text("agent_send.body", body, MAX_OFFLINE_PROMPT_BYTES, true)?;
+                if attachment_caps.len() > MAX_OFFLINE_ATTACHMENT_CAPS {
+                    return Err(format!(
+                        "too many AgentSend attachment_caps: got {}, maximum allowed is {MAX_OFFLINE_ATTACHMENT_CAPS}",
+                        attachment_caps.len()
+                    ));
+                }
+                for cap in attachment_caps {
+                    validate_no_ws_token(
+                        "agent_send.attachment_cap",
+                        cap,
+                        MAX_OFFLINE_ATTACHMENT_CAP_LEN,
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -893,5 +975,75 @@ mod tests {
 
         // Canonical bytes authenticate the urgent flag.
         assert_ne!(normal_note.canonical_bytes(), urgent_note.canonical_bytes());
+    }
+
+    #[test]
+    fn agent_send_pending_intent_roundtrip_canonical_bytes_and_validation() {
+        let send_note = sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+            intent_id: "int-send-1".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            action: PendingIntentKind::AgentSend {
+                target_agent_path: "/epsilon/worker-1".to_owned(),
+                idempotency_key: "idem-key-001".to_owned(),
+                body: "run full test suite".to_owned(),
+                attachment_caps: vec!["blob:abc123".to_owned()],
+            },
+        }));
+        send_note
+            .validate_structure()
+            .expect("valid AgentSend note");
+
+        let json = serde_json::to_string(&send_note).expect("serialize");
+        let parsed: OfflineNote = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, send_note);
+
+        // Distinct idempotency_key or attachment_caps changes canonical bytes.
+        let mut alt = send_note.clone();
+        if let OfflineNotePayload::PendingIntent(ref mut p) = alt.payload
+            && let PendingIntentKind::AgentSend {
+                ref mut idempotency_key,
+                ..
+            } = p.action
+        {
+            *idempotency_key = "idem-key-002".to_owned();
+        }
+        assert_ne!(send_note.canonical_bytes(), alt.canonical_bytes());
+
+        // Traversal path, empty idempotency_key, empty path, and too many caps fail closed.
+        for bad_action in [
+            PendingIntentKind::AgentSend {
+                target_agent_path: "/epsilon/../secret".to_owned(),
+                idempotency_key: "idem-1".to_owned(),
+                body: "hi".to_owned(),
+                attachment_caps: Vec::new(),
+            },
+            PendingIntentKind::AgentSend {
+                target_agent_path: "/".to_owned(),
+                idempotency_key: "idem-1".to_owned(),
+                body: "hi".to_owned(),
+                attachment_caps: Vec::new(),
+            },
+            PendingIntentKind::AgentSend {
+                target_agent_path: "/epsilon/worker".to_owned(),
+                idempotency_key: String::new(),
+                body: "hi".to_owned(),
+                attachment_caps: Vec::new(),
+            },
+            PendingIntentKind::AgentSend {
+                target_agent_path: "/epsilon/worker".to_owned(),
+                idempotency_key: "idem-1".to_owned(),
+                body: "hi".to_owned(),
+                attachment_caps: (0..=MAX_OFFLINE_ATTACHMENT_CAPS)
+                    .map(|i| format!("cap-{i}"))
+                    .collect(),
+            },
+        ] {
+            let bad = sample_offline_note(OfflineNotePayload::PendingIntent(PendingIntentNote {
+                intent_id: "int-bad-send".to_owned(),
+                project: None,
+                action: bad_action,
+            }));
+            assert!(bad.validate_structure().is_err());
+        }
     }
 }

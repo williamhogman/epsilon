@@ -18,6 +18,7 @@ pub mod error;
 pub mod http_hardening;
 pub mod mailbox;
 pub mod pairing;
+pub mod push;
 pub mod relay;
 #[cfg(feature = "server")]
 pub mod server;
@@ -49,9 +50,9 @@ pub use config::{
     DEFAULT_RELAY_INITIAL_CREDITS, DEFAULT_RELAY_MAX_CREDITS,
     DEFAULT_RELAY_PER_STREAM_QUEUE_FRAMES, DirectoryLimits, HostingMode,
     MAX_CONFIGURABLE_PIN_ATTEMPTS, MAX_PAIR_ATTEMPTS, MAX_PAIR_TTL_MS, MIN_PAIR_TTL_MS,
-    MIN_PIN_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig, RelayConfig,
-    RelayStreamLimits, SnapshotLimits, extract_client_ip, read_access_token_file,
-    resolve_access_token, resolve_storage_path,
+    MIN_PIN_ATTEMPTS, MailboxLimits, OpenModeConfig, PairingLimits, PrivateModeConfig,
+    PushCapabilities, PushConfig, PushLimits, RelayConfig, RelayStreamLimits, SnapshotLimits,
+    extract_client_ip, read_access_token_file, resolve_access_token, resolve_storage_path,
 };
 pub use directory::{
     BatchDirectoryRequest, BatchDirectoryResponse, DirectoryEpochTracker, DirectoryStore,
@@ -80,11 +81,12 @@ pub use http_hardening::{
 };
 pub use mailbox::{
     BlindedHeadChainVerifier, BlindedMailboxHead, HEADER_WRITE_CLAIM, HeadChainVerifier,
-    MAILBOX_V2_CIPHERTEXT_BUCKETS, MailboxEnvelopePayload, MailboxHeadsResponse,
-    MailboxPayloadKind, MailboxPollResponse, MailboxPushResponse, MailboxStore,
-    SealedMailboxEnvelope, SealedMailboxEnvelopeV2, SignedMailboxHead, StoredMailboxEnvelope,
-    derive_blinded_mailbox_id, derive_blinded_sender_tag, open_mailbox_envelope,
-    open_mailbox_envelope_v2, seal_mailbox_envelope, seal_mailbox_envelope_v2, validate_mailbox_id,
+    MAILBOX_V2_CIPHERTEXT_BUCKETS, MailboxEnvelopeInput, MailboxEnvelopePayload,
+    MailboxHeadsResponse, MailboxPayloadKind, MailboxPollResponse, MailboxPushResponse,
+    MailboxStore, SealedMailboxEnvelope, SealedMailboxEnvelopeV2, SignedMailboxHead,
+    StoredMailboxEnvelope, StoredMailboxEnvelopeV2, StoredMailboxItem, derive_blinded_mailbox_id,
+    derive_blinded_sender_tag, open_mailbox_envelope, open_mailbox_envelope_v2,
+    seal_mailbox_envelope, seal_mailbox_envelope_v2, validate_mailbox_id,
 };
 pub use pairing::{
     CreatePairSlotRequest, CreatePairSlotResponse, PAIR_URI_PREFIX, PairConfirmAction,
@@ -94,6 +96,18 @@ pub use pairing::{
     canonicalize_pin, generate_mobile_pin, open_pair_confirm_frame,
     open_pair_confirm_frame_with_domain, seal_pair_confirm_frame,
     seal_pair_confirm_frame_with_domain, validate_slot_id,
+};
+#[cfg(feature = "client")]
+pub use push::HttpPushDispatcher;
+pub use push::{
+    ApnsUpstream, BlindApnsForwardRequest, BlindApnsForwardResponse, BlindApnsForwarder,
+    DispatchOutcome, HEADER_PUSH_CLAIM, HEADER_PUSH_TRIGGER, MAX_APNS_PAYLOAD_BYTES,
+    MAX_PUSH_CIPHERTEXT_BYTES, NoopPushDispatcher, PushDispatcher, PushStore, PushTarget, PushType,
+    PushUrgency, RegisterPushTopicRequest, RegisterPushTopicResponse, TriggerPlan,
+    TriggerPushRequest, TriggerPushResponse, build_blind_apns_payload_json, canonical_origin,
+    is_allowed_web_push_host, serve_blind_apns_forwarder_request, validate_apns_device_token_hex,
+    validate_push_secret_token, validate_push_target, validate_push_topic_id,
+    validate_trigger_request,
 };
 pub use relay::{
     HEADER_RELAY_CLAIM, RELAY_HEADER_LEN, RelayAuthFrame, RelayErrorCode, RelayFrame,
@@ -210,6 +224,8 @@ mod tests {
         header_relay_claim: "x-acme-relay-claim",
         header_write_claim: "x-acme-write-claim",
         header_slot_claim: "x-acme-slot-claim",
+        header_push_claim: "x-acme-push-claim",
+        header_push_trigger: "x-acme-push-trigger",
         auth_domain: b"acme-coord-auth-v1",
         pow_domain: b"acme-pow-v1",
         wasm_asset_filename: "acme_web_ui.wasm",
