@@ -69,11 +69,11 @@ pub struct Cli {
     about = "epsilon: deterministic coding-agent harness",
     after_help = "\
 Command Groups:
-  Core:               setup, doctor, init, cos (alias: user-agent), status, tui, web, attach, ssh, run
-  Projects & Swarms:  project, swarm, board, card, inbox, agent, session, task, schedule
+  Core:               send, tree, spawn, digest, agent, status, tui, web, run, setup, doctor, init, attach, ssh, cos (alias: user-agent)
+  Projects & Swarms:  project, board, card, inbox, task, schedule, swarm, session
   Mesh & Pairing:     bootstrap, pair, mesh, coord, policy, cp, git-sync
-  Daemon & Models:    daemon, models, mcp
-  Agent Plumbing:     patch, read, show, artifact, telemetry"
+  Daemon & Models:    daemon, models, mcp, compute
+  Agent Plumbing:     patch, read, show, artifact, telemetry, release"
 )]
 struct RawCli {
     /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (also reads `EPSILON_NODE`).
@@ -743,46 +743,54 @@ where
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     // --- Core ---
-    /// Configure model credentials, hot-reload the daemon, and verify connectivity.
+    /// Send a message to any agent in the tree (`/`, `/<project>`, `..`, `@<sibling>`, or ID).
     #[command(next_help_heading = "Core")]
-    Setup(SetupArgs),
-    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI.
-    Doctor(DoctorArgs),
-    /// Create a canonical checked-in `epsilon.toml` in the target repository.
-    Init(InitArgs),
-    /// Manage and converse with the persistent Chief of Staff agent (alias: `user-agent`).
-    #[command(name = "cos", alias = "user-agent")]
-    UserAgent(UserAgentArgs),
-    /// Bird's-eye overview of local daemon, mesh nodes, swarms, attention inbox, and reflection health.
+    Send(crate::agent::SendArgs),
+    /// Render the unified agent tree (optionally rooted at a target path, project, or swarm).
+    Tree(crate::agent::TreeArgs),
+    /// Spawn a new agent under a parent node, swarm, or standalone workspace.
+    Spawn(crate::agent::AgentSpawnArgs),
+    /// Summarize status, attention items, and memory across the agent tree or a subtree.
+    Digest(crate::agent::DigestArgs),
+    /// Manage agents across the unified tree (list, get, tree, spawn, send, digest, kill, archive, migrate, model, branches, compact).
+    Agent(crate::agent::AgentArgs),
+    /// Bird's-eye overview of local daemon, mesh nodes, agents, swarms, attention inbox, and reflection health.
     Status(crate::status::StatusArgs),
     /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
     Tui(TuiArgs),
     /// Serve the local Rust/WASM WebUI thin RPC client on `127.0.0.1`.
     Web(WebArgs),
+    /// Run a headless prompt against a session, streaming output to stdout.
+    #[command(alias = "prompt")]
+    Run(RunArgs),
+    /// Configure model credentials, hot-reload the daemon, and verify connectivity.
+    Setup(SetupArgs),
+    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI.
+    Doctor(DoctorArgs),
+    /// Create a canonical checked-in `epsilon.toml` in the target repository.
+    Init(InitArgs),
     /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
     Attach(AttachArgs),
     /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
     Ssh(SshArgs),
-    /// Run a headless prompt against a session, streaming output to stdout.
-    #[command(alias = "prompt")]
-    Run(RunArgs),
+    /// Compatibility alias for Chief of Staff commands (prefer `epsilon send /`, `epsilon digest`, `epsilon agent`; alias: `user-agent`).
+    #[command(name = "cos", alias = "user-agent")]
+    UserAgent(UserAgentArgs),
 
     // --- Projects & Swarms ---
     /// Create, register, inspect, and manage project boundaries.
     #[command(next_help_heading = "Projects & Swarms")]
     Project(ProjectArgs),
-    /// Create, inspect, and manage multi-agent swarms.
-    Swarm(SwarmArgs),
-    /// Post to or inspect a swarm's durable message board.
+    /// Post to or inspect a durable message board.
     Board(BoardArgs),
     /// Submit, respond to, list, show, or await causal Board Cards.
     Card(crate::card::CardArgs),
     /// Inspect, approve, or deny items in the unified 5-tier Attention Inbox.
     Inbox(crate::policy_inbox::InboxArgs),
-    /// Inspect unified agents across solo sessions, swarm members, and Chief of Staff.
-    Agent(crate::agent::AgentArgs),
-    /// Inspect or configure sessions (list, open, tree, tools, compact, promote).
-    Session(SessionCliArgs),
+    /// Compatibility alias for multi-agent swarms (prefer `epsilon tree`, `epsilon spawn --parent`, `epsilon send`).
+    Swarm(SwarmArgs),
+    /// Compatibility alias for session commands (prefer `epsilon agent list|get|branches|compact`).
+    Session(SessionArgs),
     /// Inspect or control daemon-supervised background bash tasks.
     Task(TaskArgs),
     /// Manage reactive one-shot and cron schedules.
@@ -1367,13 +1375,13 @@ pub struct RunArgs {
 /// Top-level CLI arguments for `epsilon session` supporting both read-only inspection (`list`,
 /// `open`, `tree`, `OPP-12`) and session mutations (`tools`, `compact`, `promote`).
 #[derive(Debug, Args)]
-pub struct SessionCliArgs {
+pub struct SessionArgs {
     #[command(subcommand)]
-    pub command: SessionCliCommands,
+    pub command: SessionCommands,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum SessionCliCommands {
+pub enum SessionCommands {
     /// List daemon sessions (`session.list`).
     List {
         /// Include background reflection and system audit sessions (`self-reflect:`, `refl_`).
@@ -1401,60 +1409,6 @@ pub enum SessionCliCommands {
         /// Target session ID (defaults to `$EPSILON_SESSION`).
         session_id: Option<String>,
     },
-    /// Inspect or toggle provider server-side tools on a session.
-    Tools {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-        #[command(flatten)]
-        tools: ServerToolToggleFlags,
-        /// Enable persistent mode on this session.
-        #[arg(long, conflicts_with = "no_persistent")]
-        persistent: bool,
-        /// Disable persistent mode on this session.
-        #[arg(long)]
-        no_persistent: bool,
-    },
-    /// Append a lossless compaction node to a session (safe to self-call during a turn).
-    Compact {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-        /// Number of most recent active-branch entries to keep verbatim after compaction.
-        #[arg(long, value_name = "N")]
-        keep_recent: Option<usize>,
-        /// Explicit compaction summary text (synthesized deterministically if omitted).
-        #[arg(long, value_name = "TEXT")]
-        summary: Option<String>,
-        /// Optional focus hint to highlight in the compaction summary.
-        #[arg(long, value_name = "TEXT")]
-        focus: Option<String>,
-    },
-    /// Losslessly promote a solo session into a new swarm's `coordinator`.
-    Promote {
-        /// Solo session ID to promote into the new swarm's coordinator.
-        #[arg(value_name = "SESSION_ID")]
-        session_id: String,
-        /// Target swarm ID for the newly created swarm.
-        #[arg(long, value_name = "SWARM_ID")]
-        swarm: String,
-        /// Optional human-readable swarm title.
-        #[arg(long, value_name = "TITLE")]
-        title: Option<String>,
-        /// Optional registered project slug owning the new swarm.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-    },
-}
-
-#[derive(Debug, Args)]
-pub struct SessionArgs {
-    #[command(subcommand)]
-    pub command: SessionCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SessionCommands {
     /// Inspect or toggle provider server-side tools on a session.
     Tools {
         /// Target session ID (defaults to `$EPSILON_SESSION`).

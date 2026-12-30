@@ -7,9 +7,9 @@ use clap::Args;
 use epsilon_daemon::RpcClient;
 use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
-    CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
-    MeshErrorKind, MeshGatewaySnapshot, MeshRelaySummary, NodeHealthState, NodeTrustTier, PeerId,
-    ReflectionPolicy, SessionId, TransportPath,
+    AgentLifecycleState, AgentRecord, CrossNodeBudgetSummary, GatewayNodeSnapshot,
+    InboxProjectionSnapshot, MemberState, MeshErrorKind, MeshGatewaySnapshot, MeshRelaySummary,
+    NodeHealthState, NodeTrustTier, PeerId, ReflectionPolicy, SessionId, TransportPath,
 };
 use epsilon_tui::ConnectionTarget;
 use serde::{Deserialize, Serialize};
@@ -740,6 +740,89 @@ pub fn build_status_report_with_flywheel(
     report
 }
 
+/// Merge all live unified [`AgentRecord`]s (Root CoS, Project leads, Solo sessions, and
+/// tree-spawned children not present in legacy `SwarmRoster` snapshots) into a [`StatusReport`]
+/// without double-counting swarm members already tracked by `session_id`.
+pub fn apply_live_agent_tree_counts(
+    report: &mut StatusReport,
+    snapshot: &MeshGatewaySnapshot,
+    agents: &[AgentRecord],
+) {
+    if agents.is_empty() {
+        return;
+    }
+
+    let mut seen_sessions: BTreeSet<SessionId> = BTreeSet::new();
+    for node in &snapshot.nodes {
+        for roster in &node.swarms {
+            for member in roster.members.values() {
+                seen_sessions.insert(member.session_id.clone());
+            }
+        }
+    }
+
+    let mut extra_active = ActiveRosterCounts::default();
+    let mut extra_retired = 0usize;
+    let mut per_node_active: BTreeMap<PeerId, ActiveRosterCounts> = BTreeMap::new();
+    let mut per_node_retired: BTreeMap<PeerId, usize> = BTreeMap::new();
+
+    for agent in agents {
+        if !seen_sessions.insert(agent.session_id.clone()) {
+            continue;
+        }
+        let owner_peer = agent
+            .host_peer
+            .as_ref()
+            .filter(|peer| report.nodes.iter().any(|n| &n.peer_id == *peer))
+            .cloned()
+            .unwrap_or_else(|| report.local_peer_id.clone());
+
+        match agent.state {
+            AgentLifecycleState::Working
+            | AgentLifecycleState::Streaming
+            | AgentLifecycleState::RunningTool
+            | AgentLifecycleState::Compacting => {
+                extra_active.working += 1;
+                per_node_active.entry(owner_peer).or_default().working += 1;
+            }
+            AgentLifecycleState::Idle | AgentLifecycleState::Waiting => {
+                extra_active.waiting += 1;
+                per_node_active.entry(owner_peer).or_default().waiting += 1;
+            }
+            AgentLifecycleState::Stopped | AgentLifecycleState::Killed => {
+                extra_retired += 1;
+                *per_node_retired.entry(owner_peer).or_insert(0) += 1;
+            }
+        }
+    }
+
+    if extra_active.total() == 0 && extra_retired == 0 {
+        return;
+    }
+
+    report.active_agents_total += extra_active.total();
+    report.retired_agents_total += extra_retired;
+    if extra_active.total() > 0 {
+        let mut total_roster = report.active_roster.unwrap_or_default();
+        total_roster.working += extra_active.working;
+        total_roster.waiting += extra_active.waiting;
+        report.active_roster = Some(total_roster);
+    }
+
+    for node in &mut report.nodes {
+        if let Some(delta) = per_node_active.get(&node.peer_id) {
+            node.active_agents += delta.total();
+            let mut node_roster = node.active_roster.unwrap_or_default();
+            node_roster.working += delta.working;
+            node_roster.waiting += delta.waiting;
+            node.active_roster = Some(node_roster);
+        }
+        if let Some(&retired_delta) = per_node_retired.get(&node.peer_id) {
+            node.retired_agents += retired_delta;
+        }
+    }
+}
+
 fn format_active_roster(counts: Option<ActiveRosterCounts>) -> String {
     match counts {
         Some(ActiveRosterCounts { working, waiting }) => {
@@ -1093,7 +1176,16 @@ pub async fn run_status_command(
         }
     }
 
-    let report = build_status_report_with_flywheel(
+    let live_agents: Vec<AgentRecord> = match client.call("agent.list", json!({})).await {
+        Ok(val) => val
+            .get("agents")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<Vec<AgentRecord>>(v).ok())
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
+
+    let mut report = build_status_report_with_flywheel(
         refresh_remote,
         &daemon_info,
         &snapshot,
@@ -1101,6 +1193,7 @@ pub async fn run_status_command(
         local_flywheel.as_ref(),
         remote_flywheel,
     );
+    apply_live_agent_tree_counts(&mut report, &snapshot, &live_agents);
     if json_out {
         print_json(&serde_json::to_value(&report)?)?;
     } else {
@@ -1792,5 +1885,117 @@ mod tests {
             rendered_ok.contains("Auth: configured (gemini: missing, openai: ok)"),
             "rendered_ok={rendered_ok}"
         );
+    }
+
+    #[test]
+    fn apply_live_agent_tree_counts_includes_root_project_and_solo_without_double_counting_swarm() {
+        let mut snap = sample_snapshot();
+        snap.nodes.truncate(1);
+        snap.nodes[0].swarms = vec![sample_roster(
+            "sw-1",
+            "Swarm 1",
+            None,
+            &[("worker-1", MemberState::Working)],
+        )];
+
+        let daemon_info = json!({
+            "pid": 2001,
+            "default_model_name": "gemini-4-neon",
+            "model_configured": true
+        });
+        let mut report = build_status_report(false, &daemon_info, &snap, &json!({}), None);
+        assert_eq!(report.active_agents_total, 1);
+
+        let live_agents = vec![
+            // Duplicate of swarm member already in `snap` (`sess-sw-1-0`): must NOT double-count!
+            AgentRecord {
+                agent_id: "sw-1/worker-1".to_owned(),
+                session_id: SessionId::from("sess-sw-1-0"),
+                kind: epsilon_proto::AgentKind::SwarmMember,
+                name: "worker-1".to_owned(),
+                state: AgentLifecycleState::Working,
+                model: epsilon_proto::ModelConfig::new("gemini-4-neon"),
+                workspace_path: "/repo".to_owned(),
+                workspace_mode: None,
+                branch: None,
+                project: None,
+                swarm_id: None,
+                host_peer: None,
+                parent: None,
+                depth: 0,
+                epoch: None,
+                created_at_ms: 1,
+            },
+            // Root CoS (idle -> active waiting)
+            AgentRecord {
+                agent_id: "user-agent".to_owned(),
+                session_id: SessionId::from("sess-root"),
+                kind: epsilon_proto::AgentKind::UserAgent,
+                name: "root".to_owned(),
+                state: AgentLifecycleState::Idle,
+                model: epsilon_proto::ModelConfig::new("gemini-4-neon"),
+                workspace_path: "/home".to_owned(),
+                workspace_mode: None,
+                branch: None,
+                project: None,
+                swarm_id: None,
+                host_peer: None,
+                parent: None,
+                depth: 0,
+                epoch: Some(1),
+                created_at_ms: 1,
+            },
+            // Solo agent (working)
+            AgentRecord {
+                agent_id: "sess-solo".to_owned(),
+                session_id: SessionId::from("sess-solo"),
+                kind: epsilon_proto::AgentKind::Solo,
+                name: "solo".to_owned(),
+                state: AgentLifecycleState::Working,
+                model: epsilon_proto::ModelConfig::new("gemini-4-neon"),
+                workspace_path: "/repo".to_owned(),
+                workspace_mode: None,
+                branch: None,
+                project: None,
+                swarm_id: None,
+                host_peer: None,
+                parent: None,
+                depth: 0,
+                epoch: None,
+                created_at_ms: 2,
+            },
+            // Stopped project lead (retired)
+            AgentRecord {
+                agent_id: "cos.alpha".to_owned(),
+                session_id: SessionId::from("sess-alpha"),
+                kind: epsilon_proto::AgentKind::UserAgent,
+                name: "alpha".to_owned(),
+                state: AgentLifecycleState::Stopped,
+                model: epsilon_proto::ModelConfig::new("gemini-4-neon"),
+                workspace_path: "/alpha".to_owned(),
+                workspace_mode: None,
+                branch: None,
+                project: None,
+                swarm_id: None,
+                host_peer: None,
+                parent: None,
+                depth: 0,
+                epoch: None,
+                created_at_ms: 3,
+            },
+        ];
+
+        apply_live_agent_tree_counts(&mut report, &snap, &live_agents);
+        assert_eq!(report.active_agents_total, 3);
+        assert_eq!(report.retired_agents_total, 1);
+        assert_eq!(
+            report.active_roster,
+            Some(ActiveRosterCounts {
+                working: 2,
+                waiting: 1,
+            })
+        );
+        assert_eq!(report.nodes[0].active_agents, 3);
+        assert_eq!(report.nodes[0].retired_agents, 1);
     }
 }

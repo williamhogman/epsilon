@@ -783,6 +783,114 @@ pub(super) async fn run_session_command(
     json_out: bool,
 ) -> CliResult<()> {
     match args.command {
+        SessionCommands::List { include_system } => {
+            let mut params = serde_json::Map::new();
+            if include_system {
+                params.insert("include_system".to_owned(), json!(true));
+            }
+            let val = client.call("session.list", Value::Object(params)).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let sessions = val
+                    .get("sessions")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if sessions.is_empty() {
+                    println!("no sessions");
+                } else {
+                    for item in sessions {
+                        let meta = item.get("meta").unwrap_or(item);
+                        let sid = meta
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let model = meta
+                            .get("model")
+                            .and_then(|m| m.get("model"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        let state = item.get("state").and_then(Value::as_str).unwrap_or("idle");
+                        let title = meta
+                            .get("title")
+                            .or_else(|| meta.get("agent_name"))
+                            .or_else(|| meta.get("project_key"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        println!("{sid}\t{state}\tmodel={model}\t{title}");
+                    }
+                }
+            }
+        }
+        SessionCommands::Open {
+            session_id,
+            tail_limit,
+            before_entry_id,
+        } => {
+            let sid = resolve_session_id(session_id)?;
+            let limit = tail_limit.map(|n| n.get()).or((!json_out).then_some(0));
+            let val = open_snapshot(client, &sid, limit, before_entry_id).await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let summary = val.get("session").unwrap_or(&val);
+                let model = summary
+                    .pointer("/model/model")
+                    .or_else(|| val.pointer("/meta/model/model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                let state = summary
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CliError::Usage("session.open missing state".into()))?;
+                let total = val
+                    .get("total_entries")
+                    .or_else(|| summary.get("entries_count"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| CliError::Usage("session.open missing entry count".into()))?;
+                let mut line = format!("session {sid} state={state} model={model} entries={total}");
+                if tail_limit.is_some() {
+                    let entries = val["entries"]
+                        .as_array()
+                        .ok_or_else(|| CliError::Usage("session.open missing page".into()))?;
+                    line.push_str(&format!(" page_entries={}", entries.len()));
+                    if let Some(cursor) = val["next_before_id"].as_str() {
+                        line.push_str(&format!(" next_before_id={cursor}"));
+                    }
+                }
+                println!("{line}");
+            }
+        }
+        SessionCommands::Tree { session_id } => {
+            let sid = resolve_session_id(session_id)?;
+            let val = client
+                .call("session.tree", json!({ "session_id": sid }))
+                .await?;
+            if json_out {
+                print_json(&val)?;
+            } else {
+                let entries = val
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                if entries.is_empty() {
+                    println!("session {sid}: no tree entries");
+                } else {
+                    println!("session {sid}: {} tree entry/entries", entries.len());
+                    for entry in entries {
+                        let id = entry.get("id").and_then(Value::as_str).unwrap_or("-");
+                        let parent = entry
+                            .get("parent_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("root");
+                        println!("  {id} (parent={parent})");
+                    }
+                }
+            }
+        }
         SessionCommands::Tools {
             session,
             tools,

@@ -397,8 +397,8 @@ async fn solo_agent_spawn_skill_boot_isolated_inherit_none_fail_closed_and_swarm
     )
     .await;
     assert!(
-        err_solo_parent.contains("--parent"),
-        "expected unsupported --parent error, got: {err_solo_parent}"
+        err_solo_parent.contains("not found") && err_solo_parent.contains("mesh"),
+        "expected fail-closed unknown --parent error, got: {err_solo_parent}"
     );
 
     let err_ua_swarm = run_cli_expect_err(
