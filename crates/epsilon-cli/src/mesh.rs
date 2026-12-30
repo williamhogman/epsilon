@@ -4301,7 +4301,7 @@ async fn verify_mutual_mtls_connectivity(
     remote_peer_id: &str,
     timeout_ms: u64,
 ) -> (bool, Option<String>) {
-    // Daemons serve `ALPN_RPC_PROXY` via the push-based background `iroh` inbound supervisor;
+    // Daemons serve `/epsilon/rpc/1` via the background `iroh` RPC stream acceptor;
     // retired `mesh.gateway.poll` loops are not invoked (`OPP-08`, `OPP-12`, ADR 0021).
     let proxy_res = local_client
         .call(

@@ -22,16 +22,16 @@ use epsilon_bus::{
     open_and_verify_offline_note, seal_offline_note, sign_offline_note,
 };
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     issue_delegated_ephemeral_cert, issue_root_node_cert, sign_mobile_approval_decision,
 };
 use epsilon_daemon::{DaemonConfig, DaemonState, SystemClock, redact_rendezvous_url_origin};
 use epsilon_proto::{
-    ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, DaemonEvent, DispatchWireFrame,
-    EventScope, MeshErrorKind, NodeCertClaims, NodeTrustTier, OfflineNote, OfflineNotePayload,
-    PeerId, PendingIntentKind, PendingIntentNote, ProjectSlug, RENDEZVOUS_V2_VERSION, RpcId,
-    RpcOutcome, RpcRequest, RpcResponse, SealedOfflineNote, ServerFrame, SessionId,
-    SignedMobileApprovalDecision, SignedNodeCert, SwarmId, SyncWakeupReason, TokenUsage,
+    ApprovalDecisionKind, ApprovalRecord, DaemonEvent, EventScope, MeshErrorKind, NodeCertClaims,
+    NodeTrustTier, OfflineNote, OfflineNotePayload, PeerId, PendingIntentKind, PendingIntentNote,
+    ProjectSlug, RENDEZVOUS_V2_VERSION, RpcId, RpcOutcome, RpcRequest, RpcResponse,
+    SealedOfflineNote, ServerFrame, SessionId, SignedMobileApprovalDecision, SignedNodeCert,
+    SwarmId, SyncWakeupReason, TokenUsage,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -984,7 +984,7 @@ async fn rendezvous_v2_contact_card_beacons_offline_notes_isolation_and_idempote
 
     // 2. Enqueue a real Pending Approval via `devbox` -> `laptop` `SpawnMember` dispatch (`Ask`)
     //    AND create an Approval card in `rdv-swarm`!
-    // Send a real signed RemoteDispatchRequest from `devbox` to `laptop` over `ALPN_DISPATCH`.
+    // Send a real remote `swarm.add` from `devbox` to `laptop` over `/epsilon/rpc/1`.
     let devbox_transport = devbox
         .state
         .iroh_transport()
@@ -993,39 +993,37 @@ async fn rendezvous_v2_contact_card_beacons_offline_notes_isolation_and_idempote
     devbox_transport
         .register_peer_endpoints(&laptop_peer_id, &laptop_addrs, None)
         .expect("register laptop addrs on devbox");
-    let dev_dispatch_req = epsilon_core::sign_dispatch_request(
-        epsilon_proto::RemoteDispatchRequest {
-            dispatch_id: "disp-v2-1".to_owned(),
-            requester_peer: devbox_peer_id.clone(),
-            target_peer: laptop_peer_id.clone(),
-            swarm_id: swarm_id.clone(),
-            project: ProjectSlug::from("epsilon"),
-            op: epsilon_proto::RemoteDispatchOp::SpawnMember {
-                swarm_id: swarm_id.clone(),
-                project: ProjectSlug::from("epsilon"),
-                member_name: "remote-worker".to_owned(),
-                brief: "secret-approval-brief-xyz".to_owned(),
-                model: None,
-                workspace_mode: epsilon_proto::WorkspaceMode::Worktree,
-                git_bundle_b64: None,
-                git_ref: None,
-            },
-            issued_at_ms: clock.now_ms().saturating_sub(100),
-            expires_at_ms: clock.now_ms() + 120_000,
-            payload_sha256_hex: String::new(),
-            signature_hex: String::new(),
-        },
-        &devbox_key,
-    )
-    .expect("sign dispatch request");
-    let wire = serde_json::to_vec(&DispatchWireFrame::Request(dev_dispatch_req))
-        .expect("serialize dispatch frame");
-    devbox_transport
-        .send_frame(&laptop_peer_id, ALPN_DISPATCH, wire)
+    let _ = &devbox_key;
+    let dev_to_laptop_stream = devbox_transport
+        .open_rpc_stream(&laptop_peer_id)
         .await
-        .expect("send ALPN_DISPATCH frame to laptop");
+        .expect("open /epsilon/rpc/1 stream from devbox to laptop");
+    let mut dev_to_laptop_rpc = remote_rpc_client_from_stream(dev_to_laptop_stream);
+    let pending_resp = dev_to_laptop_rpc
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": swarm_id,
+                "project": "epsilon",
+                "dispatch_id": "disp-v2-1",
+                "name": "remote-worker",
+                "brief": "secret-approval-brief-xyz",
+                "workspace_mode": "worktree",
+                "dispatch_ttl_ms": 120_000,
+            }),
+        )
+        .await;
+    assert!(
+        pending_resp.error().is_none(),
+        "devbox -> laptop swarm.add over /epsilon/rpc/1 must enqueue PendingApproval, got {:?}",
+        pending_resp.error()
+    );
+    assert_eq!(
+        pending_resp.result().expect("result")["status"],
+        json!("pending_approval")
+    );
 
-    // Wait for `laptop`'s inbound supervisor to enqueue the PendingApproval under default `Ask` policy.
+    // Verify `laptop` durably enqueued the PendingApproval under default `Ask` policy.
     let mut pending_appr_opt: Option<ApprovalRecord> = None;
     for _ in 0..40 {
         let inbox_val = laptop

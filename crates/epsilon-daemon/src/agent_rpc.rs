@@ -1028,7 +1028,12 @@ impl DaemonState {
             map.insert("brief".to_owned(), Value::String(combined_brief));
         }
 
-        let add_val = self.rpc_swarm_add(Value::Object(map)).await?;
+        let add_val = self
+            .rpc_swarm_add(
+                &crate::mesh_authz::RpcCallerContext::LocalUnix,
+                Value::Object(map),
+            )
+            .await?;
         let members_arr = add_val
             .get("members")
             .and_then(Value::as_array)

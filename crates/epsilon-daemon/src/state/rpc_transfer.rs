@@ -347,7 +347,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_git_bundle_apply(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_git_bundle_apply(&self, params: Value) -> Result<Value, RpcError> {
         let params: GitBundleApplyParams = parse_params(params)?;
         let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
         validate_git_sync_staging_rel_path(&params.bundle_rel_path)?;
@@ -484,7 +484,7 @@ impl DaemonState {
         apply_res
     }
 
-    pub(super) async fn rpc_git_bundle_create(&self, params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_git_bundle_create(&self, params: Value) -> Result<Value, RpcError> {
         let params: GitBundleCreateParams = parse_params(params)?;
         let canon_workspace = canonicalize_existing_workspace(&params.workspace).await?;
         validate_git_ref(&params.git_ref)?;

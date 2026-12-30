@@ -1321,7 +1321,7 @@ impl DaemonState {
     ///
     /// Security invariants (`PR-08`):
     /// - Reachable ONLY via `try_dispatch_local_s2b_rpc` (`RpcCallerContext::LocalUnix`).
-    /// - Never registered in `DaemonRpcMethod`, remote mesh, or `ReadOnlyProxyMethod`.
+    /// - Never registered in `DaemonRpcMethod` or remote `/epsilon/rpc/1`.
     /// - Zero secret values are ever echoed in responses, errors, or logs.
     pub(super) async fn rpc_daemon_configure_provider(
         &self,

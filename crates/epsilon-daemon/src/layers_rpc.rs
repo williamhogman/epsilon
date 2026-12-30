@@ -204,16 +204,6 @@ impl DaemonState {
     ) -> Result<Value, RpcError> {
         self.rpc_inbox_poll_remote(params).await
     }
-
-    /// Deterministic internal stepping helper for inbound dispatch frames while
-    /// `dispatch.poll` is retired from public daemon RPC dispatch (ADR 0021 OPP-08).
-    #[doc(hidden)]
-    pub async fn step_inbound_dispatch_rpc(
-        self: &Arc<Self>,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        self.rpc_dispatch_poll(params).await
-    }
 }
 
 #[cfg(test)]

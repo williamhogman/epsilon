@@ -1,6 +1,5 @@
 //! Receiver-enforced Zero-Trust Authorization Policy Enforcement Point (PEP) for full-duplex
-//! `/epsilon/rpc/1` streams and unary `ALPN_RPC_PROXY` frames (`SEC-01..SEC-12`, `[D68]`,
-//! ADR 0019, ADR 0024).
+//! `/epsilon/rpc/1` mTLS QUIC streams (`SEC-01..SEC-12`, `[D68]`, ADR 0019, ADR 0024).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -48,7 +47,7 @@ pub struct VerifiedMeshPeer {
 pub enum RpcCallerContext {
     /// Trusted local Unix domain socket (`daemon.sock`) or local stdio attach.
     LocalUnix,
-    /// Authenticated remote Personal Mesh peer over `/epsilon/rpc/1` or `ALPN_RPC_PROXY`.
+    /// Authenticated remote Personal Mesh peer over `/epsilon/rpc/1`.
     MeshPeer(VerifiedMeshPeer),
 }
 
@@ -325,8 +324,8 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Unified zero-trust authorization PEP invoked by BOTH `/epsilon/rpc/1` streams and
-    /// `ALPN_RPC_PROXY` unary requests (`SEC-01..SEC-11`, ADR 0024).
+    /// Unified zero-trust authorization PEP invoked for every `/epsilon/rpc/1` remote RPC
+    /// request (`SEC-01..SEC-11`, ADR 0024).
     pub async fn authorize_and_dispatch_rpc(
         self: &Arc<Self>,
         caller: &RpcCallerContext,
@@ -780,10 +779,19 @@ impl DaemonState {
                                     .await?;
 
                                 // Step 4 ([D68]): evaluate receiver-side `inbound-policy.json`.
-                                evaluate_dev_server_inbound_policy(
+                                // For `swarm.add` and `swarm.kill`, `Ask` is admitted into the
+                                // handler so `InboundPolicyEngine` can enqueue a durable
+                                // `ApprovalRecord` and return `{status: "pending_approval"}`
+                                // fail-closed (`[D68]`, `[D70]`, `PR-08`).
+                                let allow_ask_queue = matches!(
+                                    parsed,
+                                    DaemonRpcMethod::SwarmAdd | DaemonRpcMethod::SwarmKill
+                                );
+                                evaluate_dev_server_inbound_policy_for_rpc(
                                     &policy,
                                     caller_peer,
                                     &target_project,
+                                    allow_ask_queue,
                                 )?;
 
                                 transfer_project = Some(target_project);
@@ -2003,7 +2011,9 @@ impl DaemonState {
                 path_project
             }
             DaemonRpcMethod::SwarmAdd => {
-                let slug = self.require_swarm_project_param(params, tier).await?;
+                let slug = self
+                    .require_swarm_add_project_param(params, tier, allowed)
+                    .await?;
                 if let Some(ws_dir) = params.get("workspace_dir").and_then(Value::as_str) {
                     let (ws_proj, _) = self
                         .resolve_project_for_canonical_path(ws_dir, allowed)
@@ -2823,6 +2833,91 @@ impl DaemonState {
             MeshErrorKind::AuthDenied,
             format!("{tier} peer artifact mutation requires a registered project in provenance"),
         ))
+    }
+
+    async fn require_swarm_add_project_param(
+        &self,
+        params: &Value,
+        tier: NodeTrustTier,
+        allowed: Option<&BTreeSet<ProjectSlug>>,
+    ) -> Result<ProjectSlug, RpcError> {
+        let swarm_id_str = params
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    "swarm mutation requires string 'swarm_id'",
+                )
+            })?;
+        validate_id_slug("swarm_id", swarm_id_str)?;
+        let swarm_id = SwarmId::from(swarm_id_str);
+        let explicit_proj = match params.get("project").and_then(Value::as_str) {
+            Some(raw) => Some(
+                ProjectSlug::parse(raw)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?,
+            ),
+            None => None,
+        };
+        if let Some(existing_slug) = self.swarm_project_for(&swarm_id).await {
+            // `[D58]` / `SEC-11` anti-oracle: non-`OwnerDevice` peers must NEVER learn whether a
+            // swarm belongs to a `Sealed` project (identical error to unknown swarm).
+            if tier != NodeTrustTier::OwnerDevice && self.is_project_sealed(&existing_slug).await {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "{tier} peer is not authorized for swarm '{swarm_id}' (unknown or unassociated with a registered project)"
+                    ),
+                ));
+            }
+            if let Some(ref explicit) = explicit_proj
+                && explicit != &existing_slug
+            {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "swarm '{swarm_id}' belongs to project '{existing_slug}', not '{explicit}'"
+                    ),
+                ));
+            }
+            return Ok(existing_slug);
+        }
+        // When the target swarm does not yet exist on the receiver, allow explicit registered
+        // `project` (for first-time remote worker dispatch over `/epsilon/rpc/1`, `[D68]`).
+        let Some(proj) = explicit_proj else {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!(
+                    "{tier} peer is not authorized for swarm '{swarm_id}' (unknown or unassociated with a registered project)"
+                ),
+            ));
+        };
+        if let Some(allowed_set) = allowed
+            && !allowed_set.contains(&proj)
+        {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is not authorized for project '{proj}'"),
+            ));
+        }
+        // `[D58]` / `SEC-11` anti-oracle: `Sealed` projects are invisible to non-`OwnerDevice`
+        // peers and return the exact same error as an unregistered project.
+        let is_unregistered_or_hidden = (tier != NodeTrustTier::OwnerDevice
+            && self.is_project_sealed(&proj).await)
+            || self
+                .project_store()
+                .lock()
+                .await
+                .get(proj.as_str())
+                .await
+                .is_err();
+        if is_unregistered_or_hidden {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::PolicyDenied,
+                format!("project '{proj}' is not registered on this node"),
+            ));
+        }
+        Ok(proj)
     }
 
     async fn require_swarm_project_param(
@@ -4473,6 +4568,18 @@ fn evaluate_dev_server_inbound_policy(
     caller_peer: &PeerId,
     target_project: &ProjectSlug,
 ) -> Result<(), RpcError> {
+    evaluate_dev_server_inbound_policy_for_rpc(policy, caller_peer, target_project, false)
+}
+
+fn evaluate_dev_server_inbound_policy_for_rpc(
+    policy: &epsilon_proto::InboundPolicyConfig,
+    caller_peer: &PeerId,
+    target_project: &ProjectSlug,
+    allow_ask_queue: bool,
+) -> Result<(), RpcError> {
+    let mode_allowed = |mode: InboundPolicyMode| {
+        mode == InboundPolicyMode::Auto || (allow_ask_queue && mode == InboundPolicyMode::Ask)
+    };
     if policy.per_peer.get(caller_peer) == Some(&InboundPolicyMode::Off) {
         return Err(mesh_rpc_error(
             MeshErrorKind::PolicyDenied,
@@ -4483,7 +4590,7 @@ fn evaluate_dev_server_inbound_policy(
     if let Some(proj_policy) = policy.per_project.get(target_project) {
         let peer_allowed =
             proj_policy.allowed_peers.is_empty() || proj_policy.allowed_peers.contains(caller_peer);
-        if proj_policy.mode == InboundPolicyMode::Auto && peer_allowed {
+        if mode_allowed(proj_policy.mode) && peer_allowed {
             return Ok(());
         }
         return Err(mesh_rpc_error(
@@ -4496,7 +4603,7 @@ fn evaluate_dev_server_inbound_policy(
     }
 
     if let Some(peer_mode) = policy.per_peer.get(caller_peer) {
-        if *peer_mode == InboundPolicyMode::Auto {
+        if mode_allowed(*peer_mode) {
             return Ok(());
         }
         return Err(mesh_rpc_error(
@@ -4507,7 +4614,7 @@ fn evaluate_dev_server_inbound_policy(
         ));
     }
 
-    if policy.default_dev_server == InboundPolicyMode::Auto {
+    if mode_allowed(policy.default_dev_server) {
         return Ok(());
     }
 

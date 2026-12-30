@@ -13,8 +13,8 @@ use epsilon_bus::{
     issue_delegated_ephemeral_cert, issue_join_cert, issue_root_node_cert,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, JoinCertClaims,
-    NodeCertClaims, NodeTrustTier, PeerRole, ProjectSlug, StreamScope, SwarmId,
+    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, JoinCertClaims, NodeCertClaims,
+    NodeTrustTier, PeerRole, ProjectSlug, StreamScope, SwarmId,
 };
 
 #[derive(Debug)]
@@ -186,7 +186,7 @@ async fn single_endpoint_multiplexes_mesh_control_and_two_swarms_over_one_bus_ke
     let peer_b = transport_b.local_peer_id().clone();
     let peer_a = transport_a.local_peer_id().clone();
 
-    // 1. MeshControl scope with ALPN_MESH_CTRL + ALPN_DISPATCH.
+    // 1. MeshControl scope with ALPN_MESH_CTRL (and retired ALPNs rejected fail-closed).
     transport_a
         .send_scoped_frame(
             &peer_b,
@@ -201,19 +201,15 @@ async fn single_endpoint_multiplexes_mesh_control_and_two_swarms_over_one_bus_ke
     assert_eq!(alpn, ALPN_MESH_CTRL);
     assert_eq!(body, b"ping-ctrl");
 
-    transport_b
-        .send_scoped_frame(
-            &peer_a,
-            ALPN_DISPATCH,
-            StreamScope::MeshControl,
-            b"dispatch-1",
-        )
-        .await
-        .expect("send dispatch");
-    let (from, alpn, body) = transport_a.recv_frame().await.unwrap().unwrap();
-    assert_eq!(from, peer_b);
-    assert_eq!(alpn, ALPN_DISPATCH);
-    assert_eq!(body, b"dispatch-1");
+    for retired in ["epsilon/dispatch/1", "epsilon/rpc-proxy/1"] {
+        assert!(
+            transport_b
+                .send_scoped_frame(&peer_a, retired, StreamScope::MeshControl, b"retired")
+                .await
+                .is_err(),
+            "retired ALPN '{retired}' must fail closed"
+        );
+    }
 
     // 2. Swarm A scope with ALPN_SWARM_SYNC over the EXACT SAME Endpoint + bus.key!
     transport_a

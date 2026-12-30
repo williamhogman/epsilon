@@ -54,11 +54,11 @@ pub use artifact::{
     validate_artifact_filename, validate_media_type, validate_presentation_rel_path,
 };
 pub use bus::{
-    ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
-    ALPN_RPC_STREAM, ALPN_SWARM_SYNC, CausalClock, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN,
-    FileTransferChunk, FileTransferHeader, JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole,
-    RPC_PROTOCOL_VERSION_CURRENT, RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert,
-    SyncEnvelope, SyncOpKind, TransportLayer,
+    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_STREAM, ALPN_SWARM_SYNC,
+    CausalClock, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, FileTransferChunk, FileTransferHeader,
+    JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole, RPC_PROTOCOL_VERSION_CURRENT,
+    RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert, SyncEnvelope, SyncOpKind,
+    TransportLayer,
 };
 pub use card::{
     Card, CardAnswerDeliveryStatus, CardChoice, CardKind, CardLifecycleState, CardPayload,
@@ -77,8 +77,8 @@ pub use compute::{
 };
 pub use dispatch::{
     ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, DEFAULT_MAX_CONCURRENT_REMOTE_WORKERS,
-    DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, DispatchWireFrame,
-    InboundPolicyConfig, InboundPolicyMode, MAX_DISPATCH_ID_LEN, MAX_MOBILE_APPROVAL_TTL_MS,
+    DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck, DispatchAckStatus, InboundPolicyConfig,
+    InboundPolicyMode, MAX_DISPATCH_ID_LEN, MAX_MOBILE_APPROVAL_TTL_MS,
     MOBILE_PAIRING_BUNDLE_VERSION, MOBILE_PAIRING_URI_PREFIX, MobilePairingBundle,
     MobileRendezvousMessage, ProjectInboundPolicy, RemoteDispatchOp, RemoteDispatchRequest,
     SignedMobileApprovalDecision,
@@ -101,10 +101,9 @@ pub use mesh::{
     CosSummary, CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
     MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
     MeshRelaySummary, NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
-    ProjectSpendReport, ReadOnlyProxyMethod, RelayTunnelStatusSummary, RpcAccessClass,
-    RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, SignedNodeCert, SignedPeerEndpointRecord,
-    StreamScope, TransportPath, TunnelOpenResponse, WebAuthnApprovalAssertion,
-    WebAuthnCredentialRecord,
+    ProjectSpendReport, RelayTunnelStatusSummary, RpcAccessClass, SignedNodeCert,
+    SignedPeerEndpointRecord, StreamScope, TransportPath, TunnelOpenResponse,
+    WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
 };
 pub use mesh_wire::is_strict_64_lower_hex;
 pub use model::{

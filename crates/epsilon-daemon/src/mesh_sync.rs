@@ -17,10 +17,9 @@ use epsilon_core::{
     validate_project_slug, verify_signed_peer_endpoint_record,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_RPC_PROXY, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, CosBoundaryPolicy,
-    EpochFenceNotice, NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary,
-    ReplicationScope, RpcError, ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId,
-    SyncEnvelope, UserAgentBackupSnapshot,
+    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, CosBoundaryPolicy, EpochFenceNotice,
+    NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, ReplicationScope, RpcError,
+    ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId, SyncEnvelope, UserAgentBackupSnapshot,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -56,12 +55,11 @@ const MAX_DEMUX_KEYS: usize = 256;
 ///
 /// Ensures draining the singleton `IrohBusTransport::recv_frame` inbox for one swarm never drops
 /// frames destined for another `SwarmId`, `ALPN_MESH_CTRL` (`ProjectCatalogResponse`, `EpochFence`),
-/// `ALPN_FILE_TRANSFER`, `ALPN_DISPATCH`, or `ALPN_RPC_PROXY`.
+/// or `ALPN_FILE_TRANSFER`.
 #[derive(Debug, Default)]
 pub(crate) struct InboundBusDemux {
     swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, SyncEnvelope)>>,
     mesh_ctrl: VecDeque<(PeerId, Vec<u8>)>,
-    rpc_proxy: VecDeque<(PeerId, Vec<u8>, Option<AuthorizedNode>)>,
     other_alpn: BTreeMap<String, VecDeque<(PeerId, Vec<u8>)>>,
 }
 
@@ -84,18 +82,6 @@ impl InboundBusDemux {
         self.mesh_ctrl.push_back((from, payload));
     }
 
-    fn push_rpc_proxy(
-        &mut self,
-        from: PeerId,
-        payload: Vec<u8>,
-        auth_node: Option<AuthorizedNode>,
-    ) {
-        if self.rpc_proxy.len() >= MAX_DEMUX_QUEUE_PER_KEY {
-            self.rpc_proxy.pop_front();
-        }
-        self.rpc_proxy.push_back((from, payload, auth_node));
-    }
-
     fn push_other_alpn(&mut self, alpn: String, from: PeerId, payload: Vec<u8>) {
         if !self.other_alpn.contains_key(&alpn) && self.other_alpn.len() >= MAX_DEMUX_KEYS {
             return;
@@ -116,7 +102,7 @@ impl InboundBusDemux {
         from_peer: PeerId,
         alpn: String,
         payload: Vec<u8>,
-        auth_node: Option<AuthorizedNode>,
+        _auth_node: Option<AuthorizedNode>,
     ) {
         if alpn == ALPN_SWARM_SYNC {
             match serde_json::from_slice::<SyncEnvelope>(&payload) {
@@ -129,8 +115,6 @@ impl InboundBusDemux {
             }
         } else if alpn == ALPN_MESH_CTRL {
             self.push_mesh_ctrl(from_peer, payload);
-        } else if alpn == ALPN_RPC_PROXY {
-            self.push_rpc_proxy(from_peer, payload, auth_node);
         } else {
             self.push_other_alpn(alpn, from_peer, payload);
         }
@@ -160,6 +144,9 @@ pub enum MeshControlFrame {
     EndpointAnnounce {
         endpoint_record: SignedPeerEndpointRecord,
     },
+    /// Signed asynchronous outcome for a previously queued `PendingApproval` remote dispatch
+    /// (`inbox.approve` / `inbox.deny` / `inbox.approve_signed`, `[D68]`).
+    DispatchOutcome { ack: epsilon_proto::DispatchAck },
     /// Forward-compatible fallback for unrecognized future `ALPN_MESH_CTRL` frame kinds (ADR 0024).
     #[serde(other)]
     Unknown,
@@ -682,30 +669,14 @@ impl DaemonState {
         std::mem::take(&mut demux.mesh_ctrl).into_iter().collect()
     }
 
-    /// Take all demux-buffered frames for a non-sync ALPN (e.g. `ALPN_FILE_TRANSFER`,
-    /// `ALPN_DISPATCH`, `ALPN_RPC_PROXY`).
+    /// Take all demux-buffered frames for a non-sync ALPN (e.g. `ALPN_FILE_TRANSFER`).
     pub async fn take_buffered_alpn_frames(&self, alpn: &str) -> Vec<(PeerId, Vec<u8>)> {
         let mut demux = self.inbound_bus_demux().lock().await;
-        if alpn == ALPN_RPC_PROXY {
-            return std::mem::take(&mut demux.rpc_proxy)
-                .into_iter()
-                .map(|(from, payload, _)| (from, payload))
-                .collect();
-        }
         demux
             .other_alpn
             .remove(alpn)
             .map(|q| q.into_iter().collect())
             .unwrap_or_default()
-    }
-
-    /// Take all demux-buffered `ALPN_RPC_PROXY` frames preserving their handshake-verified
-    /// [`AuthorizedNode`] claims (`SEC-02`, ADR 0024).
-    pub(crate) async fn take_buffered_rpc_proxy_frames(
-        &self,
-    ) -> Vec<(PeerId, Vec<u8>, Option<AuthorizedNode>)> {
-        let mut demux = self.inbound_bus_demux().lock().await;
-        std::mem::take(&mut demux.rpc_proxy).into_iter().collect()
     }
 
     /// Take ONLY demux-buffered `MeshControlFrame::BudgetSpendReport` frames from `ALPN_MESH_CTRL`,
@@ -1240,7 +1211,7 @@ impl DaemonState {
             MeshControlFrame::CosBackup { snapshot } => {
                 let _ = sender_trust_tier;
                 let auth_node = self
-                    .authorize_rpc_proxy_peer(from_peer, self.clock().now_ms())
+                    .authorize_mesh_peer(from_peer, self.clock().now_ms())
                     .await?;
                 if auth_node.trust_tier == NodeTrustTier::EphemeralVm {
                     return Err(CoreError::InvalidState(format!(
@@ -1298,7 +1269,7 @@ impl DaemonState {
             }
             MeshControlFrame::BudgetSpendReport { ref reports } => {
                 let auth_node = self
-                    .authorize_rpc_proxy_peer(from_peer, self.clock().now_ms())
+                    .authorize_mesh_peer(from_peer, self.clock().now_ms())
                     .await?;
                 if reports.len() > crate::mesh_gateway::MAX_REMOTE_BUDGET_REPORTS_PER_PEER {
                     return Err(CoreError::InvalidState(format!(
@@ -1386,6 +1357,11 @@ impl DaemonState {
                     self.clock().now_ms(),
                 )
                 .await;
+                Ok(Some(frame))
+            }
+            MeshControlFrame::DispatchOutcome { ref ack } => {
+                self.handle_inbound_dispatch_outcome(from_peer, ack.clone())
+                    .await?;
                 Ok(Some(frame))
             }
             MeshControlFrame::Unknown => {

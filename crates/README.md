@@ -17,7 +17,7 @@ and `rand::rng`).
 
 | Crate | Layer | Crate Type | Internal Deps | Determinism Forbid | Key Role | Test Command |
 | --- | --- | --- | --- | --- | --- | --- |
-| `epsilon-proto` | L0 Wire | `lib` | None | Yes | Typed JSON-RPC schemas, sequenced events, `ScopeNode`, `Card`, `InboxProjection`, and `ReadOnlyProxyMethod` | `tools/dev cargo nextest run -p epsilon-proto` |
+| `epsilon-proto` | L0 Wire | `lib` | None | Yes | Typed JSON-RPC schemas, sequenced events, `ScopeNode`, `Card`, `InboxProjection`, and `DaemonRpcMethod` | `tools/dev cargo nextest run -p epsilon-proto` |
 | `epsilon-crypto` | L0 Crypto | `lib` | `epsilon-proto` | Yes | Leaf Ed25519 signing/verification, ChaCha20-Poly1305 AEAD, `#fragment` pairing codecs, `Clock`, and optional `BusTransport` trait | `tools/dev cargo nextest run -p epsilon-crypto` |
 | `epsilon-bus` | L1 Transport | `lib` | `epsilon-proto`, `epsilon-crypto[transport]` | No | Always-compiled `iroh` QUIC peer transport (`IrohBusTransport`), Personal Mesh mTLS, zero-knowledge HTTP rendezvous server, peer chunk transfer, and git sync | `tools/dev cargo nextest run -p epsilon-bus` |
 | `epsilon-core` | L2-L4 Core | `lib` | `epsilon-proto`, `epsilon-crypto[transport]` | Yes | Pure agent loop, JSONL tree store, compaction, dual queues, `ScopeSyncLog`, 5-kind Board/Card state machines, `InboxProjection`, token budgets, and I/O trait seams | `tools/dev cargo nextest run -p epsilon-core` |
@@ -92,7 +92,7 @@ right layer on the first try:
 | If you want to add or change... | Primary Crate(s) | Notes |
 | --- | --- | --- |
 | A new CLI subcommand, flag, or output formatter | `epsilon-cli` | Keep argument parsing and JSON/table formatting in `epsilon-cli`; call daemon RPCs rather than duplicating core state. |
-| A new RPC method, request/response struct, or event variant | `epsilon-proto` + `epsilon-daemon` | Define wire types in `epsilon-proto`; register read-only mesh-routable methods explicitly in `ReadOnlyProxyMethod`; implement handlers in `epsilon-daemon`. |
+| A new RPC method, request/response struct, or event variant | `epsilon-proto` + `epsilon-daemon` | Define wire types in `epsilon-proto`; classify it explicitly in `DaemonRpcMethod` (`RpcAccessClass`) for `/epsilon/rpc/1`; implement handlers in `epsilon-daemon`. |
 | Core agent loop, compaction, dual queue, `ScopeSyncLog`, Board/Card, or `InboxProjection` logic | `epsilon-core` + `epsilon-sim` | Keep pure and deterministic (`BTreeMap`, `Clock`, `RngSource`); pair every invariant change with a seeded test in `epsilon-sim`. |
 | A new LLM provider backend | `epsilon-core` (`ModelClient`) + new `crates/epsilon-<provider>` + `epsilon-daemon` | Implement `ModelClient` in a dedicated adapter crate depending only on `epsilon-core` and `epsilon-proto`, then wire routing in `MultiProviderModelClient`. |
 | A new workspace isolation backend | `epsilon-workspace` | Implement `WorkspaceBackend` with strict dirty-worktree checks before teardown. |

@@ -25,7 +25,7 @@ use epsilon_core::{
     BranchKey, BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, CosRegistryStore,
     DEFAULT_MESH_SCOPE_ID, JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy,
     ProcessRunner, ProjectStore, ProviderCircuitBreaker, QueuedSystemNotice, RngSource,
-    RpcReplayCache, SafeFileReader, Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig,
+    SafeFileReader, Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig,
     ScopeRecoveryBudgetState, ScopeStore, ScopeSyncLog, SessionTree, StreamWatchdogConfig,
     SwarmManager, TurnRunSummary, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID, VictimRank,
     WorkspaceBackend, WorkspaceFs, chief_of_staff_boot_snapshot, cos_to_agent_record,
@@ -37,12 +37,12 @@ use epsilon_core::{
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
     AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, CosBoundaryPolicy, CosRecord,
-    DEFAULT_MAX_ARTIFACT_BYTES, DaemonEvent, DaemonRpcMethod, DirenvMode, DispatchAck, EntryId,
-    EntryKind, EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot,
-    MESH_COS_PROVENANCE_PARAM_KEY, McpServerInfo, MemberState, MeshCosCallerProvenance,
-    ModelConfig, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode, RpcError,
-    RpcProxyResponse, RpcRequest, RpcResponse, ScheduleId, ScopeId, SessionId, SessionState,
-    SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, UserAgentPlacement, WaitReason,
+    DEFAULT_MAX_ARTIFACT_BYTES, DaemonEvent, DaemonRpcMethod, DirenvMode, EntryId, EntryKind,
+    EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, MESH_COS_PROVENANCE_PARAM_KEY,
+    McpServerInfo, MemberState, MeshCosCallerProvenance, ModelConfig, PeerId, ProjectRecord,
+    ProjectSlug, ProjectSpendReport, PromptMode, RpcError, RpcRequest, RpcResponse, ScheduleId,
+    ScopeId, SessionId, SessionState, SwarmId, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo,
+    UserAgentPlacement, WaitReason,
 };
 use epsilon_workspace::CompositeWorkspaceBackend;
 use rand::RngCore;
@@ -57,7 +57,6 @@ use crate::env_file::{daemon_env_path, load_daemon_env_file};
 use crate::events::{EventHub, EventSubscription};
 use crate::layers_rpc::LegacyShimCounters;
 use crate::mesh_authz::{RemoteSubscriptionTracker, RpcCallerContext};
-use crate::mesh_dispatch::OutboundDispatchTarget;
 use crate::mesh_sync::{InboundBusDemux, SwarmSyncRuntime};
 use crate::os_seams::{OsProcessRunner, OsWorkspaceFs, SystemClock, SystemRng};
 use crate::provider::{
@@ -557,6 +556,16 @@ impl SessionRecord {
     }
 }
 
+/// Outbound remote dispatch awaiting asynchronous `PendingApproval` resolution over `ALPN_MESH_CTRL`.
+#[derive(Debug, Clone)]
+pub(crate) struct OutboundPendingDispatch {
+    pub(crate) target_peer: PeerId,
+    pub(crate) swarm_id: SwarmId,
+    pub(crate) member_name: String,
+    pub(crate) requester: String,
+    pub(crate) is_kill: bool,
+}
+
 /// Core multi-workspace daemon state shared across all RPC connections and supervisors.
 pub struct DaemonState {
     config: DaemonConfig,
@@ -616,6 +625,13 @@ pub struct DaemonState {
     /// Actual bound loopback WebSocket listener port (if enabled and successfully bound).
     loopback_ws_port: StdRwLock<Option<u16>>,
     dispatch_lock: AsyncMutex<()>,
+    /// Outbound remote dispatches currently awaiting asynchronous `PendingApproval` resolution
+    /// (keyed by `dispatch_id`, verified on `MeshControlFrame::DispatchOutcome`).
+    outbound_pending_dispatches: AsyncMutex<BTreeMap<String, OutboundPendingDispatch>>,
+    /// Verified asynchronous `DispatchAck` outcomes received over `ALPN_MESH_CTRL`.
+    received_dispatch_outcomes: AsyncMutex<BTreeMap<String, epsilon_proto::DispatchAck>>,
+    /// Wakeup signal fired whenever a verified asynchronous `DispatchOutcome` arrives.
+    dispatch_outcome_notify: Arc<Notify>,
     telemetry_lock: AsyncMutex<()>,
     reflection_tracker: StdMutex<crate::reflection::ReflectionSessionTracker>,
     reflector_done_notify: Arc<Notify>,
@@ -642,14 +658,7 @@ pub struct DaemonState {
     /// Per-scope causal sync logs for replicated `ScopeSyncOpKind::SessionAppend` commits.
     scope_sync_logs: AsyncMutex<BTreeMap<ScopeId, ScopeSyncLog>>,
     inbound_bus_demux: AsyncMutex<InboundBusDemux>,
-    received_dispatch_acks: AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>>,
-    dispatch_ack_notify: Arc<Notify>,
     remote_dispatched_workers: AsyncMutex<BTreeSet<(SwarmId, String)>>,
-    outbound_dispatch_targets: AsyncMutex<BTreeMap<String, OutboundDispatchTarget>>,
-    outbound_proxy_requests: StdMutex<BTreeMap<String, PeerId>>,
-    received_proxy_responses: AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>>,
-    proxy_response_notify: Arc<Notify>,
-    rpc_replay_cache: AsyncMutex<RpcReplayCache>,
     remote_sub_tracker: Arc<StdMutex<RemoteSubscriptionTracker>>,
     peer_endpoint_epochs: AsyncMutex<BTreeMap<PeerId, u64>>,
     local_endpoint_epoch: AtomicU64,
@@ -1004,6 +1013,9 @@ impl DaemonState {
             ),
             loopback_ws_port: StdRwLock::new(None),
             dispatch_lock: AsyncMutex::new(()),
+            outbound_pending_dispatches: AsyncMutex::new(BTreeMap::new()),
+            received_dispatch_outcomes: AsyncMutex::new(BTreeMap::new()),
+            dispatch_outcome_notify: Arc::new(Notify::new()),
             telemetry_lock: AsyncMutex::new(()),
             reflection_tracker: StdMutex::new(
                 crate::reflection::ReflectionSessionTracker::default(),
@@ -1025,14 +1037,7 @@ impl DaemonState {
             scope_leases: StdMutex::new(BTreeMap::new()),
             scope_sync_logs: AsyncMutex::new(BTreeMap::new()),
             inbound_bus_demux: AsyncMutex::new(InboundBusDemux::default()),
-            received_dispatch_acks: AsyncMutex::new(BTreeMap::new()),
-            dispatch_ack_notify: Arc::new(Notify::new()),
             remote_dispatched_workers: AsyncMutex::new(BTreeSet::new()),
-            outbound_dispatch_targets: AsyncMutex::new(BTreeMap::new()),
-            outbound_proxy_requests: StdMutex::new(BTreeMap::new()),
-            received_proxy_responses: AsyncMutex::new(BTreeMap::new()),
-            proxy_response_notify: Arc::new(Notify::new()),
-            rpc_replay_cache: AsyncMutex::new(RpcReplayCache::new()),
             remote_sub_tracker: Arc::new(StdMutex::new(RemoteSubscriptionTracker::default())),
             peer_endpoint_epochs: AsyncMutex::new(BTreeMap::new()),
             local_endpoint_epoch: AtomicU64::new(0),
@@ -1402,6 +1407,22 @@ impl DaemonState {
 
     pub(crate) fn dispatch_lock(&self) -> &AsyncMutex<()> {
         &self.dispatch_lock
+    }
+
+    pub(crate) fn outbound_pending_dispatches(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<String, OutboundPendingDispatch>> {
+        &self.outbound_pending_dispatches
+    }
+
+    pub(crate) fn received_dispatch_outcomes(
+        &self,
+    ) -> &AsyncMutex<BTreeMap<String, epsilon_proto::DispatchAck>> {
+        &self.received_dispatch_outcomes
+    }
+
+    pub(crate) fn dispatch_outcome_notify(&self) -> &Arc<Notify> {
+        &self.dispatch_outcome_notify
     }
 
     pub(crate) fn rendezvous_lock(&self) -> &AsyncMutex<()> {
@@ -1969,16 +1990,6 @@ impl DaemonState {
         &self.transfer_temp_seq
     }
 
-    pub(crate) fn received_dispatch_acks(
-        &self,
-    ) -> &AsyncMutex<BTreeMap<(PeerId, String), DispatchAck>> {
-        &self.received_dispatch_acks
-    }
-
-    pub(crate) fn dispatch_ack_notify(&self) -> &Arc<Notify> {
-        &self.dispatch_ack_notify
-    }
-
     pub(crate) fn iroh_inbound_supervisor_slot(&self) -> &StdMutex<Option<JoinHandle<()>>> {
         &self.iroh_inbound_supervisor
     }
@@ -2021,8 +2032,6 @@ impl DaemonState {
         if let Some(ref h) = handle {
             h.abort();
         }
-        self.proxy_response_notify.notify_waiters();
-        self.dispatch_ack_notify.notify_waiters();
         handle
     }
 
@@ -2193,10 +2202,6 @@ impl DaemonState {
         }
     }
 
-    pub(crate) fn rpc_replay_cache(&self) -> &AsyncMutex<RpcReplayCache> {
-        &self.rpc_replay_cache
-    }
-
     pub(crate) fn remote_sub_tracker(&self) -> &Arc<StdMutex<RemoteSubscriptionTracker>> {
         &self.remote_sub_tracker
     }
@@ -2255,26 +2260,6 @@ impl DaemonState {
         &self.remote_dispatched_workers
     }
 
-    pub(crate) fn outbound_dispatch_targets(
-        &self,
-    ) -> &AsyncMutex<BTreeMap<String, OutboundDispatchTarget>> {
-        &self.outbound_dispatch_targets
-    }
-
-    pub(crate) fn outbound_proxy_requests(&self) -> &StdMutex<BTreeMap<String, PeerId>> {
-        &self.outbound_proxy_requests
-    }
-
-    pub(crate) fn received_proxy_responses(
-        &self,
-    ) -> &AsyncMutex<BTreeMap<(PeerId, String), RpcProxyResponse>> {
-        &self.received_proxy_responses
-    }
-
-    pub(crate) fn proxy_response_notify(&self) -> &Arc<Notify> {
-        &self.proxy_response_notify
-    }
-
     pub(crate) fn remote_budget_reports(
         &self,
     ) -> &AsyncMutex<BTreeMap<(PeerId, ProjectSlug), ProjectSpendReport>> {
@@ -2312,97 +2297,6 @@ impl DaemonState {
         params: Value,
     ) -> Result<Value, RpcError> {
         self.rpc_session_set_model(params).await
-    }
-
-    /// Exhaustive read-only dispatcher exclusively backing `ALPN_RPC_PROXY` (`[D68]`, `PR-08`,
-    /// ADR 0021 OPP-12).
-    ///
-    /// Matches every [`ReadOnlyProxyMethod`] variant exhaustively at compile time with zero
-    /// catch-all arms.
-    #[cfg(test)]
-    pub(crate) async fn dispatch_read_only_rpc_proxy(
-        self: &Arc<Self>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        use epsilon_proto::ReadOnlyProxyMethod;
-        let parsed = ReadOnlyProxyMethod::from_method_name(method).ok_or_else(|| {
-            RpcError::new(
-                error_codes::INVALID_STATE,
-                format!("method '{method}' is blocked on epsilon/rpc-proxy/1"),
-            )
-        })?;
-        match parsed {
-            ReadOnlyProxyMethod::DaemonInfo => self.rpc_daemon_info_with_shims(params).await,
-            ReadOnlyProxyMethod::ProjectList => self.rpc_project_list(params).await,
-            ReadOnlyProxyMethod::ProjectGet => self.rpc_project_get(params).await,
-            ReadOnlyProxyMethod::SwarmList => self.rpc_swarm_list(params).await,
-            ReadOnlyProxyMethod::SwarmStatus => self.rpc_swarm_status(params).await,
-            ReadOnlyProxyMethod::SwarmTree => self.rpc_swarm_tree(params).await,
-            ReadOnlyProxyMethod::AgentList => self.rpc_agent_list(params).await,
-            ReadOnlyProxyMethod::AgentGet => self.rpc_agent_get(params).await,
-            ReadOnlyProxyMethod::AgentTree => self.rpc_agent_tree(params).await,
-            ReadOnlyProxyMethod::AgentDigest => Box::pin(self.rpc_agent_digest(params)).await,
-            ReadOnlyProxyMethod::AgentBranches => Box::pin(self.rpc_agent_branches(params)).await,
-            ReadOnlyProxyMethod::BoardTail => self.rpc_board_tail(params).await,
-            ReadOnlyProxyMethod::BoardList => self.rpc_board_list(params).await,
-            ReadOnlyProxyMethod::BoardThreads => self.rpc_board_threads(params).await,
-            ReadOnlyProxyMethod::CardList => self.rpc_card_list(params).await,
-            ReadOnlyProxyMethod::CardShow => self.rpc_card_show(params).await,
-            ReadOnlyProxyMethod::SessionList => self.rpc_session_list(params).await,
-            ReadOnlyProxyMethod::SessionOpen => self.rpc_session_open(params).await,
-            ReadOnlyProxyMethod::SessionTree => self.rpc_session_tree(params).await,
-            ReadOnlyProxyMethod::TaskList => self.rpc_task_list(params).await,
-            ReadOnlyProxyMethod::TaskStatus => self.rpc_task_status(params).await,
-            ReadOnlyProxyMethod::InboxList => {
-                let mut map = match params {
-                    Value::Null => serde_json::Map::new(),
-                    Value::Object(map) => map,
-                    _ => {
-                        return Err(RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "inbox.list params must be a JSON object or null",
-                        ));
-                    }
-                };
-                map.insert("include_remote".to_owned(), Value::Bool(false));
-                Box::pin(self.rpc_inbox_list_local(Value::Object(map))).await
-            }
-            ReadOnlyProxyMethod::TelemetryStatus => self.rpc_telemetry_status(params).await,
-            ReadOnlyProxyMethod::ArtifactStat => {
-                let mut params = params;
-                if let Some(map) = params.as_object_mut() {
-                    map.remove("origin_peer");
-                }
-                Box::pin(self.rpc_artifact_stat(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::ArtifactGet => {
-                let mut params = params;
-                if let Some(map) = params.as_object_mut() {
-                    map.remove("origin_peer");
-                }
-                Box::pin(self.rpc_artifact_get(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::ArtifactRead => {
-                let mut params = params;
-                if let Some(map) = params.as_object_mut() {
-                    map.remove("origin_peer");
-                }
-                Box::pin(self.rpc_artifact_read(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::ArtifactList => {
-                Box::pin(self.rpc_artifact_list(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::FileStat => {
-                Box::pin(self.rpc_file_stat(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::FileRead => {
-                Box::pin(self.rpc_file_read(&RpcCallerContext::LocalUnix, params)).await
-            }
-            ReadOnlyProxyMethod::FileDiff => {
-                Box::pin(self.rpc_file_diff(&RpcCallerContext::LocalUnix, params)).await
-            }
-        }
     }
 
     /// Collect local projects, swarms, and serialized session summaries for `mesh.gateway.snapshot`.
@@ -4896,10 +4790,10 @@ impl DaemonState {
             "swarm.list" => self.rpc_swarm_list(params).await,
             "swarm.status" => self.rpc_swarm_status(params).await,
             "swarm.tree" => self.rpc_swarm_tree(params).await,
-            "swarm.add" => Box::pin(self.rpc_swarm_add(params)).await,
-            "swarm.spawn" => Box::pin(self.rpc_swarm_spawn(params)).await,
+            "swarm.add" => Box::pin(self.rpc_swarm_add(caller, params)).await,
+            "swarm.spawn" => Box::pin(self.rpc_swarm_add(caller, params)).await,
             "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
-            "swarm.kill" => Box::pin(self.rpc_swarm_kill(params)).await,
+            "swarm.kill" => Box::pin(self.rpc_swarm_kill(caller, params)).await,
             "swarm.archive" => self.rpc_swarm_archive(params).await,
             "swarm.sync.configure" => self.rpc_swarm_sync_configure(params).await,
             "swarm.sync.push" => Box::pin(self.rpc_swarm_sync_push(params)).await,

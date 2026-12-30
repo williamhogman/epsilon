@@ -17,9 +17,8 @@ use epsilon_crypto::{
     Ed25519Verifier, JoinCertAuthorizer, MeshNodeAuthorizer, MultiScopeAuthorizer,
 };
 use epsilon_proto::{
-    ALPN_DISPATCH, ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_PROXY,
-    ALPN_SWARM_SYNC, PeerId, ProjectSlug, SignedJoinCert, SignedNodeCert, StreamScope, SwarmId,
-    TransportLayer,
+    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_SWARM_SYNC, PeerId, ProjectSlug,
+    SignedJoinCert, SignedNodeCert, StreamScope, SwarmId, TransportLayer,
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use iroh::{EndpointAddr, EndpointId};
@@ -494,7 +493,7 @@ impl EpsilonStreamAuthorizer {
     }
 
     fn infer_default_scope(&self, alpn: &str) -> BusResult<Option<StreamScope>> {
-        if matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY) {
+        if alpn == ALPN_MESH_CTRL {
             return Ok(Some(StreamScope::MeshControl));
         }
         let certs = self
@@ -544,7 +543,12 @@ impl EpsilonStreamAuthorizer {
 }
 
 fn validate_scope_alpn_binding(scope: &StreamScope, alpn: &str) -> BusResult<()> {
-    let is_mesh_alpn = matches!(alpn, ALPN_MESH_CTRL | ALPN_DISPATCH | ALPN_RPC_PROXY);
+    if matches!(alpn, "epsilon/rpc-proxy/1" | "epsilon/dispatch/1") {
+        return Err(BusError::InvalidState(format!(
+            "legacy ALPN '{alpn}' is retired; use /epsilon/rpc/1"
+        )));
+    }
+    let is_mesh_alpn = alpn == ALPN_MESH_CTRL;
     let is_swarm_alpn = matches!(alpn, ALPN_SWARM_SYNC | ALPN_FILE_TRANSFER | ALPN_RENDEZVOUS);
     match scope {
         StreamScope::MeshControl => {
