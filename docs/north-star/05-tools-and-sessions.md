@@ -1,16 +1,18 @@
 # Tools, agent loop, and sessions
 
-Status: Draft v1 (2026-12-11). Core tool surface, execution mode, tree session
-format, compaction, and dual steering queues are Decided `[D13]` through
-`[D17]`, `[D20]`, `[D24]` (ADR 0003, ADR 0004). Wire/entry schemas are
-Proposed implementation details.
+Status: Draft v2 (2026-12-30). Core tool surface, execution mode, intra-session
+JSONL `branches` format, compaction, and dual steering queues are Decided
+`[D13]` through `[D17]`, `[D20]`, `[D24]`, refined by `[D86]` `[D87]` `[D88]`
+(ADR 0003, ADR 0004, ADR 0028). Wire/entry schemas are Proposed details.
 Scope: built-in core tools, bash task execution, agent loop steering, JSONL
-tree sessions, compaction, and context/skill discovery.
+session `branches`, compaction, and context/skill discovery.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
+[agent tree unification interview](../interviews/2026-12-26-agent-tree-unification-interview.md),
 [03-semantics.md](03-semantics.md), [ADR 0003](../adr/0003-narrow-core-tools-and-yolo-execution.md),
 [ADR 0004](../adr/0004-tree-jsonl-sessions-compaction-and-steering.md),
-[ADR 0006](../adr/0006-skills-and-cli-bridged-mcp-extensibility.md).
+[ADR 0006](../adr/0006-skills-and-cli-bridged-mcp-extensibility.md),
+[ADR 0028](../adr/0028-unified-agent-tree-primitive.md).
 
 ## Built-in core tools (ADR 0003)
 
@@ -80,13 +82,16 @@ Sessions live under `~/.epsilon/sessions/<project-key>/<session-id>.jsonl`
   `SystemNotice` (background task exit, schedule trigger, swarm `@mention`),
   `Compaction`, `BranchSummary`, `ModelChange`, or `Cancelled`.
 
-Branching and `/tree` navigation `[D15]`:
+Intra-session `branches` navigation `[D15]` `[D86]` (ADR 0004, ADR 0028):
+- To keep intra-session JSONL history distinct from the inter-agent
+  `AgentTree`, CLI and UI surfaces name this history `branches`
+  (`epsilon agent branches`, `epsilon agent switch-branch`, and `/branches`).
 - Active branch head is a pointer (`head_id`) stored in session metadata.
 - Switching branches updates `head_id` to any historical entry without mutating
   prior JSONL lines; optionally appends a `BranchSummary` entry summarizing the
   abandoned branch.
-- Forking a session for a swarm worker copies the active ancestor chain (or
-  references the parent session snapshot) into the worker's own JSONL file.
+- Forking a session for a child `AgentNode` copies the active ancestor chain
+  (or references the parent session snapshot) into the child's own JSONL file.
 
 ## Lossless compaction (ADR 0004)
 

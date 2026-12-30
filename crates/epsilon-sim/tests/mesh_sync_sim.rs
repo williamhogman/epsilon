@@ -13,9 +13,9 @@
 use std::sync::Arc;
 
 use epsilon_core::{
-    AddWorkerRequest, BusTransport, COORDINATOR_NAME, Clock, CreateProjectRequest,
-    CreateSwarmConfig, JoinCertAuthorizer, ProjectStore, RngSource, ScopeSyncEnvelope,
-    ScopeSyncOpKind, SignatureSigner, SwarmDeps, SwarmManager, UserAgentStore, WorkspaceFs,
+    AddWorkerRequest, BusTransport, COORDINATOR_NAME, Clock, CosInstanceStore,
+    CreateProjectRequest, CreateSwarmConfig, JoinCertAuthorizer, ProjectStore, RngSource,
+    ScopeSyncEnvelope, ScopeSyncOpKind, SignatureSigner, SwarmDeps, SwarmManager, WorkspaceFs,
     issue_join_cert, normalize_git_remote, resolve_cross_node_project_slug, sign_backup_snapshot,
     sign_epoch_fence, verify_backup_snapshot, verify_epoch_fence,
 };
@@ -707,13 +707,13 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
     let rng_a = Arc::new(SeededRng::new(1001));
     let rng_b = Arc::new(SeededRng::new(1002));
 
-    let store_a = UserAgentStore::new(
+    let store_a = CosInstanceStore::mesh(
         "/home/a",
         fs_a,
         Arc::clone(&clock) as Arc<dyn Clock>,
         rng_a as Arc<dyn RngSource>,
     );
-    let mut store_b = UserAgentStore::new(
+    let mut store_b = CosInstanceStore::mesh(
         "/home/b",
         fs_b,
         Arc::clone(&clock) as Arc<dyn Clock>,
@@ -722,7 +722,13 @@ async fn user_agent_epoch_fence_broadcast_and_backup_replication_fail_closed_on_
 
     // 1. Initialize UserAgent on home_a at epoch 1 and append an entry.
     let rec_a1 = store_a
-        .init_pinned(home_a.peer_id().as_str(), ModelConfig::new("gemini-4-neon"))
+        .init_pinned_cos(
+            "Persistent User Agent",
+            home_a.peer_id().as_str(),
+            ModelConfig::new("gemini-4-neon"),
+            epsilon_proto::CosBoundaryPolicy::Standard,
+            epsilon_proto::ReplicationScope::MeshWide,
+        )
         .await
         .expect("init pinned on A");
     assert_eq!(rec_a1.epoch, 1);
@@ -1008,19 +1014,19 @@ async fn must1_and_must2_rogue_fence_rejected_and_roundtrip_plus_three_node_migr
     let fs_b = Arc::new(FakeFs::new());
     let fs_c = Arc::new(FakeFs::new());
 
-    let mut store_a = UserAgentStore::new(
+    let mut store_a = CosInstanceStore::mesh(
         "/ua/a",
         Arc::clone(&fs_a) as Arc<dyn WorkspaceFs>,
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::new(SeededRng::new(11)) as Arc<dyn RngSource>,
     );
-    let mut store_b = UserAgentStore::new(
+    let mut store_b = CosInstanceStore::mesh(
         "/ua/b",
         Arc::clone(&fs_b) as Arc<dyn WorkspaceFs>,
         Arc::clone(&clock) as Arc<dyn Clock>,
         Arc::new(SeededRng::new(22)) as Arc<dyn RngSource>,
     );
-    let mut store_c = UserAgentStore::new(
+    let mut store_c = CosInstanceStore::mesh(
         "/ua/c",
         Arc::clone(&fs_c) as Arc<dyn WorkspaceFs>,
         Arc::clone(&clock) as Arc<dyn Clock>,
@@ -1029,7 +1035,13 @@ async fn must1_and_must2_rogue_fence_rejected_and_roundtrip_plus_three_node_migr
 
     // Epoch 1 on A: append turn 1 and replicate backup to both B and C.
     let rec_a1 = store_a
-        .init_pinned(node_a.peer_id().as_str(), ModelConfig::new("gemini-4-neon"))
+        .init_pinned_cos(
+            "Persistent User Agent",
+            node_a.peer_id().as_str(),
+            ModelConfig::new("gemini-4-neon"),
+            epsilon_proto::CosBoundaryPolicy::Standard,
+            epsilon_proto::ReplicationScope::MeshWide,
+        )
         .await
         .expect("init A");
     let root_id = store_a

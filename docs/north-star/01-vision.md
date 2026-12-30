@@ -1,13 +1,15 @@
 # Vision
 
-Status: Draft v2 (2026-12-15). Founding goals and architectural shape are
-Decided `[D1]` through `[D36]` (ADRs 0003 through 0010), with multi-provider
-expansion Decided `[D46]` (ADR 0013).
+Status: Draft v3 (2026-12-30). Founding goals and architectural shape are
+Decided `[D1]` through `[D36]` (ADRs 0003 through 0010), multi-provider
+expansion Decided `[D46]` (ADR 0013), and unified `AgentTree` / `epsilon send`
+Decided `[D86]` `[D87]` `[D88]` (ADR 0028).
 Scope: what `epsilon` is, who uses it, core goals, non-goals, and Milestone 1
 Done.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
 [post-M1 interview](../interviews/2026-12-12-post-m1-interview.md),
+[agent tree unification interview](../interviews/2026-12-26-agent-tree-unification-interview.md),
 cited as `[D#]`; [ADR index](../adr/README.md).
 
 ## Problem and purpose
@@ -24,8 +26,10 @@ treat multi-agent swarms and remote SSH VMs as afterthoughts.
   `[D10]` `[D17]` `[D20]` (ADR 0003),
 - a single per-user persistent daemon bridged cleanly over `epsilon ssh <host>`
   `[D11]` `[D18]` `[D31]` `[D36]` (ADR 0005),
-- first-class multi-agent swarms with a durable board, reactive wake-ups, and
-  `hyperrepo` mounted worktrees `[D12]` `[D21]` `[D33]` (ADR 0007, ADR 0008),
+- one unified recursive `AgentNode` / `AgentTree` primitive with `epsilon send`
+  path addressing, durable boards, reactive wake-ups, and `hyperrepo` mounted
+  worktrees `[D12]` `[D21]` `[D33]` `[D86]` `[D87]` `[D88]` (ADR 0007,
+  ADR 0008, ADR 0028),
 - declarative skills and a daemon-managed persistent MCP CLI bridge `[D25]`
   `[D26]` `[D32]` (ADR 0006),
 - maximum utilization of Gemini's native REST/SSE APIs directly from the host
@@ -47,9 +51,12 @@ treat multi-agent swarms and remote SSH VMs as afterthoughts.
 - **Remote SSH VMs (`[D11]`, `[D18]`, `[D31]`)**: autonomous runs and swarms
   survive laptop sleep and Wi-Fi drops, with auto-reconnect event replay
   (ADR 0005).
-- **First-class swarms (`[D12]`, `[D21]`, `[D33]`)**: shared durable board,
-  `@mention` wake-ups, reactive timers, and `hyperrepo` worktrees with stock
-  git fallback (ADR 0007, ADR 0008).
+- **Unified recursive `AgentTree` (`[D12]`, `[D21]`, `[D33]`, `[D86]`, `[D87]`,
+  `[D88]`)**: every agent (root, project, coordinator, worker, solo) is one
+  `AgentNode` addressed via `epsilon send`, `epsilon tree`, `epsilon spawn`,
+  `epsilon digest`, and `epsilon wait`, backed by durable boards, `@mention`
+  wake-ups, reactive timers, and `hyperrepo` worktrees with stock git fallback
+  (ADR 0007, ADR 0008, ADR 0028).
 - **Native Gemini first (`[D5]`, `[D29]`, `[D34]`)**: direct VM calls using
   Gemini's full native API surface without lowest-common-denominator shims
   (ADR 0009).

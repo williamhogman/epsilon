@@ -382,7 +382,6 @@ async fn late_swarm_wait_after_faulted_turn_and_recovery_exposes_distinct_last_s
             .arg("--sock")
             .arg(&cli_sock)
             .args([
-                "swarm",
                 "wait",
                 "--swarm",
                 "sw-last-settled",

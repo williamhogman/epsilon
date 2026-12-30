@@ -24,7 +24,7 @@ The daemon owns:
   worktree records `[D21]` `[D35]`,
 - The persistent MCP server connection pool `[D32]`.
 
-Local CLI commands (`epsilon` TUI, `epsilon run`, `epsilon swarm ...`,
+Local CLI commands (`epsilon` TUI, `epsilon run`, `epsilon agent ...`,
 `epsilon mcp ...`) auto-start the local daemon if `~/.epsilon/daemon.sock` is
 absent, then connect over the Unix socket.
 

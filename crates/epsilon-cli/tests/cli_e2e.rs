@@ -402,7 +402,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         for bad_host in ["-oProxyCommand=id", "user@-host", "@host", "user@", "a@b@c"] {
             let injected = epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", &preflight_ssh)
-                .args(["--ssh", bad_host, "swarm", "list"])
+                .args(["--ssh", bad_host, "agent", "list"])
                 .output()
                 .expect("run injected --ssh");
             assert!(
@@ -436,7 +436,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
             vec![
                 "--ssh", "mock-vm", "patch", "--file", "x.txt", "--old", "a", "--new", "b",
             ],
-            vec!["--ssh", "mock-vm", "swarm", "create", "Missing Repo"],
+            vec!["--ssh", "mock-vm", "agent", "create", "Missing Repo"],
         ] {
             let out = epsilon_std_cmd()
                 .env("EPSILON_SSH_BIN", &preflight_ssh)
@@ -476,9 +476,9 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         })
     };
 
-    // 2. `swarm create` over mock SSH
+    // 2. `agent create` over mock SSH
     let create_out = run_ssh_cli(vec![
-        "swarm".into(),
+        "agent".into(),
         "create".into(),
         "Remote Swarm".into(),
         "--id".into(),
@@ -491,7 +491,7 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     .expect("join create");
     assert!(
         create_out.status.success(),
-        "swarm create failed: {}",
+        "agent create failed: {}",
         String::from_utf8_lossy(&create_out.stderr)
     );
     let create_json: Value = serde_json::from_slice(&create_out.stdout).expect("parse create json");
@@ -501,10 +501,10 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
         .expect("coordinator session_id")
         .to_owned();
 
-    // 3. `swarm add` + `swarm status` over mock SSH
+    // 3. `spawn` + `agent status` over mock SSH
     let add_out = run_ssh_cli(vec![
-        "swarm".into(),
-        "add".into(),
+        "spawn".into(),
+        "--name".into(),
         "worker-a".into(),
         "--swarm".into(),
         "sw-remote".into(),
@@ -519,12 +519,12 @@ async fn mock_ssh_e2e_swarm_board_schedule_mcp_and_host_injection_rejected() {
     .expect("join add");
     assert!(
         add_out.status.success(),
-        "swarm add failed: {}",
+        "spawn failed: {}",
         String::from_utf8_lossy(&add_out.stderr)
     );
 
     let status_out = run_ssh_cli(vec![
-        "swarm".into(),
+        "agent".into(),
         "status".into(),
         "--swarm".into(),
         "sw-remote".into(),
@@ -1310,22 +1310,22 @@ async fn env_auto_discovery_sock_swarm_agent_session_without_flags() {
         })
     };
 
-    // `epsilon swarm status` (no --swarm, no --sock)
-    let status = run_agent_cmd(vec!["swarm", "status", "--json"])
+    // `epsilon agent status` (no --swarm, no --sock)
+    let status = run_agent_cmd(vec!["agent", "status", "--json"])
         .await
         .expect("join status");
     assert!(
         status.status.success(),
-        "swarm status failed: {}",
+        "agent status failed: {}",
         String::from_utf8_lossy(&status.stderr)
     );
     let status_val: Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status_val["roster"]["swarm_id"], json!("sw-env"));
 
-    // `epsilon swarm add helper` (uses $EPSILON_SWARM and $EPSILON_AGENT)
+    // `epsilon spawn --name helper` (uses $EPSILON_SWARM and $EPSILON_AGENT)
     let add = run_agent_cmd(vec![
-        "swarm",
-        "add",
+        "spawn",
+        "--name",
         "helper",
         "--no-start",
         "--brief",
@@ -1336,15 +1336,15 @@ async fn env_auto_discovery_sock_swarm_agent_session_without_flags() {
     .expect("join add");
     assert!(
         add.status.success(),
-        "swarm add failed: {}",
+        "spawn failed: {}",
         String::from_utf8_lossy(&add.stderr)
     );
     let add_val: Value = serde_json::from_slice(&add.stdout).unwrap();
     assert_eq!(add_val["members"][0]["spawned_by"], json!("coordinator"));
 
-    // `epsilon swarm model helper gemini-2.5-flash`
+    // `epsilon agent model helper gemini-2.5-flash`
     let model = run_agent_cmd(vec![
-        "swarm",
+        "agent",
         "model",
         "helper",
         "gemini-2.5-flash",
@@ -1412,8 +1412,8 @@ async fn env_auto_discovery_sock_swarm_agent_session_without_flags() {
         .expect("join task list");
     assert!(tasks.status.success());
 
-    // `epsilon swarm kill helper` (uses $EPSILON_SWARM + $EPSILON_AGENT)
-    let kill = run_agent_cmd(vec!["swarm", "kill", "helper", "--json"])
+    // `epsilon agent kill helper` (uses $EPSILON_SWARM + $EPSILON_AGENT)
+    let kill = run_agent_cmd(vec!["agent", "kill", "helper", "--json"])
         .await
         .expect("join swarm kill");
     assert!(
@@ -1595,7 +1595,7 @@ impl<'a> DetachedLogDaemon<'a> {
             .arg(home)
             .arg("--sock")
             .arg(home.join("daemon.sock"))
-            .args(["session", "list", "--json"])
+            .args(["agent", "list", "--json"])
             .output()
             .await
             .expect("autostart detached daemon");
@@ -2176,7 +2176,7 @@ async fn cli_ergonomics_board_tail_aliases_hyphen_post_task_list_and_status_tail
 
     // 1. Create a swarm, then test `board post` with hyphen-prefixed body & `board tail`/`read`/`list` with `-n`/`--limit`.
     let sw_out = run_cli_sync(vec![
-        "swarm".into(),
+        "agent".into(),
         "create".into(),
         "CLI Ergonomics".into(),
         "--id".into(),

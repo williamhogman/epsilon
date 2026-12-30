@@ -280,11 +280,17 @@ async fn discovery_agents_order_skills_metadata_only_prompts_and_system_prompt()
     assert!(!sys_prompt.contains("- `edit`:"));
     assert!(sys_prompt.contains("`epsilon patch`"));
     assert!(sys_prompt.contains("`epsilon board post --file -`"));
+    assert!(sys_prompt.contains("`epsilon send`"));
+    assert!(sys_prompt.contains("`epsilon tree`"));
+    assert!(sys_prompt.contains("`epsilon spawn`"));
+    assert!(sys_prompt.contains("`epsilon digest`"));
+    assert!(sys_prompt.contains("`epsilon wait`"));
+    assert!(sys_prompt.contains("`epsilon agent`"));
     assert!(sys_prompt.contains("`epsilon mcp`"));
     assert!(sys_prompt.contains("`epsilon task`"));
     assert!(sys_prompt.contains("`epsilon schedule`"));
-    assert!(sys_prompt.contains("`epsilon swarm`"));
     assert!(sys_prompt.contains("`epsilon board`"));
+    assert!(!sys_prompt.contains("`epsilon swarm`"));
 
     // Skill metadata present, full bodies NEVER dumped into base system prompt (ADR 0006).
     assert!(sys_prompt.contains("global:rust-check"));

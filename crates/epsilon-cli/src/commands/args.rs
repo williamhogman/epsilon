@@ -102,7 +102,7 @@ Command Groups:
   Projects, Mesh & Daemon: project, node, daemon
 
 Agent helpers (1-word CLI): read, patch, show, task, schedule, mcp (run `epsilon <cmd> --help`)
-Convenience aliases:        digest, doctor, init, bootstrap, ssh"
+Convenience aliases:        digest, wait, doctor, init, bootstrap, ssh"
 )]
 struct RawCli {
     /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (also reads `EPSILON_NODE`).
@@ -204,35 +204,18 @@ where
     rewrite_mcp_call_legacy_json_flag(&mut normalized);
     let (saw_global_node, saw_subcommand_node) = classify_subcommand_node_flags(&normalized);
     let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
-    match cli.command {
-        Some(Commands::Card(crate::card::CardArgs {
-            command:
-                crate::card::CardCommands::Respond { ref mut node, .. }
-                | crate::card::CardCommands::Snooze { ref mut node, .. },
-            ..
-        })) => {
-            if saw_subcommand_node && !saw_global_node {
-                cli.node = None;
-            } else if saw_global_node && !saw_subcommand_node {
-                *node = None;
-            }
+    if let Some(Commands::Card(crate::card::CardArgs {
+        command:
+            crate::card::CardCommands::Respond { ref mut node, .. }
+            | crate::card::CardCommands::Snooze { ref mut node, .. },
+        ..
+    })) = cli.command
+    {
+        if saw_subcommand_node && !saw_global_node {
+            cli.node = None;
+        } else if saw_global_node && !saw_subcommand_node {
+            *node = None;
         }
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Add { ref mut node, .. },
-            ..
-        })) if saw_global_node && saw_subcommand_node => {
-            return Err(RawCli::command().error(
-                clap::error::ErrorKind::ArgumentConflict,
-                "ambiguous duplicate `--node`; use global `--node <DAEMON>` to target a daemon and `--on <HOST>` for worker placement",
-            ));
-        }
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Add { ref mut node, .. },
-            ..
-        })) if saw_subcommand_node && !saw_global_node && node.is_none() => {
-            *node = cli.node.take();
-        }
-        _ => {}
     }
     Ok(cli)
 }
@@ -369,9 +352,6 @@ fn classify_subcommand_node_flags(tokens: &[OsString]) -> (bool, bool) {
         }
         if os_str_eq_ascii(tok, "card") {
             break (i, &["respond", "snooze"]);
-        }
-        if os_str_eq_ascii(tok, "swarm") {
-            break (i, &["add", "spawn"]);
         }
         return (false, false);
     };
@@ -713,7 +693,7 @@ pub enum Commands {
     Spawn(crate::agent::AgentSpawnArgs),
     /// Render the unified agent tree (optionally rooted at a target path, project, or swarm).
     Tree(crate::agent::TreeArgs),
-    /// Manage agents across the unified tree (list, get, tree, spawn, send, digest, kill, archive, migrate, model, branches, compact).
+    /// Manage agents across the unified tree (list, get, open, tools, init, enable, disable, create, status, tree, spawn, send, digest, wait, kill, archive, migrate, model, branches, compact).
     Agent(crate::agent::AgentArgs),
     /// Inspect, approve, or deny items in the unified 5-tier Attention Inbox.
     Inbox(crate::policy_inbox::InboxArgs),
@@ -740,6 +720,9 @@ pub enum Commands {
     /// Summarize status, attention items, and memory across the agent tree or a subtree (alias for `status --digest`).
     #[command(hide = true)]
     Digest(crate::agent::DigestArgs),
+    /// Wait reactively via `events.subscribe` (zero busy-polling) for agents to settle (alias for `agent wait`).
+    #[command(hide = true)]
+    Wait(super::wait::WaitArgs),
     /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI (alias for `status --doctor`).
     #[command(hide = true)]
     Doctor(DoctorArgs),
@@ -789,15 +772,6 @@ pub enum Commands {
     Release(ReleaseArgs),
 
     // --- Hidden bounded deprecation-warning aliases ---
-    /// Compatibility alias for Chief of Staff commands (prefer `epsilon send /`, `epsilon status --digest`, `epsilon agent`; alias: `user-agent`).
-    #[command(name = "cos", alias = "user-agent", hide = true)]
-    UserAgent(UserAgentArgs),
-    /// Compatibility alias for multi-agent swarms (prefer `epsilon tree`, `epsilon spawn --parent`, `epsilon send`).
-    #[command(hide = true)]
-    Swarm(SwarmArgs),
-    /// Compatibility alias for session commands (prefer `epsilon agent list|get|branches|compact`).
-    #[command(hide = true)]
-    Session(SessionArgs),
     /// Compatibility alias for `epsilon node` mesh subcommands.
     #[command(hide = true)]
     Mesh(crate::mesh::MeshArgs),
@@ -1417,89 +1391,6 @@ pub struct RunArgs {
     pub mode: CliPromptMode,
 }
 
-/// Top-level CLI arguments for `epsilon session` supporting both read-only inspection (`list`,
-/// `open`, `tree`, `OPP-12`) and session mutations (`tools`, `compact`, `promote`).
-#[derive(Debug, Args)]
-pub struct SessionArgs {
-    #[command(subcommand)]
-    pub command: SessionCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SessionCommands {
-    /// List daemon sessions (`session.list`).
-    List {
-        /// Include background reflection and system audit sessions (`self-reflect:`, `refl_`).
-        #[arg(long)]
-        include_system: bool,
-    },
-    /// Inspect one session snapshot (`session.open`).
-    Open {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        session_id: Option<String>,
-        /// Page the active branch in chronological order. Use --json to see entry contents.
-        #[arg(long, visible_alias = "tail", value_name = "COUNT")]
-        tail_limit: Option<std::num::NonZeroUsize>,
-        /// Pass next_before_id from the previous page to fetch older entries.
-        #[arg(
-            long,
-            requires = "tail_limit",
-            value_name = "ENTRY_ID",
-            value_parser = clap::builder::NonEmptyStringValueParser::new()
-        )]
-        before_entry_id: Option<String>,
-    },
-    /// Inspect the full branch tree for a session (`session.tree`).
-    Tree {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        session_id: Option<String>,
-    },
-    /// Inspect or toggle provider server-side tools on a session.
-    Tools {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-        #[command(flatten)]
-        tools: ServerToolToggleFlags,
-        /// Enable persistent mode on this session.
-        #[arg(long, conflicts_with = "no_persistent")]
-        persistent: bool,
-        /// Disable persistent mode on this session.
-        #[arg(long)]
-        no_persistent: bool,
-    },
-    /// Append a lossless compaction node to a session (safe to self-call during a turn).
-    Compact {
-        /// Target session ID (defaults to `$EPSILON_SESSION`).
-        #[arg(long, value_name = "ID")]
-        session: Option<String>,
-        /// Number of most recent active-branch entries to keep verbatim after compaction.
-        #[arg(long, value_name = "N")]
-        keep_recent: Option<usize>,
-        /// Explicit compaction summary text (synthesized deterministically if omitted).
-        #[arg(long, value_name = "TEXT")]
-        summary: Option<String>,
-        /// Optional focus hint to highlight in the compaction summary.
-        #[arg(long, value_name = "TEXT")]
-        focus: Option<String>,
-    },
-    /// Losslessly promote a solo session into a new swarm's `coordinator`.
-    Promote {
-        /// Solo session ID to promote into the new swarm's coordinator.
-        #[arg(value_name = "SESSION_ID")]
-        session_id: String,
-        /// Target swarm ID for the newly created swarm.
-        #[arg(long, value_name = "SWARM_ID")]
-        swarm: String,
-        /// Optional human-readable swarm title.
-        #[arg(long, value_name = "TITLE")]
-        title: Option<String>,
-        /// Optional registered project slug owning the new swarm.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-    },
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliWorkspaceMode {
     None,
@@ -1519,224 +1410,6 @@ impl From<CliWorkspaceMode> for WorkspaceMode {
             CliWorkspaceMode::Fork => Self::Fork,
         }
     }
-}
-
-#[derive(Debug, Args)]
-pub struct SwarmArgs {
-    #[command(subcommand)]
-    pub command: SwarmCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum SwarmCommands {
-    /// Create a new multi-agent swarm.
-    Create {
-        /// Human-readable swarm title.
-        title: String,
-        /// Base repository path (defaults to current working directory).
-        #[arg(long, value_name = "PATH")]
-        repo: Option<PathBuf>,
-        /// Optional owning Project slug.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Optional explicit swarm ID slug.
-        #[arg(long, value_name = "ID")]
-        id: Option<String>,
-        /// Optional coordinator model identifier (inherits Project default_model if omitted).
-        #[arg(long, value_name = "MODEL")]
-        model: Option<String>,
-        #[command(flatten)]
-        tools: ServerToolFlags,
-        /// Enable persistent mode on the swarm coordinator session.
-        #[arg(long)]
-        persistent: bool,
-        /// Optional stall monitor timeout (humantime like `30s`, `5m`, or integer milliseconds).
-        #[arg(
-            long = "stall-timeout",
-            alias = "stall-timeout-ms",
-            value_name = "DURATION",
-            value_parser = parse_duration_ms_arg
-        )]
-        stall_timeout_ms: Option<u64>,
-        /// Automatic `direnv` environment loading mode for swarm sessions (`auto`, `on`, or `off`).
-        #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
-        direnv: Option<DirenvMode>,
-        /// Initial task prompt posted immediately to `@coordinator` as board #1.
-        #[arg(long, value_name = "TEXT", conflicts_with = "prompt_file")]
-        prompt: Option<String>,
-        /// Read the initial task prompt from a file path (or `-` for stdin) and post to `@coordinator`.
-        #[arg(long = "prompt-file", value_name = "PATH|-", conflicts_with = "prompt")]
-        prompt_file: Option<String>,
-    },
-    /// List all swarms managed by the daemon (optionally filtered by `--project`).
-    List {
-        /// Filter swarms belonging to a specific Project slug.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Include archived swarms hidden from default listings.
-        #[arg(long)]
-        include_archived: bool,
-    },
-    /// Show roster status for a swarm.
-    Status {
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Include separately sampled session state, background tasks and cached health on this node.
-        #[arg(long)]
-        activity: bool,
-    },
-    /// Render the hierarchical parent-child agent tree for a swarm.
-    Tree {
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-    },
-    /// Spawn a named worker (or sharded worker group) in a swarm.
-    #[command(alias = "spawn")]
-    Add {
-        /// Worker name slug (lowercase ASCII letters, digits, '-', '_').
-        name: String,
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Workspace isolation mode (`inherit`, `worktree`, or `fork`).
-        #[arg(long, value_enum, default_value_t = CliWorkspaceMode::Inherit)]
-        workspace: CliWorkspaceMode,
-        /// Explicit existing workspace directory (allowed only with `--workspace inherit`).
-        #[arg(long, value_name = "PATH")]
-        workspace_dir: Option<PathBuf>,
-        /// Fork session tree (and workspace if `--workspace fork`) from an existing member.
-        #[arg(long, value_name = "MEMBER")]
-        fork: Option<String>,
-        /// Override model identifier for the spawned worker(s).
-        #[arg(long, value_name = "MODEL")]
-        model: Option<String>,
-        #[command(flatten)]
-        tools: ServerToolFlags,
-        /// Enable persistent mode on the spawned worker session(s).
-        #[arg(long, conflicts_with = "no_persistent")]
-        persistent: bool,
-        /// Disable persistent mode on the spawned worker session(s), even when inherited.
-        #[arg(long)]
-        no_persistent: bool,
-        /// Auto-retire (`force = false`) after completing a clean turn (preserves dirty worktrees).
-        #[arg(long, conflicts_with = "persistent")]
-        ephemeral: bool,
-        /// Spawn `<name>-1` .. `<name>-<n>` sharded workers.
-        #[arg(long, value_name = "N")]
-        shard: Option<u32>,
-        /// Inline assignment brief text.
-        #[arg(long, value_name = "TEXT", conflicts_with = "brief_file")]
-        brief: Option<String>,
-        /// Read assignment brief from a file path, or `-` for stdin.
-        #[arg(long, value_name = "PATH|-")]
-        brief_file: Option<String>,
-        /// Do not immediately start the worker turn even if a brief was provided.
-        #[arg(long)]
-        no_start: bool,
-        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
-        #[arg(long, value_name = "NAME")]
-        requester: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer by label or `PeerId`.
-        #[arg(
-            id = "worker_node",
-            long = "on",
-            alias = "placement",
-            value_name = "LABEL|PEER",
-            conflicts_with = "node_selector"
-        )]
-        node: Option<String>,
-        /// Dispatch worker to a remote Personal Mesh peer matching a tag/capability/tier selector.
-        #[arg(long, value_name = "TAG", conflicts_with = "worker_node")]
-        node_selector: Option<String>,
-        /// Provision and attach a sandbox from `~/.config/epsilon/compute.json` (`epsilon-compute-v1`).
-        #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["worker_node", "node_selector"])]
-        provider: Option<String>,
-        /// Optional provider-defined profile/flavor name (used with `--provider`).
-        #[arg(long, value_name = "PROFILE", requires = "provider")]
-        profile: Option<String>,
-        /// Sandbox execution attachment mode (`auto`, `remote-exec`, or `mesh-peer`).
-        #[arg(long, value_enum, requires = "provider")]
-        attachment: Option<CliAttachmentMode>,
-        /// Explicitly approve external compute spend for this spawn (`[D8]`).
-        #[arg(long, requires = "provider")]
-        approve_budget: bool,
-    },
-    /// Switch the model or server-side tools for a swarm member.
-    Model {
-        /// Target swarm member name.
-        name: String,
-        /// Optional new model identifier (preserves current model if omitted when toggling tools).
-        model: Option<String>,
-        #[command(flatten)]
-        tools: ServerToolToggleFlags,
-        /// Enable persistent mode on this member.
-        #[arg(long, conflicts_with = "no_persistent")]
-        persistent: bool,
-        /// Disable persistent mode on this member.
-        #[arg(long)]
-        no_persistent: bool,
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
-        #[arg(long, value_name = "NAME")]
-        requester: Option<String>,
-    },
-    /// Terminate a worker (or its full descendant subtree with `--recursive`) and clean up worktrees.
-    #[command(alias = "rm", alias = "remove", alias = "retire")]
-    Kill {
-        /// Target swarm worker name.
-        name: String,
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Recursively kill the target worker and all its non-killed descendants atomically.
-        #[arg(long, short = 'r')]
-        recursive: bool,
-        /// Force-remove dirty isolated worktrees.
-        #[arg(long)]
-        force: bool,
-        /// Salvage uncommitted worktree changes before removing.
-        #[arg(long)]
-        salvage: bool,
-        /// Requester agent name (defaults to `$EPSILON_AGENT`, else `coordinator`).
-        #[arg(long, value_name = "NAME")]
-        requester: Option<String>,
-    },
-    /// Archive (or unarchive) a swarm without deleting worktrees or session logs.
-    Archive {
-        /// Target swarm ID to archive or unarchive.
-        #[arg(value_name = "SWARM_ID")]
-        swarm_id: String,
-        /// Restore an archived swarm back into active listings.
-        #[arg(long)]
-        unarchive: bool,
-        /// Archive even while a member is currently working or has active background tasks.
-        #[arg(long)]
-        force: bool,
-    },
-    /// Wait reactively via `events.subscribe` (zero busy-polling) for swarm members to settle.
-    Wait {
-        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
-        #[arg(long, value_name = "ID")]
-        swarm: Option<String>,
-        /// Member name(s) to watch (comma-separated or repeatable; defaults to all non-coordinator non-killed members).
-        #[arg(long, value_name = "NAMES", value_delimiter = ',')]
-        members: Vec<String>,
-        /// Bounded timeout (default: `5m`; accepts humantime like `30s`, `5m`, or integer milliseconds).
-        #[arg(
-            long = "timeout",
-            alias = "timeout-ms",
-            value_name = "DURATION",
-            value_parser = parse_duration_ms_arg
-        )]
-        timeout_ms: Option<u64>,
-        /// Return as soon as ANY watched member reaches a settled state (`waiting`, `stopped`, or `killed`).
-        #[arg(long)]
-        any: bool,
-    },
 }
 
 #[derive(Debug, Args)]
@@ -1903,117 +1576,6 @@ pub enum ProjectCommands {
         /// Optional proposed project slug.
         #[arg(long, value_name = "SLUG")]
         slug: Option<String>,
-    },
-}
-
-#[derive(Debug, Args)]
-pub struct UserAgentArgs {
-    #[command(subcommand)]
-    pub command: UserAgentCommands,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum UserAgentCommands {
-    /// List configured Chief of Staff instances (Global CoS and Project CoS).
-    List {
-        /// Include disabled Project CoS instances.
-        #[arg(long)]
-        include_disabled: bool,
-    },
-    /// Initialize Global CoS (when `--project` is omitted) or enable a Project CoS (`--project`).
-    Init {
-        /// Optional project slug to enable a dedicated Project CoS (`cos.<slug>`).
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Home server identifier to pin CoS to (required for Global CoS, optional for Project CoS).
-        #[arg(long, value_name = "ID")]
-        server: Option<String>,
-        /// Optional model identifier for CoS.
-        #[arg(long, value_name = "MODEL")]
-        model: Option<String>,
-        /// Project CoS boundary policy (`standard` or `sealed`).
-        #[arg(long, value_name = "standard|sealed")]
-        boundary: Option<String>,
-        /// Project CoS replication scope (`mesh_wide` or `owner_devices_only`).
-        #[arg(long, value_name = "mesh_wide|owner_devices_only")]
-        replication: Option<String>,
-    },
-    /// Enable a dedicated Project Chief of Staff (`cos.<slug>`).
-    Enable {
-        /// Target project slug.
-        #[arg(long, value_name = "SLUG")]
-        project: String,
-        /// Optional home server identifier.
-        #[arg(long, value_name = "ID")]
-        server: Option<String>,
-        /// Optional model identifier.
-        #[arg(long, value_name = "MODEL")]
-        model: Option<String>,
-        /// Boundary policy (`standard` or `sealed`).
-        #[arg(long, value_name = "standard|sealed")]
-        boundary: Option<String>,
-        /// Replication scope (`mesh_wide` or `owner_devices_only`).
-        #[arg(long, value_name = "mesh_wide|owner_devices_only")]
-        replication: Option<String>,
-    },
-    /// Disable a Project Chief of Staff (`cos.<slug>`).
-    Disable {
-        /// Target project slug.
-        #[arg(long, value_name = "SLUG")]
-        project: String,
-    },
-    /// Show the current Chief of Staff placement, monotonic epoch, and session ID.
-    Status {
-        /// Optional project slug to query `cos.<slug>` status instead of Global CoS.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-    },
-    /// Read a fast zero-LLM digest snapshot across projects (or one `--project`).
-    Digest {
-        /// Optional project slug filter.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Omit Project CoS `MEMORY.md` status summaries.
-        #[arg(long)]
-        no_memory: bool,
-    },
-    /// Migrate Chief of Staff to a new pinned home server, bumping `epoch += 1`.
-    Migrate {
-        /// Optional project slug (`cos.migrate` on project CoS).
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// New home server identifier.
-        #[arg(long, value_name = "ID")]
-        server: String,
-        /// Required current epoch fence to prevent split-brain migration.
-        #[arg(long, value_name = "N")]
-        expected_epoch: u64,
-    },
-    /// Ask Global CoS or delegate to a Project CoS (`--project <slug>`).
-    Ask {
-        /// Optional project slug to prompt `cos.<slug>` via `cos.prompt`.
-        #[arg(long, value_name = "SLUG")]
-        project: Option<String>,
-        /// Optional expected epoch fence.
-        #[arg(long, value_name = "N")]
-        expected_epoch: Option<u64>,
-        /// Queue the prompt and return immediately (`status = "queued"`).
-        #[arg(long)]
-        no_wait: bool,
-        /// Synchronous wait timeout (`1s..=10m`, default `2m`; accepts humantime or integer milliseconds).
-        #[arg(
-            long = "timeout",
-            alias = "timeout-ms",
-            value_name = "DURATION",
-            value_parser = parse_duration_ms_arg
-        )]
-        timeout_ms: Option<u64>,
-        /// Read prompt body from a file path or `-` for stdin.
-        #[arg(long, value_name = "PATH|-")]
-        file: Option<String>,
-        /// Prompt words joined with spaces (optional when `--file` is supplied).
-        #[arg(num_args = 0.., value_name = "PROMPT")]
-        prompt: Vec<String>,
     },
 }
 

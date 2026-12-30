@@ -246,7 +246,7 @@ pub use tools::ToolRegistry;
 pub use user_agent::{
     CosInstanceStore, CosRegistryStore, MAX_BACKUP_MEMORY_MD_BYTES, MAX_COS_DIGEST_SUMMARY_BYTES,
     MAX_COS_DIGEST_TOTAL_MEMORY_BYTES, MAX_SERVER_ID_LEN, USER_AGENT_AGENT_ID, USER_AGENT_SCOPE_ID,
-    UserAgentManager, UserAgentStore, build_cos_system_prompt, build_user_agent_system_prompt,
+    build_cos_system_prompt, build_user_agent_system_prompt,
     build_user_agent_system_prompt_with_projects, chief_of_staff_boot_snapshot,
     cos_to_agent_record, cos_to_scope_node, cos_to_summary, extract_cos_memory_digest,
     format_user_agent_workspace_context, is_ed25519_peer_id_hex, project_cos_boot_snapshot,

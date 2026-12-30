@@ -642,7 +642,7 @@ impl ExtractedTelemetry {
     /// response.
     ///
     /// Single-page truncation limit: this runner reads only the single JSON page returned by
-    /// `epsilon session --json open <sid>` and intentionally does NOT perform unbounded
+    /// `epsilon agent open <sid> --json` and intentionally does NOT perform unbounded
     /// multi-page crawling over `next_before_id` cursors. Because the daemon (`rpc_session.rs`)
     /// can fall back to a partial active-branch tail page when a session exceeds the RPC byte
     /// budget, any partial, truncated, or malformed pagination metadata marks the role
@@ -813,7 +813,7 @@ impl ExtractedTelemetry {
 /// response may have omitted earlier session entries or carries malformed pagination flags.
 ///
 /// Single-page truncation limit: `trajectory_runner` reads only the single JSON page returned by
-/// `epsilon session --json open <sid>` (no unbounded cursor paging). Real daemon responses from
+/// `epsilon agent open <sid> --json` (no unbounded cursor paging). Real daemon responses from
 /// `rpc_session.rs` emit `has_more`, `truncated_by_bytes`, `total_entries`, `returned_entries`,
 /// and optional `next_before_id` / `oversized_entry_id`. Any indicator of omitted history or any
 /// malformed (e.g., non-boolean / non-integer) pagination field returns `true` so callers keep
@@ -1112,7 +1112,7 @@ async fn execute_trajectory(
     if workflow.is_ok() && telemetry.total_turns() == 0 {
         let sroles = telemetry.session_roles.clone();
         for (sid, role) in &sroles {
-            if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+            if let Ok(open) = sb.run_cli(&["agent", "--json", "open", sid])
                 && open.success()
                 && let Ok(val) = open.parse_json()
             {
@@ -1387,7 +1387,7 @@ fn collect_probe_history(
     sid: &str,
     role: &str,
 ) {
-    if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+    if let Ok(open) = sb.run_cli(&["agent", "--json", "open", sid])
         && open.success()
         && let Ok(val) = open.parse_json()
     {
@@ -1546,7 +1546,7 @@ async fn run_sequential_prompts(
             let sid = session_id
                 .as_deref()
                 .ok_or_else(|| "cannot compact before session creation".to_owned())?;
-            let compact = sb.run_cli(&["session", "--json", "compact", "--session", sid])?;
+            let compact = sb.run_cli(&["agent", "--json", "compact", "--session", sid])?;
             if !compact.success() {
                 return Err(format!(
                     "session compact failed: stdout={} stderr={}",
@@ -1588,7 +1588,7 @@ async fn run_sequential_prompts(
 
     // Also pull full tool command trace from authoritative session entries.
     if let Some(ref sid) = session_id
-        && let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+        && let Ok(open) = sb.run_cli(&["agent", "--json", "open", sid])
         && open.success()
         && let Ok(val) = open.parse_json()
     {
@@ -1677,7 +1677,7 @@ async fn run_steer_workflow(
     // event output across the two concurrent CLI invocations. Collect authoritative per-turn
     // usage/tool telemetry from `session --json open` (zero double-counting, zero dropped turns),
     // plus any retries or unpersisted partial-stream usage from both CLI streams.
-    match sb.run_cli(&["session", "--json", "open", &session_id]) {
+    match sb.run_cli(&["agent", "--json", "open", &session_id]) {
         Ok(open) if open.success() => match open.parse_json() {
             Ok(val) => {
                 telemetry.absorb_session_open_json(&val, "worker");
@@ -1839,9 +1839,8 @@ fn wait_for_swarm_turns(
         .collect::<Vec<_>>()
         .join(",");
     sb.run_cli(&[
-        "swarm",
-        "--json",
         "wait",
+        "--json",
         "--swarm",
         swarm_id,
         "--members",
@@ -1875,7 +1874,7 @@ fn collect_swarm_session(
     sid: &str,
     role: &str,
 ) {
-    if let Ok(open) = sb.run_cli(&["session", "--json", "open", sid])
+    if let Ok(open) = sb.run_cli(&["agent", "--json", "open", sid])
         && open.success()
         && let Ok(val) = open.parse_json()
     {
@@ -2072,7 +2071,7 @@ async fn run_swarm_workflow(
     let swarm_id = "sw-traj-eval";
     let ws_str = sb.workspace_dir.to_str().unwrap();
     let mut create_args = vec![
-        "swarm",
+        "agent",
         "--json",
         "create",
         "Trajectory Eval Swarm",
@@ -2183,7 +2182,7 @@ async fn run_swarm_workflow(
 
     // Clean up worktree workers cleanly.
     for (wname, _) in &worker_paths {
-        let _ = sb.run_cli(&["swarm", "kill", wname, "--swarm", swarm_id, "--force"]);
+        let _ = sb.run_cli(&["agent", "kill", wname, "--swarm", swarm_id, "--force"]);
     }
 
     let total = telemetry.total_observed_tokens();
@@ -2291,9 +2290,9 @@ fn run_swarm_members(
     for worker in &traj.swarm_workers {
         let ws_mode = worker.workspace.as_deref().unwrap_or("worktree");
         let add = sb.run_cli(&[
-            "swarm",
+            "spawn",
             "--json",
-            "add",
+            "--name",
             &worker.name,
             "--swarm",
             swarm_id,
@@ -2324,15 +2323,14 @@ fn run_swarm_members(
     // Optional fresh-context Reviewer worker (`--no-cached-content`, read-only review).
     if let Some(ref rev_brief) = traj.swarm_reviewer_brief {
         let add_rev = sb.run_cli(&[
-            "swarm",
+            "spawn",
             "--json",
-            "add",
+            "--name",
             "reviewer",
             "--swarm",
             swarm_id,
             "--workspace",
             "inherit",
-            "--no-cached-content",
             "--model",
             model_name,
             "--brief",
@@ -2362,7 +2360,7 @@ fn run_swarm_members(
             std::slice::from_mut(target),
             telemetry,
         )?;
-        let open = sb.run_cli(&["session", "--json", "open", &target.session_id])?;
+        let open = sb.run_cli(&["agent", "--json", "open", &target.session_id])?;
         if !open.success() || !completed_fix_turn(&open.parse_json()?, target, &message) {
             return Err(format!(
                 "no completed turn for the Board fix wake of '{fix_worker}'"

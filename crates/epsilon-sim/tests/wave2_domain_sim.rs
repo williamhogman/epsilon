@@ -1,7 +1,7 @@
 //! Deterministic simulation tests for Wave 2a (ADR 0014, `[D45]`, `[D56]`..`[D58]`, `[D62]`):
 //! - First-class `ProjectStore` CRUD, path-traversal hygiene, `TokenBudget` fail-closed, `PR-01` determinism
 //! - Hierarchical `SwarmTree`, legacy `roster.json` backfill, cycle-safe traversal, atomic `PR-09` recursive subtree kill
-//! - Pinned `UserAgentStore` init, monotonic `epoch` fencing, home migration, strict 2-tool chief-of-staff prompt
+//! - Pinned `CosInstanceStore::mesh` init, monotonic `epoch` fencing, home migration, strict 2-tool chief-of-staff prompt
 //! - `StallCheck` silence without active workers & single-fire anti-spam latch
 
 use std::sync::{Arc, Mutex};
@@ -9,11 +9,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use epsilon_core::{
     AddWorkerRequest, AgentLoop, AgentLoopConfig, AgentRuntimeDeps, BashRunResult,
-    COORDINATOR_NAME, Clock, CoreError, CoreResult, CreateProjectRequest, CreateSwarmConfig,
-    DirtyStatus, ModelStreamEvent, ProjectStore, RngSource, SalvageReport, Scheduler,
-    SchedulerTrigger, SwarmDeps, SwarmManager, UpdateProjectRequest, UserAgentStore,
-    WorkspaceBackend, WorkspaceFs, WorkspaceHandle, build_user_agent_system_prompt,
-    validate_project_slug,
+    COORDINATOR_NAME, Clock, CoreError, CoreResult, CosInstanceStore, CreateProjectRequest,
+    CreateSwarmConfig, DirtyStatus, ModelStreamEvent, ProjectStore, RngSource, SalvageReport,
+    Scheduler, SchedulerTrigger, SwarmDeps, SwarmManager, UpdateProjectRequest, WorkspaceBackend,
+    WorkspaceFs, WorkspaceHandle, build_user_agent_system_prompt, validate_project_slug,
 };
 use epsilon_proto::{
     CoreTool, DirenvMode, EntryId, EntryKind, MemberState, ModelConfig, ProjectRecord, ProjectSlug,
@@ -617,7 +616,8 @@ async fn user_agent_pinned_init_monotonic_epoch_fence_and_migration() {
     let clock = Arc::new(VirtualClock::new(50_000));
     let rng = Arc::new(SeededRng::new(seed));
     let fs = Arc::new(FakeFs::new());
-    let store = UserAgentStore::new("/home/sim/.epsilon", fs.clone(), clock.clone(), rng.clone());
+    let store =
+        CosInstanceStore::mesh("/home/sim/.epsilon", fs.clone(), clock.clone(), rng.clone());
 
     assert!(store.status().await.expect("status").is_none());
     assert!(matches!(
@@ -627,7 +627,13 @@ async fn user_agent_pinned_init_monotonic_epoch_fence_and_migration() {
 
     // Init pinned at epoch 1.
     let rec = store
-        .init_pinned("home-srv-1", ModelConfig::new("gemini-4-neon"))
+        .init_pinned_cos(
+            "Persistent User Agent",
+            "home-srv-1",
+            ModelConfig::new("gemini-4-neon"),
+            epsilon_proto::CosBoundaryPolicy::Standard,
+            epsilon_proto::ReplicationScope::MeshWide,
+        )
         .await
         .expect("init pinned");
     assert_eq!(rec.epoch, 1);
@@ -642,13 +648,19 @@ async fn user_agent_pinned_init_monotonic_epoch_fence_and_migration() {
     // Duplicate init fails closed.
     assert!(matches!(
         store
-            .init_pinned("home-srv-2", ModelConfig::new("gemini-4-neon"))
+            .init_pinned_cos(
+                "Persistent User Agent",
+                "home-srv-2",
+                ModelConfig::new("gemini-4-neon"),
+                epsilon_proto::CosBoundaryPolicy::Standard,
+                epsilon_proto::ReplicationScope::MeshWide,
+            )
             .await,
         Err(CoreError::InvalidState(_))
     ));
 
     // Chief-of-staff system prompt upholds strict 2-tool core ([D57]).
-    let prompt = build_user_agent_system_prompt(&rec);
+    let prompt = build_user_agent_system_prompt(&rec.to_user_agent_record());
     assert!(prompt.contains("home-srv-1"));
     assert!(prompt.contains("epoch 1"));
     assert!(prompt.contains("`bash`"));

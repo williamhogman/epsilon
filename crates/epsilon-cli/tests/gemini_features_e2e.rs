@@ -539,7 +539,7 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         &home,
         &sock,
         &[
-            "session",
+            "agent",
             "tools",
             "--session",
             &created_session_id,
@@ -559,7 +559,7 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         &home,
         &sock,
         &[
-            "swarm",
+            "agent",
             "create",
             "tool-swarm",
             "--id",
@@ -578,8 +578,8 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         &home,
         &sock,
         &[
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "worker-1",
             "--swarm",
             "sw-e2e",
@@ -600,7 +600,7 @@ async fn cli_gemini_models_cache_file_tools_and_swarm_shared_prefix_e2e() {
         &home,
         &sock,
         &[
-            "swarm",
+            "agent",
             "model",
             "worker-1",
             "--swarm",

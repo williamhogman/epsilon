@@ -41,6 +41,8 @@ struct AgentListParams {
     swarm_id: Option<SwarmId>,
     #[serde(default)]
     project: Option<String>,
+    #[serde(default)]
+    include_disabled: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -242,6 +244,9 @@ impl DaemonState {
             let mut recs = Vec::new();
             let mut node_views = Vec::new();
             for (id, node) in tree.iter() {
+                if !node.enabled && !params.include_disabled {
+                    continue;
+                }
                 if !self.is_agent_node_visible(&caller, peer_ctx.as_ref(), node, &tree) {
                     continue;
                 }

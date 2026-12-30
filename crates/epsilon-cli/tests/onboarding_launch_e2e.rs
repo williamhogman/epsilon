@@ -147,7 +147,7 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
     let out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "Orphan Missing",
             "--repo",
@@ -169,7 +169,7 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
     let out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "Orphan Empty File",
             "--repo",
@@ -189,7 +189,7 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
     let out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "Orphan Blank Inline",
             "--repo",
@@ -204,24 +204,30 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
 
     // Verify zero orphan swarms were created.
     let list_out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
-        .args(["--no-autostart", "swarm", "list", "--json"])
+        .args([
+            "--no-autostart",
+            "agent",
+            "list",
+            "--include-archived",
+            "--json",
+        ])
         .output()
         .await
-        .expect("swarm list");
+        .expect("agent list");
     assert!(list_out.status.success());
-    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("parse swarm list JSON");
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).expect("parse agent list JSON");
     assert_eq!(
         list_json["swarms"].as_array().map(Vec::len),
         Some(0),
         "failed prompt validation must never create an orphan swarm: {list_json}"
     );
 
-    // 4. `epsilon swarm create "demo" --prompt "say hello" --json` creates swarm AND posts seq 1
+    // 4. `epsilon agent create "demo" --prompt "say hello" --json` creates swarm AND posts seq 1
     //    routed to `coordinator`, returning `initial_post` alongside `roster`.
     let inline_out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "demo",
             "--id",
@@ -285,7 +291,7 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
     let file_out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "file-demo",
             "--id",
@@ -297,17 +303,17 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
         ])
         .output()
         .await
-        .expect("swarm create --prompt-file");
+        .expect("agent create --prompt-file");
     assert!(
         file_out.status.success(),
-        "swarm create --prompt-file failed: stderr={}",
+        "agent create --prompt-file failed: stderr={}",
         String::from_utf8_lossy(&file_out.stderr)
     );
     let file_stdout = String::from_utf8_lossy(&file_out.stdout);
     for needle in [
-        "created swarm sw-file",
+        "created sw-file",
         "dispatched initial prompt to @coordinator (board #1)",
-        "epsilon swarm status --swarm sw-file",
+        "epsilon agent status --swarm sw-file",
         "epsilon board tail --swarm sw-file",
         "epsilon --swarm sw-file",
     ] {
@@ -317,11 +323,11 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
         );
     }
 
-    // 6. Plain `swarm create` without `--prompt` still prints helpful next steps and no dispatch line.
+    // 6. Plain `agent create` without `--prompt` still prints helpful next steps and no dispatch line.
     let plain_out = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
         .args([
             "--no-autostart",
-            "swarm",
+            "agent",
             "create",
             "plain-demo",
             "--id",
@@ -331,12 +337,12 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
         ])
         .output()
         .await
-        .expect("swarm create plain");
+        .expect("agent create plain");
     assert!(plain_out.status.success());
     let plain_stdout = String::from_utf8_lossy(&plain_out.stdout);
     assert!(!plain_stdout.contains("dispatched initial prompt"));
     for needle in [
-        "epsilon swarm status --swarm sw-plain",
+        "epsilon agent status --swarm sw-plain",
         "epsilon board tail --swarm sw-plain",
         "epsilon --swarm sw-plain",
     ] {
@@ -348,7 +354,7 @@ async fn swarm_create_one_command_launch_posts_seq1_and_fails_closed_before_crea
 
     // 7. Top-level `--swarm` paired with a subcommand fails closed cleanly.
     let bad_root_swarm = epsilon_cmd(&daemon.home_dir, &daemon.socket_path)
-        .args(["--no-autostart", "--swarm", "sw-inline", "swarm", "list"])
+        .args(["--no-autostart", "--swarm", "sw-inline", "agent", "list"])
         .output()
         .await
         .expect("root --swarm with subcommand");

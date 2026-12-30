@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::daemon::{
     DrainOutcome, append_upgrade_log, daemon_tracing_use_ansi, drain_running_daemon,
 };
-use super::session::read_bounded_tail_lines;
+use super::ops::read_bounded_tail_lines;
 use super::transfer::{CpDirection, parse_cp_endpoints, parse_single_local_bundle_head};
 use super::tui_web::{hydrate_tui_state, hydrate_tui_state_with_swarm, resolve_web_wasm_source};
 use super::*;
@@ -658,7 +658,7 @@ fn parse_cp_endpoints_requires_exactly_one_remote_prefix_and_safe_rel_path() {
 }
 #[tokio::test]
 async fn ssh_key_without_ssh_host_fails_closed() {
-    let cli = parse_cli_from(["epsilon", "--ssh-key", "/tmp/id_ed25519", "swarm", "list"])
+    let cli = parse_cli_from(["epsilon", "--ssh-key", "/tmp/id_ed25519", "agent", "list"])
         .expect("parse cli");
     let err = run_cli(cli)
         .await

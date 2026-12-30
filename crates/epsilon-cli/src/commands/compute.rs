@@ -563,7 +563,7 @@ pub fn cli_attachment_to_wire(
 mod tests {
     use clap::Parser;
 
-    use crate::commands::args::{Cli, CliAttachmentMode, Commands, ComputeCommands, SwarmCommands};
+    use crate::commands::args::{Cli, CliAttachmentMode, Commands, ComputeCommands};
 
     #[test]
     fn cli_parses_compute_subcommands_and_swarm_add_provider_flags() {
@@ -634,8 +634,8 @@ mod tests {
 
         let parsed = Cli::try_parse_from([
             "epsilon",
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "worker-1",
             "--swarm",
             "sw-1",
@@ -647,28 +647,22 @@ mod tests {
             "remote-exec",
             "--approve-budget",
         ])
-        .expect("parse swarm add --provider");
+        .expect("parse spawn --provider");
         assert!(matches!(
             parsed.command,
-            Some(Commands::Swarm(ref sw))
-                if matches!(
-                    sw.command,
-                    SwarmCommands::Add {
-                        provider: Some(ref p),
-                        profile: Some(ref prof),
-                        attachment: Some(CliAttachmentMode::RemoteExec),
-                        approve_budget: true,
-                        ..
-                    } if p == "local" && prof == "small"
-                )
+            Some(Commands::Spawn(ref sp))
+                if sp.provider.as_deref() == Some("local")
+                    && sp.profile.as_deref() == Some("small")
+                    && sp.attachment == Some(CliAttachmentMode::RemoteExec)
+                    && sp.approve_budget
         ));
 
         // Conflicting `--provider` and `--on` must fail closed in clap.
         assert!(
             Cli::try_parse_from([
                 "epsilon",
-                "swarm",
-                "add",
+                "spawn",
+                "--name",
                 "worker-1",
                 "--provider",
                 "local",

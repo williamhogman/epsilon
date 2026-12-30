@@ -265,7 +265,7 @@ async fn epsilon_session_compact_cli_idle_and_self_call_from_bash_tool() {
     init_git_repo(&repo);
 
     let self_call_cmd = format!(
-        "\"{}\" --sock \"$EPSILON_SOCK\" --no-autostart session compact --keep-recent 2 --focus \"bash-self-call\" --json",
+        "\"{}\" --sock \"$EPSILON_SOCK\" --no-autostart agent compact --keep-recent 2 --focus \"bash-self-call\" --json",
         epsilon_bin()
     );
 
@@ -312,7 +312,7 @@ async fn epsilon_session_compact_cli_idle_and_self_call_from_bash_tool() {
         &sock,
         &[("EPSILON_SESSION", &sid)],
         &[
-            "session",
+            "agent",
             "compact",
             "--keep-recent",
             "2",
@@ -407,7 +407,7 @@ async fn epsilon_swarm_add_workspace_dir_cli_e2e() {
         &sock,
         &[],
         &[
-            "swarm",
+            "agent",
             "create",
             "CLI Workspace Dir Swarm",
             "--repo",
@@ -432,8 +432,8 @@ async fn epsilon_swarm_add_workspace_dir_cli_e2e() {
         &sock,
         &[],
         &[
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "fixer",
             "--swarm",
             &swarm_id,
@@ -462,8 +462,8 @@ async fn epsilon_swarm_add_workspace_dir_cli_e2e() {
         &sock,
         &[],
         &[
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "bad-fixer",
             "--swarm",
             &swarm_id,

@@ -1,4 +1,4 @@
-//! Session tools, background task, schedule, and MCP CLI subcommands
+//! Background task, schedule, MCP, and session snapshot helpers
 //! (ADRs 0005, 0006, 0007, 0008).
 
 use std::fs;
@@ -7,16 +7,16 @@ use std::path::Path;
 
 use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
-    McpCallResult, McpServerInfo, McpToolInfo, ModelConfig, RpcError, ScheduleInfo, ScheduleKind,
-    TaskInfo, TaskState,
+    McpCallResult, McpServerInfo, McpToolInfo, RpcError, ScheduleInfo, ScheduleKind, TaskInfo,
+    TaskState,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{
-    CliError, CliResult, McpArgs, McpCommands, ScheduleArgs, ScheduleCommands, SessionArgs,
-    SessionCommands, TaskArgs, TaskCommands, bool_toggle_pair, parse_duration_ms, print_json,
-    read_stdin_to_string, resolve_mcp_workspace_path, resolve_session_id,
+    CliError, CliResult, McpArgs, McpCommands, ScheduleArgs, ScheduleCommands, TaskArgs,
+    TaskCommands, parse_duration_ms, print_json, read_stdin_to_string, resolve_mcp_workspace_path,
+    resolve_session_id,
 };
 
 #[cfg(test)]
@@ -750,7 +750,7 @@ fn parse_mcp_call_arguments(raw_arg: Option<&str>) -> CliResult<Value> {
 
 /// A zero-length tail retrieves just the session metadata. Omitting the limit preserves
 /// the complete snapshot, including off-branch entries, for existing JSON consumers.
-pub(super) async fn open_snapshot(
+pub(crate) async fn open_snapshot(
     client: &RpcClient,
     session_id: &epsilon_proto::SessionId,
     tail_limit: Option<usize>,
@@ -775,271 +775,4 @@ pub(super) async fn open_snapshot(
         }
         err.into()
     })
-}
-
-pub(super) async fn run_session_command(
-    client: &RpcClient,
-    args: SessionArgs,
-    json_out: bool,
-) -> CliResult<()> {
-    match args.command {
-        SessionCommands::List { include_system } => {
-            let mut params = serde_json::Map::new();
-            if include_system {
-                params.insert("include_system".to_owned(), json!(true));
-            }
-            let val = client.call("session.list", Value::Object(params)).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let sessions = val
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if sessions.is_empty() {
-                    println!("no sessions");
-                } else {
-                    for item in sessions {
-                        let meta = item.get("meta").unwrap_or(item);
-                        let sid = meta
-                            .get("session_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        let model = meta
-                            .get("model")
-                            .and_then(|m| m.get("model"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        let state = item.get("state").and_then(Value::as_str).unwrap_or("idle");
-                        let title = meta
-                            .get("title")
-                            .or_else(|| meta.get("agent_name"))
-                            .or_else(|| meta.get("project_key"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        println!("{sid}\t{state}\tmodel={model}\t{title}");
-                    }
-                }
-            }
-        }
-        SessionCommands::Open {
-            session_id,
-            tail_limit,
-            before_entry_id,
-        } => {
-            let sid = resolve_session_id(session_id)?;
-            let limit = tail_limit.map(|n| n.get()).or((!json_out).then_some(0));
-            let val = open_snapshot(client, &sid, limit, before_entry_id).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let summary = val.get("session").unwrap_or(&val);
-                let model = summary
-                    .pointer("/model/model")
-                    .or_else(|| val.pointer("/meta/model/model"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                let state = summary
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| CliError::Usage("session.open missing state".into()))?;
-                let total = val
-                    .get("total_entries")
-                    .or_else(|| summary.get("entries_count"))
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| CliError::Usage("session.open missing entry count".into()))?;
-                let mut line = format!("session {sid} state={state} model={model} entries={total}");
-                if tail_limit.is_some() {
-                    let entries = val["entries"]
-                        .as_array()
-                        .ok_or_else(|| CliError::Usage("session.open missing page".into()))?;
-                    line.push_str(&format!(" page_entries={}", entries.len()));
-                    if let Some(cursor) = val["next_before_id"].as_str() {
-                        line.push_str(&format!(" next_before_id={cursor}"));
-                    }
-                }
-                println!("{line}");
-            }
-        }
-        SessionCommands::Tree { session_id } => {
-            let sid = resolve_session_id(session_id)?;
-            let val = client
-                .call("session.tree", json!({ "session_id": sid }))
-                .await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let entries = val
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if entries.is_empty() {
-                    println!("session {sid}: no tree entries");
-                } else {
-                    println!("session {sid}: {} tree entry/entries", entries.len());
-                    for entry in entries {
-                        let id = entry.get("id").and_then(Value::as_str).unwrap_or("-");
-                        let parent = entry
-                            .get("parent_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("root");
-                        println!("  {id} (parent={parent})");
-                    }
-                }
-            }
-        }
-        SessionCommands::Tools {
-            session,
-            tools,
-            persistent,
-            no_persistent,
-        } => {
-            let session_id = resolve_session_id(session)?;
-            let resolved_tools = tools.resolve().map_err(CliError::Usage)?;
-            let pm = bool_toggle_pair(persistent, no_persistent);
-
-            let has_mutation = resolved_tools.has_any() || pm.is_some();
-
-            if !has_mutation {
-                let opened = open_snapshot(client, &session_id, Some(0), None).await?;
-                if json_out {
-                    print_json(&json!({
-                        "session_id": session_id,
-                        "model": opened.get("session").and_then(|s| s.get("model")).cloned().unwrap_or(Value::Null),
-                    }))?;
-                } else if let Some(model) = opened
-                    .get("session")
-                    .and_then(|s| s.get("model"))
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
-                {
-                    println!(
-                        "session {} model={} search={} url_context={} code_exec={}",
-                        session_id,
-                        model.model,
-                        model.google_search,
-                        model.url_context,
-                        model.code_execution,
-                    );
-                } else {
-                    print_json(&opened)?;
-                }
-                return Ok(());
-            }
-
-            let mut params = json!({ "session_id": session_id });
-            if let Some(obj) = params.as_object_mut() {
-                resolved_tools.apply_to_params(obj);
-                if let Some(v) = pm {
-                    obj.insert("persistent_mode".to_owned(), json!(v));
-                }
-            }
-
-            let val = client.call("session.set_tools", params).await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(model) = val
-                .get("model")
-                .cloned()
-                .and_then(|v| serde_json::from_value::<ModelConfig>(v).ok())
-            {
-                println!(
-                    "updated session {} model={} search={} url_context={} code_exec={}",
-                    session_id,
-                    model.model,
-                    model.google_search,
-                    model.url_context,
-                    model.code_execution,
-                );
-            } else {
-                print_json(&val)?;
-            }
-        }
-        SessionCommands::Compact {
-            session,
-            keep_recent,
-            summary,
-            focus,
-        } => {
-            let session_id = resolve_session_id(session)?;
-            let mut params = json!({
-                "session_id": session_id,
-                "keep_recent": keep_recent.unwrap_or(epsilon_daemon::DEFAULT_COMPACT_KEEP_RECENT),
-            });
-            if let Some(obj) = params.as_object_mut() {
-                if let Some(text) = summary {
-                    obj.insert("summary".to_owned(), Value::String(text));
-                }
-                if let Some(focus_text) = focus {
-                    obj.insert("focus".to_owned(), Value::String(focus_text));
-                }
-            }
-            let val = client.call("session.compact", params).await?;
-            if json_out {
-                print_json(&val)?;
-            } else if val.get("deferred").and_then(Value::as_bool) == Some(true) {
-                println!(
-                    "session {} compaction deferred until current turn yields",
-                    session_id
-                );
-            } else if val.get("noop").and_then(Value::as_bool) == Some(true) {
-                println!(
-                    "session {} compaction skipped (no additional entries beyond keep-recent)",
-                    session_id
-                );
-            } else if let Some(entry_id) = val
-                .get("compaction")
-                .or_else(|| val.get("entry"))
-                .and_then(|e| e.get("id"))
-                .and_then(Value::as_str)
-            {
-                println!("compacted session {} entry={}", session_id, entry_id);
-            } else {
-                print_json(&val)?;
-            }
-        }
-        SessionCommands::Promote {
-            session_id,
-            swarm,
-            title,
-            project,
-        } => {
-            let mut params = json!({
-                "session_id": session_id,
-                "swarm_id": swarm,
-            });
-            if let Some(obj) = params.as_object_mut() {
-                if let Some(t) = title {
-                    obj.insert("title".to_owned(), Value::String(t));
-                }
-                if let Some(p) = project {
-                    obj.insert("project".to_owned(), Value::String(p));
-                }
-            }
-            let val = client.call("session.promote", params).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let swid = val
-                    .get("swarm_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&swarm);
-                let coord_sid = val
-                    .get("coordinator_session_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&session_id);
-                let preserved = val
-                    .get("preserved_entries")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                println!(
-                    "promoted session {coord_sid} -> swarm {swid} coordinator ({preserved} preserved entries)"
-                );
-            }
-        }
-    }
-    Ok(())
 }

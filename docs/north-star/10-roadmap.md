@@ -102,7 +102,7 @@ Exit criteria (satisfied, executing `[D54]` priority 2 plus `[D55]`..`[D58]`
   active workers.
 - **Pinned persistent User Agent (`[D56]`, `[D57]`, ADR 0014)**:
   `Pinned(server_id)` in `~/.epsilon/user-agent/` with replicated JSONL tree,
-  monotonic `epoch` fencing, one-command migration (`epsilon user-agent`), and
+  monotonic `epoch` fencing, one-command migration (`epsilon agent migrate`), and
   strict two-tool core (`PR-03`) prompted to orchestrate via the `epsilon` CLI.
 - **Rust/WASM WebUI (`[D55]`, ADR 0017)**: `epsilon-web-ui` compiles
   `epsilon-proto` directly to `wasm32-unknown-unknown` with zero schema

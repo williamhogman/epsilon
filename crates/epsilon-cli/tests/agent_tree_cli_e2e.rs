@@ -292,29 +292,19 @@ async fn flagship_send_tree_spawn_digest_agent_lifecycle_and_deprecation_e2e() {
     let kill_out = run_cli_json(&home, &sock, &["agent", "kill", "/worker-1", "--json"], &[]).await;
     assert_eq!(kill_out["path"], "/worker-1");
 
-    // 9. Bounded deprecation notices on compatibility aliases (`session`):
-    let (_sess_human, sess_stderr) = run_cli_ok(&home, &sock, &["session", "list"], &[]).await;
-    assert!(
-        sess_stderr.contains("compatibility alias"),
-        "expected deprecation note on stderr in human mode, got: {sess_stderr}"
-    );
-    let (_sess_suppressed, suppressed_stderr) = run_cli_ok(
-        &home,
-        &sock,
-        &["session", "list"],
-        &[("EPSILON_SUPPRESS_DEPRECATION", "1")],
-    )
-    .await;
-    assert!(
-        suppressed_stderr.is_empty(),
-        "expected EPSILON_SUPPRESS_DEPRECATION=1 to silence stderr, got: {suppressed_stderr}"
-    );
-    let (_sess_json, json_stderr) =
-        run_cli_ok(&home, &sock, &["session", "list", "--json"], &[]).await;
-    assert!(
-        json_stderr.is_empty(),
-        "expected --json to suppress deprecation stderr, got: {json_stderr}"
-    );
+    // 9. Retired legacy aliases (`cos`, `user-agent`, `swarm`, `session`) fail closed (`PR-08`):
+    for legacy in [
+        &["cos", "status"][..],
+        &["user-agent", "status"][..],
+        &["swarm", "list"][..],
+        &["session", "list"][..],
+    ] {
+        let out = run_cli(&home, &sock, legacy, &[]).await;
+        assert!(
+            !out.status.success(),
+            "retired alias {legacy:?} must fail closed"
+        );
+    }
 
     daemon.shutdown().await.expect("shutdown daemon");
 }

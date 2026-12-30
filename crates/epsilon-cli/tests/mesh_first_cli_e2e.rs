@@ -387,7 +387,7 @@ async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e
         .run_json(&[
             "--node",
             "peer-b",
-            "swarm",
+            "agent",
             "create",
             "Remote Swarm",
             "--id",
@@ -403,8 +403,8 @@ async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e
         .run_json(&[
             "--node",
             "peer-b",
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "worker-1",
             "--swarm",
             "sw-remote",
@@ -470,26 +470,29 @@ async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e
     // -------------------------------------------------------------------------
     // 2. `$EPSILON_NODE` routing + `--local` escape hatch + target banner UX
     // -------------------------------------------------------------------------
-    let env_swarms = peer_a
-        .run_json_with_env(&[("EPSILON_NODE", "peer-b")], &["swarm", "list", "--json"])
+    let env_agents = peer_a
+        .run_json_with_env(&[("EPSILON_NODE", "peer-b")], &["agent", "list", "--json"])
         .await;
     assert!(
-        env_swarms["swarms"].as_array().is_some_and(|arr| arr
+        env_agents["agents"].as_array().is_some_and(|arr| arr
             .iter()
-            .any(|s| s["swarm_id"].as_str() == Some("sw-remote"))),
-        "EPSILON_NODE=peer-b swarm list must route to peer-b: {env_swarms}"
+            .any(|a| a["swarm_id"].as_str() == Some("sw-remote"))),
+        "EPSILON_NODE=peer-b agent list must route to peer-b: {env_agents}"
     );
 
-    let local_swarms = peer_a
+    let local_agents = peer_a
         .run_json_with_env(
             &[("EPSILON_NODE", "peer-b")],
-            &["--local", "swarm", "list", "--json"],
+            &["--local", "agent", "list", "--json"],
         )
         .await;
     assert_eq!(
-        local_swarms["swarms"].as_array().map(Vec::len),
+        local_agents["agents"].as_array().map(|arr| arr
+            .iter()
+            .filter(|a| a["swarm_id"].as_str() == Some("sw-remote"))
+            .count()),
         Some(0),
-        "EPSILON_NODE=peer-b --local swarm list must route back to peer-a (0 swarms): {local_swarms}"
+        "EPSILON_NODE=peer-b --local agent list must route back to peer-a (0 sw-remote agents): {local_agents}"
     );
 
     // Human status via EPSILON_NODE prints target banner + escape hint; `--json` stays pure JSON.
@@ -513,12 +516,12 @@ async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e
         .await;
     assert_eq!(env_status_json["local_label"].as_str(), Some("peer-b"));
 
-    // Finish mutating lifecycle: `swarm kill` over `--node`.
+    // Finish mutating lifecycle: `agent kill` over `--node`.
     let killed = peer_a
         .run_json(&[
             "--node",
             "peer-b",
-            "swarm",
+            "agent",
             "kill",
             "worker-1",
             "--swarm",
@@ -531,7 +534,7 @@ async fn mesh_first_cli_mutating_env_policy_revoked_telemetry_and_connectors_e2e
         "expected kill response object: {killed}"
     );
     let peer_b_status = peer_b
-        .run_json(&["swarm", "status", "--swarm", "sw-remote", "--json"])
+        .run_json(&["agent", "status", "--swarm", "sw-remote", "--json"])
         .await;
     assert_eq!(
         peer_b_status["roster"]["members"]["worker-1"]["state"].as_str(),

@@ -40,7 +40,7 @@ owning project (`<slug>`):
 ```bash
 epsilon status --json
 epsilon card list --open-only
-epsilon swarm status --swarm <id>
+epsilon tree --swarm <id>
 epsilon board tail --swarm <id>
 ```
 
@@ -102,17 +102,17 @@ epsilon card recommend <card_id> --from cos/<slug> \
   `epsilon card recommend` to attach a concise advisory recommendation
   for the owner instead.
 - **Upward escalation (strictly downward cascade DAG)**: NEVER call
-  `epsilon cos ask` upward to Global CoS or laterally to another `cos.<other>`
+  `epsilon send` upward to Global CoS (`/`) or laterally to another `/<other>`
   (fail-closed). Escalate upward by returning a clear reply during a
-  synchronous `cos ask` turn, or by posting a `@user` Question/Alert Card.
+  synchronous `epsilon send` turn, or by posting a `@user` Question/Alert Card.
 
 ## 4. Isolated Durable Plain-Markdown Memory (`memory/MEMORY.md`)
 
 Maintain a concise plain-Markdown `memory/MEMORY.md` strictly inside your own
 isolated CoS home directory (`<home>/projects/<slug>/cos/memory/MEMORY.md`):
 
-- **Keep `## Status` at the top**: Maintain a crisp `## Status` section (3–5
-  bullets) at the top of `memory/MEMORY.md` so `epsilon cos digest` stays
+- **Keep `## Status` at the top**: Maintain a crisp `## Status` section (3-5
+  bullets) at the top of `memory/MEMORY.md` so `epsilon digest` stays
   accurate with zero LLM calls.
 - **Single writer**: Only `cos/<slug>` writes its own `memory/MEMORY.md`. Never
   write memory files inside `repo_path` (`[D59]`).
@@ -158,7 +158,7 @@ credentials and external spend (`[D8]`) to the owner.
 - **Keep the digest readable.** Put the next outcome, merge owner if relevant,
   holds and a pointer to `## Follow-ups` in `## Status`. Keep the body within
   `MAX_COS_DIGEST_SUMMARY_BYTES` in UTF-8. After a verified write, while
-  exclusive control holds, run `epsilon cos digest --project <slug> --json`.
+  exclusive control holds, run `epsilon digest --project <slug> --json`.
   Compare `memory_summary` with the full Status body. If the summary is
   missing or `memory_stale` is true, flag it. If clipped, shorten the
   summary and verify again.

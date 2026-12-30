@@ -542,7 +542,7 @@ async fn scenario_worktree_dirty_teardown_guard(
     sb.start_daemon()?;
 
     let sw = sb.run_cli(&[
-        "swarm",
+        "agent",
         "--json",
         "create",
         "Dirty Guard Swarm",
@@ -552,13 +552,13 @@ async fn scenario_worktree_dirty_teardown_guard(
         sb.workspace_dir.to_str().unwrap(),
     ])?;
     if !sw.success() {
-        return Err(format!("swarm create failed: {}", sw.stderr));
+        return Err(format!("agent create failed: {}", sw.stderr));
     }
 
     let add = sb.run_cli(&[
-        "swarm",
+        "spawn",
         "--json",
-        "add",
+        "--name",
         "worker-a",
         "--swarm",
         "sw-dirty-guard",
@@ -585,10 +585,10 @@ async fn scenario_worktree_dirty_teardown_guard(
     fs::write(&dirty_file, "important uncommitted edits\n")
         .map_err(|e| format!("write dirty worktree file: {e}"))?;
 
-    // `swarm kill` WITHOUT `--force` or `--salvage` MUST fail closed and preserve the file!
-    let soft_kill = sb.run_cli(&["swarm", "kill", "worker-a", "--swarm", "sw-dirty-guard"])?;
+    // `agent kill` WITHOUT `--force` or `--salvage` MUST fail closed and preserve the file!
+    let soft_kill = sb.run_cli(&["agent", "kill", "worker-a", "--swarm", "sw-dirty-guard"])?;
     if soft_kill.success() {
-        return Err("swarm kill succeeded on dirty worktree without --force/--salvage".to_owned());
+        return Err("agent kill succeeded on dirty worktree without --force/--salvage".to_owned());
     }
     if !dirty_file.is_file() {
         return Err("dirty worktree file was destroyed despite failed kill!".to_owned());
@@ -596,7 +596,7 @@ async fn scenario_worktree_dirty_teardown_guard(
 
     // Explicit `--force` cleans up cleanly.
     let force_kill = sb.run_cli(&[
-        "swarm",
+        "agent",
         "kill",
         "worker-a",
         "--swarm",
@@ -649,7 +649,7 @@ async fn scenario_project_repo_inheritance(
     let sw = sb.run_cli_in(
         sb.root_path(),
         &[
-            "swarm",
+            "agent",
             "--json",
             "create",
             "Inherited Repo Swarm",
@@ -902,7 +902,7 @@ async fn scenario_mid_turn_steering(
     if !saw_steer_on_wire {
         return Err("steering prompt never reached the model request stream".to_owned());
     }
-    let open_res = sb.run_cli(&["session", "--json", "open", &session_id])?;
+    let open_res = sb.run_cli(&["agent", "--json", "open", &session_id])?;
     if !open_res.success() {
         return Err(format!(
             "session open failed after steer: {}",
@@ -1249,8 +1249,8 @@ async fn scenario_restart_instructions_and_session_ids(
         }
     }
 
-    // Verify `session list --json` contains unique session IDs.
-    let list = sb.run_cli(&["session", "--json", "list"])?;
+    // Verify `agent list --include-system --json` contains unique session IDs.
+    let list = sb.run_cli(&["agent", "--json", "list", "--include-system"])?;
     if !list.success() {
         return Err(format!("session list failed: {}", list.stderr));
     }
@@ -1408,7 +1408,7 @@ async fn scenario_cross_swarm_board_and_wait(
     sb.start_daemon()?;
 
     let sw = sb.run_cli(&[
-        "swarm",
+        "agent",
         "--json",
         "create",
         "Provenance Wait Swarm",
@@ -1470,11 +1470,11 @@ async fn scenario_cross_swarm_board_and_wait(
         ));
     }
 
-    // Spawn worker with brief and await via `swarm wait --json`.
+    // Spawn worker with brief and await via `epsilon wait --json`.
     let spawn = sb.run_cli(&[
-        "swarm",
+        "spawn",
         "--json",
-        "add",
+        "--name",
         "worker-1",
         "--swarm",
         "sw-prov",
@@ -1484,13 +1484,12 @@ async fn scenario_cross_swarm_board_and_wait(
         "WORKER_BRIEF_TASK_404",
     ])?;
     if !spawn.success() {
-        return Err(format!("swarm add worker-1 failed: {}", spawn.stderr));
+        return Err(format!("spawn worker-1 failed: {}", spawn.stderr));
     }
 
     let wait = sb.run_cli(&[
-        "swarm",
-        "--json",
         "wait",
+        "--json",
         "--swarm",
         "sw-prov",
         "--members",

@@ -926,7 +926,7 @@ mod tests {
         let ep = test_endpoints();
 
         // Default -> LocalSocket
-        let cli = parse_cli_from(["epsilon", "swarm", "list"]).unwrap();
+        let cli = parse_cli_from(["epsilon", "agent", "list"]).unwrap();
         let tr = DaemonTransport::resolve_from(&cli, None, ep.clone(), true).unwrap();
         assert_eq!(
             tr,
@@ -950,7 +950,7 @@ mod tests {
         );
 
         // Explicit --local overrides $EPSILON_NODE
-        let cli_local = parse_cli_from(["epsilon", "--local", "swarm", "list"]).unwrap();
+        let cli_local = parse_cli_from(["epsilon", "--local", "agent", "list"]).unwrap();
         let tr_local =
             DaemonTransport::resolve_from(&cli_local, Some("orcrist"), ep.clone(), true).unwrap();
         assert_eq!(
@@ -962,7 +962,7 @@ mod tests {
         );
 
         // Explicit --ssh overrides $EPSILON_NODE
-        let cli_ssh = parse_cli_from(["epsilon", "--ssh", "dev-vm", "swarm", "list"]).unwrap();
+        let cli_ssh = parse_cli_from(["epsilon", "--ssh", "dev-vm", "agent", "list"]).unwrap();
         let tr_ssh =
             DaemonTransport::resolve_from(&cli_ssh, Some("orcrist"), ep.clone(), true).unwrap();
         assert_eq!(
@@ -974,7 +974,7 @@ mod tests {
         );
 
         // Explicit --node overrides $EPSILON_NODE with source: CliFlag
-        let cli_node = parse_cli_from(["epsilon", "--node", "gpu-box", "swarm", "list"]).unwrap();
+        let cli_node = parse_cli_from(["epsilon", "--node", "gpu-box", "agent", "list"]).unwrap();
         let tr_node =
             DaemonTransport::resolve_from(&cli_node, Some("orcrist"), ep.clone(), true).unwrap();
         assert_eq!(
@@ -1222,7 +1222,7 @@ mod tests {
             peers,
         };
 
-        let cli = parse_cli_from(["epsilon", "swarm", "list"]).unwrap();
+        let cli = parse_cli_from(["epsilon", "agent", "list"]).unwrap();
         let auto = DaemonTransport::resolve_with_fleet_route(
             &cli,
             None,
@@ -1244,7 +1244,7 @@ mod tests {
 
         // Explicit --node overrides auto-route!
         let cli_node =
-            parse_cli_from(["epsilon", "--node", "custom-box", "swarm", "list"]).unwrap();
+            parse_cli_from(["epsilon", "--node", "custom-box", "agent", "list"]).unwrap();
         let forced = DaemonTransport::resolve_with_fleet_route(
             &cli_node,
             None,
@@ -1265,7 +1265,7 @@ mod tests {
         );
 
         // Explicit --local overrides auto-route!
-        let cli_local = parse_cli_from(["epsilon", "--local", "swarm", "list"]).unwrap();
+        let cli_local = parse_cli_from(["epsilon", "--local", "agent", "list"]).unwrap();
         let local = DaemonTransport::resolve_with_fleet_route(
             &cli_local,
             None,
