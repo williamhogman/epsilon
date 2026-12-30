@@ -998,7 +998,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
- "libc",
+ "iroh-mesh-bus",
  "rand 0.9.5",
  "reqwest 0.12.28",
  "serde",
@@ -1232,6 +1232,7 @@ dependencies = [
  "epsilon-ui-model",
  "hex",
  "iroh",
+ "iroh-mesh-bus",
  "serde",
  "serde_json",
  "tempfile",
@@ -2165,6 +2166,27 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "iroh-mesh-bus"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "hex",
+ "iroh",
+ "libc",
+ "mesh-crypto",
+ "mesh-wire",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "zeroize",
 ]
 
 [[package]]

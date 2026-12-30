@@ -14,9 +14,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, c_char, c_void};
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, mpsc as std_mpsc};
 use std::thread::JoinHandle as StdJoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,13 +24,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use epsilon_bus::{
-    BusError, ChaCha20Poly1305Cipher, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, Ed25519KeyPair,
-    Ed25519KeyPairExt, Ed25519Verifier, MAX_FRAME_BYTES, MeshNodeAuthorizer, MeshRendezvousKey,
-    NegotiatedRpcStreamMeta, PeerConnectionTelemetry, RelayConfig, RendezvousClient, TransportPath,
-    derive_contact_slot_id, derive_note_mailbox_id, inspect_connection_telemetry,
-    open_and_verify_contact_card, open_and_verify_offline_note,
-    perform_rpc_stream_client_handshake, seal_offline_note, sign_offline_note,
-    validate_http_relay_url,
+    ChaCha20Poly1305Cipher, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, Ed25519Verifier,
+    MeshNodeAuthorizer, MeshRendezvousKey, RelayConfig, RendezvousClient, TransportPath,
+    derive_contact_slot_id, derive_note_mailbox_id, open_and_verify_contact_card,
+    open_and_verify_offline_note, seal_offline_note, sign_offline_note, validate_http_relay_url,
 };
 use epsilon_crypto::{
     compute_joiner_proof_mac, decode_pair_v3_secret, derive_pair_v3_sas,
@@ -40,29 +37,30 @@ use epsilon_proto::{
     DEFAULT_PAIR_V3_TTL_MS, EventScope, MAX_CONTACT_DIRECT_ADDRS, MAX_OFFLINE_NOTE_TTL_MS,
     MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS, NodeCapabilities, NodeTrustTier, OfflineNote,
     OfflineNotePayload, PAIR_V3_NONCE_BYTES, PAIRING_V3_VERSION, PairV3Completion,
-    PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PeerId, PeerRecord,
-    RENDEZVOUS_V2_VERSION, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame, SignedNodeCert,
-    is_strict_lower_hex, validate_pair_direct_addr, validate_pair_node_label,
-    validate_pair_relay_hint,
+    PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PeerId, PeerRecord, ProjectSlug,
+    RENDEZVOUS_V2_VERSION, RpcOutcome, ServerFrame, SignedNodeCert, is_strict_lower_hex,
+    validate_pair_direct_addr, validate_pair_node_label, validate_pair_relay_hint,
 };
-use iroh::endpoint::{
-    Connection, ConnectionError, NetReportConfig, PortmapperConfig, RecvStream, RelayMode,
-    SendStream, VarInt, presets,
+use iroh::endpoint::{RecvStream, SendStream, VarInt};
+use iroh::{EndpointAddr, PublicKey as IrohPublicKey, RelayUrl};
+use iroh_mesh_bus::mobile_peer::{
+    ContactCardResolver, DEFAULT_HANDSHAKE_TIMEOUT_MS, DEFAULT_STAGE1_TIMEOUT_MS,
+    DEFAULT_STAGE2_TIMEOUT_MS, DEFAULT_STAGE3_TIMEOUT_MS, DEFAULT_SUSPEND_DRAIN_TIMEOUT_MS,
+    MAX_DIAL_TIMEOUT_MS, MAX_DRAIN_TIMEOUT_MS, MIN_DIAL_TIMEOUT_MS, MIN_DRAIN_TIMEOUT_MS,
+    MobileIrohPeer, MobilePeerConfig, MobilePeerConnectionStatus, MobilePeerCredentials,
+    MobilePeerEntry, MobilePeerError, MobilePeerEvent, MobilePeerTimeouts, ResolvedContactCard,
 };
-use iroh::{Endpoint, EndpointAddr, PublicKey as IrohPublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, mpsc as tokio_mpsc, oneshot};
 use tracing::warn;
 use url::Url;
-use zeroize::Zeroize;
 
 use epsilon_ui_model::{ConnectionStatus as UiConnectionStatus, UiWireInput};
 
 use crate::crypto::{SignApprovalResponse, sign_approval_with_key};
 use crate::ffi_util::{
-    FfiError, decode_strict_64_lower_hex, extract_url_host, is_strict_64_lower_hex,
-    short_fingerprint, volatile_zeroize_bytes, volatile_zeroize_string,
+    FfiError, extract_url_host, is_strict_64_lower_hex, short_fingerprint, volatile_zeroize_bytes,
+    volatile_zeroize_string,
 };
 use crate::ui_model_ffi::{EpsilonUiModel, EpsilonUiUpdateCallback, UiModelAttachment};
 
@@ -75,24 +73,29 @@ pub const MAX_KNOWN_PEERS: usize = 64;
 /// Bounded capacity of the non-blocking callback event channel.
 const CALLBACK_CHANNEL_CAPACITY: usize = 256;
 
-/// Bounded capacity of the per-peer outbound RPC writer queue.
-const OUTBOUND_RPC_QUEUE_CAPACITY: usize = 64;
-
 /// `epsilon-bus` QUIC application close code for unauthorized / revoked peer (`ERR_UNAUTHORIZED`).
 const IROH_ERR_UNAUTHORIZED: VarInt = VarInt::from_u32(1);
 
-/// Default timeouts (all bounded and configurable via `MeshClientConfig`).
-const DEFAULT_STAGE1_TIMEOUT_MS: u64 = 3_000;
-const DEFAULT_STAGE2_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_STAGE3_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_SUSPEND_DRAIN_TIMEOUT_MS: u64 = 1_500;
+/// Default & max RPC call timeouts.
 const DEFAULT_RPC_TIMEOUT_MS: u64 = 30_000;
 const MAX_RPC_TIMEOUT_MS: u64 = 300_000;
-const MIN_DIAL_TIMEOUT_MS: u64 = 100;
-const MAX_DIAL_TIMEOUT_MS: u64 = 30_000;
-const MIN_DRAIN_TIMEOUT_MS: u64 = 50;
-const MAX_DRAIN_TIMEOUT_MS: u64 = 10_000;
+
+impl From<MobilePeerError> for FfiError {
+    fn from(err: MobilePeerError) -> Self {
+        match err {
+            MobilePeerError::InvalidInput(m) => Self::InvalidInput(m),
+            MobilePeerError::InvalidHex(m) => Self::InvalidHex(m),
+            MobilePeerError::CryptoError(m) => Self::CryptoError(m),
+            MobilePeerError::VerificationFailed(m) => Self::VerificationFailed(m),
+            MobilePeerError::InternalState(m) => Self::InternalState(m),
+            MobilePeerError::NotConfigured(m) => Self::NotConfigured(m),
+            MobilePeerError::NotConnected(m) => Self::NotConnected(m),
+            MobilePeerError::Revoked(m) => Self::Revoked(m),
+            MobilePeerError::Timeout(m) => Self::Timeout(m),
+            MobilePeerError::TransportError(m) => Self::TransportError(m),
+        }
+    }
+}
 
 /// C-ABI event callback signature.
 ///
@@ -404,27 +407,6 @@ pub struct UnsubscribeEventsResponse {
     pub last_seen_seq: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ConnectionStatus {
-    Disconnected,
-    Connecting,
-    Connected,
-    OfflineNote,
-    Revoked,
-}
-
-impl ConnectionStatus {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Disconnected => "disconnected",
-            Self::Connecting => "connecting",
-            Self::Connected => "connected",
-            Self::OfflineNote => "offline_note",
-            Self::Revoked => "revoked",
-        }
-    }
-}
-
 struct RendezvousHandle {
     client: RendezvousClient,
     mesh_key: MeshRendezvousKey,
@@ -432,105 +414,24 @@ struct RendezvousHandle {
     host: String,
 }
 
-struct ActiveCredentials {
+struct ActiveRendezvousCredentials {
     ca_pubkey_hex: String,
-    owner_node_cert: SignedNodeCert,
-    owner_cert_expires_at_ms: u64,
-    authorizer: MeshNodeAuthorizer,
     rendezvous: Option<RendezvousHandle>,
 }
 
-struct PendingRpcMap {
-    waiters: BTreeMap<String, oneshot::Sender<Result<RpcResponse, FfiError>>>,
-    closed_reason: Option<String>,
-    closed_revoked: bool,
-}
-
-impl PendingRpcMap {
-    fn new() -> Self {
-        Self {
-            waiters: BTreeMap::new(),
-            closed_reason: None,
-            closed_revoked: false,
-        }
-    }
-
-    fn fail_all(&mut self, reason: String, revoked: bool) {
-        if self.closed_reason.is_none() {
-            self.closed_reason = Some(reason.clone());
-        }
-        self.closed_revoked |= revoked;
-        let waiters = std::mem::take(&mut self.waiters);
-        for (_, tx) in waiters {
-            let err = if revoked {
-                FfiError::Revoked(reason.clone())
-            } else {
-                FfiError::NotConnected(reason.clone())
-            };
-            let _ = tx.send(Err(err));
-        }
-    }
-}
-
-struct ActivePeerConnection {
-    conn: Connection,
-    meta: NegotiatedRpcStreamMeta,
-    request_tx: tokio_mpsc::Sender<RpcRequest>,
-    pending: Arc<StdMutex<PendingRpcMap>>,
-    writer_handle: tokio::task::JoinHandle<()>,
-    reader_handle: tokio::task::JoinHandle<()>,
-    alive: Arc<AtomicBool>,
-    in_flight: Arc<AtomicUsize>,
-}
-
-impl ActivePeerConnection {
-    fn is_healthy(&self) -> bool {
-        self.alive.load(Ordering::Acquire) && self.conn.close_reason().is_none()
-    }
-
-    fn close_and_abort(self, code: VarInt, reason: &[u8], err_msg: &str, revoked: bool) {
-        self.alive.store(false, Ordering::Release);
-        self.conn.close(code, reason);
-        self.writer_handle.abort();
-        self.reader_handle.abort();
-        if let Ok(mut pending) = self.pending.lock() {
-            pending.fail_all(err_msg.to_owned(), revoked);
-        }
-    }
-}
-
-struct PeerState {
-    entry: PairedPeerEntry,
-    cert_expires_at_ms: u64,
-    status: ConnectionStatus,
+struct PeerEventCursor {
     last_seen_seq: Option<u64>,
     subscribed: bool,
-    active: Option<ActivePeerConnection>,
-}
-
-struct MeshTimeouts {
-    stage1: Duration,
-    stage2: Duration,
-    stage3: Duration,
-    handshake: Duration,
-    suspend_drain: Duration,
 }
 
 struct MeshSharedState {
-    credentials: Option<ActiveCredentials>,
-    peers: BTreeMap<PeerId, PeerState>,
-    endpoint: Option<Endpoint>,
-    running: bool,
+    credentials: Option<ActiveRendezvousCredentials>,
+    peers: BTreeMap<PeerId, PeerEventCursor>,
 }
 
 struct MeshInner {
-    owner_key: Ed25519KeyPair,
-    owner_peer_id: PeerId,
-    relay_config: RelayConfig,
-    timeouts: MeshTimeouts,
+    peer: MobileIrohPeer<ProjectSlug>,
     state: StdMutex<MeshSharedState>,
-    dial_locks: StdMutex<BTreeMap<PeerId, Arc<AsyncMutex<()>>>>,
-    next_req_id: AtomicU64,
     cb_tx: StdMutex<Option<std_mpsc::SyncSender<MeshCallbackEvent>>>,
     ui_attachment: StdMutex<Option<Arc<UiModelAttachment>>>,
 }
@@ -673,21 +574,63 @@ impl MeshInner {
         }
     }
 
-    fn dial_lock_for(&self, peer_id: &PeerId) -> Arc<AsyncMutex<()>> {
-        let mut guard = self
-            .dial_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            guard
-                .entry(peer_id.clone())
-                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
-        )
-    }
-
-    fn next_request_id(&self) -> String {
-        let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        format!("ios-{id}")
+    /// Translate pure-Rust [`MobilePeerEvent`]s emitted by [`MobileIrohPeer`] into FFI
+    /// [`MeshCallbackEvent`]s, `UiModelAttachment` updates, and `ServerFrame` event dispatch.
+    fn handle_peer_event(&self, event: MobilePeerEvent) {
+        match event {
+            MobilePeerEvent::ConnectionState {
+                peer_id,
+                state,
+                phase,
+                transport_path,
+                rtt_ms,
+                active_addr,
+                cert_expires_at_ms,
+                error,
+            } => {
+                if state == MobilePeerConnectionStatus::Revoked
+                    && let Ok(mut guard) = self.state.lock()
+                    && let Some(cursor) = guard.peers.get_mut(&peer_id)
+                {
+                    cursor.subscribed = false;
+                }
+                self.emit_event(MeshCallbackEvent::ConnectionState {
+                    peer_id: peer_id.as_str().to_owned(),
+                    state: state.as_str().to_owned(),
+                    phase,
+                    transport_path: transport_path_str(transport_path).to_owned(),
+                    rtt_ms,
+                    active_addr,
+                    cert_expires_at_ms,
+                    error,
+                });
+            }
+            MobilePeerEvent::PeerEndpointsUpdated {
+                peer_id,
+                direct_addrs,
+                relay_url,
+                endpoint_epoch_ms,
+            } => {
+                self.emit_event(MeshCallbackEvent::PeerEndpointsUpdated {
+                    peer_id: peer_id.as_str().to_owned(),
+                    direct_addrs,
+                    relay_url,
+                    endpoint_epoch_ms,
+                });
+            }
+            MobilePeerEvent::InboundFrame { peer_id, raw_json } => {
+                match serde_json::from_slice::<ServerFrame>(&raw_json) {
+                    Ok(ServerFrame::Event(env)) => {
+                        self.handle_incoming_event(&peer_id, env);
+                    }
+                    Ok(ServerFrame::Response(_)) => {}
+                    Err(err) => {
+                        warn!("malformed ServerFrame from peer '{peer_id}': {err}");
+                        let _ = self.peer.disconnect_peer(&peer_id);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -719,24 +662,10 @@ impl MobileMeshClient {
             })?
         };
 
-        let owner_key = match config.seed_hex.take() {
-            Some(mut hex_str) => {
-                let res = decode_strict_64_lower_hex(&hex_str, "seed_hex");
-                volatile_zeroize_string(&mut hex_str);
-                let mut seed = res?;
-                let kp = Ed25519KeyPair::from_secret_bytes(&seed);
-                seed.zeroize();
-                kp
-            }
-            None => Ed25519KeyPair::try_generate().map_err(|err| {
-                FfiError::CryptoError(format!("failed to generate owner keypair: {err}"))
-            })?,
-        };
-
         let relay_config = RelayConfig::from_cli_str(&config.relay_mode)
             .map_err(|err| FfiError::InvalidInput(format!("invalid relay_mode: {err}")))?;
 
-        let timeouts = MeshTimeouts {
+        let timeouts = MobilePeerTimeouts {
             stage1: Duration::from_millis(clamp_timeout(
                 config
                     .stage1_timeout_ms
@@ -774,6 +703,17 @@ impl MobileMeshClient {
             )),
         };
 
+        let peer_config = MobilePeerConfig {
+            seed_hex: config.seed_hex.take(),
+            relay_config,
+            timeouts,
+            rpc_alpn: EPSILON_RPC_ALPN.to_vec(),
+            request_id_prefix: "ios".to_owned(),
+        };
+        let peer = MobileIrohPeer::<ProjectSlug>::new(peer_config, None)?.with_scope_validator(
+            |slug: &ProjectSlug| ProjectSlug::parse(slug.as_str()).map(|_| ()),
+        );
+
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -807,30 +747,29 @@ impl MobileMeshClient {
                 FfiError::InternalState(format!("failed to spawn callback thread: {err}"))
             })?;
 
-        let owner_peer_id = owner_key.peer_id();
-        let owner_pubkey_hex = owner_key.public_key_hex();
+        let owner_pubkey_hex = peer.owner_public_key_hex();
         let owner_identity = MeshOwnerIdentity {
-            peer_id: owner_peer_id.as_str().to_owned(),
+            peer_id: peer.owner_peer_id().as_str().to_owned(),
             public_key_hex: owner_pubkey_hex.clone(),
             short_fingerprint: short_fingerprint(&owner_pubkey_hex),
         };
 
         let inner = Arc::new(MeshInner {
-            owner_key,
-            owner_peer_id,
-            relay_config,
-            timeouts,
+            peer,
             state: StdMutex::new(MeshSharedState {
                 credentials: None,
                 peers: BTreeMap::new(),
-                endpoint: None,
-                running: false,
             }),
-            dial_locks: StdMutex::new(BTreeMap::new()),
-            next_req_id: AtomicU64::new(1),
             cb_tx: StdMutex::new(Some(cb_tx)),
             ui_attachment: StdMutex::new(None),
         });
+
+        let weak_inner = Arc::downgrade(&inner);
+        inner.peer.set_event_callback(Some(Arc::new(move |ev| {
+            if let Some(strong) = weak_inner.upgrade() {
+                strong.handle_peer_event(ev);
+            }
+        })));
 
         let client = Self {
             inner,
@@ -844,14 +783,14 @@ impl MobileMeshClient {
 
     /// Return this client's Ed25519 owner peer ID.
     pub fn owner_peer_id(&self) -> &PeerId {
-        &self.inner.owner_peer_id
+        self.inner.peer.owner_peer_id()
     }
 
     /// Return this client's public owner identity.
     pub fn owner_identity(&self) -> MeshOwnerIdentity {
-        let pk = self.inner.owner_key.public_key_hex();
+        let pk = self.inner.peer.owner_public_key_hex();
         MeshOwnerIdentity {
-            peer_id: self.inner.owner_peer_id.as_str().to_owned(),
+            peer_id: self.inner.peer.owner_peer_id().as_str().to_owned(),
             public_key_hex: pk.clone(),
             short_fingerprint: short_fingerprint(&pk),
         }
@@ -863,71 +802,102 @@ impl MobileMeshClient {
             FfiError::InvalidJson(format!("invalid MeshOwnerCredentialsV2 JSON: {err}"))
         })?;
         let now_ms = current_unix_ms();
-        let validated = validate_credentials_v2(&creds, Some(&self.inner.owner_peer_id), now_ms)?;
+        let validated =
+            validate_credentials_v2(&creds, Some(self.inner.peer.owner_peer_id()), now_ms)?;
 
         let rendezvous_configured = validated.rendezvous.is_some();
         let rendezvous_host = validated.rendezvous.as_ref().map(|r| r.host.clone());
         let owner_cert_expires_at_ms = validated.owner_cert_expires_at_ms;
         let peer_summaries = validated.peer_summaries.clone();
 
-        let active_creds = ActiveCredentials {
+        let contact_card_resolver: Option<ContactCardResolver> =
+            validated.rendezvous.as_ref().map(|rv| {
+                let rv_client = rv.client.clone();
+                let mesh_key = Arc::new(MeshRendezvousKey::from_bytes(*rv.mesh_key.as_bytes()));
+                let ca_pubkey_hex = validated.ca_pubkey_hex.clone();
+                let hook: ContactCardResolver = Arc::new(move |peer_id, cached_epoch| {
+                    let rv_client = rv_client.clone();
+                    let mesh_key = Arc::clone(&mesh_key);
+                    let ca_pubkey_hex = ca_pubkey_hex.clone();
+                    Box::pin(async move {
+                        let card = fetch_verified_contact_card(
+                            &rv_client,
+                            &mesh_key,
+                            &ca_pubkey_hex,
+                            &peer_id,
+                            cached_epoch,
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        Ok(ResolvedContactCard {
+                            direct_addrs: card.direct_addrs,
+                            relay_url: card.relay_url,
+                            endpoint_epoch_ms: card.ts_ms,
+                        })
+                    })
+                });
+                hook
+            });
+
+        let mut mobile_peers = Vec::with_capacity(validated.peers.len());
+        let mut peer_ids = Vec::with_capacity(validated.peers.len());
+        for (entry, expires_at_ms) in validated.peers {
+            peer_ids.push(entry.peer_id.clone());
+            mobile_peers.push(MobilePeerEntry {
+                peer_id: entry.peer_id,
+                direct_addrs: entry.direct_addrs,
+                relay_url: entry.relay_url,
+                endpoint_epoch_ms: entry.endpoint_epoch_ms,
+                cert_expires_at_ms: expires_at_ms,
+            });
+        }
+
+        let active_rv_creds = ActiveRendezvousCredentials {
             ca_pubkey_hex: validated.ca_pubkey_hex,
-            owner_node_cert: creds.owner_node_cert.clone(),
-            owner_cert_expires_at_ms,
-            authorizer: validated.authorizer,
             rendezvous: validated.rendezvous,
         };
 
-        let mut old_conns = Vec::new();
+        self.inner.peer.set_credentials(MobilePeerCredentials {
+            local_cert: creds.owner_node_cert.clone(),
+            local_cert_expires_at_ms: owner_cert_expires_at_ms,
+            authorizer: validated.authorizer.as_inner().clone(),
+            peers: mobile_peers,
+            contact_card_resolver,
+            has_offline_fallback: rendezvous_configured,
+        })?;
+
         {
             let mut state = self.inner.state.lock().map_err(|_| {
                 FfiError::InternalState("mesh client state lock poisoned".to_owned())
             })?;
 
-            // Preserve last_seen_seq for peers that remain configured across credential rotation,
-            // and tear down any existing active connections cleanly.
+            // Preserve last_seen_seq for peers that remain configured across credential rotation.
             let mut prev_seq: BTreeMap<PeerId, u64> = BTreeMap::new();
-            for (pid, mut ps) in std::mem::take(&mut state.peers) {
+            for (pid, ps) in std::mem::take(&mut state.peers) {
                 if let Some(seq) = ps.last_seen_seq {
                     prev_seq.insert(pid, seq);
-                }
-                if let Some(conn) = ps.active.take() {
-                    old_conns.push(conn);
                 }
             }
 
             let mut new_peers = BTreeMap::new();
-            for (entry, expires_at_ms) in validated.peers {
-                let last_seen_seq = prev_seq.remove(&entry.peer_id);
+            for pid in peer_ids {
+                let last_seen_seq = prev_seq.remove(&pid);
                 new_peers.insert(
-                    entry.peer_id.clone(),
-                    PeerState {
-                        entry,
-                        cert_expires_at_ms: expires_at_ms,
-                        status: ConnectionStatus::Disconnected,
+                    pid,
+                    PeerEventCursor {
                         last_seen_seq,
                         subscribed: false,
-                        active: None,
                     },
                 );
             }
 
-            state.credentials = Some(active_creds);
+            state.credentials = Some(active_rv_creds);
             state.peers = new_peers;
         }
 
-        for conn in old_conns {
-            conn.close_and_abort(
-                VarInt::from_u32(0),
-                b"credentials rotated",
-                "credentials rotated",
-                false,
-            );
-        }
-
-        let pk = self.inner.owner_key.public_key_hex();
+        let pk = self.inner.peer.owner_public_key_hex();
         Ok(MeshIdentitySummary {
-            owner_peer_id: self.inner.owner_peer_id.as_str().to_owned(),
+            owner_peer_id: self.inner.peer.owner_peer_id().as_str().to_owned(),
             owner_public_key_hex: pk.clone(),
             short_fingerprint: short_fingerprint(&pk),
             cert_expires_at_ms: owner_cert_expires_at_ms,
@@ -942,7 +912,8 @@ impl MobileMeshClient {
     /// mark the mesh client running.
     pub fn resume(&self) -> Result<MeshLifecycleResponse, FfiError> {
         let rt = self.runtime_ref()?;
-        rt.block_on(resume_inner(Arc::clone(&self.inner)))
+        let running = rt.block_on(self.inner.peer.resume())?;
+        Ok(MeshLifecycleResponse { running })
     }
 
     /// Gracefully suspend the client for iOS background transition:
@@ -951,26 +922,15 @@ impl MobileMeshClient {
     /// 3. Cleanly close and drop the `iroh::Endpoint` (bounded 1.5s) so zero UDP FDs leak.
     pub fn suspend(&self) -> Result<MeshLifecycleResponse, FfiError> {
         let rt = self.runtime_ref()?;
-        rt.block_on(suspend_inner(Arc::clone(&self.inner)))
+        let running = rt.block_on(self.inner.peer.suspend())?;
+        Ok(MeshLifecycleResponse { running })
     }
 
     /// Inform the active `iroh::Endpoint` of a network interface change (e.g. Wi-Fi <-> Cellular).
     pub fn notify_network_change(&self) -> Result<NetworkChangeResponse, FfiError> {
         let rt = self.runtime_ref()?;
-        rt.block_on(async {
-            let ep = {
-                let state = self.inner.state.lock().map_err(|_| {
-                    FfiError::InternalState("mesh client state lock poisoned".to_owned())
-                })?;
-                state.endpoint.clone()
-            };
-            if let Some(endpoint) = ep {
-                endpoint.network_change().await;
-                Ok(NetworkChangeResponse { notified: true })
-            } else {
-                Ok(NetworkChangeResponse { notified: false })
-            }
-        })
+        let notified = rt.block_on(self.inner.peer.notify_network_change())?;
+        Ok(NetworkChangeResponse { notified })
     }
 
     /// Execute the 4-stage dial cascade for `peer_id` (warm reuse -> direct+cached relay ->
@@ -979,51 +939,23 @@ impl MobileMeshClient {
         let peer_id = PeerId::parse(peer_id_raw)
             .map_err(|err| FfiError::InvalidInput(format!("invalid peer_id: {err}")))?;
         let rt = self.runtime_ref()?;
-        rt.block_on(connect_peer_inner(Arc::clone(&self.inner), peer_id))
+        let info = rt.block_on(self.inner.peer.connect_peer(&peer_id))?;
+        Ok(PeerConnectionInfo {
+            peer_id: info.peer_id.as_str().to_owned(),
+            transport_path: transport_path_str(info.transport_path).to_owned(),
+            rtt_ms: info.rtt_ms,
+            active_addr: info.active_addr,
+            protocol_version: info.protocol_version,
+            daemon_version: info.daemon_version,
+            cert_expires_at_ms: info.cert_expires_at_ms,
+        })
     }
 
     /// Cleanly disconnect an active `/epsilon/rpc/1` stream to `peer_id` (preserving `last_seen_seq`).
     pub fn disconnect_peer(&self, peer_id_raw: &str) -> Result<DisconnectPeerResponse, FfiError> {
         let peer_id = PeerId::parse(peer_id_raw)
             .map_err(|err| FfiError::InvalidInput(format!("invalid peer_id: {err}")))?;
-        let (removed, cert_exp) = {
-            let mut state = self.inner.state.lock().map_err(|_| {
-                FfiError::InternalState("mesh client state lock poisoned".to_owned())
-            })?;
-            let Some(peer) = state.peers.get_mut(&peer_id) else {
-                return Err(FfiError::InvalidInput(format!(
-                    "unknown peer_id '{peer_id}'"
-                )));
-            };
-            let active = peer.active.take();
-            if peer.status != ConnectionStatus::Revoked {
-                peer.status = ConnectionStatus::Disconnected;
-            }
-            (active, peer.cert_expires_at_ms)
-        };
-
-        let disconnected = if let Some(conn) = removed {
-            conn.close_and_abort(
-                VarInt::from_u32(0),
-                b"disconnected by client",
-                "disconnected by client",
-                false,
-            );
-            self.inner.emit_event(MeshCallbackEvent::ConnectionState {
-                peer_id: peer_id.as_str().to_owned(),
-                state: ConnectionStatus::Disconnected.as_str().to_owned(),
-                phase: Some("disconnected".to_owned()),
-                transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-                rtt_ms: None,
-                active_addr: None,
-                cert_expires_at_ms: Some(cert_exp),
-                error: None,
-            });
-            true
-        } else {
-            false
-        };
-
+        let disconnected = self.inner.peer.disconnect_peer(&peer_id)?;
         Ok(DisconnectPeerResponse {
             peer_id: peer_id.as_str().to_owned(),
             disconnected,
@@ -1059,13 +991,20 @@ impl MobileMeshClient {
             timeout_ms.min(MAX_RPC_TIMEOUT_MS)
         };
         let rt = self.runtime_ref()?;
-        rt.block_on(rpc_call_inner(
-            Arc::clone(&self.inner),
-            peer_id,
+        let response = rt.block_on(self.inner.peer.rpc_call(
+            &peer_id,
             method.to_owned(),
             params,
             Duration::from_millis(effective_timeout_ms),
-        ))
+        ))?;
+        match response.outcome {
+            RpcOutcome::Ok(val) => Ok(val),
+            RpcOutcome::Err(rpc_err) => Err(FfiError::RpcError {
+                rpc_code: rpc_err.code,
+                message: rpc_err.message,
+                data: rpc_err.data,
+            }),
+        }
     }
 
     /// Subscribe to sequenced daemon events on `peer_id` via `events.subscribe` over `/epsilon/rpc/1`.
@@ -1083,6 +1022,13 @@ impl MobileMeshClient {
         let scope: EventScope = serde_json::from_str(scope_json)
             .map_err(|err| FfiError::InvalidJson(format!("invalid EventScope JSON: {err}")))?;
 
+        let status = self.inner.peer.peer_status(&peer_id)?;
+        if status == MobilePeerConnectionStatus::Revoked {
+            return Err(FfiError::Revoked(format!(
+                "peer '{peer_id}' revoked this device"
+            )));
+        }
+
         let effective_after_seq = {
             let mut state = self.inner.state.lock().map_err(|_| {
                 FfiError::InternalState("mesh client state lock poisoned".to_owned())
@@ -1092,11 +1038,6 @@ impl MobileMeshClient {
                     "unknown peer_id '{peer_id}'"
                 )));
             };
-            if peer.status == ConnectionStatus::Revoked {
-                return Err(FfiError::Revoked(format!(
-                    "peer '{peer_id}' revoked this device"
-                )));
-            }
             peer.subscribed = true;
             after_seq.or(peer.last_seen_seq)
         };
@@ -1107,15 +1048,20 @@ impl MobileMeshClient {
         }
 
         let rt = self.runtime_ref()?;
-        let ack = rt.block_on(rpc_call_inner(
-            Arc::clone(&self.inner),
-            peer_id,
+        let response = rt.block_on(self.inner.peer.rpc_call(
+            &peer_id,
             "events.subscribe".to_owned(),
             params,
             Duration::from_millis(DEFAULT_RPC_TIMEOUT_MS),
         ))?;
-
-        Ok(ack)
+        match response.outcome {
+            RpcOutcome::Ok(val) => Ok(val),
+            RpcOutcome::Err(rpc_err) => Err(FfiError::RpcError {
+                rpc_code: rpc_err.code,
+                message: rpc_err.message,
+                data: rpc_err.data,
+            }),
+        }
     }
 
     /// Stop forwarding live `daemon_event` callbacks for `peer_id` while preserving `last_seen_seq`.
@@ -1147,37 +1093,29 @@ impl MobileMeshClient {
     pub fn peer_telemetry(&self, peer_id_raw: &str) -> Result<PeerTelemetrySnapshot, FfiError> {
         let peer_id = PeerId::parse(peer_id_raw)
             .map_err(|err| FfiError::InvalidInput(format!("invalid peer_id: {err}")))?;
-        let state =
-            self.inner.state.lock().map_err(|_| {
+        let telemetry = self.inner.peer.peer_telemetry(&peer_id)?;
+        let (last_seen_seq, subscribed) = {
+            let state = self.inner.state.lock().map_err(|_| {
                 FfiError::InternalState("mesh client state lock poisoned".to_owned())
             })?;
-        let Some(peer) = state.peers.get(&peer_id) else {
-            return Err(FfiError::InvalidInput(format!(
-                "unknown peer_id '{peer_id}'"
-            )));
+            state
+                .peers
+                .get(&peer_id)
+                .map(|p| (p.last_seen_seq, p.subscribed))
+                .unwrap_or((None, false))
         };
-        let telemetry = peer
-            .active
-            .as_ref()
-            .filter(|a| a.is_healthy())
-            .map(|a| inspect_connection_telemetry(&a.conn))
-            .unwrap_or(PeerConnectionTelemetry {
-                transport_path: TransportPath::Unreachable,
-                rtt_ms: None,
-                active_addr: None,
-            });
         Ok(PeerTelemetrySnapshot {
-            peer_id: peer_id.as_str().to_owned(),
-            state: peer.status.as_str().to_owned(),
+            peer_id: telemetry.peer_id.as_str().to_owned(),
+            state: telemetry.status.as_str().to_owned(),
             transport_path: transport_path_str(telemetry.transport_path).to_owned(),
             rtt_ms: telemetry.rtt_ms,
             active_addr: telemetry.active_addr,
-            last_seen_seq: peer.last_seen_seq,
-            subscribed: peer.subscribed,
-            endpoint_epoch_ms: peer.entry.endpoint_epoch_ms,
-            direct_addrs: peer.entry.direct_addrs.clone(),
-            relay_url: peer.entry.relay_url.clone(),
-            cert_expires_at_ms: peer.cert_expires_at_ms,
+            last_seen_seq,
+            subscribed,
+            endpoint_epoch_ms: telemetry.endpoint_epoch_ms,
+            direct_addrs: telemetry.direct_addrs,
+            relay_url: telemetry.relay_url,
+            cert_expires_at_ms: telemetry.cert_expires_at_ms,
         })
     }
 
@@ -1240,7 +1178,7 @@ impl MobileMeshClient {
     /// Sign and self-verify an owner Attention Inbox approval decision (`[D70]`) using this
     /// client's Ed25519 owner key.
     pub fn sign_approval(&self, request_json: &str) -> Result<SignApprovalResponse, FfiError> {
-        sign_approval_with_key(&self.inner.owner_key, request_json)
+        sign_approval_with_key(self.inner.peer.owner_key(), request_json)
     }
 
     /// Attach (or detach when `ui_model` is `None`) an [`EpsilonUiModel`] so inbound mesh
@@ -1275,21 +1213,16 @@ impl MobileMeshClient {
         }
 
         if let Some(att) = new_att {
-            let peer_statuses: Vec<(PeerId, UiConnectionStatus)> = {
-                if let Ok(state) = self.inner.state.lock() {
-                    state
-                        .peers
-                        .iter()
-                        .map(|(pid, peer)| {
-                            let status =
-                                map_mesh_state_to_connection_status(peer.status.as_str(), None);
-                            (pid.clone(), status)
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                }
-            };
+            let peer_statuses: Vec<(PeerId, UiConnectionStatus)> = self
+                .inner
+                .peer
+                .all_peer_statuses()
+                .into_iter()
+                .map(|(pid, st)| {
+                    let status = map_mesh_state_to_connection_status(st.as_str(), None);
+                    (pid, status)
+                })
+                .collect();
             for (pid, status) in peer_statuses {
                 att.apply_wire(UiWireInput::ConnectionChanged {
                     peer_id: Some(pid),
@@ -1341,9 +1274,10 @@ impl Drop for MobileMeshClient {
         // 2. Suspend active connections & endpoint and shut down Tokio runtime so zero tasks
         //    can produce events or touch callback channels or UI attachments.
         if let Some(rt) = self.runtime.take() {
-            let _ = rt.block_on(suspend_inner(Arc::clone(&self.inner)));
+            let _ = rt.block_on(self.inner.peer.suspend());
             rt.shutdown_timeout(Duration::from_secs(2));
         }
+        self.inner.peer.set_event_callback(None);
 
         // 3. Close the legacy mesh callback channel and join its dispatcher thread.
         if let Ok(mut tx_slot) = self.inner.cb_tx.lock() {
@@ -1586,7 +1520,7 @@ async fn pair_v3_join_inner(
         _ => None,
     };
 
-    let joiner_peer_id = inner.owner_peer_id.clone();
+    let joiner_peer_id = inner.peer.owner_peer_id().clone();
     if joiner_peer_id == payload.host_peer_id {
         return Err(FfiError::InvalidInput(
             "refusing to pair node with itself".to_owned(),
@@ -1610,21 +1544,10 @@ async fn pair_v3_join_inner(
         addr = addr.with_relay_url(RelayUrl::from(url));
     }
 
-    let existing_ep = {
-        let state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        if state.running {
-            state.endpoint.clone()
-        } else {
-            None
-        }
-    };
-    let (endpoint, ephemeral_endpoint) = match existing_ep {
+    let (endpoint, ephemeral_endpoint) = match inner.peer.active_endpoint() {
         Some(ep) => (ep, false),
         None => {
-            let ep = bind_client_endpoint(&inner.owner_key, &inner.relay_config).await?;
+            let ep = inner.peer.bind_ephemeral_endpoint().await?;
             (ep, true)
         }
     };
@@ -2061,973 +1984,7 @@ fn validate_rendezvous_url(raw: &str) -> Result<String, FfiError> {
     Ok(trimmed.trim_end_matches('/').to_owned())
 }
 
-async fn bind_client_endpoint(
-    owner_key: &Ed25519KeyPair,
-    relay_config: &RelayConfig,
-) -> Result<Endpoint, FfiError> {
-    let iroh_secret = owner_key.to_iroh_secret_key();
-    let endpoint = match relay_config {
-        RelayConfig::DisabledLocalOnly => Endpoint::builder(presets::Minimal)
-            .secret_key(iroh_secret)
-            .alpns(vec![])
-            .clear_ip_transports()
-            .bind_addr((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|err| {
-                FfiError::TransportError(format!("failed to configure local bind addr: {err}"))
-            })?
-            .relay_mode(RelayMode::Disabled)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .net_report_config(NetReportConfig::minimal())
-            .bind()
-            .await
-            .map_err(|err| {
-                FfiError::TransportError(format!("failed to bind local iroh endpoint: {err}"))
-            })?,
-        RelayConfig::Custom(url) => {
-            let relay_url = RelayUrl::from(url.clone());
-            Endpoint::builder(presets::Minimal)
-                .secret_key(iroh_secret)
-                .alpns(vec![])
-                .relay_mode(RelayMode::custom([relay_url]))
-                .portmapper_config(PortmapperConfig::Disabled)
-                .bind()
-                .await
-                .map_err(|err| {
-                    FfiError::TransportError(format!(
-                        "failed to bind custom-relay iroh endpoint: {err}"
-                    ))
-                })?
-        }
-        RelayConfig::PublicDefault => Endpoint::builder(presets::N0)
-            .secret_key(iroh_secret)
-            .alpns(vec![])
-            .relay_mode(RelayMode::Default)
-            .portmapper_config(PortmapperConfig::Disabled)
-            .bind()
-            .await
-            .map_err(|err| {
-                FfiError::TransportError(format!(
-                    "failed to bind public-relay iroh endpoint: {err}"
-                ))
-            })?,
-    };
-    Ok(endpoint)
-}
-
-async fn resume_inner(inner: Arc<MeshInner>) -> Result<MeshLifecycleResponse, FfiError> {
-    {
-        let state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        if state.running && state.endpoint.is_some() {
-            return Ok(MeshLifecycleResponse { running: true });
-        }
-    }
-
-    let endpoint = bind_client_endpoint(&inner.owner_key, &inner.relay_config).await?;
-    let mut displaced: Option<Endpoint> = None;
-    {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        if state.running && state.endpoint.is_some() {
-            displaced = Some(endpoint);
-        } else {
-            state.endpoint = Some(endpoint);
-            state.running = true;
-        }
-    }
-    if let Some(extra) = displaced {
-        let _ = tokio::time::timeout(Duration::from_secs(1), extra.close()).await;
-    }
-
-    Ok(MeshLifecycleResponse { running: true })
-}
-
-async fn suspend_inner(inner: Arc<MeshInner>) -> Result<MeshLifecycleResponse, FfiError> {
-    // 1. Bounded drain for in-flight RPC calls (default 1.5s).
-    let drain_deadline = tokio::time::Instant::now() + inner.timeouts.suspend_drain;
-    loop {
-        let in_flight: usize = {
-            let state = inner.state.lock().map_err(|_| {
-                FfiError::InternalState("mesh client state lock poisoned".to_owned())
-            })?;
-            state
-                .peers
-                .values()
-                .filter_map(|p| p.active.as_ref())
-                .map(|a| a.in_flight.load(Ordering::Acquire))
-                .sum()
-        };
-        if in_flight == 0 || tokio::time::Instant::now() >= drain_deadline {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-
-    // 2. Evict all active peer connections (preserving `last_seen_seq` cursors and terminal `Revoked`
-    //    states!) and take the endpoint for clean shutdown.
-    let mut conns_to_close = Vec::new();
-    let mut events_to_emit = Vec::new();
-    let endpoint_to_close = {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        state.running = false;
-        for (pid, peer) in state.peers.iter_mut() {
-            if let Some(active) = peer.active.take() {
-                conns_to_close.push(active);
-                if peer.status != ConnectionStatus::Revoked {
-                    peer.status = ConnectionStatus::Disconnected;
-                    events_to_emit.push(MeshCallbackEvent::ConnectionState {
-                        peer_id: pid.as_str().to_owned(),
-                        state: ConnectionStatus::Disconnected.as_str().to_owned(),
-                        phase: Some("suspended".to_owned()),
-                        transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-                        rtt_ms: None,
-                        active_addr: None,
-                        cert_expires_at_ms: Some(peer.cert_expires_at_ms),
-                        error: None,
-                    });
-                }
-            }
-        }
-        state.endpoint.take()
-    };
-
-    for conn in conns_to_close {
-        conn.close_and_abort(VarInt::from_u32(0), b"suspended", "client suspended", false);
-    }
-    for ev in events_to_emit {
-        inner.emit_event(ev);
-    }
-
-    // 3. Close and drop the iroh::Endpoint within bounded 1.5s timeout so zero UDP FDs leak.
-    if let Some(endpoint) = endpoint_to_close {
-        let _ = tokio::time::timeout(Duration::from_millis(1_500), endpoint.close()).await;
-        drop(endpoint);
-    }
-
-    Ok(MeshLifecycleResponse { running: false })
-}
-
-enum DialOutcome {
-    Connected(Box<DialedStream>),
-    Revoked(String),
-    UntrustedServer(String),
-    Failed(String),
-}
-
-struct DialedStream {
-    conn: Connection,
-    send: SendStream,
-    recv: RecvStream,
-    meta: NegotiatedRpcStreamMeta,
-}
-
-async fn connect_peer_inner(
-    inner: Arc<MeshInner>,
-    peer_id: PeerId,
-) -> Result<PeerConnectionInfo, FfiError> {
-    let dial_lock = inner.dial_lock_for(&peer_id);
-    let _singleflight = dial_lock.lock().await;
-
-    // Stage 0: Check preconditions, terminal Revoked state, and warm healthy stream reuse.
-    let (
-        endpoint,
-        local_cert,
-        authorizer,
-        ca_pubkey_hex,
-        rv_info,
-        cached_addrs,
-        cached_relay,
-        cached_epoch,
-        cert_expires_at_ms,
-        stale_conn,
-    ) = {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-
-        let Some(endpoint) = state.endpoint.clone().filter(|_| state.running) else {
-            return Err(FfiError::NotConnected(
-                "mesh client is suspended; call resume() before connecting".to_owned(),
-            ));
-        };
-        let Some(ref creds) = state.credentials else {
-            return Err(FfiError::NotConfigured(
-                "mesh credentials not configured; call apply_credentials() first".to_owned(),
-            ));
-        };
-        if current_unix_ms() >= creds.owner_cert_expires_at_ms {
-            return Err(FfiError::VerificationFailed(
-                "local owner_node_cert has expired; re-pairing or renewal required".to_owned(),
-            ));
-        }
-        let local_cert = creds.owner_node_cert.clone();
-        let authorizer = creds.authorizer.clone();
-        let ca_pubkey_hex = creds.ca_pubkey_hex.clone();
-        let rv_info = creds.rendezvous.as_ref().map(|rv| {
-            (
-                rv.client.clone(),
-                MeshRendezvousKey::from_bytes(*rv.mesh_key.as_bytes()),
-            )
-        });
-
-        let Some(peer) = state.peers.get_mut(&peer_id) else {
-            return Err(FfiError::InvalidInput(format!(
-                "unknown peer_id '{peer_id}'"
-            )));
-        };
-
-        if peer.status == ConnectionStatus::Revoked {
-            return Err(FfiError::Revoked(format!(
-                "peer '{peer_id}' revoked this device; re-pairing required"
-            )));
-        }
-
-        // Stage 0: reuse warm healthy stream if present.
-        if let Some(ref active) = peer.active
-            && active.is_healthy()
-        {
-            let telemetry = inspect_connection_telemetry(&active.conn);
-            return Ok(PeerConnectionInfo {
-                peer_id: peer_id.as_str().to_owned(),
-                transport_path: transport_path_str(telemetry.transport_path).to_owned(),
-                rtt_ms: telemetry.rtt_ms,
-                active_addr: telemetry.active_addr,
-                protocol_version: active.meta.protocol_version,
-                daemon_version: active.meta.daemon_version.clone(),
-                cert_expires_at_ms: peer.cert_expires_at_ms,
-            });
-        }
-
-        // Evict zombie/broken stream unconditionally.
-        let stale_conn = peer.active.take();
-        peer.status = ConnectionStatus::Connecting;
-        (
-            endpoint,
-            local_cert,
-            authorizer,
-            ca_pubkey_hex,
-            rv_info,
-            peer.entry.direct_addrs.clone(),
-            peer.entry.relay_url.clone(),
-            peer.entry.endpoint_epoch_ms,
-            peer.cert_expires_at_ms,
-            stale_conn,
-        )
-    };
-
-    if let Some(stale) = stale_conn {
-        stale.close_and_abort(
-            VarInt::from_u32(0),
-            b"evicting stale stream",
-            "evicting stale stream",
-            false,
-        );
-    }
-
-    let relay_allowed = !matches!(inner.relay_config, RelayConfig::DisabledLocalOnly);
-    let iroh_pk = peer_id_to_iroh_pk(&peer_id)?;
-    let mut last_error = String::from("no reachable endpoints for peer");
-    let mut latest_relay = cached_relay.clone();
-
-    // Stage 1: Direct + cached relay QUIC dial.
-    if !cached_addrs.is_empty() || (relay_allowed && cached_relay.is_some()) {
-        inner.emit_event(MeshCallbackEvent::ConnectionState {
-            peer_id: peer_id.as_str().to_owned(),
-            state: ConnectionStatus::Connecting.as_str().to_owned(),
-            phase: Some("direct_dial".to_owned()),
-            transport_path: transport_path_str(TransportPath::Unknown).to_owned(),
-            rtt_ms: None,
-            active_addr: None,
-            cert_expires_at_ms: Some(cert_expires_at_ms),
-            error: None,
-        });
-
-        let addr = build_endpoint_addr(
-            iroh_pk,
-            &cached_addrs,
-            if relay_allowed {
-                cached_relay.as_deref()
-            } else {
-                None
-            },
-        );
-        match dial_and_handshake(
-            &endpoint,
-            addr,
-            &peer_id,
-            &local_cert,
-            &authorizer,
-            inner.timeouts.stage1,
-            inner.timeouts.handshake,
-        )
-        .await
-        {
-            DialOutcome::Connected(dialed) => {
-                return install_connected_stream(inner, peer_id, *dialed, cert_expires_at_ms);
-            }
-            DialOutcome::Revoked(msg) => {
-                mark_peer_revoked(&inner, &peer_id, cert_expires_at_ms, &msg);
-                return Err(FfiError::Revoked(msg));
-            }
-            DialOutcome::UntrustedServer(msg) => {
-                mark_peer_disconnected(&inner, &peer_id, cert_expires_at_ms, &msg);
-                return Err(FfiError::VerificationFailed(msg));
-            }
-            DialOutcome::Failed(msg) => {
-                last_error = msg;
-            }
-        }
-    }
-
-    // Stage 2: Rendezvous /v2 ContactCard fallback -> immediate direct QUIC dial.
-    if let Some((ref rv_client, ref mesh_key)) = rv_info {
-        inner.emit_event(MeshCallbackEvent::ConnectionState {
-            peer_id: peer_id.as_str().to_owned(),
-            state: ConnectionStatus::Connecting.as_str().to_owned(),
-            phase: Some("fetching_contact_card".to_owned()),
-            transport_path: transport_path_str(TransportPath::Unknown).to_owned(),
-            rtt_ms: None,
-            active_addr: None,
-            cert_expires_at_ms: Some(cert_expires_at_ms),
-            error: None,
-        });
-
-        match fetch_and_apply_contact_card(
-            &inner,
-            rv_client,
-            mesh_key,
-            &ca_pubkey_hex,
-            &peer_id,
-            cached_epoch,
-        )
-        .await
-        {
-            Ok(card) => {
-                latest_relay = card.relay_url.clone().or(latest_relay);
-                inner.emit_event(MeshCallbackEvent::ConnectionState {
-                    peer_id: peer_id.as_str().to_owned(),
-                    state: ConnectionStatus::Connecting.as_str().to_owned(),
-                    phase: Some("direct_dial_after_card".to_owned()),
-                    transport_path: transport_path_str(TransportPath::Unknown).to_owned(),
-                    rtt_ms: None,
-                    active_addr: None,
-                    cert_expires_at_ms: Some(cert_expires_at_ms),
-                    error: None,
-                });
-
-                let addr = build_endpoint_addr(
-                    iroh_pk,
-                    &card.direct_addrs,
-                    if relay_allowed {
-                        card.relay_url.as_deref()
-                    } else {
-                        None
-                    },
-                );
-                match dial_and_handshake(
-                    &endpoint,
-                    addr,
-                    &peer_id,
-                    &local_cert,
-                    &authorizer,
-                    inner.timeouts.stage2,
-                    inner.timeouts.handshake,
-                )
-                .await
-                {
-                    DialOutcome::Connected(dialed) => {
-                        return install_connected_stream(
-                            inner,
-                            peer_id,
-                            *dialed,
-                            cert_expires_at_ms,
-                        );
-                    }
-                    DialOutcome::Revoked(msg) => {
-                        mark_peer_revoked(&inner, &peer_id, cert_expires_at_ms, &msg);
-                        return Err(FfiError::Revoked(msg));
-                    }
-                    DialOutcome::UntrustedServer(msg) => {
-                        mark_peer_disconnected(&inner, &peer_id, cert_expires_at_ms, &msg);
-                        return Err(FfiError::VerificationFailed(msg));
-                    }
-                    DialOutcome::Failed(msg) => {
-                        last_error = msg;
-                    }
-                }
-            }
-            Err(err) => {
-                last_error = format!("{last_error}; ContactCard fallback failed: {err}");
-            }
-        }
-    }
-
-    // Stage 3: Pure relay fallback (if relay enabled and peer has a relay_url).
-    if relay_allowed && let Some(ref relay_url) = latest_relay {
-        inner.emit_event(MeshCallbackEvent::ConnectionState {
-            peer_id: peer_id.as_str().to_owned(),
-            state: ConnectionStatus::Connecting.as_str().to_owned(),
-            phase: Some("relay_fallback".to_owned()),
-            transport_path: transport_path_str(TransportPath::Relay).to_owned(),
-            rtt_ms: None,
-            active_addr: Some(relay_url.clone()),
-            cert_expires_at_ms: Some(cert_expires_at_ms),
-            error: None,
-        });
-
-        let addr = build_endpoint_addr(iroh_pk, &[], Some(relay_url.as_str()));
-        match dial_and_handshake(
-            &endpoint,
-            addr,
-            &peer_id,
-            &local_cert,
-            &authorizer,
-            inner.timeouts.stage3,
-            inner.timeouts.handshake,
-        )
-        .await
-        {
-            DialOutcome::Connected(dialed) => {
-                return install_connected_stream(inner, peer_id, *dialed, cert_expires_at_ms);
-            }
-            DialOutcome::Revoked(msg) => {
-                mark_peer_revoked(&inner, &peer_id, cert_expires_at_ms, &msg);
-                return Err(FfiError::Revoked(msg));
-            }
-            DialOutcome::UntrustedServer(msg) => {
-                mark_peer_disconnected(&inner, &peer_id, cert_expires_at_ms, &msg);
-                return Err(FfiError::VerificationFailed(msg));
-            }
-            DialOutcome::Failed(msg) => {
-                last_error = msg;
-            }
-        }
-    }
-
-    // All stages failed: transition to OfflineNote (if Rendezvous configured) or Disconnected.
-    let final_status = if rv_info.is_some() {
-        ConnectionStatus::OfflineNote
-    } else {
-        ConnectionStatus::Disconnected
-    };
-    if let Ok(mut state) = inner.state.lock()
-        && let Some(peer) = state.peers.get_mut(&peer_id)
-        && peer.status != ConnectionStatus::Revoked
-    {
-        peer.status = final_status;
-    }
-    inner.emit_event(MeshCallbackEvent::ConnectionState {
-        peer_id: peer_id.as_str().to_owned(),
-        state: final_status.as_str().to_owned(),
-        phase: Some("unreachable".to_owned()),
-        transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-        rtt_ms: None,
-        active_addr: None,
-        cert_expires_at_ms: Some(cert_expires_at_ms),
-        error: Some(last_error.clone()),
-    });
-
-    Err(FfiError::TransportError(last_error))
-}
-
-async fn dial_and_handshake(
-    endpoint: &Endpoint,
-    addr: EndpointAddr,
-    expected_peer_id: &PeerId,
-    local_cert: &SignedNodeCert,
-    authorizer: &MeshNodeAuthorizer,
-    dial_timeout: Duration,
-    handshake_timeout: Duration,
-) -> DialOutcome {
-    let conn =
-        match tokio::time::timeout(dial_timeout, endpoint.connect(addr, EPSILON_RPC_ALPN)).await {
-            Ok(Ok(conn)) => conn,
-            Ok(Err(err)) => return DialOutcome::Failed(format!("QUIC connect failed: {err}")),
-            Err(_) => {
-                return DialOutcome::Failed(format!(
-                    "QUIC connect timed out after {}ms",
-                    dial_timeout.as_millis()
-                ));
-            }
-        };
-
-    let (mut send, mut recv) = match tokio::time::timeout(handshake_timeout, conn.open_bi()).await {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(err)) => {
-            if is_revocation_close_reason(conn.close_reason()) {
-                return DialOutcome::Revoked(format!("peer revoked this device: {err}"));
-            }
-            conn.close(VarInt::from_u32(0), b"open_bi failed");
-            return DialOutcome::Failed(format!("open_bi failed: {err}"));
-        }
-        Err(_) => {
-            conn.close(VarInt::from_u32(0), b"open_bi timeout");
-            return DialOutcome::Failed("open_bi timed out".to_owned());
-        }
-    };
-
-    let now_ms = current_unix_ms();
-    match perform_rpc_stream_client_handshake(
-        &conn,
-        &mut send,
-        &mut recv,
-        local_cert,
-        authorizer,
-        vec![],
-        None,
-        now_ms,
-        handshake_timeout,
-    )
-    .await
-    {
-        Ok(meta) => {
-            if meta.remote_peer_id != *expected_peer_id {
-                conn.close(IROH_ERR_UNAUTHORIZED, b"peer_id mismatch");
-                return DialOutcome::UntrustedServer(format!(
-                    "TLS remote peer '{}' does not match expected '{expected_peer_id}'",
-                    meta.remote_peer_id
-                ));
-            }
-            DialOutcome::Connected(Box::new(DialedStream {
-                conn,
-                send,
-                recv,
-                meta,
-            }))
-        }
-        Err(BusError::Unauthorized(msg)) => {
-            let lowered = msg.to_ascii_lowercase();
-            let remote_rejected = lowered.contains("rejected /epsilon/rpc/1 handshake")
-                && (lowered.contains("(revoked)") || lowered.contains("(unauthorized)"));
-            let close_revoked = is_revocation_close_reason(conn.close_reason());
-            conn.close(IROH_ERR_UNAUTHORIZED, b"handshake unauthorized");
-            if remote_rejected || close_revoked {
-                DialOutcome::Revoked(msg)
-            } else {
-                DialOutcome::UntrustedServer(msg)
-            }
-        }
-        Err(err) => {
-            let close_revoked = is_revocation_close_reason(conn.close_reason());
-            conn.close(VarInt::from_u32(0), b"handshake failed");
-            if close_revoked {
-                DialOutcome::Revoked(format!("peer revoked this device during handshake: {err}"))
-            } else {
-                DialOutcome::Failed(format!("rpc handshake failed: {err}"))
-            }
-        }
-    }
-}
-
-fn install_connected_stream(
-    inner: Arc<MeshInner>,
-    peer_id: PeerId,
-    dialed: DialedStream,
-    cert_expires_at_ms: u64,
-) -> Result<PeerConnectionInfo, FfiError> {
-    let DialedStream {
-        conn,
-        send,
-        recv,
-        meta,
-    } = dialed;
-
-    let telemetry = inspect_connection_telemetry(&conn);
-    let conn_info = PeerConnectionInfo {
-        peer_id: peer_id.as_str().to_owned(),
-        transport_path: transport_path_str(telemetry.transport_path).to_owned(),
-        rtt_ms: telemetry.rtt_ms,
-        active_addr: telemetry.active_addr.clone(),
-        protocol_version: meta.protocol_version,
-        daemon_version: meta.daemon_version.clone(),
-        cert_expires_at_ms,
-    };
-
-    // Sanitize post-auth advertised endpoints from the authenticated remote server.
-    let valid_adv_addrs: Vec<String> = meta
-        .advertised_addrs
-        .iter()
-        .filter_map(|raw| {
-            let sock = raw.parse::<SocketAddr>().ok()?;
-            if sock.ip().is_unspecified() || sock.port() == 0 {
-                return None;
-            }
-            Some(sock.to_string())
-        })
-        .take(MAX_CONTACT_DIRECT_ADDRS)
-        .collect();
-    let valid_adv_relay = meta
-        .advertised_relay_url
-        .as_deref()
-        .filter(|u| validate_http_relay_url(u).is_ok())
-        .map(ToOwned::to_owned);
-
-    let (request_tx, request_rx) = tokio_mpsc::channel::<RpcRequest>(OUTBOUND_RPC_QUEUE_CAPACITY);
-    let pending = Arc::new(StdMutex::new(PendingRpcMap::new()));
-    let alive = Arc::new(AtomicBool::new(true));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-
-    let writer_alive = Arc::clone(&alive);
-    let writer_conn = conn.clone();
-    let writer_handle = tokio::spawn(async move {
-        run_rpc_writer(send, request_rx, writer_alive, writer_conn).await;
-    });
-
-    let reader_inner = Arc::clone(&inner);
-    let reader_peer_id = peer_id.clone();
-    let reader_conn = conn.clone();
-    let reader_pending = Arc::clone(&pending);
-    let reader_alive = Arc::clone(&alive);
-    let reader_handle = tokio::spawn(async move {
-        run_rpc_reader(
-            reader_inner,
-            reader_peer_id,
-            recv,
-            reader_conn,
-            reader_pending,
-            reader_alive,
-            cert_expires_at_ms,
-        )
-        .await;
-    });
-
-    let mut endpoints_event: Option<MeshCallbackEvent> = None;
-    {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        let Some(peer) = state.peers.get_mut(&peer_id) else {
-            return Err(FfiError::InvalidInput(format!(
-                "peer '{peer_id}' removed during connect"
-            )));
-        };
-
-        let mut updated = false;
-        if !valid_adv_addrs.is_empty() && valid_adv_addrs != peer.entry.direct_addrs {
-            peer.entry.direct_addrs = valid_adv_addrs;
-            updated = true;
-        }
-        if valid_adv_relay.is_some() && valid_adv_relay != peer.entry.relay_url {
-            peer.entry.relay_url = valid_adv_relay;
-            updated = true;
-        }
-        if updated {
-            let now_ms = current_unix_ms();
-            peer.entry.endpoint_epoch_ms = peer.entry.endpoint_epoch_ms.max(now_ms);
-            endpoints_event = Some(MeshCallbackEvent::PeerEndpointsUpdated {
-                peer_id: peer_id.as_str().to_owned(),
-                direct_addrs: peer.entry.direct_addrs.clone(),
-                relay_url: peer.entry.relay_url.clone(),
-                endpoint_epoch_ms: peer.entry.endpoint_epoch_ms,
-            });
-        }
-
-        peer.status = ConnectionStatus::Connected;
-        peer.active = Some(ActivePeerConnection {
-            conn,
-            meta,
-            request_tx,
-            pending,
-            writer_handle,
-            reader_handle,
-            alive,
-            in_flight,
-        });
-    }
-
-    if let Some(ev) = endpoints_event {
-        inner.emit_event(ev);
-    }
-    inner.emit_event(MeshCallbackEvent::ConnectionState {
-        peer_id: peer_id.as_str().to_owned(),
-        state: ConnectionStatus::Connected.as_str().to_owned(),
-        phase: Some("connected".to_owned()),
-        transport_path: conn_info.transport_path.clone(),
-        rtt_ms: conn_info.rtt_ms,
-        active_addr: conn_info.active_addr.clone(),
-        cert_expires_at_ms: Some(cert_expires_at_ms),
-        error: None,
-    });
-
-    Ok(conn_info)
-}
-
-async fn run_rpc_writer(
-    mut send: SendStream,
-    mut rx: tokio_mpsc::Receiver<RpcRequest>,
-    alive: Arc<AtomicBool>,
-    conn: Connection,
-) {
-    while let Some(req) = rx.recv().await {
-        let mut line = match serde_json::to_string(&req) {
-            Ok(s) => s,
-            Err(err) => {
-                warn!("failed to serialize RpcRequest: {err}");
-                continue;
-            }
-        };
-        line.push('\n');
-        if line.len() > MAX_FRAME_BYTES {
-            warn!(
-                "dropping oversized outbound RpcRequest ({} bytes)",
-                line.len()
-            );
-            continue;
-        }
-        if let Err(err) = send.write_all(line.as_bytes()).await {
-            warn!("RPC stream write failed: {err}");
-            break;
-        }
-    }
-    alive.store(false, Ordering::Release);
-    let _ = send.finish();
-    if conn.close_reason().is_none() {
-        conn.close(VarInt::from_u32(0), b"writer closed");
-    }
-}
-
-async fn run_rpc_reader(
-    inner: Arc<MeshInner>,
-    peer_id: PeerId,
-    mut recv: RecvStream,
-    conn: Connection,
-    pending: Arc<StdMutex<PendingRpcMap>>,
-    alive: Arc<AtomicBool>,
-    cert_expires_at_ms: u64,
-) {
-    let mut read_buf: Vec<u8> = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
-    let disconnect_reason: String;
-
-    'outer: loop {
-        // Process all complete NDJSON lines already buffered.
-        while let Some(nl_pos) = read_buf.iter().position(|&b| b == b'\n') {
-            let line_bytes: Vec<u8> = read_buf.drain(..=nl_pos).collect();
-            let trimmed = trim_ndjson_line(&line_bytes);
-            if trimmed.is_empty() {
-                continue;
-            }
-            match serde_json::from_slice::<ServerFrame>(trimmed) {
-                Ok(ServerFrame::Response(resp)) => {
-                    let id_key = rpc_id_to_key(&resp.id);
-                    let waiter = pending
-                        .lock()
-                        .ok()
-                        .and_then(|mut map| map.waiters.remove(&id_key));
-                    if let Some(tx) = waiter {
-                        let _ = tx.send(Ok(resp));
-                    }
-                }
-                Ok(ServerFrame::Event(env)) => {
-                    inner.handle_incoming_event(&peer_id, env);
-                }
-                Err(err) => {
-                    warn!("malformed ServerFrame from peer '{peer_id}': {err}");
-                    disconnect_reason = format!("malformed ServerFrame: {err}");
-                    break 'outer;
-                }
-            }
-        }
-
-        if read_buf.len() > MAX_FRAME_BYTES {
-            disconnect_reason = format!(
-                "peer '{peer_id}' exceeded MAX_FRAME_BYTES ({MAX_FRAME_BYTES}) without newline"
-            );
-            break 'outer;
-        }
-
-        match recv.read(&mut chunk).await {
-            Ok(Some(n)) => {
-                read_buf.extend_from_slice(&chunk[..n]);
-                if read_buf.len() > MAX_FRAME_BYTES + 4096 {
-                    disconnect_reason =
-                        format!("peer '{peer_id}' exceeded MAX_FRAME_BYTES ({MAX_FRAME_BYTES})");
-                    break 'outer;
-                }
-            }
-            Ok(None) => {
-                disconnect_reason = "peer closed /epsilon/rpc/1 stream".to_owned();
-                break 'outer;
-            }
-            Err(err) => {
-                disconnect_reason = format!("stream read error: {err}");
-                break 'outer;
-            }
-        }
-    }
-
-    alive.store(false, Ordering::Release);
-
-    // Briefly await connection close reason if the peer simultaneously closed the QUIC connection
-    // (e.g. live revocation sending `ERR_UNAUTHORIZED` / `b"revoked"`).
-    let close_reason = match conn.close_reason() {
-        Some(r) => Some(r),
-        None => tokio::time::timeout(Duration::from_millis(80), conn.closed())
-            .await
-            .ok(),
-    };
-    let revoked = is_revocation_close_reason(close_reason);
-
-    if let Ok(mut map) = pending.lock() {
-        map.fail_all(disconnect_reason.clone(), revoked);
-    }
-
-    if revoked {
-        mark_peer_revoked(&inner, &peer_id, cert_expires_at_ms, &disconnect_reason);
-    } else {
-        // Only emit disconnect transition if this connection is still the peer's active connection
-        // (avoids spurious transitions after explicit `suspend()` or `disconnect_peer()`).
-        let was_active = {
-            if let Ok(mut state) = inner.state.lock()
-                && let Some(peer) = state.peers.get_mut(&peer_id)
-            {
-                let matches_this = peer
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.conn.stable_id() == conn.stable_id());
-                if matches_this {
-                    peer.active = None;
-                    if peer.status != ConnectionStatus::Revoked {
-                        peer.status = ConnectionStatus::Disconnected;
-                    }
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if was_active {
-            inner.emit_event(MeshCallbackEvent::ConnectionState {
-                peer_id: peer_id.as_str().to_owned(),
-                state: ConnectionStatus::Disconnected.as_str().to_owned(),
-                phase: Some("disconnected".to_owned()),
-                transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-                rtt_ms: None,
-                active_addr: None,
-                cert_expires_at_ms: Some(cert_expires_at_ms),
-                error: Some(disconnect_reason),
-            });
-        }
-    }
-}
-
-async fn rpc_call_inner(
-    inner: Arc<MeshInner>,
-    peer_id: PeerId,
-    method: String,
-    params: Value,
-    timeout: Duration,
-) -> Result<Value, FfiError> {
-    let (request_tx, pending, in_flight) = {
-        let state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        let Some(peer) = state.peers.get(&peer_id) else {
-            return Err(FfiError::InvalidInput(format!(
-                "unknown peer_id '{peer_id}'"
-            )));
-        };
-        if peer.status == ConnectionStatus::Revoked {
-            return Err(FfiError::Revoked(format!(
-                "peer '{peer_id}' revoked this device"
-            )));
-        }
-        let Some(ref active) = peer.active else {
-            return Err(FfiError::NotConnected(format!(
-                "not connected to peer '{peer_id}'"
-            )));
-        };
-        if !active.is_healthy() {
-            return Err(FfiError::NotConnected(format!(
-                "connection to peer '{peer_id}' is no longer active"
-            )));
-        }
-        (
-            active.request_tx.clone(),
-            Arc::clone(&active.pending),
-            Arc::clone(&active.in_flight),
-        )
-    };
-
-    let req_id_str = inner.next_request_id();
-    let req = RpcRequest::new(req_id_str.clone(), method, params);
-    let (resp_tx, resp_rx) = oneshot::channel();
-
-    {
-        let mut map = pending
-            .lock()
-            .map_err(|_| FfiError::InternalState("pending RPC map lock poisoned".to_owned()))?;
-        if let Some(ref reason) = map.closed_reason {
-            return if map.closed_revoked {
-                Err(FfiError::Revoked(reason.clone()))
-            } else {
-                Err(FfiError::NotConnected(reason.clone()))
-            };
-        }
-        map.waiters.insert(req_id_str.clone(), resp_tx);
-    }
-
-    in_flight.fetch_add(1, Ordering::AcqRel);
-    struct InFlightGuard(Arc<AtomicUsize>);
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let _guard = InFlightGuard(in_flight);
-
-    if request_tx.send(req).await.is_err() {
-        if let Ok(mut map) = pending.lock() {
-            map.waiters.remove(&req_id_str);
-        }
-        return Err(FfiError::NotConnected(format!(
-            "failed to enqueue RPC request on peer '{peer_id}'"
-        )));
-    }
-
-    let response = match tokio::time::timeout(timeout, resp_rx).await {
-        Ok(Ok(Ok(resp))) => resp,
-        Ok(Ok(Err(err))) => return Err(err),
-        Ok(Err(_)) => {
-            return Err(FfiError::NotConnected(format!(
-                "RPC response channel closed for peer '{peer_id}'"
-            )));
-        }
-        Err(_) => {
-            if let Ok(mut map) = pending.lock() {
-                map.waiters.remove(&req_id_str);
-            }
-            return Err(FfiError::Timeout(format!(
-                "RPC call timed out after {}ms",
-                timeout.as_millis()
-            )));
-        }
-    };
-
-    match response.outcome {
-        RpcOutcome::Ok(val) => Ok(val),
-        RpcOutcome::Err(rpc_err) => Err(FfiError::RpcError {
-            rpc_code: rpc_err.code,
-            message: rpc_err.message,
-            data: rpc_err.data,
-        }),
-    }
-}
-
-async fn fetch_and_apply_contact_card(
-    inner: &Arc<MeshInner>,
+async fn fetch_verified_contact_card(
     rv_client: &RendezvousClient,
     mesh_key: &MeshRendezvousKey,
     ca_pubkey_hex: &str,
@@ -3065,31 +2022,6 @@ async fn fetch_and_apply_contact_card(
         )));
     }
 
-    {
-        let mut state = inner
-            .state
-            .lock()
-            .map_err(|_| FfiError::InternalState("mesh client state lock poisoned".to_owned()))?;
-        if let Some(peer) = state.peers.get_mut(peer_id) {
-            if card.ts_ms <= peer.entry.endpoint_epoch_ms {
-                return Err(FfiError::VerificationFailed(format!(
-                    "stale ContactCard rejected: ts_ms {} <= cached endpoint_epoch_ms {}",
-                    card.ts_ms, peer.entry.endpoint_epoch_ms
-                )));
-            }
-            peer.entry.direct_addrs = card.direct_addrs.clone();
-            peer.entry.relay_url = card.relay_url.clone();
-            peer.entry.endpoint_epoch_ms = card.ts_ms;
-        }
-    }
-
-    inner.emit_event(MeshCallbackEvent::PeerEndpointsUpdated {
-        peer_id: peer_id.as_str().to_owned(),
-        direct_addrs: card.direct_addrs.clone(),
-        relay_url: card.relay_url.clone(),
-        endpoint_epoch_ms: card.ts_ms,
-    });
-
     Ok(card)
 }
 
@@ -3097,7 +2029,7 @@ async fn refresh_contact_card_inner(
     inner: Arc<MeshInner>,
     peer_id: PeerId,
 ) -> Result<RefreshContactCardResponse, FfiError> {
-    let (rv_client, mesh_key, ca_pubkey_hex, cached_epoch_ms) = {
+    let (rv_client, mesh_key, ca_pubkey_hex) = {
         let state = inner
             .state
             .lock()
@@ -3112,21 +2044,15 @@ async fn refresh_contact_card_inner(
                 "rendezvous is not configured in credentials".to_owned(),
             ));
         };
-        let Some(peer) = state.peers.get(&peer_id) else {
-            return Err(FfiError::InvalidInput(format!(
-                "unknown peer_id '{peer_id}'"
-            )));
-        };
         (
             rv.client.clone(),
             MeshRendezvousKey::from_bytes(*rv.mesh_key.as_bytes()),
             creds.ca_pubkey_hex.clone(),
-            peer.entry.endpoint_epoch_ms,
         )
     };
+    let cached_epoch_ms = inner.peer.peer_telemetry(&peer_id)?.endpoint_epoch_ms;
 
-    let card = fetch_and_apply_contact_card(
-        &inner,
+    let card = fetch_verified_contact_card(
         &rv_client,
         &mesh_key,
         &ca_pubkey_hex,
@@ -3134,6 +2060,13 @@ async fn refresh_contact_card_inner(
         cached_epoch_ms,
     )
     .await?;
+
+    let resolved = ResolvedContactCard {
+        direct_addrs: card.direct_addrs.clone(),
+        relay_url: card.relay_url.clone(),
+        endpoint_epoch_ms: card.ts_ms,
+    };
+    inner.peer.apply_contact_card(&peer_id, &resolved)?;
 
     Ok(RefreshContactCardResponse {
         peer_id: peer_id.as_str().to_owned(),
@@ -3150,6 +2083,7 @@ async fn send_offline_note_inner(
     payload: OfflineNotePayload,
     ttl_ms: u64,
 ) -> Result<SendOfflineNoteResponse, FfiError> {
+    let owner_peer_id = inner.peer.owner_peer_id();
     let (rv_client, mesh_key, ca_pubkey_hex) = {
         let state = inner
             .state
@@ -3165,7 +2099,7 @@ async fn send_offline_note_inner(
                 "rendezvous is not configured in credentials".to_owned(),
             ));
         };
-        if !state.peers.contains_key(&target_peer) && target_peer != inner.owner_peer_id {
+        if !state.peers.contains_key(&target_peer) && target_peer != *owner_peer_id {
             return Err(FfiError::InvalidInput(format!(
                 "unknown target_peer_id '{target_peer}'"
             )));
@@ -3189,14 +2123,14 @@ async fn send_offline_note_inner(
     let unsigned = OfflineNote {
         version: RENDEZVOUS_V2_VERSION,
         note_id: note_id.clone(),
-        sender_peer: inner.owner_peer_id.clone(),
+        sender_peer: owner_peer_id.clone(),
         recipient_peer: target_peer,
         created_at_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(ttl_ms),
         payload,
         signature_hex: String::new(),
     };
-    let signed = sign_offline_note(unsigned, &inner.owner_key)
+    let signed = sign_offline_note(unsigned, inner.peer.owner_key())
         .map_err(|err| FfiError::CryptoError(format!("failed to sign OfflineNote: {err}")))?;
     let sealed = seal_offline_note(&mesh_key, &ca_pubkey_hex, &signed, ttl_ms, nonce)
         .map_err(|err| FfiError::CryptoError(format!("failed to seal OfflineNote: {err}")))?;
@@ -3212,6 +2146,7 @@ async fn drain_offline_notes_inner(
     inner: Arc<MeshInner>,
     after_seq: u64,
 ) -> Result<DrainOfflineNotesResponse, FfiError> {
+    let owner_peer_id = inner.peer.owner_peer_id();
     let (rv_client, mesh_key, ca_pubkey_hex, known_peer_ids) = {
         let state = inner
             .state
@@ -3236,7 +2171,7 @@ async fn drain_offline_notes_inner(
         )
     };
 
-    let mailbox_id = derive_note_mailbox_id(&mesh_key, &ca_pubkey_hex, &inner.owner_peer_id)
+    let mailbox_id = derive_note_mailbox_id(&mesh_key, &ca_pubkey_hex, owner_peer_id)
         .map_err(|err| FfiError::CryptoError(format!("failed to derive mailbox_id: {err}")))?;
     let sequenced = rv_client
         .drain_offline_notes(&mailbox_id, after_seq)
@@ -3254,14 +2189,13 @@ async fn drain_offline_notes_inner(
         match open_and_verify_offline_note(
             &mesh_key,
             &ca_pubkey_hex,
-            &inner.owner_peer_id,
+            owner_peer_id,
             &item.envelope,
             now_ms,
             &Ed25519Verifier,
         ) {
             Ok(note) => {
-                if !known_peer_ids.contains(&note.sender_peer)
-                    && note.sender_peer != inner.owner_peer_id
+                if !known_peer_ids.contains(&note.sender_peer) && note.sender_peer != *owner_peer_id
                 {
                     warn!(
                         "rejecting OfflineNote seq={} from unauthorized sender '{}'",
@@ -3298,114 +2232,8 @@ async fn drain_offline_notes_inner(
     })
 }
 
-fn mark_peer_revoked(inner: &Arc<MeshInner>, peer_id: &PeerId, cert_exp: u64, reason: &str) {
-    let old_conn = {
-        if let Ok(mut state) = inner.state.lock()
-            && let Some(peer) = state.peers.get_mut(peer_id)
-        {
-            peer.status = ConnectionStatus::Revoked;
-            peer.subscribed = false;
-            peer.active.take()
-        } else {
-            None
-        }
-    };
-    if let Some(conn) = old_conn {
-        conn.close_and_abort(IROH_ERR_UNAUTHORIZED, b"revoked", reason, true);
-    }
-    inner.emit_event(MeshCallbackEvent::ConnectionState {
-        peer_id: peer_id.as_str().to_owned(),
-        state: ConnectionStatus::Revoked.as_str().to_owned(),
-        phase: Some("revoked".to_owned()),
-        transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-        rtt_ms: None,
-        active_addr: None,
-        cert_expires_at_ms: Some(cert_exp),
-        error: Some(reason.to_owned()),
-    });
-}
-
-fn mark_peer_disconnected(inner: &Arc<MeshInner>, peer_id: &PeerId, cert_exp: u64, reason: &str) {
-    if let Ok(mut state) = inner.state.lock()
-        && let Some(peer) = state.peers.get_mut(peer_id)
-        && peer.status != ConnectionStatus::Revoked
-    {
-        peer.status = ConnectionStatus::Disconnected;
-    }
-    inner.emit_event(MeshCallbackEvent::ConnectionState {
-        peer_id: peer_id.as_str().to_owned(),
-        state: ConnectionStatus::Disconnected.as_str().to_owned(),
-        phase: Some("disconnected".to_owned()),
-        transport_path: transport_path_str(TransportPath::Unreachable).to_owned(),
-        rtt_ms: None,
-        active_addr: None,
-        cert_expires_at_ms: Some(cert_exp),
-        error: Some(reason.to_owned()),
-    });
-}
-
-fn is_revocation_close_reason(reason: Option<ConnectionError>) -> bool {
-    match reason {
-        Some(ConnectionError::ApplicationClosed(close)) => {
-            if close.error_code == IROH_ERR_UNAUTHORIZED {
-                return true;
-            }
-            if let Ok(text) = std::str::from_utf8(&close.reason) {
-                let lower = text.to_ascii_lowercase();
-                return lower.contains("revoked") || lower.contains("unauthorized");
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn peer_id_to_iroh_pk(peer_id: &PeerId) -> Result<IrohPublicKey, FfiError> {
-    let bytes = decode_strict_64_lower_hex(peer_id.as_str(), "peer_id")?;
-    IrohPublicKey::from_bytes(&bytes)
-        .map_err(|err| FfiError::InvalidInput(format!("invalid Ed25519 peer_id public key: {err}")))
-}
-
-fn build_endpoint_addr(
-    iroh_pk: IrohPublicKey,
-    direct_addrs: &[String],
-    relay_url: Option<&str>,
-) -> EndpointAddr {
-    let mut addr = EndpointAddr::new(iroh_pk);
-    for raw in direct_addrs {
-        if let Ok(sock) = raw.parse::<SocketAddr>() {
-            addr = addr.with_ip_addr(sock);
-        }
-    }
-    if let Some(raw_relay) = relay_url
-        && let Ok(url) = Url::parse(raw_relay)
-    {
-        addr = addr.with_relay_url(RelayUrl::from(url));
-    }
-    addr
-}
-
 fn transport_path_str(path: TransportPath) -> &'static str {
     path.as_str()
-}
-
-fn rpc_id_to_key(id: &RpcId) -> String {
-    match id {
-        RpcId::String(s) => s.clone(),
-        RpcId::Number(n) => n.to_string(),
-    }
-}
-
-fn trim_ndjson_line(raw: &[u8]) -> &[u8] {
-    let mut end = raw.len();
-    while end > 0 && matches!(raw[end - 1], b'\n' | b'\r' | b' ' | b'\t') {
-        end -= 1;
-    }
-    let mut start = 0;
-    while start < end && matches!(raw[start], b' ' | b'\t') {
-        start += 1;
-    }
-    &raw[start..end]
 }
 
 fn clamp_timeout(val: u64, min: u64, max: u64) -> u64 {
@@ -3422,10 +2250,8 @@ fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use epsilon_bus::issue_root_node_cert;
     use epsilon_proto::{
-        DaemonEvent, EventEnvelope, EventScope, NodeCertClaims, ProjectSlug, SessionId,
-        SessionState,
+        DaemonEvent, EventEnvelope, EventScope, ProjectSlug, SessionId, SessionState,
     };
     use serde_json::json;
 
@@ -3437,70 +2263,43 @@ mod tests {
         PeerId,
         std_mpsc::Receiver<MeshCallbackEvent>,
     ) {
-        let ca = Ed25519KeyPair::from_secret_bytes(&[1u8; 32]);
-        let owner = Ed25519KeyPair::from_secret_bytes(&[2u8; 32]);
-        let peer_key = Ed25519KeyPair::from_secret_bytes(&[3u8; 32]);
-        let owner_peer_id = PeerId::from(owner.public_key_hex());
+        let peer_key = epsilon_bus::Ed25519KeyPair::from_secret_bytes(&[3u8; 32]);
         let peer_id = PeerId::from(peer_key.public_key_hex());
-
-        let cert = issue_root_node_cert(
-            NodeCertClaims {
-                cert_id: "cert-peer-1".to_owned(),
-                peer_id: peer_id.clone(),
-                label: "workstation".to_owned(),
-                trust_tier: NodeTrustTier::OwnerDevice,
-                can_enroll_ephemeral: false,
-                allowed_projects: vec![ProjectSlug::parse("epsilon").unwrap()],
-                delegation_depth: 0,
-                issuer_cert_id: None,
-                issued_at_ms: 1_000,
-                expires_at_ms: 9_999_999_999_999,
-            },
-            &ca,
-        )
-        .expect("issue cert");
 
         let (cb_tx, cb_rx) = std_mpsc::sync_channel::<MeshCallbackEvent>(channel_cap);
         let mut peers = BTreeMap::new();
         peers.insert(
             peer_id.clone(),
-            PeerState {
-                entry: PairedPeerEntry {
-                    peer_id: peer_id.clone(),
-                    label: "workstation".to_owned(),
-                    trust_tier: NodeTrustTier::OwnerDevice,
-                    direct_addrs: Vec::new(),
-                    relay_url: None,
-                    cert,
-                    endpoint_epoch_ms: 1_000,
-                },
-                cert_expires_at_ms: 9_999_999_999_999,
-                status: ConnectionStatus::Connected,
+            PeerEventCursor {
                 last_seen_seq: initial_last_seen_seq,
                 subscribed: true,
-                active: None,
             },
         );
 
-        let inner = Arc::new(MeshInner {
-            owner_key: owner,
-            owner_peer_id,
-            relay_config: RelayConfig::DisabledLocalOnly,
-            timeouts: MeshTimeouts {
-                stage1: Duration::from_secs(1),
-                stage2: Duration::from_secs(1),
-                stage3: Duration::from_secs(1),
-                handshake: Duration::from_secs(1),
-                suspend_drain: Duration::from_secs(1),
+        let peer = MobileIrohPeer::<ProjectSlug>::new(
+            MobilePeerConfig {
+                seed_hex: Some(hex::encode([2u8; 32])),
+                relay_config: RelayConfig::DisabledLocalOnly,
+                timeouts: MobilePeerTimeouts {
+                    stage1: Duration::from_secs(1),
+                    stage2: Duration::from_secs(1),
+                    stage3: Duration::from_secs(1),
+                    handshake: Duration::from_secs(1),
+                    suspend_drain: Duration::from_secs(1),
+                },
+                rpc_alpn: EPSILON_RPC_ALPN.to_vec(),
+                request_id_prefix: "ios".to_owned(),
             },
+            None,
+        )
+        .expect("build MobileIrohPeer");
+
+        let inner = Arc::new(MeshInner {
+            peer,
             state: StdMutex::new(MeshSharedState {
                 credentials: None,
                 peers,
-                endpoint: None,
-                running: true,
             }),
-            dial_locks: StdMutex::new(BTreeMap::new()),
-            next_req_id: AtomicU64::new(1),
             cb_tx: StdMutex::new(Some(cb_tx)),
             ui_attachment: StdMutex::new(None),
         });

@@ -17,6 +17,7 @@ pub mod error;
 pub mod keys;
 pub mod noise_ik;
 pub mod pairing;
+pub mod peer_store;
 pub mod rendezvous_v2;
 pub mod spake2;
 #[cfg(feature = "transport")]
@@ -62,6 +63,12 @@ pub use pairing::{
     parse_pairing_uri_v3_with_domain, verify_host_proof_mac_ct,
     verify_host_proof_mac_ct_with_domain, verify_joiner_proof_mac_ct,
     verify_joiner_proof_mac_ct_with_domain, verify_sas_code_ct,
+};
+pub use peer_store::{
+    MAX_CERT_ID_LEN, MAX_ENDPOINT_ADDR_LEN, MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL,
+    MAX_REPLAY_ENTRIES_PER_PEER, MAX_REPLAY_REQUEST_ID_LEN, PeerStore, RpcReplayCache,
+    sign_peer_endpoint_record, sign_peer_endpoint_record_with_domain,
+    verify_signed_peer_endpoint_record, verify_signed_peer_endpoint_record_with_domain,
 };
 pub use rendezvous_v2::{
     MeshRendezvousKey, contact_card_aad, contact_card_aad_with_domain, derive_contact_aead_key,

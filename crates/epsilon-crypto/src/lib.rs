@@ -39,7 +39,12 @@ pub use keys::{
     ChaCha20Poly1305Cipher, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN, Ed25519KeyPair,
     Ed25519Verifier, EnvelopeCipher, SignatureSigner, SignatureVerifier, SwarmKey,
 };
-pub use mesh_crypto::{Clock, ProtocolDomain, Zeroize, Zeroizing, domain};
+pub use mesh_crypto::{
+    Clock, MAX_CERT_ID_LEN, MAX_ENDPOINT_ADDR_LEN, MAX_ENDPOINT_DIRECT_ADDRS,
+    MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER, MAX_REPLAY_REQUEST_ID_LEN,
+    PeerStore as GenericPeerStore, ProtocolDomain, RpcReplayCache, Zeroize, Zeroizing, domain,
+    peer_store, sign_peer_endpoint_record, verify_signed_peer_endpoint_record,
+};
 pub use noise_ik::{
     CipherState, DEFAULT_FLIGHT1_SKEW_MS, DEFAULT_REPLAY_WINDOW_MS, Flight1ReplayCache,
     HkdfNoise3Outputs, MAX_FLIGHT1_BYTES, MAX_NOISE_MUX_PAYLOAD_BYTES, MIN_FLIGHT1_BYTES,
