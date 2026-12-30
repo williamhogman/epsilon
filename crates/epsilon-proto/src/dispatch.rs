@@ -120,7 +120,7 @@ impl Default for InboundPolicyConfig {
     }
 }
 
-/// Remote swarm operation dispatched over `ALPN_DISPATCH` (`epsilon/dispatch/1`, `[D68]`, ADR 0019).
+/// Remote swarm operation dispatched over `/epsilon/rpc/1` (`[D68]`, ADR 0019, ADR 0024).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RemoteDispatchOp {
@@ -223,7 +223,7 @@ impl RemoteDispatchOp {
     }
 }
 
-/// Cryptographically signed remote dispatch request (`ALPN_DISPATCH`, `[D68]`, `[D70]`, `PR-08`).
+/// Auditable remote dispatch request stored in `approvals.jsonl` (`[D68]`, `[D70]`, `PR-08`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RemoteDispatchRequest {
     pub dispatch_id: String,
@@ -366,7 +366,7 @@ impl DispatchAckStatus {
     }
 }
 
-/// Signed acknowledgement returned by the receiving node on `ALPN_DISPATCH` (`[D68]`, `PR-08`).
+/// Signed acknowledgement returned by the receiving node (`[D68]`, `PR-08`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchAck {
     pub dispatch_id: String,
@@ -429,15 +429,6 @@ impl DispatchAck {
         }
         buf
     }
-}
-
-/// Wire frame multiplexed on `ALPN_DISPATCH` (`epsilon/dispatch/1`, `[D68]`, ADR 0019).
-#[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "frame", rename_all = "snake_case")]
-pub enum DispatchWireFrame {
-    Request(RemoteDispatchRequest),
-    Ack(DispatchAck),
 }
 
 /// Lifecycle state of a local Attention Inbox approval record (`[D70]`, ADR 0019).
@@ -1063,11 +1054,6 @@ mod tests {
             cfg.max_concurrent_remote_workers,
             DEFAULT_MAX_CONCURRENT_REMOTE_WORKERS
         );
-
-        let frame = DispatchWireFrame::Request(sample_req("disp-9", "run checks"));
-        let wire = serde_json::to_string(&frame).expect("serialize frame");
-        let parsed: DispatchWireFrame = serde_json::from_str(&wire).expect("parse frame");
-        assert_eq!(parsed, frame);
     }
 
     #[test]

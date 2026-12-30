@@ -1,38 +1,32 @@
-//! Fail-closed `epsilon/rpc-proxy/1` (`ALPN_RPC_PROXY`) read-only Mesh Gateway, cross-node
+//! Fail-closed Mesh Gateway over unified `/epsilon/rpc/1` mTLS QUIC, cross-node
 //! `mesh.gateway.snapshot` aggregation, and best-effort cross-node `TokenBudget` spend summary
-//! (`[D68]`, `[D71]`, `PR-08`, ADR 0019).
+//! (`[D68]`, `[D71]`, `PR-08`, ADR 0019, ADR 0024).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use epsilon_bus::{
-    AuthenticatedRpcStream, Ed25519KeyPair, Ed25519Verifier, IrohBusTransport,
-    PeerTransportTelemetry,
+    AuthenticatedRpcStream, Ed25519Verifier, IrohBusTransport, PeerTransportTelemetry,
 };
 use epsilon_core::{
-    AuthorizedNode, BusTransport, CoreError, CoreResult, DEFAULT_MAX_RPC_PROXY_TTL_MS,
-    MeshNodeAuthorizer, aggregate_cross_node_budgets, sign_rpc_proxy_request_v2,
-    sign_rpc_proxy_response, validate_project_slug, verify_rpc_proxy_request_envelope,
-    verify_rpc_proxy_response,
+    AuthorizedNode, BusTransport, CoreError, CoreResult, MeshNodeAuthorizer,
+    aggregate_cross_node_budgets, validate_project_slug,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_RPC_PROXY, DaemonRpcMethod, GatewayNodeSnapshot, MeshErrorKind,
-    MeshGatewaySnapshot, NodeCapabilities, NodeHealthState, NodeTrustTier, PeerId, PeerRecord,
-    ProjectRecord, ProjectSlug, ProjectSpendReport, RPC_PROTOCOL_VERSION_CURRENT, RpcAccessClass,
-    RpcError, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame, StreamScope, SwarmRoster,
-    TransportPath, TunnelOpenResponse,
+    ALPN_MESH_CTRL, DaemonRpcMethod, GatewayNodeSnapshot, MeshErrorKind, MeshGatewaySnapshot,
+    NodeCapabilities, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, ProjectRecord,
+    ProjectSlug, ProjectSpendReport, RPC_PROTOCOL_VERSION_CURRENT, RpcAccessClass, RpcError,
+    StreamScope, SwarmRoster, TransportPath, TunnelOpenResponse,
 };
 use futures::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tracing::warn;
 
-use crate::mesh_authz::{RpcCallerContext, VerifiedMeshPeer, classify_bus_dial_error};
+use crate::mesh_authz::classify_bus_dial_error;
 use crate::mesh_sync::MeshControlFrame;
 use crate::state::{
-    DaemonState, error_codes, map_core_err, map_serde_err, mesh_rpc_error, parse_optional_params,
-    parse_params,
+    DaemonState, error_codes, map_core_err, mesh_rpc_error, parse_optional_params, parse_params,
 };
 
 /// Maximum concurrent remote peers refreshed during `mesh.gateway.snapshot` (ADR 0024).
@@ -42,14 +36,6 @@ const GATEWAY_SNAPSHOT_MAX_CONCURRENCY: usize = 8;
 /// [`DaemonState::open_mesh_tunnel_target`] for `mesh.tunnel.open` (ADR 0024).
 /// Default bounded timeout for a single one-shot native `/epsilon/rpc/1` mesh RPC call (ADR 0024).
 pub(crate) const REMOTE_MESH_RPC_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Returns `true` when `err` represents a transport/reachability failure where an explicit `[D43]`
-/// SSH fallback (if configured on the peer) is permissible; returns `false` for receiver-enforced
-/// authorization, policy, revocation, or application errors so SSH never bypasses zero-trust PEP.
-pub(crate) fn is_mesh_transport_fallback_error(err: &RpcError) -> bool {
-    err.code == MeshErrorKind::LocalMeshDisabled.rpc_error_code()
-        || err.code == MeshErrorKind::PeerOffline.rpc_error_code()
-}
 
 pub(crate) enum TunnelTarget {
     Local(TunnelOpenResponse),
@@ -61,7 +47,7 @@ pub(crate) enum TunnelTarget {
     },
 }
 
-/// Default timeout for a single outbound `mesh.gateway.proxy` call over `ALPN_RPC_PROXY` (ms).
+/// Default timeout for a single outbound `mesh.gateway.proxy` call over `/epsilon/rpc/1` (ms).
 pub const DEFAULT_RPC_PROXY_TIMEOUT_MS: u64 = 5_000;
 
 /// Default per-RPC timeout when `mesh.gateway.snapshot` refreshes a remote peer (ms).
@@ -69,15 +55,6 @@ pub const DEFAULT_GATEWAY_SNAPSHOT_TIMEOUT_MS: u64 = 2_000;
 
 /// Maximum accepted timeout for outbound `mesh.gateway.proxy` / `mesh.gateway.snapshot` calls.
 pub const MAX_RPC_PROXY_TIMEOUT_MS: u64 = 60_000;
-
-/// Maximum serialized `ALPN_RPC_PROXY` wire frame size (4 MiB, aligned with `InboundBusDemux`, `PR-08`).
-pub(crate) const MAX_RPC_PROXY_FRAME_BYTES: usize = 4 * 1024 * 1024;
-
-/// Maximum concurrent tracked outbound proxy requests (`PR-08`).
-const MAX_OUTBOUND_PROXY_REQUESTS: usize = 1024;
-
-/// Maximum cached verified inbound `RpcProxyResponse` entries (`PR-08`).
-const MAX_CACHED_PROXY_RESPONSES: usize = 1024;
 
 /// Maximum cached remote `(PeerId, ProjectSlug) -> ProjectSpendReport` entries per peer (`PR-08`).
 pub const MAX_REMOTE_BUDGET_REPORTS_PER_PEER: usize = 64;
@@ -87,41 +64,6 @@ const MAX_REMOTE_BUDGET_REPORTS: usize = 4096;
 
 /// Maximum cached remote `GatewayNodeSnapshot` entries (`PR-08`).
 const MAX_REMOTE_GATEWAY_SNAPSHOTS: usize = 512;
-
-/// Panic- and cancellation-safe RAII guard ensuring an outbound `request_id` is ALWAYS removed
-/// from `DaemonState::outbound_proxy_requests` on error, timeout, panic, or dropped future.
-struct OutboundProxyRequestGuard<'a> {
-    state: &'a DaemonState,
-    request_id: String,
-    active: bool,
-}
-
-impl<'a> OutboundProxyRequestGuard<'a> {
-    fn new(state: &'a DaemonState, request_id: String) -> Self {
-        Self {
-            state,
-            request_id,
-            active: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.active = false;
-    }
-}
-
-impl Drop for OutboundProxyRequestGuard<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let mut map = self
-                .state
-                .outbound_proxy_requests()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            map.remove(&self.request_id);
-        }
-    }
-}
 
 // -----------------------------------------------------------------------------
 // Typed Fail-Closed Local RPC Parameter Structs (`#[serde(deny_unknown_fields)]`)
@@ -158,7 +100,7 @@ struct MeshNodeSummaryParams {}
 impl DaemonState {
     // -------------------------------------------------------------------------
     // Local RPCs: `mesh.gateway.proxy`, `mesh.gateway.snapshot`, `mesh.budget.summary`
-    // (Inbound `ALPN_RPC_PROXY` framing is served automatically by the background supervisor;
+    // (Inbound `/epsilon/rpc/1` streams are served automatically by the background RPC acceptor;
     // `mesh.gateway.poll` is retired per ADR 0021 OPP-08.)
     // -------------------------------------------------------------------------
 
@@ -329,6 +271,20 @@ impl DaemonState {
         method: &str,
         params: Value,
     ) -> Result<Value, RpcError> {
+        self.call_remote_mesh_rpc_with_timeout(peer_id, method, params, REMOTE_MESH_RPC_TIMEOUT)
+            .await
+    }
+
+    /// Issue one JSON-RPC 2.0 request directly to a paired peer over native iroh `/epsilon/rpc/1`
+    /// with an explicit bounded `timeout`, failing closed on unknown/revoked/expired peers BEFORE
+    /// dialing (`SEC-02`, ADR 0024).
+    pub(crate) async fn call_remote_mesh_rpc_with_timeout(
+        &self,
+        peer_id: &PeerId,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
         let Some(transport) = self.iroh_transport().await else {
             return Err(mesh_rpc_error(
                 MeshErrorKind::LocalMeshDisabled,
@@ -336,32 +292,42 @@ impl DaemonState {
             ));
         };
 
-        let rpc_stream = tokio::time::timeout(
-            REMOTE_MESH_RPC_TIMEOUT,
-            transport.open_rpc_stream(peer_id),
-        )
-        .await
-        .map_err(|_| {
-            mesh_rpc_error(
-                MeshErrorKind::PeerOffline,
-                format!(
-                    "timed out opening /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}'"
-                ),
-            )
-        })?
-        .map_err(|err| {
-            let core_err: CoreError = err.into();
-            let kind = classify_bus_dial_error(&core_err);
-            mesh_rpc_error(
-                kind,
-                format!(
-                    "failed to open /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}': {core_err}"
-                ),
-            )
-        })?;
+        let now_ms = self.clock().now_ms();
+        self.authorize_mesh_peer(peer_id, now_ms)
+            .await
+            .map_err(|err| {
+                let kind = match classify_bus_dial_error(&err) {
+                    MeshErrorKind::PeerRevoked => MeshErrorKind::PeerRevoked,
+                    MeshErrorKind::CertExpired => MeshErrorKind::CertExpired,
+                    _ => MeshErrorKind::AuthDenied,
+                };
+                mesh_rpc_error(kind, err.to_string())
+            })?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let rpc_stream = tokio::time::timeout_at(deadline, transport.open_rpc_stream(peer_id))
+            .await
+            .map_err(|_| {
+                mesh_rpc_error(
+                    MeshErrorKind::PeerOffline,
+                    format!(
+                        "timed out opening /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}'"
+                    ),
+                )
+            })?
+            .map_err(|err| {
+                let core_err: CoreError = err.into();
+                let kind = classify_bus_dial_error(&core_err);
+                mesh_rpc_error(
+                    kind,
+                    format!(
+                        "failed to open /epsilon/rpc/1 stream to peer '{peer_id}' for '{method}': {core_err}"
+                    ),
+                )
+            })?;
 
         let client = crate::RpcClient::connect_io(rpc_stream.recv, rpc_stream.send);
-        let outcome = tokio::time::timeout(REMOTE_MESH_RPC_TIMEOUT, client.call(method, params))
+        let outcome = tokio::time::timeout_at(deadline, client.call(method, params))
             .await
             .map_err(|_| {
                 mesh_rpc_error(
@@ -450,7 +416,7 @@ impl DaemonState {
             return Err(mesh_rpc_error(
                 MeshErrorKind::AuthDenied,
                 format!(
-                    "rpc proxy method '{}' ({}) cannot be invoked over unary ALPN_RPC_PROXY",
+                    "rpc proxy method '{}' ({}) cannot be invoked over mesh.gateway.proxy",
                     parsed_method.as_method_name(),
                     parsed_method.access_class()
                 ),
@@ -484,11 +450,11 @@ impl DaemonState {
         }
 
         let result = self
-            .send_rpc_proxy_call(
+            .call_remote_mesh_rpc_with_timeout(
                 &params.peer_id,
                 parsed_method.as_method_name(),
                 normalized_params,
-                timeout_ms,
+                Duration::from_millis(timeout_ms),
             )
             .await?;
 
@@ -683,7 +649,8 @@ impl DaemonState {
             pending_approvals_count,
             relay,
         };
-        serde_json::to_value(snapshot).map_err(map_serde_err)
+        serde_json::to_value(snapshot)
+            .map_err(|err| RpcError::new(RpcError::INTERNAL_ERROR, err.to_string()))
     }
 
     pub(crate) async fn rpc_mesh_budget_summary(
@@ -730,162 +697,8 @@ impl DaemonState {
     }
 
     // -------------------------------------------------------------------------
-    // `ALPN_RPC_PROXY` Inbound Handler, Polling & Event-Driven Waiter
+    // Remote Node Summary Helper & Local Snapshot Projection
     // -------------------------------------------------------------------------
-
-    /// Drain all currently buffered `ALPN_RPC_PROXY` frames from `IrohBusTransport` /
-    /// `InboundBusDemux` and process each through [`Self::handle_rpc_proxy_frame_with_auth`].
-    pub async fn poll_inbound_rpc_proxy_frames(
-        self: &Arc<Self>,
-    ) -> CoreResult<Vec<RpcProxyResponse>> {
-        let _ = self.drain_iroh_inbox_into_demux().await?;
-        let frames = self.take_buffered_rpc_proxy_frames().await;
-        let mut responses = Vec::with_capacity(frames.len());
-        for (from_peer, payload, auth_node) in frames {
-            match self
-                .handle_rpc_proxy_frame_with_auth(&from_peer, auth_node, &payload)
-                .await
-            {
-                Ok(Some(resp)) => responses.push(resp),
-                Ok(None) => {}
-                Err(err) => {
-                    warn!("rejecting inbound ALPN_RPC_PROXY frame from '{from_peer}': {err}");
-                }
-            }
-        }
-        Ok(responses)
-    }
-
-    /// Process one `ALPN_RPC_PROXY` wire frame (`Request` or `Response`) fail-closed (`[D68]`,
-    /// `[D71]`, `PR-08`).
-    pub async fn handle_rpc_proxy_frame(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        payload: &[u8],
-    ) -> CoreResult<Option<RpcProxyResponse>> {
-        self.handle_rpc_proxy_frame_with_auth(from_peer, None, payload)
-            .await
-    }
-
-    /// Process one `ALPN_RPC_PROXY` wire frame using the live mTLS handshake-verified
-    /// [`AuthorizedNode`] whenever available (`SEC-02`, ADR 0024).
-    pub async fn handle_rpc_proxy_frame_with_auth(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        auth_node: Option<AuthorizedNode>,
-        payload: &[u8],
-    ) -> CoreResult<Option<RpcProxyResponse>> {
-        if payload.len() > MAX_RPC_PROXY_FRAME_BYTES {
-            return Err(CoreError::InvalidState(format!(
-                "inbound ALPN_RPC_PROXY frame exceeded {MAX_RPC_PROXY_FRAME_BYTES} bytes"
-            )));
-        }
-        let frame: RpcProxyWireFrame = serde_json::from_slice(payload).map_err(|err| {
-            CoreError::InvalidEntry(format!("malformed ALPN_RPC_PROXY wire frame: {err}"))
-        })?;
-
-        match frame {
-            RpcProxyWireFrame::Request(req) => {
-                let resp = Box::pin(
-                    self.handle_inbound_rpc_proxy_request_with_auth(from_peer, auth_node, req),
-                )
-                .await?;
-                Ok(Some(resp))
-            }
-            RpcProxyWireFrame::Response(resp) => {
-                self.handle_inbound_rpc_proxy_response(from_peer, resp)
-                    .await?;
-                Ok(None)
-            }
-        }
-    }
-
-    /// Event-driven wait (zero polling sleeps!) for a verified [`RpcProxyResponse`] matching
-    /// `(expected_peer, request_id)`, preserving all unrelated ALPN frames in [`InboundBusDemux`].
-    pub async fn wait_for_rpc_proxy_response(
-        self: &Arc<Self>,
-        expected_peer: &PeerId,
-        request_id: &str,
-        timeout_ms: u64,
-    ) -> CoreResult<Option<RpcProxyResponse>> {
-        let resp_key = (expected_peer.clone(), request_id.to_owned());
-        let _ = self.poll_inbound_rpc_proxy_frames().await?;
-        if let Some(resp) = self
-            .received_proxy_responses()
-            .lock()
-            .await
-            .remove(&resp_key)
-        {
-            return Ok(Some(resp));
-        }
-        if timeout_ms == 0 {
-            return Ok(None);
-        }
-        let Some(transport) = self.iroh_transport().await else {
-            return Ok(None);
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            // Register notification waiter BEFORE checking `received_proxy_responses` so any
-            // concurrent caller draining our response from `transport.recv_frame()` can NEVER
-            // cause a lost wakeup!
-            let notified = self.proxy_response_notify().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            if let Some(resp) = self
-                .received_proxy_responses()
-                .lock()
-                .await
-                .remove(&resp_key)
-            {
-                return Ok(Some(resp));
-            }
-
-            // When the background `iroh` inbound supervisor owns `transport.recv_frame()`,
-            // wait strictly on `proxy_response_notify` to avoid destructive recv races.
-            if self.is_iroh_inbound_supervisor_active() {
-                match tokio::time::timeout_at(deadline, notified.as_mut()).await {
-                    Err(_) => return Ok(None),
-                    Ok(()) => continue,
-                }
-            }
-
-            let event = tokio::time::timeout_at(deadline, async {
-                tokio::select! {
-                    _ = notified.as_mut() => Ok(None),
-                    frame_res = transport.recv_authenticated_frame() => frame_res.map(Some),
-                }
-            })
-            .await;
-
-            match event {
-                Err(_) => return Ok(None),
-                Ok(Err(err)) => return Err(err.into()),
-                Ok(Ok(None)) => continue,
-                Ok(Ok(Some(None))) => return Ok(None),
-                Ok(Ok(Some(Some(auth_frame)))) => {
-                    if auth_frame.alpn == ALPN_RPC_PROXY {
-                        let _ = self
-                            .handle_rpc_proxy_frame_with_auth(
-                                &auth_frame.from,
-                                auth_frame.auth_node,
-                                &auth_frame.payload,
-                            )
-                            .await;
-                    } else {
-                        let mut demux = self.inbound_bus_demux().lock().await;
-                        demux.push_authenticated_frame(
-                            auth_frame.from,
-                            auth_frame.alpn,
-                            auth_frame.payload,
-                            auth_frame.auth_node,
-                        );
-                    }
-                }
-            }
-        }
-    }
 
     /// Best-effort broadcast of local per-project token spend reports over `ALPN_MESH_CTRL`
     /// (`[D71]`, ADR 0019).
@@ -992,360 +805,34 @@ impl DaemonState {
     // Internal Fail-Closed Authorization & Scoping Helpers
     // -------------------------------------------------------------------------
 
-    pub(crate) async fn authorize_rpc_proxy_peer(
+    pub(crate) async fn authorize_mesh_peer(
         &self,
         from_peer: &PeerId,
         now_ms: u64,
     ) -> CoreResult<AuthorizedNode> {
         let peer_store = self.load_persisted_peer_store().await?.ok_or_else(|| {
             CoreError::InvalidState(
-                "mesh PeerStore not initialized; rejecting ALPN_RPC_PROXY frame".to_owned(),
+                "mesh PeerStore not initialized; rejecting mesh peer".to_owned(),
             )
         })?;
         let Some(rec) = peer_store.peers().get(from_peer) else {
             return Err(CoreError::InvalidState(format!(
-                "unknown peer '{from_peer}' on ALPN_RPC_PROXY"
+                "unknown peer '{from_peer}' in local PeerStore"
             )));
         };
         if rec.revoked || peer_store.is_peer_revoked(from_peer) {
             return Err(CoreError::InvalidState(format!(
-                "revoked peer '{from_peer}' on ALPN_RPC_PROXY"
+                "revoked peer '{from_peer}' in local PeerStore"
             )));
         }
         let ca_hex = self.load_mesh_ca_public_key_hex().await?.ok_or_else(|| {
             CoreError::InvalidState(
-                "mesh CA public key missing; refusing to authorize ALPN_RPC_PROXY peer".to_owned(),
+                "mesh CA public key missing; refusing to authorize mesh peer".to_owned(),
             )
         })?;
         let mut authz = MeshNodeAuthorizer::new(ca_hex);
         peer_store.sync_revocations_to(&mut authz);
         Ok(authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?)
-    }
-
-    /// Authorize and dispatch one inbound `ALPN_RPC_PROXY` request using the live handshake
-    /// [`AuthorizedNode`] (never re-reading `peers.json` for claims when provided), enforcing
-    /// anti-hop/anti-loop envelope verification, bounded [`RpcReplayCache`] on mutating calls
-    /// (`SEC-09`), and the unified [`Self::authorize_and_dispatch_rpc`] PEP (`SEC-01..SEC-11`).
-    pub(crate) async fn handle_inbound_rpc_proxy_request_with_auth(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        live_auth_node: Option<AuthorizedNode>,
-        req: RpcProxyRequest,
-    ) -> CoreResult<RpcProxyResponse> {
-        let now_ms = self.clock().now_ms();
-        let auth_node = match live_auth_node {
-            Some(node) => {
-                if node.peer_id != *from_peer {
-                    return Err(CoreError::InvalidState(format!(
-                        "mTLS AuthorizedNode peer '{}' does not match transport peer '{from_peer}'",
-                        node.peer_id
-                    )));
-                }
-                node
-            }
-            None => self.authorize_rpc_proxy_peer(from_peer, now_ms).await?,
-        };
-
-        let verified_peer = VerifiedMeshPeer {
-            auth_node,
-            hop_count: req.hop_count,
-            negotiated_protocol: RPC_PROTOCOL_VERSION_CURRENT,
-            remote_daemon_version: None,
-        };
-
-        // SEC-02 / SEC-04 / SEC-10: verify live revocations, expiry, hop count, and tier invariants
-        // BEFORE signing any response so revoked/expired/looping frames fail closed!
-        self.verify_mesh_peer_live(&verified_peer)
-            .await
-            .map_err(|err| CoreError::InvalidState(err.message))?;
-
-        let local_key: Ed25519KeyPair = self
-            .load_or_generate_bus_identity_key()
-            .await
-            .map_err(|err| CoreError::Io(err.message))?;
-        let local_peer_id = local_key.peer_id();
-
-        // Verify peer binding, anti-hop/anti-loop, TTL window, and Ed25519 signature BEFORE
-        // method dispatch so unauthenticated/expired/spoofed frames are dropped silently.
-        verify_rpc_proxy_request_envelope(
-            &req,
-            from_peer,
-            &local_peer_id,
-            now_ms,
-            DEFAULT_MAX_RPC_PROXY_TTL_MS,
-            &Ed25519Verifier,
-        )?;
-
-        let Some(parsed_method) = DaemonRpcMethod::from_method_name(&req.method) else {
-            let (resp, wire) = Self::build_signed_rpc_proxy_response(
-                &local_key,
-                &req.request_id,
-                false,
-                None,
-                Some(format!(
-                    "unknown rpc proxy method '{}' (fail closed)",
-                    req.method
-                )),
-                now_ms,
-            )?;
-            self.send_rpc_proxy_response_best_effort(from_peer, &wire)
-                .await;
-            return Ok(resp);
-        };
-
-        if parsed_method.access_class() == RpcAccessClass::LocalOnly {
-            let (resp, wire) = Self::build_signed_rpc_proxy_response(
-                &local_key,
-                &req.request_id,
-                false,
-                None,
-                Some(format!(
-                    "rpc proxy method '{}' is local_only and blocked over remote transport",
-                    req.method
-                )),
-                now_ms,
-            )?;
-            self.send_rpc_proxy_response_best_effort(from_peer, &wire)
-                .await;
-            return Ok(resp);
-        }
-
-        // SEC-09: bounded deterministic replay protection for ALL mutating unary proxy calls.
-        if parsed_method.is_mutating() {
-            let mut replay = self.rpc_replay_cache().lock().await;
-            if let Err(reason) = replay.check_and_record(
-                from_peer.clone(),
-                &req.request_id,
-                now_ms,
-                req.expires_at_ms,
-            ) {
-                drop(replay);
-                let (resp, wire) = Self::build_signed_rpc_proxy_response(
-                    &local_key,
-                    &req.request_id,
-                    false,
-                    None,
-                    Some(format!("replay rejected: {reason}")),
-                    now_ms,
-                )?;
-                self.send_rpc_proxy_response_best_effort(from_peer, &wire)
-                    .await;
-                return Ok(resp);
-            }
-        }
-
-        let caller = RpcCallerContext::MeshPeer(verified_peer);
-        let rpc_outcome = self
-            .authorize_and_dispatch_rpc(&caller, &req.method, req.params)
-            .await;
-
-        let (resp, wire) = match rpc_outcome {
-            Ok(value) => Self::build_signed_rpc_proxy_response(
-                &local_key,
-                &req.request_id,
-                true,
-                Some(value),
-                None,
-                now_ms,
-            )?,
-            Err(rpc_err) => Self::build_signed_rpc_proxy_response(
-                &local_key,
-                &req.request_id,
-                false,
-                None,
-                Some(rpc_err.message),
-                now_ms,
-            )?,
-        };
-
-        self.send_rpc_proxy_response_best_effort(from_peer, &wire)
-            .await;
-        Ok(resp)
-    }
-
-    pub(crate) async fn handle_inbound_rpc_proxy_response(
-        &self,
-        from_peer: &PeerId,
-        resp: RpcProxyResponse,
-    ) -> CoreResult<()> {
-        let now_ms = self.clock().now_ms();
-        self.authorize_rpc_proxy_peer(from_peer, now_ms).await?;
-
-        // Bind strictly to `(expected_target_peer, request_id)` BEFORE verifying or removing
-        // so a third peer can NEVER spoof or evict an in-flight request!
-        {
-            let outbound = self
-                .outbound_proxy_requests()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let Some(expected_peer) = outbound.get(&resp.request_id) else {
-                return Err(CoreError::InvalidState(format!(
-                    "rejecting unsolicited rpc proxy response '{}' from '{from_peer}'",
-                    resp.request_id
-                )));
-            };
-            if expected_peer != from_peer {
-                return Err(CoreError::InvalidState(format!(
-                    "rejecting spoofed rpc proxy response '{}' from '{from_peer}' (expected '{expected_peer}')",
-                    resp.request_id
-                )));
-            }
-        }
-
-        verify_rpc_proxy_response(&resp, from_peer, &resp.request_id, &Ed25519Verifier)?;
-
-        {
-            let mut outbound = self
-                .outbound_proxy_requests()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if outbound.get(&resp.request_id) == Some(from_peer) {
-                outbound.remove(&resp.request_id);
-            }
-        }
-
-        let mut cache = self.received_proxy_responses().lock().await;
-        let key = (from_peer.clone(), resp.request_id.clone());
-        if cache.len() >= MAX_CACHED_PROXY_RESPONSES
-            && !cache.contains_key(&key)
-            && let Some(oldest_key) = cache.keys().next().cloned()
-        {
-            cache.remove(&oldest_key);
-        }
-        cache.insert(key, resp);
-        drop(cache);
-        self.proxy_response_notify().notify_waiters();
-        Ok(())
-    }
-
-    async fn send_rpc_proxy_call(
-        self: &Arc<Self>,
-        target_peer: &PeerId,
-        method: &str,
-        params: Value,
-        timeout_ms: u64,
-    ) -> Result<Value, RpcError> {
-        let parsed_method = DaemonRpcMethod::from_method_name(method).ok_or_else(|| {
-            mesh_rpc_error(
-                MeshErrorKind::AuthDenied,
-                format!("rpc proxy method '{method}' is unknown (fail closed)"),
-            )
-        })?;
-        if matches!(
-            parsed_method.access_class(),
-            RpcAccessClass::LocalOnly | RpcAccessClass::EventStream
-        ) {
-            return Err(mesh_rpc_error(
-                MeshErrorKind::AuthDenied,
-                format!(
-                    "rpc proxy method '{}' ({}) cannot be invoked over unary ALPN_RPC_PROXY",
-                    parsed_method.as_method_name(),
-                    parsed_method.access_class()
-                ),
-            ));
-        }
-        let method = parsed_method.as_method_name();
-
-        let transport = self.iroh_transport().await.ok_or_else(|| {
-            mesh_rpc_error(
-                MeshErrorKind::LocalMeshDisabled,
-                "live iroh mesh transport is not active",
-            )
-        })?;
-
-        let now_ms = self.clock().now_ms();
-        self.authorize_rpc_proxy_peer(target_peer, now_ms)
-            .await
-            .map_err(map_core_err)?;
-
-        let local_key = self.load_or_generate_bus_identity_key().await?;
-        let local_peer_id = local_key.peer_id();
-        let request_id = self.rng().next_id("rpcpx");
-
-        let req = sign_rpc_proxy_request_v2(
-            RpcProxyRequest {
-                request_id: request_id.clone(),
-                requester_peer: local_peer_id,
-                target_peer: target_peer.clone(),
-                method: method.to_owned(),
-                params,
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(DEFAULT_MAX_RPC_PROXY_TTL_MS),
-                hop_count: 0,
-                signature_hex: String::new(),
-            },
-            &local_key,
-        )
-        .map_err(map_core_err)?;
-
-        {
-            let mut outbound = self
-                .outbound_proxy_requests()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if outbound.len() >= MAX_OUTBOUND_PROXY_REQUESTS
-                && let Some(oldest_key) = outbound.keys().next().cloned()
-            {
-                outbound.remove(&oldest_key);
-            }
-            outbound.insert(request_id.clone(), target_peer.clone());
-        }
-        let mut guard = OutboundProxyRequestGuard::new(self, request_id.clone());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let wire = serde_json::to_vec(&RpcProxyWireFrame::Request(req)).map_err(map_serde_err)?;
-        match tokio::time::timeout_at(
-            deadline,
-            transport.send_scoped_frame(
-                target_peer,
-                ALPN_RPC_PROXY,
-                StreamScope::MeshControl,
-                &wire,
-            ),
-        )
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(map_core_err(err)),
-            Err(_) => {
-                return Err(mesh_rpc_error(
-                    MeshErrorKind::PeerOffline,
-                    format!(
-                        "rpc proxy request '{request_id}' ({method}) to peer '{target_peer}' timed out connecting after {timeout_ms}ms"
-                    ),
-                ));
-            }
-        }
-
-        let remaining_ms = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .as_millis()
-            .min(u64::MAX as u128) as u64;
-        let maybe_resp = self
-            .wait_for_rpc_proxy_response(target_peer, &request_id, remaining_ms)
-            .await
-            .map_err(map_core_err)?;
-
-        match maybe_resp {
-            Some(resp) => {
-                guard.disarm();
-                if resp.ok {
-                    Ok(resp.result.unwrap_or(Value::Null))
-                } else {
-                    Err(RpcError::new(
-                        error_codes::INVALID_STATE,
-                        resp.error
-                            .unwrap_or_else(|| "remote rpc proxy denied request".to_owned()),
-                    ))
-                }
-            }
-            None => Err(mesh_rpc_error(
-                MeshErrorKind::PeerOffline,
-                format!(
-                    "rpc proxy request '{request_id}' ({method}) to peer '{target_peer}' timed out after {timeout_ms}ms"
-                ),
-            )),
-        }
     }
 
     async fn refresh_remote_gateway_node(
@@ -1389,9 +876,15 @@ impl DaemonState {
         let mut summary_fallback = !prefer_summary;
         let mut summary_result: Option<SummaryPayload> = None;
 
+        let per_call_timeout = Duration::from_millis(timeout_ms);
         if prefer_summary {
             match self
-                .send_rpc_proxy_call(&peer.peer_id, "mesh.node.summary", json!({}), timeout_ms)
+                .call_remote_mesh_rpc_with_timeout(
+                    &peer.peer_id,
+                    "mesh.node.summary",
+                    json!({}),
+                    per_call_timeout,
+                )
                 .await
             {
                 Ok(val) => {
@@ -1492,7 +985,12 @@ impl DaemonState {
             remote_protocol_version = proto;
         } else if summary_fallback {
             let projects_res = self
-                .send_rpc_proxy_call(&peer.peer_id, "project.list", json!({}), timeout_ms)
+                .call_remote_mesh_rpc_with_timeout(
+                    &peer.peer_id,
+                    "project.list",
+                    json!({}),
+                    per_call_timeout,
+                )
                 .await;
 
             let projects_val = match projects_res {
@@ -1529,7 +1027,12 @@ impl DaemonState {
             };
 
             swarms = match self
-                .send_rpc_proxy_call(&peer.peer_id, "swarm.list", json!({}), timeout_ms)
+                .call_remote_mesh_rpc_with_timeout(
+                    &peer.peer_id,
+                    "swarm.list",
+                    json!({}),
+                    per_call_timeout,
+                )
                 .await
             {
                 Ok(val) => match parse_gateway_vec::<SwarmRoster>(&val, "swarms") {
@@ -1560,11 +1063,11 @@ impl DaemonState {
 
             for roster in &mut swarms {
                 if let Ok(status_val) = self
-                    .send_rpc_proxy_call(
+                    .call_remote_mesh_rpc_with_timeout(
                         &peer.peer_id,
                         "swarm.status",
                         json!({ "swarm_id": roster.swarm_id }),
-                        timeout_ms,
+                        per_call_timeout,
                     )
                     .await
                     && let Some(fresh_roster) = status_val
@@ -1577,7 +1080,12 @@ impl DaemonState {
             }
 
             sessions = match self
-                .send_rpc_proxy_call(&peer.peer_id, "session.list", json!({}), timeout_ms)
+                .call_remote_mesh_rpc_with_timeout(
+                    &peer.peer_id,
+                    "session.list",
+                    json!({}),
+                    per_call_timeout,
+                )
                 .await
             {
                 Ok(val) => val
@@ -1753,7 +1261,7 @@ impl DaemonState {
         let frames = self.take_buffered_budget_ctrl_frames().await;
         for (from_peer, payload) in frames {
             if let Err(err) = self.handle_mesh_control_frame(&from_peer, &payload).await {
-                warn!("ignoring invalid BudgetSpendReport from '{from_peer}': {err}");
+                tracing::warn!("ignoring invalid BudgetSpendReport from '{from_peer}': {err}");
             }
         }
     }
@@ -1795,62 +1303,6 @@ impl DaemonState {
                 .unwrap_or(0),
             Err(_) => 0,
         }
-    }
-
-    fn build_signed_rpc_proxy_response(
-        local_key: &Ed25519KeyPair,
-        request_id: &str,
-        ok: bool,
-        result: Option<Value>,
-        error: Option<String>,
-        handled_at_ms: u64,
-    ) -> CoreResult<(RpcProxyResponse, Vec<u8>)> {
-        let encode = |ok, result, error| -> CoreResult<_> {
-            let resp = sign_rpc_proxy_response(
-                RpcProxyResponse {
-                    request_id: request_id.to_owned(),
-                    responder_peer: local_key.peer_id(),
-                    ok,
-                    result,
-                    error,
-                    handled_at_ms,
-                    signature_hex: String::new(),
-                },
-                local_key,
-            )?;
-            let wire =
-                serde_json::to_vec(&RpcProxyWireFrame::Response(resp.clone())).map_err(|err| {
-                    CoreError::InvalidState(format!("encode rpc proxy response: {err}"))
-                })?;
-            // Check the same bytes as the peer, including the frame tag and JSON escapes.
-            Ok((wire.len() <= MAX_RPC_PROXY_FRAME_BYTES).then_some((resp, wire)))
-        };
-
-        if let Some(reply) = encode(ok, result, error)? {
-            return Ok(reply);
-        }
-
-        // Dispatch may have changed state. Replace only the reply, without repeating the call.
-        encode(
-            false,
-            None,
-            Some(
-                "RPC proxy response too large. The operation may already have taken effect."
-                    .to_owned(),
-            ),
-        )?
-        .ok_or_else(|| {
-            CoreError::InvalidState("rpc proxy error response exceeds the frame limit".to_owned())
-        })
-    }
-
-    async fn send_rpc_proxy_response_best_effort(&self, to_peer: &PeerId, wire: &[u8]) {
-        let Some(transport) = self.iroh_transport().await else {
-            return;
-        };
-        let _ = transport
-            .send_scoped_frame(to_peer, ALPN_RPC_PROXY, StreamScope::MeshControl, wire)
-            .await;
     }
 }
 
@@ -1970,89 +1422,6 @@ mod tests {
                 .expect("spawn git");
             assert!(status.success(), "git {args:?} failed");
         }
-    }
-
-    fn check_signed_proxy_response_boundary(ok: bool) {
-        use super::{
-            Ed25519KeyPair, Ed25519Verifier, MAX_RPC_PROXY_FRAME_BYTES, RpcProxyWireFrame,
-            verify_rpc_proxy_response,
-        };
-
-        let key = Ed25519KeyPair::from_secret_bytes(&[1; 32]);
-        let request_id = "\"".repeat(epsilon_core::MAX_RPC_PROXY_REQUEST_ID_LEN);
-        let encode = |body: String| {
-            let (result, error) = if ok {
-                (Some(Value::String(body)), None)
-            } else {
-                (None, Some(body))
-            };
-            let (response, wire) = DaemonState::build_signed_rpc_proxy_response(
-                &key,
-                &request_id,
-                ok,
-                result,
-                error,
-                u64::MAX,
-            )
-            .expect("signed response");
-            let RpcProxyWireFrame::Response(decoded) =
-                serde_json::from_slice(&wire).expect("complete frame")
-            else {
-                panic!("expected response");
-            };
-            assert!(decoded == response);
-            assert_eq!(decoded.handled_at_ms, u64::MAX);
-            verify_rpc_proxy_response(&decoded, &key.peer_id(), &request_id, &Ed25519Verifier)
-                .expect("signed for the original request and responder");
-            (response, wire)
-        };
-
-        // Size the padding from the actual signed frame, including escaping and UTF-8 bytes.
-        let mut body = "private payload\n\"\\é".to_owned();
-        let (_, short_wire) = encode(body.clone());
-        body.push_str(&"x".repeat(MAX_RPC_PROXY_FRAME_BYTES - short_wire.len()));
-        let (exact, wire) = encode(body.clone());
-        assert_eq!(wire.len(), MAX_RPC_PROXY_FRAME_BYTES);
-        assert_eq!(exact.ok, ok);
-        if ok {
-            assert_eq!(
-                exact.result.as_ref().and_then(Value::as_str),
-                Some(body.as_str())
-            );
-            assert!(exact.error.is_none());
-        } else {
-            assert!(exact.result.is_none());
-            assert_eq!(exact.error.as_deref(), Some(body.as_str()));
-        }
-
-        // The payload still fits by itself. Only the complete frame is one byte over.
-        body.push('x');
-        assert!(serde_json::to_vec(&body).unwrap().len() < MAX_RPC_PROXY_FRAME_BYTES);
-        let (fallback, wire) = encode(body);
-        assert!(wire.len() < MAX_RPC_PROXY_FRAME_BYTES);
-        assert!(!fallback.ok);
-        assert!(fallback.result.is_none());
-        assert_eq!(
-            fallback.error.as_deref(),
-            Some("RPC proxy response too large. The operation may already have taken effect.")
-        );
-        let raw: Value = serde_json::from_slice(&wire).unwrap();
-        assert!(raw.get("result").is_none());
-        assert!(
-            !std::str::from_utf8(&wire)
-                .unwrap()
-                .contains("private payload")
-        );
-    }
-
-    #[test]
-    fn signed_proxy_result_preserves_exact_fit_and_replaces_overflow() {
-        check_signed_proxy_response_boundary(true);
-    }
-
-    #[test]
-    fn signed_proxy_error_preserves_exact_fit_and_replaces_overflow() {
-        check_signed_proxy_response_boundary(false);
     }
 
     #[tokio::test]
@@ -2275,10 +1644,7 @@ mod tests {
 
         // Result filtering strips proj-b entries from unscoped card.list, agent.list, agent.tree,
         // inbox.list, and telemetry.status!
-        let mut cards_val = state
-            .dispatch_read_only_rpc_proxy("card.list", json!({}))
-            .await
-            .expect("card.list");
+        let mut cards_val = call_state(&state, "card.list", json!({})).await;
         assert_eq!(cards_val["cards"].as_array().unwrap().len(), 2);
         state
             .filter_scoped_read_result(DaemonRpcMethod::CardList, &mut cards_val, &allowed)
@@ -2289,10 +1655,7 @@ mod tests {
         assert_eq!(cards_val["count"].as_u64(), Some(1));
         assert_eq!(cards_val["open_count"].as_u64(), Some(1));
 
-        let mut agents_val = state
-            .dispatch_read_only_rpc_proxy("agent.list", json!({}))
-            .await
-            .expect("agent.list");
+        let mut agents_val = call_state(&state, "agent.list", json!({})).await;
         state
             .filter_scoped_read_result(DaemonRpcMethod::AgentList, &mut agents_val, &allowed)
             .await;
@@ -2308,10 +1671,7 @@ mod tests {
             Some(filtered_agents.len() as u64)
         );
 
-        let mut tree_val = state
-            .dispatch_read_only_rpc_proxy("agent.tree", json!({}))
-            .await
-            .expect("agent.tree");
+        let mut tree_val = call_state(&state, "agent.tree", json!({})).await;
         state
             .filter_scoped_read_result(DaemonRpcMethod::AgentTree, &mut tree_val, &allowed)
             .await;
@@ -2328,10 +1688,8 @@ mod tests {
         );
 
         // `inbox.list`: strips proj-b cards/items and recomputes counts + tier_counts cleanly!
-        let mut inbox_val = state
-            .dispatch_read_only_rpc_proxy("inbox.list", json!({}))
-            .await
-            .expect("inbox.list");
+        let mut inbox_val =
+            call_state(&state, "inbox.list", json!({ "include_remote": false })).await;
         assert_eq!(inbox_val["open_cards"].as_array().unwrap().len(), 2);
         assert_eq!(inbox_val["items"].as_array().unwrap().len(), 2);
         // Attach synthetic tier tags & tier_counts to verify clean recomputation.
@@ -2358,10 +1716,7 @@ mod tests {
         assert_eq!(inbox_val["tier_counts"]["urgent"].as_u64(), Some(0));
 
         // `telemetry.status`: strips proj-b from project_policies & redacts cross-project synthesis!
-        let mut telemetry_val = state
-            .dispatch_read_only_rpc_proxy("telemetry.status", json!({}))
-            .await
-            .expect("telemetry.status");
+        let mut telemetry_val = call_state(&state, "telemetry.status", json!({})).await;
         let raw_policies = telemetry_val["status"]["project_policies"]
             .as_object()
             .unwrap();

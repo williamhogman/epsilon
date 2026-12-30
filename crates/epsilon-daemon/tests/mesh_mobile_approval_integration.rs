@@ -23,14 +23,14 @@ use epsilon_bus::{
     SwarmKey,
 };
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
+    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     sign_mobile_approval_decision,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient};
 use epsilon_proto::{
-    ALPN_DISPATCH, ApprovalDecisionKind, ApprovalRecord, DispatchAck, DispatchAckStatus,
-    MOBILE_PAIRING_URI_PREFIX, MobilePairingBundle, MobileRendezvousMessage, NodeCapabilities,
-    PeerId, SignedMobileApprovalDecision, SignedNodeCert, SwarmId, TokenUsage,
+    ApprovalDecisionKind, ApprovalRecord, MOBILE_PAIRING_URI_PREFIX, MobilePairingBundle,
+    MobileRendezvousMessage, NodeCapabilities, PeerId, SignedMobileApprovalDecision,
+    SignedNodeCert, SwarmId, TokenUsage,
 };
 use futures::stream;
 use serde_json::json;
@@ -160,25 +160,6 @@ impl TestNode {
             running.shutdown().await.expect("shutdown daemon");
         }
     }
-}
-
-async fn recv_and_handle_one_dispatch(node: &TestNode) -> DispatchAck {
-    let transport = node
-        .state()
-        .iroh_transport()
-        .await
-        .expect("node live transport");
-    let (from_peer, alpn, payload) = transport
-        .recv_frame()
-        .await
-        .expect("recv frame")
-        .expect("frame present");
-    assert_eq!(alpn, ALPN_DISPATCH);
-    node.state()
-        .handle_dispatch_frame(&from_peer, &payload)
-        .await
-        .expect("handle dispatch frame")
-        .expect("request produces signed ack")
 }
 
 fn hex_encode_lower(bytes: &[u8]) -> String {
@@ -348,10 +329,10 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
     assert_eq!(parsed_bundle.target_peer_id, peer_laptop);
     assert_eq!(parsed_bundle.swarm_id, swarm_id);
 
-    // 3. `dev-server` dispatches `SpawnMember` -> `PendingApproval` on `laptop`.
+    // 3. `dev-server` dispatches `SpawnMember` -> `PendingApproval` on `laptop` over `/epsilon/rpc/1`.
     let secret_brief = "Secret mobile brief 98765";
-    let (add_res, pending_ack) = tokio::join!(
-        rpc_dev.call(
+    let add_val = rpc_dev
+        .call(
             "swarm.add",
             json!({
                 "swarm_id": swarm_id,
@@ -361,15 +342,12 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
                 "brief": secret_brief,
                 "await_ack_ms": 5_000,
             }),
-        ),
-        recv_and_handle_one_dispatch(&laptop),
-    );
-    let add_val = add_res.expect("remote swarm.add");
+        )
+        .await
+        .expect("remote swarm.add");
+    assert_eq!(add_val["status"], json!("pending_approval"));
     let dispatch_id = add_val["dispatch_id"].as_str().unwrap().to_owned();
-    let approval_id = match &pending_ack.status {
-        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id.clone(),
-        other => panic!("expected PendingApproval, got {other:?}"),
-    };
+    let approval_id = add_val["approval_id"].as_str().unwrap().to_owned();
 
     let inbox_val = rpc_laptop
         .call("inbox.list", json!({ "pending_only": true }))
@@ -625,8 +603,8 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
     assert!(worker_meta["session_id"].as_str().is_some());
 
     // 8. Test direct `inbox.approve_signed` with a second dispatch -> Deny + replay fails closed!
-    let (_add2, pending_ack_2) = tokio::join!(
-        rpc_dev.call(
+    let add2_val = rpc_dev
+        .call(
             "swarm.add",
             json!({
                 "swarm_id": swarm_id,
@@ -636,13 +614,11 @@ async fn live_zero_knowledge_mobile_approval_over_loopback_rendezvous_e2e() {
                 "brief": "Second task to deny",
                 "await_ack_ms": 5_000,
             }),
-        ),
-        recv_and_handle_one_dispatch(&laptop),
-    );
-    let approval_id_2 = match &pending_ack_2.status {
-        DispatchAckStatus::PendingApproval { approval_id, .. } => approval_id.clone(),
-        other => panic!("expected PendingApproval #2, got {other:?}"),
-    };
+        )
+        .await
+        .expect("remote swarm.add #2");
+    assert_eq!(add2_val["status"], json!("pending_approval"));
+    let approval_id_2 = add2_val["approval_id"].as_str().unwrap().to_owned();
     let inbox_2 = rpc_laptop
         .call("inbox.list", json!({ "pending_only": true }))
         .await

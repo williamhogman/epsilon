@@ -153,16 +153,11 @@ pub use loop_detector::{
     normalize_command_hash, parse_read_intent, parse_test_counts, strip_volatile_tokens,
 };
 pub use mesh::{
-    AuthorizedNode, DEFAULT_MAX_RPC_PROXY_TTL_MS, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN,
-    MAX_ENDPOINT_DIRECT_ADDRS, MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER,
-    MAX_RPC_PROXY_REQUEST_ID_LEN, MeshErrorKind, MeshNodeAuthorizer, MultiScopeAuthorizer,
-    NodeHealthState, PeerStore, RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod, RpcAccessClass,
-    RpcReplayCache, SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse,
-    is_read_only_rpc_proxy_method, is_rpc_proxy_method_allowed, issue_delegated_ephemeral_cert,
-    issue_root_node_cert, sign_peer_endpoint_record, sign_rpc_proxy_request,
-    sign_rpc_proxy_request_v2, sign_rpc_proxy_response, verify_rpc_proxy_request,
-    verify_rpc_proxy_request_envelope, verify_rpc_proxy_request_envelope_v2,
-    verify_rpc_proxy_response, verify_signed_peer_endpoint_record,
+    AuthorizedNode, DaemonRpcMethod, MAX_ENDPOINT_ADDR_LEN, MAX_ENDPOINT_DIRECT_ADDRS,
+    MAX_REPLAY_ENTRIES_GLOBAL, MAX_REPLAY_ENTRIES_PER_PEER, MeshErrorKind, MeshNodeAuthorizer,
+    MultiScopeAuthorizer, NodeHealthState, PeerStore, RpcAccessClass, RpcReplayCache,
+    SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse, issue_delegated_ephemeral_cert,
+    issue_root_node_cert, sign_peer_endpoint_record, verify_signed_peer_endpoint_record,
 };
 pub use project::{
     CreateProjectRequest, ProjectStore, UpdateProjectRequest, aggregate_cross_node_budgets,

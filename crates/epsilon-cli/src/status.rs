@@ -469,7 +469,7 @@ pub struct ReflectionHealthSummary {
     pub in_flight_reflectors: u32,
 }
 
-/// Per-remote-node flywheel health entry collected via `ReadOnlyProxyMethod::TelemetryStatus`.
+/// Per-remote-node flywheel health entry collected via `/epsilon/rpc/1` (`telemetry.status`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteFlywheelSummary {
     pub peer_id: PeerId,
@@ -719,7 +719,7 @@ pub fn reflection_summary_from_flywheel(
 }
 
 /// Pure deterministic constructor for [`StatusReport`] backed by read-only `telemetry.status`
-/// (`ReadOnlyProxyMethod::TelemetryStatus`) for local and remote nodes (`OPP-12`, ADR 0021).
+/// (`telemetry.status` over `/epsilon/rpc/1`) for local and remote nodes (`OPP-12`, ADR 0021).
 pub fn build_status_report_with_flywheel(
     refreshed_remote: bool,
     daemon_info: &Value,

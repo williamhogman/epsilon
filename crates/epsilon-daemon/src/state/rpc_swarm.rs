@@ -506,16 +506,90 @@ impl DaemonState {
     /// server-side `EPSILON_CALLER_TOKEN` provenance & `ScopeRecoveryBudgetState` gate (`#7 §3.2`,
     /// `F2-C4`, `INT-F2-02`).
     pub async fn rpc_swarm_spawn(self: &Arc<Self>, params: Value) -> Result<Value, RpcError> {
-        self.rpc_swarm_add(params).await
+        self.rpc_swarm_add(&crate::mesh_authz::RpcCallerContext::LocalUnix, params)
+            .await
     }
 
     pub(crate) async fn rpc_swarm_add(
         self: &Arc<Self>,
+        caller: &crate::mesh_authz::RpcCallerContext,
         mut params: Value,
     ) -> Result<Value, RpcError> {
         let caller_kind = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmAddParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+
+        // Inbound remote `/epsilon/rpc/1` `swarm.add` ALWAYS enforces `daemon.drain`, `SEC-10`
+        // anti-hop, and `[D68]` `InboundPolicyEngine` + `ApprovalQueueStore` (`Off`/`Ask`/`Auto`)
+        // fail-closed for all cross-node dispatches (`dispatch_id` set), non-`OwnerDevice` peers,
+        // project-scoped peers, any call targeting an `OwnerDevice`, and any explicit `Off`/`Ask`
+        // restriction in `inbound-policy.json`. Unscoped `OwnerDevice` direct management of a
+        // non-restricted `DevServer` (`epsilon --node <dev-server> swarm add`, ADR 0024) executes
+        // directly after `mesh_authz`.
+        if let crate::mesh_authz::RpcCallerContext::MeshPeer(mesh_peer) = caller {
+            if self.is_draining() {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    "target daemon is draining and refusing new inbound remote dispatches",
+                ));
+            }
+            if params.node.is_some() || params.node_selector.is_some() {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::AuthDenied,
+                    "remote mesh peer cannot chain multi-hop swarm.add forwarding (SEC-10)",
+                ));
+            }
+            if self
+                .requires_d68_remote_dispatch_gate(
+                    mesh_peer,
+                    params.dispatch_id.as_deref(),
+                    &params.swarm_id,
+                    params.project.as_ref(),
+                )
+                .await?
+            {
+                let resolved_model = match params.model {
+                    Some(model_input) => {
+                        let mut cfg = model_input.into_config();
+                        apply_model_tool_overrides(
+                            &mut cfg,
+                            params.google_search,
+                            params.url_context,
+                            params.code_execution,
+                            None,
+                            params.persistent_mode,
+                        )?;
+                        validate_model_config_rpc(&cfg)?;
+                        Some(cfg)
+                    }
+                    None => None,
+                };
+                return self
+                    .handle_remote_rpc_swarm_add(
+                        mesh_peer,
+                        crate::mesh_dispatch::InboundRemoteSpawnParams {
+                            swarm_id: params.swarm_id,
+                            project: params.project,
+                            dispatch_id: params.dispatch_id,
+                            member_name: params.name,
+                            brief: params.brief.unwrap_or_default(),
+                            model: resolved_model,
+                            workspace_mode: params.workspace_mode.unwrap_or(WorkspaceMode::Inherit),
+                            start: params.start.unwrap_or(true),
+                            git_bundle_b64: params.git_bundle_b64,
+                            git_ref: params.git_ref,
+                            dispatch_ttl_ms: params.dispatch_ttl_ms,
+                        },
+                    )
+                    .await;
+            }
+        } else if params.git_bundle_b64.is_some() {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "'git_bundle_b64' is only accepted on remote /epsilon/rpc/1 swarm.add calls",
+            ));
+        }
+
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
@@ -1340,11 +1414,49 @@ impl DaemonState {
 
     pub(crate) async fn rpc_swarm_kill(
         self: &Arc<Self>,
+        rpc_caller: &crate::mesh_authz::RpcCallerContext,
         mut params: Value,
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmKillParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
+
+        // Inbound remote `/epsilon/rpc/1` `swarm.kill` ALWAYS enforces `daemon.drain`, `SEC-10`
+        // anti-hop, and `[D68]` `InboundPolicyEngine` + `ApprovalQueueStore` fail-closed (exact
+        // same predicate as `swarm.add`).
+        if let crate::mesh_authz::RpcCallerContext::MeshPeer(mesh_peer) = rpc_caller {
+            if self.is_draining() {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    "target daemon is draining and refusing new inbound remote dispatches",
+                ));
+            }
+            if self
+                .requires_d68_remote_dispatch_gate(
+                    mesh_peer,
+                    params.dispatch_id.as_deref(),
+                    &params.swarm_id,
+                    params.project.as_ref(),
+                )
+                .await?
+            {
+                return self
+                    .handle_remote_rpc_swarm_kill(
+                        mesh_peer,
+                        crate::mesh_dispatch::InboundRemoteKillParams {
+                            swarm_id: params.swarm_id,
+                            project: params.project,
+                            dispatch_id: params.dispatch_id,
+                            member_name: params.member,
+                            force: params.force.unwrap_or(false),
+                            recursive: params.recursive.unwrap_or(false),
+                            dispatch_ttl_ms: params.dispatch_ttl_ms,
+                        },
+                    )
+                    .await;
+            }
+        }
+
         let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
@@ -1363,7 +1475,7 @@ impl DaemonState {
         let recursive = params.recursive.unwrap_or(false);
         let salvage = params.salvage.unwrap_or(false);
 
-        // Route remote proxy member kills over `ALPN_DISPATCH` before touching local workspaces.
+        // Route remote proxy member kills over `/epsilon/rpc/1` before touching local workspaces.
         let remote_host_peer = {
             let swarm = swarm_arc.lock().await;
             swarm
@@ -1371,6 +1483,12 @@ impl DaemonState {
                 .and_then(|m| m.host_peer.clone())
         };
         if let Some(target_peer) = remote_host_peer {
+            if matches!(rpc_caller, crate::mesh_authz::RpcCallerContext::MeshPeer(_)) {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::AuthDenied,
+                    "remote mesh peer cannot chain multi-hop swarm.kill forwarding (SEC-10)",
+                ));
+            }
             if salvage {
                 return Err(map_core_err(CoreError::InvalidState(
                     "remote swarm.kill does not yet support salvage=true; salvage directly on the host node before killing".to_owned(),

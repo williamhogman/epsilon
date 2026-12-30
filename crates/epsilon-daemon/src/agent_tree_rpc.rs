@@ -2590,11 +2590,14 @@ impl DaemonState {
                     && self.swarms_map().lock().await.contains_key(&sw_id)
                 {
                     let _ = self
-                        .rpc_swarm_kill(json!({
-                            "swarm_id": sw_id,
-                            "member": binding.handle,
-                            "force": force,
-                        }))
+                        .rpc_swarm_kill(
+                            &crate::mesh_authz::RpcCallerContext::LocalUnix,
+                            json!({
+                                "swarm_id": sw_id,
+                                "member": binding.handle,
+                                "force": force,
+                            }),
+                        )
                         .await?;
                 }
             }

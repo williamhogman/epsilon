@@ -516,7 +516,7 @@ async fn positive_cross_node_project_cos_coordination_and_chained_provenance() {
             json!({
                 "swarm_id": "sw-alpha-remote",
                 "name": "worker-1",
-                "workspace_mode": "inherit",
+                "workspace_mode": "worktree",
             }),
         )
         .await

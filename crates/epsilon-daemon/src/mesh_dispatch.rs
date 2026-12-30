@@ -1,8 +1,8 @@
 //! Fail-closed receiver-side inbound execution policy (`<home>/inbound-policy.json`, mode `0600`),
 //! durable Attention Inbox approvals (`<home>/mesh/approvals.jsonl`, mode `0600`), idempotent
-//! dispatch deduplication (`<home>/mesh/dispatch_dedup.jsonl`, mode `0600`), `ALPN_DISPATCH`
-//! (`epsilon/dispatch/1`) frame handler, and remote `swarm.add` / `swarm.kill` proxy routing
-//! (`[D68]`, `[D70]`, `PR-08`, `PR-09`, ADR 0019).
+//! dispatch deduplication (`<home>/mesh/dispatch_dedup.jsonl`, mode `0600`), and unified
+//! `/epsilon/rpc/1` remote `swarm.add` / `swarm.kill` dispatch routing
+//! (`[D68]`, `[D70]`, `PR-08`, `PR-09`, ADR 0019, ADR 0024).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,18 +20,18 @@ use epsilon_core::{
     InboundDecision, InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo,
     InboxProjectionInput, MeshNodeAuthorizer, PeerStore, decode_base64, encode_base64,
     hash_swarm_id, merge_inbox_snapshots, open_rendezvous_envelope, project_inbox,
-    sign_dispatch_ack, sign_dispatch_request, validate_policy_config, verify_dispatch_ack,
-    verify_dispatch_request, verify_mobile_approval_decision,
+    sign_dispatch_ack, validate_policy_config, verify_dispatch_ack,
+    verify_mobile_approval_decision,
 };
 use epsilon_proto::is_strict_64_lower_hex;
 use epsilon_proto::{
-    ALPN_DISPATCH, AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry,
-    BoardPayload, Card, CardKind, CardLifecycleState, CardTriageOp, DEFAULT_MAX_DISPATCH_TTL_MS,
-    DispatchAck, DispatchAckStatus, DispatchWireFrame, InboundPolicyConfig, InboundPolicyMode,
-    InboxItem, InboxItemKind, InboxProjectionSnapshot, MOBILE_PAIRING_BUNDLE_VERSION, MemberState,
-    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeTrustTier, PeerId, PeerRecord,
-    ProjectInboundPolicy, ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, RpcError,
-    SignedMobileApprovalDecision, StreamScope, SwarmId, SwarmMember, WorkspaceMode,
+    AlertSeverity, ApprovalDecisionKind, ApprovalRecord, ApprovalStatus, BoardEntry, BoardPayload,
+    Card, CardKind, CardLifecycleState, CardTriageOp, DEFAULT_MAX_DISPATCH_TTL_MS, DispatchAck,
+    DispatchAckStatus, InboundPolicyConfig, InboundPolicyMode, InboxItem, InboxItemKind,
+    InboxProjectionSnapshot, MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MobilePairingBundle,
+    MobileRendezvousMessage, ModelConfig, NodeTrustTier, PeerId, PeerRecord, ProjectInboundPolicy,
+    ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, RpcError, SignedMobileApprovalDecision,
+    SwarmId, SwarmMember, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -47,24 +47,15 @@ use crate::state::{
     DaemonState, error_codes, map_core_err, parse_optional_params, parse_params, validate_id_slug,
 };
 use crate::transfer::{
-    GIT_SYNC_STAGING_DIR, canonicalize_existing_workspace, cleanup_staging_bundle, ensure_git_repo,
-    ensure_staging_dir, normalize_and_validate_git_branch, parse_single_bundle_head, run_git,
-    validate_git_ref, validate_git_sync_staging_rel_path,
+    GIT_SYNC_STAGING_DIR, canonicalize_existing_workspace, cleanup_staging_bundle,
+    ensure_staging_dir, normalize_and_validate_git_branch, run_git,
+    validate_git_sync_staging_rel_path,
 };
 
 /// Maximum JSON size loaded from `<home>/inbound-policy.json` (1 MiB, `PR-08`).
 const MAX_POLICY_JSON_BYTES: u64 = 1024 * 1024;
 
-/// Maximum serialized `ALPN_DISPATCH` wire frame size (16 MiB, `PR-08`).
-pub(crate) const MAX_DISPATCH_FRAME_BYTES: usize = 16 * 1024 * 1024;
-
-/// Maximum cached inbound `DispatchAck` entries held in daemon memory (`PR-08`).
-const MAX_CACHED_INBOUND_ACKS: usize = 1024;
-
-/// Maximum outbound `dispatch_id -> (swarm_id, member_name)` tracking entries (`PR-08`).
-const MAX_OUTBOUND_DISPATCH_TARGETS: usize = 1024;
-
-/// Default wait timeout for synchronous remote `swarm.kill` acknowledgement (ms).
+/// Default wait timeout for synchronous remote `swarm.kill` over `/epsilon/rpc/1` (ms).
 pub const DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS: u64 = 2_000;
 
 /// Default per-peer timeout for cross-node `inbox.list` aggregation (ms, `#235`).
@@ -76,28 +67,32 @@ const MIN_REMOTE_INBOX_TIMEOUT_MS: u64 = 200;
 /// Maximum clamped per-peer timeout for cross-node `inbox.list` aggregation (ms).
 const MAX_REMOTE_INBOX_TIMEOUT_MS: u64 = 15_000;
 
-/// Bounded timeout for remote SSH card/approval response invocations (ms).
-const REMOTE_SSH_COMMAND_TIMEOUT_MS: u64 = 15_000;
-
-/// Kind of outbound remote dispatch operation tracked for proxy-state reconciliation (`PR-08`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OutboundDispatchKind {
-    Spawn {
-        expected_initial_state: MemberState,
-    },
-    Kill,
-    #[allow(dead_code)]
-    Cancel,
+/// Validated inbound remote `swarm.add` parameters passed from `rpc_swarm_add` into the `[D68]`
+/// policy & approval gate.
+pub(crate) struct InboundRemoteSpawnParams {
+    pub(crate) swarm_id: SwarmId,
+    pub(crate) project: Option<ProjectSlug>,
+    pub(crate) dispatch_id: Option<String>,
+    pub(crate) member_name: String,
+    pub(crate) brief: String,
+    pub(crate) model: Option<ModelConfig>,
+    pub(crate) workspace_mode: WorkspaceMode,
+    pub(crate) start: bool,
+    pub(crate) git_bundle_b64: Option<String>,
+    pub(crate) git_ref: Option<String>,
+    pub(crate) dispatch_ttl_ms: Option<u64>,
 }
 
-/// Bound outbound dispatch target ensuring only the expected `target_peer` can settle a given
-/// `dispatch_id` and that proxy state transitions apply strictly to matching operation kinds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OutboundDispatchTarget {
-    pub(crate) target_peer: PeerId,
+/// Validated inbound remote `swarm.kill` parameters passed from `rpc_swarm_kill` into the `[D68]`
+/// policy & approval gate.
+pub(crate) struct InboundRemoteKillParams {
     pub(crate) swarm_id: SwarmId,
+    pub(crate) project: Option<ProjectSlug>,
+    pub(crate) dispatch_id: Option<String>,
     pub(crate) member_name: String,
-    pub(crate) kind: OutboundDispatchKind,
+    pub(crate) force: bool,
+    pub(crate) recursive: bool,
+    pub(crate) dispatch_ttl_ms: Option<u64>,
 }
 
 // -----------------------------------------------------------------------------
@@ -183,6 +178,7 @@ struct InboxTriageParams {
     peer_id: Option<String>,
     #[serde(default)]
     node: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     ssh_host: Option<String>,
 }
@@ -198,6 +194,7 @@ struct InboxRespondParams {
     peer_id: Option<String>,
     #[serde(default)]
     node: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     ssh_host: Option<String>,
     #[serde(default)]
@@ -234,6 +231,7 @@ struct InboxApproveParams {
     peer_id: Option<String>,
     #[serde(default)]
     node: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     ssh_host: Option<String>,
 }
@@ -248,6 +246,7 @@ struct InboxDenyParams {
     peer_id: Option<String>,
     #[serde(default)]
     node: Option<String>,
+    #[allow(dead_code)]
     #[serde(default)]
     ssh_host: Option<String>,
 }
@@ -319,10 +318,6 @@ impl Drop for InboxPairingUriParams {
         zeroize_string(&mut self.key_hex);
     }
 }
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DispatchPollParams {}
 
 /// Request payload for dispatching a remote `SpawnMember` from `rpc_swarm_add`.
 pub(crate) struct RemoteSpawnDispatchParams {
@@ -711,9 +706,6 @@ impl DaemonState {
         include_resolved: bool,
         caller: &crate::state::CallerKind,
     ) -> Result<LocalInboxState, RpcError> {
-        // Drain any newly arrived `ALPN_DISPATCH` frames so the inbox reflects live dispatches.
-        let _ = self.poll_inbound_dispatch_frames().await;
-
         let sealed_slugs = self.sealed_project_slugs().await;
         let caller_is_agent = matches!(caller, crate::state::CallerKind::Agent(_));
         let project_filter = Self::caller_project_cos_slug(caller);
@@ -1532,26 +1524,7 @@ impl DaemonState {
                 {
                     Ok(_) => remote_forwarded = true,
                     Err(iroh_err) => {
-                        // Never fall back to unauthenticated SSH when forwarding on behalf of an
-                        // agent/CoS caller (PR-08 fail-closed).
-                        if matches!(caller, crate::state::CallerKind::HumanOperator)
-                            && crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
-                            && let Some(ssh_host) =
-                                resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                        {
-                            match build_remote_card_triage_ssh_cmd(&recorded) {
-                                Ok(remote_cmd) => {
-                                    match run_remote_ssh_json_command(&ssh_host, &remote_cmd).await
-                                    {
-                                        Ok(_) => remote_forwarded = true,
-                                        Err(err) => remote_forward_error = Some(err.message),
-                                    }
-                                }
-                                Err(err) => remote_forward_error = Some(err.message),
-                            }
-                        } else {
-                            remote_forward_error = Some(iroh_err.message);
-                        }
+                        remote_forward_error = Some(iroh_err.message);
                     }
                 }
             }
@@ -1743,48 +1716,15 @@ impl DaemonState {
                 self.attach_mesh_cos_provenance(&mut remote_params, &caller_kind)
                     .await?;
 
-                match self
+                let remote_val = self
                     .call_remote_mesh_rpc(&peer.peer_id, remote_method, remote_params)
-                    .await
-                {
-                    Ok(remote_val) => Ok(json!({
-                        "routed_peer_id": peer.peer_id,
-                        "routed_node_label": peer.label,
-                        "transport": "iroh",
-                        "remote_result": remote_val,
-                    })),
-                    Err(iroh_err) => {
-                        // Never fall back to unauthenticated SSH when forwarding on behalf of an
-                        // agent/CoS caller (PR-08 fail-closed).
-                        if matches!(caller_kind, crate::state::CallerKind::HumanOperator)
-                            && crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
-                            && let Some(ssh_host) =
-                                resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                        {
-                            let remote_cmd = build_remote_card_respond_ssh_cmd(
-                                &card_id,
-                                swarm_id.as_ref().map(SwarmId::as_str),
-                                &from,
-                                delegated_by.as_deref(),
-                                &selected_choices,
-                                action.as_deref(),
-                                text.as_deref(),
-                                params.next_state,
-                                params.data_json.as_ref(),
-                            )?;
-                            let remote_val =
-                                run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-                            Ok(json!({
-                                "routed_peer_id": peer.peer_id,
-                                "routed_node_label": peer.label,
-                                "transport": "ssh",
-                                "remote_result": remote_val,
-                            }))
-                        } else {
-                            Err(iroh_err)
-                        }
-                    }
-                }
+                    .await?;
+                Ok(json!({
+                    "routed_peer_id": peer.peer_id,
+                    "routed_node_label": peer.label,
+                    "transport": "iroh",
+                    "remote_result": remote_val,
+                }))
             }
         }
     }
@@ -1834,38 +1774,15 @@ impl DaemonState {
                 "approval_id": params.approval_id,
                 "mode": mode_str,
             });
-            return match self
+            let remote_val = self
                 .call_remote_mesh_rpc(&peer.peer_id, "inbox.approve", remote_params)
-                .await
-            {
-                Ok(remote_val) => Ok(json!({
-                    "routed_peer_id": peer.peer_id,
-                    "routed_node_label": peer.label,
-                    "transport": "iroh",
-                    "remote_result": remote_val,
-                })),
-                Err(iroh_err) => {
-                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
-                        && let Some(ssh_host) =
-                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                    {
-                        let remote_cmd = build_remote_inbox_approve_ssh_cmd(
-                            &params.approval_id,
-                            mode_str == "swarm",
-                        )?;
-                        let remote_val =
-                            run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-                        Ok(json!({
-                            "routed_peer_id": peer.peer_id,
-                            "routed_node_label": peer.label,
-                            "transport": "ssh",
-                            "remote_result": remote_val,
-                        }))
-                    } else {
-                        Err(iroh_err)
-                    }
-                }
-            };
+                .await?;
+            return Ok(json!({
+                "routed_peer_id": peer.peer_id,
+                "routed_node_label": peer.label,
+                "transport": "iroh",
+                "remote_result": remote_val,
+            }));
         }
         let decision = match mode_str {
             "once" => ApprovalDecisionKind::ApproveOnce,
@@ -2008,7 +1925,7 @@ impl DaemonState {
                 ));
             }
             let registered_projects = self
-                .registered_project_slugs()
+                .registered_project_slugs_for_requester(authorized.trust_tier)
                 .await
                 .map_err(map_core_err)?;
             if !registered_projects.contains(&req.project) {
@@ -2086,7 +2003,7 @@ impl DaemonState {
             (decided, ack)
         };
 
-        self.send_dispatch_ack_best_effort(&decided.requester_peer, &ack)
+        self.send_dispatch_outcome_best_effort(&decided.requester_peer, &ack)
             .await;
 
         Ok(json!({
@@ -2139,36 +2056,15 @@ impl DaemonState {
                 "approval_id": params.approval_id,
                 "reason": reason,
             });
-            return match self
+            let remote_val = self
                 .call_remote_mesh_rpc(&peer.peer_id, "inbox.deny", remote_params)
-                .await
-            {
-                Ok(remote_val) => Ok(json!({
-                    "routed_peer_id": peer.peer_id,
-                    "routed_node_label": peer.label,
-                    "transport": "iroh",
-                    "remote_result": remote_val,
-                })),
-                Err(iroh_err) => {
-                    if crate::mesh_gateway::is_mesh_transport_fallback_error(&iroh_err)
-                        && let Some(ssh_host) =
-                            resolve_peer_ssh_host(&peer, params.ssh_host.as_deref())
-                    {
-                        let remote_cmd =
-                            build_remote_inbox_deny_ssh_cmd(&params.approval_id, Some(&reason))?;
-                        let remote_val =
-                            run_remote_ssh_json_command(&ssh_host, &remote_cmd).await?;
-                        Ok(json!({
-                            "routed_peer_id": peer.peer_id,
-                            "routed_node_label": peer.label,
-                            "transport": "ssh",
-                            "remote_result": remote_val,
-                        }))
-                    } else {
-                        Err(iroh_err)
-                    }
-                }
-            };
+                .await?;
+            return Ok(json!({
+                "routed_peer_id": peer.peer_id,
+                "routed_node_label": peer.label,
+                "transport": "iroh",
+                "remote_result": remote_val,
+            }));
         }
 
         let (decided, ack) = {
@@ -2226,7 +2122,7 @@ impl DaemonState {
             (decided, ack)
         };
 
-        self.send_dispatch_ack_best_effort(&decided.requester_peer, &ack)
+        self.send_dispatch_outcome_best_effort(&decided.requester_peer, &ack)
             .await;
 
         Ok(json!({
@@ -2264,9 +2160,6 @@ impl DaemonState {
         let swarm_key = parse_strict_swarm_key_hex(&params.key_hex)?;
         let client = RendezvousClient::new(&params.url).map_err(map_core_err)?;
         let start_seq = params.after_seq.unwrap_or(0);
-
-        // Drain live ALPN_DISPATCH frames first so pending approvals are current.
-        let _ = self.poll_inbound_dispatch_frames().await;
 
         let envelopes = client
             .poll_envelopes(&params.swarm_id, start_seq)
@@ -2624,7 +2517,7 @@ impl DaemonState {
                     ));
                 }
                 let registered_projects = self
-                    .registered_project_slugs()
+                    .registered_project_slugs_for_requester(authorized.trust_tier)
                     .await
                     .map_err(map_core_err)?;
                 if !registered_projects.contains(&req.project) {
@@ -2715,569 +2608,579 @@ impl DaemonState {
             (decided, ack)
         };
 
-        self.send_dispatch_ack_best_effort(&decided.requester_peer, &ack)
+        self.send_dispatch_outcome_best_effort(&decided.requester_peer, &ack)
             .await;
 
         Ok((decided, ack))
     }
 
     // -------------------------------------------------------------------------
-    // `ALPN_DISPATCH` Inbound Handler & Polling
+    // Unified `/epsilon/rpc/1` Remote Dispatch (`swarm.add` / `swarm.kill`, `[D68]`)
     // -------------------------------------------------------------------------
 
-    pub(crate) async fn rpc_dispatch_poll(
+    /// Receiver-side `[D68]` fail-closed gate for inbound remote `/epsilon/rpc/1` `swarm.add`.
+    pub(crate) async fn handle_remote_rpc_swarm_add(
         self: &Arc<Self>,
-        params: Value,
+        mesh_peer: &crate::mesh_authz::VerifiedMeshPeer,
+        params: InboundRemoteSpawnParams,
     ) -> Result<Value, RpcError> {
-        let _params: DispatchPollParams = parse_optional_params(params)?;
-        let acks = self
-            .poll_inbound_dispatch_frames()
+        if !matches!(
+            params.workspace_mode,
+            WorkspaceMode::Worktree | WorkspaceMode::Fork
+        ) {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "remote swarm.add requires isolated workspace_mode ('worktree' or 'fork'); 'inherit' is forbidden ([D68])",
+            ));
+        }
+
+        // Resolve and verify target project (never hijack an existing swarm bound to another project).
+        let project = match self.swarm_owning_project(&params.swarm_id).await {
+            Some(existing_proj) => {
+                if let Some(ref explicit) = params.project
+                    && explicit != &existing_proj
+                {
+                    return Err(crate::state::mesh_rpc_error(
+                        epsilon_proto::MeshErrorKind::AuthDenied,
+                        format!(
+                            "swarm '{}' belongs to project '{}', not '{}'",
+                            params.swarm_id, existing_proj, explicit
+                        ),
+                    ));
+                }
+                existing_proj
+            }
+            None => params.project.ok_or_else(|| {
+                RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "remote swarm.add for new swarm '{}' requires explicit registered 'project'",
+                        params.swarm_id
+                    ),
+                )
+            })?,
+        };
+
+        let op = if params.start {
+            RemoteDispatchOp::SpawnMember {
+                swarm_id: params.swarm_id.clone(),
+                project: project.clone(),
+                member_name: params.member_name,
+                brief: params.brief,
+                model: params.model,
+                workspace_mode: params.workspace_mode,
+                git_bundle_b64: params.git_bundle_b64,
+                git_ref: params.git_ref,
+            }
+        } else {
+            RemoteDispatchOp::SpawnMemberNoStart {
+                swarm_id: params.swarm_id.clone(),
+                project: project.clone(),
+                member_name: params.member_name,
+                brief: params.brief,
+                model: params.model,
+                workspace_mode: params.workspace_mode,
+                git_bundle_b64: params.git_bundle_b64,
+                git_ref: params.git_ref,
+            }
+        };
+
+        self.evaluate_and_execute_remote_dispatch_rpc(
+            mesh_peer,
+            params.swarm_id,
+            project,
+            op,
+            params.dispatch_id,
+            params.dispatch_ttl_ms,
+        )
+        .await
+    }
+
+    /// Receiver-side `[D68]` fail-closed gate for inbound remote `/epsilon/rpc/1` `swarm.kill`.
+    pub(crate) async fn handle_remote_rpc_swarm_kill(
+        self: &Arc<Self>,
+        mesh_peer: &crate::mesh_authz::VerifiedMeshPeer,
+        params: InboundRemoteKillParams,
+    ) -> Result<Value, RpcError> {
+        let project = self
+            .swarm_owning_project(&params.swarm_id)
+            .await
+            .ok_or_else(|| {
+                RpcError::new(
+                    error_codes::NOT_FOUND,
+                    format!(
+                        "swarm '{}' not found or unassociated with a registered project",
+                        params.swarm_id
+                    ),
+                )
+            })?;
+        if let Some(ref explicit) = params.project
+            && explicit != &project
+        {
+            return Err(crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::AuthDenied,
+                format!(
+                    "swarm '{}' belongs to project '{}', not '{}'",
+                    params.swarm_id, project, explicit
+                ),
+            ));
+        }
+
+        let op = RemoteDispatchOp::KillMember {
+            swarm_id: params.swarm_id.clone(),
+            member_name: params.member_name,
+            force: params.force,
+            recursive: params.recursive,
+        };
+
+        self.evaluate_and_execute_remote_dispatch_rpc(
+            mesh_peer,
+            params.swarm_id,
+            project,
+            op,
+            params.dispatch_id,
+            params.dispatch_ttl_ms,
+        )
+        .await
+    }
+
+    /// Evaluate receiver-side `[D68]` `InboundPolicyEngine` (`Off` / `Ask` / `Auto`),
+    /// `DispatchDedupLog`, and `ApprovalQueueStore` for a remote `/epsilon/rpc/1` dispatch.
+    async fn evaluate_and_execute_remote_dispatch_rpc(
+        self: &Arc<Self>,
+        mesh_peer: &crate::mesh_authz::VerifiedMeshPeer,
+        swarm_id: SwarmId,
+        project: ProjectSlug,
+        op: RemoteDispatchOp,
+        dispatch_id: Option<String>,
+        dispatch_ttl_ms: Option<u64>,
+    ) -> Result<Value, RpcError> {
+        let from_peer = &mesh_peer.auth_node.peer_id;
+        let local_key = self.load_or_generate_bus_identity_key().await?;
+        let local_peer_id = PeerId::from(local_key.public_key_hex());
+        let now_ms = self.clock().now_ms();
+        let ttl_ms = dispatch_ttl_ms.unwrap_or(DEFAULT_MAX_DISPATCH_TTL_MS);
+        if ttl_ms == 0 {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "dispatch_ttl_ms must be > 0",
+            ));
+        }
+        let dispatch_id = match dispatch_id {
+            Some(id) => {
+                if id.is_empty() || id.len() > epsilon_proto::MAX_DISPATCH_ID_LEN {
+                    return Err(RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        "dispatch_id length out of bounds",
+                    ));
+                }
+                id
+            }
+            None => self.rng().next_id("disp"),
+        };
+
+        let mut req = RemoteDispatchRequest {
+            dispatch_id: dispatch_id.clone(),
+            requester_peer: from_peer.clone(),
+            target_peer: local_peer_id.clone(),
+            swarm_id: swarm_id.clone(),
+            project: project.clone(),
+            op,
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
+            payload_sha256_hex: String::new(),
+            signature_hex: String::new(),
+        };
+        req.payload_sha256_hex = epsilon_core::compute_dispatch_payload_sha256_hex(&req);
+
+        // Enforce live PeerStore trust & allowed_projects scope fail-closed (`SEC-02`, `PR-08`).
+        let peer_store = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(map_core_err)?
+            .ok_or_else(|| {
+                crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::AuthDenied,
+                    "mesh PeerStore not initialized",
+                )
+            })?;
+        let peer_rec = peer_store.peers().get(from_peer).cloned().ok_or_else(|| {
+            crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::AuthDenied,
+                format!("unknown requester peer '{from_peer}'"),
+            )
+        })?;
+        if self.is_draining() {
+            return Err(crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::PolicyDenied,
+                "target daemon is draining and refusing new inbound remote dispatches",
+            ));
+        }
+        let requester_info = InboundRequesterInfo::from_peer_record(
+            &peer_rec,
+            peer_store.is_peer_revoked(from_peer),
+        );
+        if (requester_info.trust_tier == NodeTrustTier::EphemeralVm
+            || !requester_info.allowed_projects.is_empty())
+            && !requester_info
+                .allowed_projects
+                .iter()
+                .any(|p| p == &req.project)
+        {
+            return Err(crate::state::mesh_rpc_error(
+                epsilon_proto::MeshErrorKind::AuthDenied,
+                format!(
+                    "{} peer '{}' is not authorized for project '{}'",
+                    requester_info.trust_tier, from_peer, req.project
+                ),
+            ));
+        }
+
+        let _guard = self.dispatch_lock().lock().await;
+
+        // 1. Idempotent dedup check scoped strictly to `(requester_peer, dispatch_id, payload_sha256)`.
+        let mut dedup = self.load_dispatch_dedup_log().await.map_err(map_core_err)?;
+        match dedup.lookup_verified(from_peer, &req.dispatch_id, &req.payload_sha256_hex) {
+            Ok(Some(cached)) => {
+                return self
+                    .dispatch_ack_to_rpc_result(&swarm_id, cached.clone())
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    err.to_string(),
+                ));
+            }
+        }
+
+        // 2. Duplicate pending approval check scoped strictly to `(requester_peer, dispatch_id, payload_sha256)`.
+        let mut approvals = self.load_approval_store().await.map_err(map_core_err)?;
+        match approvals.lookup_by_dispatch_verified(
+            from_peer,
+            &req.dispatch_id,
+            &req.payload_sha256_hex,
+        ) {
+            Ok(Some(existing))
+                if existing.status == ApprovalStatus::Pending
+                    && now_ms < existing.expires_at_ms =>
+            {
+                let pending_ack = sign_dispatch_ack(
+                    DispatchAck {
+                        dispatch_id: req.dispatch_id.clone(),
+                        status: DispatchAckStatus::PendingApproval {
+                            approval_id: existing.approval_id.clone(),
+                            expires_at_ms: existing.expires_at_ms,
+                        },
+                        responder_peer: local_peer_id,
+                        handled_at_ms: now_ms,
+                        signature_hex: String::new(),
+                    },
+                    &local_key,
+                )
+                .map_err(map_core_err)?;
+                return Ok(json!({
+                    "status": "pending_approval",
+                    "approval_id": existing.approval_id,
+                    "expires_at_ms": existing.expires_at_ms,
+                    "dispatch_id": req.dispatch_id,
+                    "ack": pending_ack,
+                }));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    err.to_string(),
+                ));
+            }
+        }
+
+        // 3. Evaluate receiver-side fail-closed policy engine (`[D68]`).
+        let registered_projects = self
+            .registered_project_slugs_for_requester(requester_info.trust_tier)
             .await
             .map_err(map_core_err)?;
-        Ok(json!({
-            "processed": acks.len(),
-            "acks": acks,
-        }))
-    }
-
-    /// Drain all currently buffered `ALPN_DISPATCH` frames from the live `IrohBusTransport` /
-    /// `InboundBusDemux` and process each through [`Self::handle_dispatch_frame`].
-    pub async fn poll_inbound_dispatch_frames(self: &Arc<Self>) -> CoreResult<Vec<DispatchAck>> {
-        let _ = self.drain_iroh_inbox_into_demux().await?;
-        let frames = self.take_buffered_alpn_frames(ALPN_DISPATCH).await;
-        let mut acks = Vec::with_capacity(frames.len());
-        for (from_peer, payload) in frames {
-            match self.handle_dispatch_frame(&from_peer, &payload).await {
-                Ok(Some(ack)) => acks.push(ack),
-                Ok(None) => {}
-                Err(err) => {
-                    tracing::warn!(
-                        "rejecting inbound ALPN_DISPATCH frame from '{from_peer}': {err}"
-                    );
-                }
-            }
-        }
-        Ok(acks)
-    }
-
-    /// Process one authenticated `ALPN_DISPATCH` wire frame (`Request` or `Ack`) fail-closed
-    /// (`[D68]`, `[D70]`, `PR-08`, `PR-09`).
-    pub async fn handle_dispatch_frame(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        payload: &[u8],
-    ) -> CoreResult<Option<DispatchAck>> {
-        if payload.len() > MAX_DISPATCH_FRAME_BYTES {
-            return Err(CoreError::InvalidState(format!(
-                "inbound ALPN_DISPATCH frame exceeded {MAX_DISPATCH_FRAME_BYTES} bytes"
-            )));
-        }
-        let frame: DispatchWireFrame = serde_json::from_slice(payload).map_err(|err| {
-            CoreError::InvalidEntry(format!("malformed ALPN_DISPATCH wire frame: {err}"))
-        })?;
-
-        match frame {
-            DispatchWireFrame::Ack(ack) => {
-                self.handle_inbound_dispatch_ack(from_peer, ack).await?;
-                Ok(None)
-            }
-            DispatchWireFrame::Request(req) => {
-                let ack = self.handle_inbound_dispatch_request(from_peer, req).await?;
-                Ok(Some(ack))
-            }
-        }
-    }
-
-    pub(crate) async fn handle_inbound_dispatch_ack(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        ack: DispatchAck,
-    ) -> CoreResult<()> {
-        let now_ms = self.clock().now_ms();
-        let peer_store = self.load_persisted_peer_store().await?.ok_or_else(|| {
-            CoreError::InvalidState(
-                "mesh PeerStore not initialized; rejecting dispatch ack".to_owned(),
-            )
-        })?;
-        let Some(rec) = peer_store.peers().get(from_peer) else {
-            return Err(CoreError::InvalidState(format!(
-                "unknown responder peer '{from_peer}' in dispatch ack"
-            )));
-        };
-        if rec.revoked || peer_store.is_peer_revoked(from_peer) {
-            return Err(CoreError::InvalidState(format!(
-                "revoked responder peer '{from_peer}' in dispatch ack"
-            )));
-        }
-        let ca_hex = self.load_mesh_ca_public_key_hex().await?.ok_or_else(|| {
-            CoreError::InvalidState(
-                "mesh CA public key missing; refusing to trust inbound dispatch ack".to_owned(),
-            )
-        })?;
-        let mut authz = MeshNodeAuthorizer::new(ca_hex);
-        peer_store.sync_revocations_to(&mut authz);
-        authz.authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)?;
-        verify_dispatch_ack(&ack, from_peer, from_peer.as_str(), &Ed25519Verifier)?;
-
-        // MUST #3: Verify `from_peer == expected_target_peer` BEFORE inserting into
-        // `received_dispatch_acks` or evicting/mutating `outbound_dispatch_targets`!
-        let target = {
-            let mut map = self.outbound_dispatch_targets().lock().await;
-            if let Some(expected) = map.get(&ack.dispatch_id)
-                && expected.target_peer != *from_peer
-            {
-                return Err(CoreError::InvalidState(format!(
-                    "rejecting dispatch ack '{}' from unexpected peer '{from_peer}' (expected '{}')",
-                    ack.dispatch_id, expected.target_peer
-                )));
-            }
-            if ack.status.is_final() {
-                map.remove(&ack.dispatch_id)
-            } else {
-                map.get(&ack.dispatch_id).cloned()
-            }
-        };
-
-        // Reconcile local proxy member state BEFORE caching the ack and waking waiters so
-        // callers returning from `wait_for_dispatch_ack` immediately observe the updated proxy
-        // member state (strictly matched by `OutboundDispatchKind`).
-        if let Some(target) = target
-            && let Ok(swarm_arc) = self.get_swarm(&target.swarm_id).await
-        {
-            let mut swarm = swarm_arc.lock().await;
-            let current_state = swarm
-                .member(&target.member_name)
-                .filter(|m| m.host_peer.as_ref() == Some(from_peer))
-                .map(|m| m.state);
-            if let Some(current_state) = current_state {
-                match (target.kind, &ack.status) {
-                    (
-                        OutboundDispatchKind::Spawn {
-                            expected_initial_state,
-                        },
-                        DispatchAckStatus::Admitted {
-                            session_id,
-                            initial_state,
-                            ..
-                        },
-                    ) => {
-                        // Never resurrect an already-killed remote proxy member if an offloaded
-                        // `Kill -> Killed` ACK acquired `swarm_arc` before an earlier `Spawn` ACK.
-                        if current_state != MemberState::Killed {
-                            let resolved_state = initial_state.unwrap_or(expected_initial_state);
-                            let _ = swarm
-                                .update_remote_proxy_member(
-                                    &target.member_name,
-                                    session_id.clone(),
-                                    resolved_state,
-                                )
-                                .await;
-                        }
-                    }
-                    (
-                        OutboundDispatchKind::Spawn { .. },
-                        DispatchAckStatus::PendingApproval { .. },
-                    ) => {
-                        // Do not regress an already-finalized proxy member state if an offloaded
-                        // non-final `PendingApproval` ACK finishes after a final ACK.
-                        if !matches!(
-                            current_state,
-                            MemberState::Working | MemberState::Stopped | MemberState::Killed
-                        ) {
-                            let _ = swarm
-                                .update_remote_proxy_member(
-                                    &target.member_name,
-                                    None,
-                                    MemberState::Waiting,
-                                )
-                                .await;
-                        }
-                    }
-                    (
-                        OutboundDispatchKind::Spawn { .. },
-                        DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. },
-                    ) => {
-                        if current_state != MemberState::Killed {
-                            let _ = swarm
-                                .update_remote_proxy_member(
-                                    &target.member_name,
-                                    None,
-                                    MemberState::Stopped,
-                                )
-                                .await;
-                        }
-                    }
-                    (OutboundDispatchKind::Kill, DispatchAckStatus::Killed { .. }) => {
-                        let _ = swarm
-                            .mark_remote_member_killed(
-                                epsilon_core::COORDINATOR_NAME,
-                                &target.member_name,
-                            )
-                            .await;
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        {
-            let mut cache = self.received_dispatch_acks().lock().await;
-            let ack_key = (from_peer.clone(), ack.dispatch_id.clone());
-            // Never let any late offloaded ACK (non-final or duplicate/conflicting final)
-            // overwrite an already-finalized cached ACK.
-            let already_final = cache
-                .get(&ack_key)
-                .is_some_and(|existing| existing.status.is_final());
-            if !already_final {
-                if cache.len() >= MAX_CACHED_INBOUND_ACKS
-                    && !cache.contains_key(&ack_key)
-                    && let Some(oldest_key) = cache.keys().next().cloned()
-                {
-                    cache.remove(&oldest_key);
-                }
-                cache.insert(ack_key, ack);
-            }
-        }
-        self.dispatch_ack_notify().notify_waiters();
-        Ok(())
-    }
-
-    pub(crate) async fn handle_inbound_dispatch_request(
-        self: &Arc<Self>,
-        from_peer: &PeerId,
-        req: RemoteDispatchRequest,
-    ) -> CoreResult<DispatchAck> {
-        let now_ms = self.clock().now_ms();
-        let local_key = self
-            .load_or_generate_bus_identity_key()
+        let active_remote_workers = self.count_active_remote_workers().await;
+        let has_swarm_approval =
+            approvals.has_swarm_approval(from_peer, &req.swarm_id, &req.project, now_ms);
+        let local_tier = self.local_trust_tier().await.map_err(map_core_err)?;
+        let policy_cfg = self
+            .load_inbound_policy_config()
             .await
-            .map_err(|err| CoreError::Io(err.message))?;
-        let local_peer_id = PeerId::from(local_key.public_key_hex());
+            .map_err(map_core_err)?;
+        let engine = InboundPolicyEngine::new(policy_cfg, local_tier).map_err(map_core_err)?;
+        let decision = engine.evaluate(&InboundEvalContext {
+            request: &req,
+            now_ms,
+            local_tier,
+            requester: Some(&requester_info),
+            registered_projects: &registered_projects,
+            active_remote_workers,
+            has_swarm_approval,
+        });
 
-        // 1. Cryptographically verify request BEFORE touching dedup or approval queues so spoofed
-        //    or tampered frames cannot poison state (`PR-08`).
-        verify_dispatch_request(
-            &req,
-            from_peer,
-            &local_peer_id,
-            from_peer.as_str(),
-            &Ed25519Verifier,
-        )?;
-
-        // 2. Authenticate peer against PeerStore + MeshNodeAuthorizer (`[D67]`, `PR-08`).
-        let peer_store = self.load_persisted_peer_store().await?;
-        let ca_hex = self.load_mesh_ca_public_key_hex().await?;
-        let (peer_record, requester_info) = match peer_store.as_ref() {
-            None => (None, None),
-            Some(store) => match store.peers().get(from_peer) {
-                None => (None, None),
-                Some(rec) => {
-                    let store_revoked = rec.revoked || store.is_peer_revoked(from_peer);
-                    let cert_valid = if store_revoked {
-                        false
-                    } else if let Some(ref ca) = ca_hex {
-                        let mut authz = MeshNodeAuthorizer::new(ca.clone());
-                        store.sync_revocations_to(&mut authz);
-                        authz
-                            .authorize(&rec.cert, from_peer, now_ms, &Ed25519Verifier)
-                            .is_ok()
-                    } else {
-                        false
-                    };
-                    let mut info = InboundRequesterInfo::from_peer_record(rec, store_revoked);
-                    if !cert_valid {
-                        info.revoked = true;
-                    }
-                    (Some(rec.clone()), Some(info))
-                }
-            },
-        };
-
-        // MUST #1: Unknown, revoked, or cert-expired/unauthorized peers (including missing CA key)
-        // MUST fail closed immediately BEFORE reading or writing `dispatch_dedup.jsonl` or
-        // `approvals.jsonl` so revoked/expired peers cannot query cached acks or poison state!
-        if peer_record.is_none() || requester_info.as_ref().is_none_or(|info| info.revoked) {
-            let reason = if peer_record.is_none() {
-                format!(
-                    "requester peer '{}' is unknown or un-enrolled (default_unknown=off)",
-                    req.requester_peer
-                )
-            } else {
-                format!(
-                    "requester peer '{}' is revoked or its node certificate is expired/unauthorized",
-                    req.requester_peer
-                )
-            };
-            let ack = sign_dispatch_ack(
-                DispatchAck {
-                    dispatch_id: req.dispatch_id.clone(),
-                    status: DispatchAckStatus::Denied { reason },
-                    responder_peer: local_peer_id,
-                    handled_at_ms: now_ms,
-                    signature_hex: String::new(),
-                },
-                &local_key,
-            )?;
-            self.send_dispatch_ack_best_effort(from_peer, &ack).await;
-            return Ok(ack);
-        }
-        let peer_rec = peer_record.expect("checked Some");
-
-        if self.is_draining() {
-            let ack = sign_dispatch_ack(
-                DispatchAck {
-                    dispatch_id: req.dispatch_id.clone(),
-                    status: DispatchAckStatus::Denied {
-                        reason: "daemon is draining; refusing new inbound remote dispatch"
-                            .to_owned(),
+        match decision {
+            InboundDecision::Expired { reason } => {
+                let signed = sign_dispatch_ack(
+                    DispatchAck {
+                        dispatch_id: req.dispatch_id.clone(),
+                        status: DispatchAckStatus::Expired {
+                            reason: reason.clone(),
+                        },
+                        responder_peer: local_peer_id,
+                        handled_at_ms: now_ms,
+                        signature_hex: String::new(),
                     },
-                    responder_peer: local_peer_id,
-                    handled_at_ms: now_ms,
-                    signature_hex: String::new(),
-                },
-                &local_key,
-            )?;
-            self.send_dispatch_ack_best_effort(from_peer, &ack).await;
-            return Ok(ack);
+                    &local_key,
+                )
+                .map_err(map_core_err)?;
+                let recorded = dedup
+                    .record(
+                        self.fs().as_ref(),
+                        req.requester_peer.clone(),
+                        req.payload_sha256_hex.clone(),
+                        signed,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
+                    .await
+                    .map_err(map_core_err)?;
+                Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    reason,
+                )
+                .with_data(json!({ "dispatch_id": req.dispatch_id, "ack": recorded })))
+            }
+            InboundDecision::Deny { reason } => {
+                let signed = sign_dispatch_ack(
+                    DispatchAck {
+                        dispatch_id: req.dispatch_id.clone(),
+                        status: DispatchAckStatus::Denied {
+                            reason: reason.clone(),
+                        },
+                        responder_peer: local_peer_id,
+                        handled_at_ms: now_ms,
+                        signature_hex: String::new(),
+                    },
+                    &local_key,
+                )
+                .map_err(map_core_err)?;
+                let recorded = dedup
+                    .record(
+                        self.fs().as_ref(),
+                        req.requester_peer.clone(),
+                        req.payload_sha256_hex.clone(),
+                        signed,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
+                    .await
+                    .map_err(map_core_err)?;
+                Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    reason,
+                )
+                .with_data(json!({ "dispatch_id": req.dispatch_id, "ack": recorded })))
+            }
+            InboundDecision::Ask => {
+                let approval_id = self.rng().next_id("appr");
+                let rec: ApprovalRecord = approvals
+                    .enqueue_pending(
+                        self.fs().as_ref(),
+                        approval_id,
+                        peer_rec.label.clone(),
+                        peer_rec.cert.claims.trust_tier,
+                        req.clone(),
+                        now_ms,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
+                    .await
+                    .map_err(map_core_err)?;
+                self.notify_rendezvous_pending_approval(rec.clone());
+                let pending_ack = sign_dispatch_ack(
+                    DispatchAck {
+                        dispatch_id: req.dispatch_id.clone(),
+                        status: DispatchAckStatus::PendingApproval {
+                            approval_id: rec.approval_id.clone(),
+                            expires_at_ms: rec.expires_at_ms,
+                        },
+                        responder_peer: local_peer_id,
+                        handled_at_ms: now_ms,
+                        signature_hex: String::new(),
+                    },
+                    &local_key,
+                )
+                .map_err(map_core_err)?;
+                Ok(json!({
+                    "status": "pending_approval",
+                    "approval_id": rec.approval_id,
+                    "expires_at_ms": rec.expires_at_ms,
+                    "dispatch_id": req.dispatch_id,
+                    "ack": pending_ack,
+                }))
+            }
+            InboundDecision::Admit => {
+                let (status, provenance) =
+                    self.execute_admitted_dispatch_with_provenance(&req).await;
+                let signed = sign_dispatch_ack(
+                    DispatchAck {
+                        dispatch_id: req.dispatch_id.clone(),
+                        status,
+                        responder_peer: local_peer_id,
+                        handled_at_ms: now_ms,
+                        signature_hex: String::new(),
+                    },
+                    &local_key,
+                )
+                .map_err(map_core_err)?;
+                let recorded = dedup
+                    .record(
+                        self.fs().as_ref(),
+                        req.requester_peer.clone(),
+                        req.payload_sha256_hex.clone(),
+                        signed,
+                    )
+                    .await
+                    .map_err(map_core_err)?;
+                self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
+                    .await
+                    .map_err(map_core_err)?;
+                self.dispatch_ack_to_rpc_result_with_provenance(&swarm_id, recorded, provenance)
+                    .await
+            }
         }
+    }
 
-        let ack = {
-            let _guard = self.dispatch_lock().lock().await;
-            let local_tier = self.local_trust_tier().await?;
-            let policy_cfg = self.load_inbound_policy_config().await?;
-            let engine = InboundPolicyEngine::new(policy_cfg, local_tier)?;
+    async fn dispatch_ack_to_rpc_result(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        ack: DispatchAck,
+    ) -> Result<Value, RpcError> {
+        self.dispatch_ack_to_rpc_result_with_provenance(swarm_id, ack, None)
+            .await
+    }
 
-            // 3. Idempotent deduplication FIRST, scoped strictly to
-            //    `(requester_peer, dispatch_id, payload_sha256_hex)`.
-            let mut dedup = self.load_dispatch_dedup_log().await?;
-            match dedup.lookup_verified(
-                &req.requester_peer,
-                &req.dispatch_id,
-                &req.payload_sha256_hex,
-            ) {
-                Ok(Some(cached)) => {
-                    let cached = cached.clone();
-                    drop(_guard);
-                    self.send_dispatch_ack_best_effort(from_peer, &cached).await;
-                    return Ok(cached);
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    let denied = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::Denied {
-                                reason: err.to_string(),
-                            },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    drop(_guard);
-                    self.send_dispatch_ack_best_effort(from_peer, &denied).await;
-                    return Ok(denied);
-                }
-            }
-
-            // 4. Duplicate pending approval check scoped strictly to
-            //    `(requester_peer, dispatch_id, payload_sha256_hex)`.
-            let mut approvals = self.load_approval_store().await?;
-            match approvals.lookup_by_dispatch_verified(
-                &req.requester_peer,
-                &req.dispatch_id,
-                &req.payload_sha256_hex,
-            ) {
-                Ok(Some(existing))
-                    if existing.status == ApprovalStatus::Pending
-                        && now_ms < existing.expires_at_ms =>
+    async fn dispatch_ack_to_rpc_result_with_provenance(
+        self: &Arc<Self>,
+        swarm_id: &SwarmId,
+        ack: DispatchAck,
+        provenance: Option<Value>,
+    ) -> Result<Value, RpcError> {
+        match &ack.status {
+            DispatchAckStatus::Admitted {
+                session_id,
+                member_name,
+                initial_state,
+            } => {
+                let member = if let Ok(swarm_arc) = self.get_swarm(swarm_id).await {
+                    swarm_arc.lock().await.member(member_name).cloned()
+                } else {
+                    None
+                };
+                let members_json = match member {
+                    Some(m) => json!([m]),
+                    None => json!([]),
+                };
+                let mut resp = json!({
+                    "status": "admitted",
+                    "dispatch_id": ack.dispatch_id,
+                    "member_name": member_name,
+                    "session_id": session_id,
+                    "initial_state": initial_state,
+                    "members": members_json,
+                    "ack": ack,
+                });
+                if let Some(prov) = provenance
+                    && let Some(obj) = resp.as_object_mut()
                 {
-                    let pending_ack = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::PendingApproval {
-                                approval_id: existing.approval_id.clone(),
-                                expires_at_ms: existing.expires_at_ms,
-                            },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    drop(_guard);
-                    self.send_dispatch_ack_best_effort(from_peer, &pending_ack)
-                        .await;
-                    return Ok(pending_ack);
+                    obj.insert("provenance".to_owned(), prov);
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    let denied = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::Denied {
-                                reason: err.to_string(),
-                            },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    drop(_guard);
-                    self.send_dispatch_ack_best_effort(from_peer, &denied).await;
-                    return Ok(denied);
-                }
+                Ok(resp)
             }
-
-            // 5. Evaluate receiver-side fail-closed policy engine (`[D68]`).
-            let registered_projects = self.registered_project_slugs().await?;
-            let active_remote_workers = self.count_active_remote_workers().await;
-            let has_swarm_approval = approvals.has_swarm_approval(
-                &req.requester_peer,
-                &req.swarm_id,
-                &req.project,
-                now_ms,
-            );
-            let ctx = InboundEvalContext {
-                request: &req,
-                now_ms,
-                local_tier,
-                requester: requester_info.as_ref(),
-                registered_projects: &registered_projects,
-                active_remote_workers,
-                has_swarm_approval,
-            };
-
-            let decision = match engine.evaluate(&ctx) {
-                InboundDecision::Admit | InboundDecision::Ask
-                    if requester_info.as_ref().is_some_and(|info| {
-                        !info.allowed_projects.is_empty()
-                            && !info.allowed_projects.iter().any(|p| p == &req.project)
-                    }) =>
-                {
-                    let info = requester_info.as_ref().expect("checked Some");
-                    InboundDecision::Deny {
-                        reason: format!(
-                            "{} peer '{}' is not authorized for project '{}'",
-                            info.trust_tier, req.requester_peer, req.project
-                        ),
-                    }
-                }
-                other => other,
-            };
-
-            match decision {
-                InboundDecision::Expired { reason } => {
-                    let signed = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::Expired { reason },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    let recorded = dedup
-                        .record(
-                            self.fs().as_ref(),
-                            req.requester_peer.clone(),
-                            req.payload_sha256_hex.clone(),
-                            signed,
-                        )
-                        .await?;
-                    self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
-                        .await?;
-                    recorded
-                }
-                InboundDecision::Deny { reason } => {
-                    let signed = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::Denied { reason },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    let recorded = dedup
-                        .record(
-                            self.fs().as_ref(),
-                            req.requester_peer.clone(),
-                            req.payload_sha256_hex.clone(),
-                            signed,
-                        )
-                        .await?;
-                    self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
-                        .await?;
-                    recorded
-                }
-                InboundDecision::Ask => {
-                    let approval_id = self.rng().next_id("appr");
-                    let rec: ApprovalRecord = approvals
-                        .enqueue_pending(
-                            self.fs().as_ref(),
-                            approval_id,
-                            peer_rec.label.clone(),
-                            peer_rec.cert.claims.trust_tier,
-                            req.clone(),
-                            now_ms,
-                        )
-                        .await?;
-                    self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
-                        .await?;
-                    self.notify_rendezvous_pending_approval(rec.clone());
-                    sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status: DispatchAckStatus::PendingApproval {
-                                approval_id: rec.approval_id,
-                                expires_at_ms: rec.expires_at_ms,
-                            },
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?
-                }
-                InboundDecision::Admit => {
-                    let status = self.execute_admitted_dispatch(&req).await;
-                    let signed = sign_dispatch_ack(
-                        DispatchAck {
-                            dispatch_id: req.dispatch_id.clone(),
-                            status,
-                            responder_peer: local_peer_id,
-                            handled_at_ms: now_ms,
-                            signature_hex: String::new(),
-                        },
-                        &local_key,
-                    )?;
-                    let recorded = dedup
-                        .record(
-                            self.fs().as_ref(),
-                            req.requester_peer.clone(),
-                            req.payload_sha256_hex.clone(),
-                            signed,
-                        )
-                        .await?;
-                    self.tighten_private_jsonl_mode(&self.dispatch_dedup_jsonl_path())
-                        .await?;
-                    recorded
-                }
+            DispatchAckStatus::Killed { member_name } => {
+                let member = if let Ok(swarm_arc) = self.get_swarm(swarm_id).await {
+                    swarm_arc.lock().await.member(member_name).cloned()
+                } else {
+                    None
+                };
+                Ok(json!({
+                    "status": "killed",
+                    "dispatch_id": ack.dispatch_id,
+                    "member_name": member_name,
+                    "member": member,
+                    "ack": ack,
+                }))
             }
-        };
-
-        self.send_dispatch_ack_best_effort(from_peer, &ack).await;
-        Ok(ack)
+            DispatchAckStatus::PendingApproval {
+                approval_id,
+                expires_at_ms,
+            } => Ok(json!({
+                "status": "pending_approval",
+                "approval_id": approval_id,
+                "expires_at_ms": expires_at_ms,
+                "dispatch_id": ack.dispatch_id,
+                "ack": ack,
+            })),
+            DispatchAckStatus::DirtyWorktreeBlocked {
+                member_name,
+                dirty_summary,
+            } => Err(RpcError::new(
+                error_codes::DIRTY_WORKSPACE,
+                format!("remote dirty worktree blocked kill of '{member_name}': {dirty_summary}"),
+            )
+            .with_data(json!({ "dispatch_id": ack.dispatch_id, "ack": ack }))),
+            DispatchAckStatus::Denied { reason } | DispatchAckStatus::Expired { reason } => {
+                Err(crate::state::mesh_rpc_error(
+                    epsilon_proto::MeshErrorKind::PolicyDenied,
+                    reason.clone(),
+                )
+                .with_data(json!({ "dispatch_id": ack.dispatch_id, "ack": ack })))
+            }
+        }
     }
 
     async fn execute_admitted_dispatch(
         self: &Arc<Self>,
         req: &RemoteDispatchRequest,
+    ) -> DispatchAckStatus {
+        let mut ignored_prov = None;
+        crate::state::VERIFIED_MESH_PEER_CALLER
+            .scope(
+                None,
+                crate::state::VERIFIED_MESH_COS_CALLER.scope(
+                    None,
+                    self.execute_admitted_dispatch_local(req, &mut ignored_prov),
+                ),
+            )
+            .await
+    }
+
+    async fn execute_admitted_dispatch_with_provenance(
+        self: &Arc<Self>,
+        req: &RemoteDispatchRequest,
+    ) -> (DispatchAckStatus, Option<Value>) {
+        // Clear `VERIFIED_MESH_PEER_CALLER` (preventing re-entry) while preserving any verified
+        // `VERIFIED_MESH_COS_CALLER` so CoS causal provenance is persisted and returned (`F2-C4`).
+        let mut provenance = None;
+        let status = crate::state::VERIFIED_MESH_PEER_CALLER
+            .scope(
+                None,
+                self.execute_admitted_dispatch_local(req, &mut provenance),
+            )
+            .await;
+        (status, provenance)
+    }
+
+    async fn execute_admitted_dispatch_local(
+        self: &Arc<Self>,
+        req: &RemoteDispatchRequest,
+        out_provenance: &mut Option<Value>,
     ) -> DispatchAckStatus {
         match &req.op {
             RemoteDispatchOp::SpawnMember {
@@ -3386,7 +3289,11 @@ impl DaemonState {
                     obj.insert("model".to_owned(), val);
                 }
 
-                match Box::pin(self.rpc_swarm_add(add_params)).await {
+                match Box::pin(
+                    self.rpc_swarm_add(&crate::mesh_authz::RpcCallerContext::LocalUnix, add_params),
+                )
+                .await
+                {
                     Ok(val) => {
                         let spawned_member: Option<SwarmMember> = val
                             .get("members")
@@ -3404,6 +3311,7 @@ impl DaemonState {
                             .lock()
                             .await
                             .insert((swarm_id.clone(), member_name.clone()));
+                        *out_provenance = val.get("provenance").cloned();
                         let initial_state = spawned_member.as_ref().map(|m| m.state);
                         DispatchAckStatus::Admitted {
                             session_id: spawned_member.map(|m| m.session_id),
@@ -3451,13 +3359,16 @@ impl DaemonState {
                         };
                     }
                 }
-                match Box::pin(self.rpc_swarm_kill(json!({
-                    "swarm_id": swarm_id,
-                    "requester": epsilon_core::COORDINATOR_NAME,
-                    "member": member_name,
-                    "force": force,
-                    "recursive": recursive,
-                })))
+                match Box::pin(self.rpc_swarm_kill(
+                    &crate::mesh_authz::RpcCallerContext::LocalUnix,
+                    json!({
+                        "swarm_id": swarm_id,
+                        "requester": epsilon_core::COORDINATOR_NAME,
+                        "member": member_name,
+                        "force": force,
+                        "recursive": recursive,
+                    }),
+                ))
                 .await
                 {
                     Ok(_) => {
@@ -3529,8 +3440,6 @@ impl DaemonState {
     ) -> Result<(), RpcError> {
         let target_branch = normalize_and_validate_git_branch(git_ref)?;
         let canon_workspace = canonicalize_existing_workspace(repo_path).await?;
-        ensure_git_repo(&canon_workspace).await?;
-
         let raw_bytes = decode_base64(git_bundle_b64).map_err(map_core_err)?;
         if raw_bytes.len() as u64 > self.config().max_transfer_bytes {
             return Err(RpcError::new(
@@ -3549,14 +3458,8 @@ impl DaemonState {
         let bundle_rel_path = format!("{GIT_SYNC_STAGING_DIR}/{file_name}");
         validate_git_sync_staging_rel_path(&bundle_rel_path)?;
         let bundle_abs = canon_staging.join(&file_name);
-        let bundle_str = bundle_abs.to_str().ok_or_else(|| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "staging bundle path is not valid UTF-8",
-            )
-        })?;
 
-        let res: Result<(), RpcError> = async {
+        let write_res: Result<(), RpcError> = async {
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -3580,47 +3483,22 @@ impl DaemonState {
                     format!("failed to flush staging bundle: {err}"),
                 )
             })?;
-            drop(file);
-
-            let verify_out = run_git(&canon_workspace, &["bundle", "verify", bundle_str]).await?;
-            if !verify_out.status.success() {
-                let stderr = String::from_utf8_lossy(&verify_out.stderr)
-                    .trim()
-                    .to_owned();
-                return Err(RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    format!("git bundle verify failed: {stderr}"),
-                ));
-            }
-            let heads_out =
-                run_git(&canon_workspace, &["bundle", "list-heads", bundle_str]).await?;
-            if !heads_out.status.success() {
-                let stderr = String::from_utf8_lossy(&heads_out.stderr).trim().to_owned();
-                return Err(RpcError::new(
-                    error_codes::PROCESS_ERROR,
-                    format!("git bundle list-heads failed: {stderr}"),
-                ));
-            }
-            let (_oid, bundled_ref) = parse_single_bundle_head(&heads_out.stdout)?;
-            let refspec = format!("{bundled_ref}:refs/heads/{target_branch}");
-            let fetch_out = run_git(
-                &canon_workspace,
-                &["fetch", "--no-tags", "--", bundle_str, &refspec],
-            )
-            .await?;
-            if !fetch_out.status.success() {
-                let stderr = String::from_utf8_lossy(&fetch_out.stderr).trim().to_owned();
-                return Err(RpcError::new(
-                    error_codes::PROCESS_ERROR,
-                    format!("git fetch from dispatch bundle failed: {stderr}"),
-                ));
-            }
             Ok(())
         }
         .await;
+        if let Err(err) = write_res {
+            cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
+            return Err(err);
+        }
 
-        cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
-        res
+        // Delegate verification, head validation, fetch, and staging cleanup to canonical `git.bundle_apply`.
+        self.rpc_git_bundle_apply(json!({
+            "workspace": repo_path,
+            "bundle_rel_path": bundle_rel_path,
+            "target_branch": target_branch,
+        }))
+        .await
+        .map(|_| ())
     }
 
     async fn create_outbound_git_bundle_b64(
@@ -3628,73 +3506,50 @@ impl DaemonState {
         repo_path: &str,
         git_ref: &str,
     ) -> Result<(String, String), RpcError> {
-        validate_git_ref(git_ref)?;
         let canon_workspace = canonicalize_existing_workspace(repo_path).await?;
-        ensure_git_repo(&canon_workspace).await?;
-
-        let canon_staging = ensure_staging_dir(&canon_workspace).await?;
-        let seq = self.transfer_temp_seq().fetch_add(1, Ordering::Relaxed);
-        let file_name = format!("dispatch-out-{}-{seq}.bundle", std::process::id());
-        let bundle_rel_path = format!("{GIT_SYNC_STAGING_DIR}/{file_name}");
-        validate_git_sync_staging_rel_path(&bundle_rel_path)?;
-        let bundle_abs = canon_staging.join(&file_name);
-        let bundle_str = bundle_abs.to_str().ok_or_else(|| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "staging bundle path is not valid UTF-8",
-            )
-        })?;
-
-        let res: Result<(String, String), RpcError> = async {
-            let create_out =
-                run_git(&canon_workspace, &["bundle", "create", bundle_str, git_ref]).await?;
-            if !create_out.status.success() {
-                let stderr = String::from_utf8_lossy(&create_out.stderr)
-                    .trim()
-                    .to_owned();
-                return Err(RpcError::new(
-                    error_codes::PROCESS_ERROR,
-                    format!("git bundle create failed for '{git_ref}': {stderr}"),
-                ));
-            }
-            let bytes = tokio::fs::read(&bundle_abs).await.map_err(|err| {
+        let created = self
+            .rpc_git_bundle_create(json!({
+                "workspace": repo_path,
+                "git_ref": git_ref,
+            }))
+            .await?;
+        let bundle_rel_path = created
+            .get("bundle_rel_path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
                 RpcError::new(
-                    error_codes::IO_ERROR,
-                    format!("failed to read outbound git bundle: {err}"),
+                    RpcError::INTERNAL_ERROR,
+                    "git.bundle_create response missing bundle_rel_path",
                 )
-            })?;
-            if bytes.len() as u64 > self.config().max_transfer_bytes {
-                return Err(RpcError::new(
-                    RpcError::INVALID_PARAMS,
-                    format!(
-                        "outbound git bundle size {} exceeds max_transfer_bytes {}",
-                        bytes.len(),
-                        self.config().max_transfer_bytes
-                    ),
-                ));
-            }
-            let target_branch = if git_ref == "HEAD" {
-                let sym = run_git(&canon_workspace, &["symbolic-ref", "--short", "HEAD"]).await?;
-                if sym.status.success() {
-                    let branch = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
-                    normalize_and_validate_git_branch(&branch)
-                        .unwrap_or_else(|_| "dispatch-sync".to_owned())
-                } else {
-                    "dispatch-sync".to_owned()
-                }
-            } else {
-                normalize_and_validate_git_branch(git_ref)?
-            };
-            Ok((encode_base64(&bytes), target_branch))
-        }
-        .await;
-
+            })?
+            .to_owned();
+        let bundle_abs = canon_workspace.join(&bundle_rel_path);
+        let read_res = tokio::fs::read(&bundle_abs).await.map_err(|err| {
+            RpcError::new(
+                error_codes::IO_ERROR,
+                format!("failed to read outbound git bundle: {err}"),
+            )
+        });
         cleanup_staging_bundle(&canon_workspace, &bundle_rel_path).await;
-        res
+        let bytes = read_res?;
+
+        let target_branch = if git_ref == "HEAD" {
+            let sym = run_git(&canon_workspace, &["symbolic-ref", "--short", "HEAD"]).await?;
+            if sym.status.success() {
+                let branch = String::from_utf8_lossy(&sym.stdout).trim().to_owned();
+                normalize_and_validate_git_branch(&branch)
+                    .unwrap_or_else(|_| "dispatch-sync".to_owned())
+            } else {
+                "dispatch-sync".to_owned()
+            }
+        } else {
+            normalize_and_validate_git_branch(git_ref)?
+        };
+        Ok((encode_base64(&bytes), target_branch))
     }
 
     // -------------------------------------------------------------------------
-    // Outbound Remote Dispatch Routing (`swarm.add --node` & `swarm.kill`)
+    // Outbound Remote Dispatch Routing (`swarm.add --node` & `swarm.kill` over `/epsilon/rpc/1`)
     // -------------------------------------------------------------------------
 
     /// Resolve a target peer from `<home>/mesh/peers.json` by exact `PeerId`/label (`--node`) or
@@ -3842,9 +3697,6 @@ impl DaemonState {
             (None, None)
         };
 
-        let local_key = self.load_or_generate_bus_identity_key().await?;
-        let local_peer_id = PeerId::from(local_key.public_key_hex());
-        let now_ms = self.clock().now_ms();
         let ttl_ms = req_params
             .dispatch_ttl_ms
             .unwrap_or(DEFAULT_MAX_DISPATCH_TTL_MS);
@@ -3860,54 +3712,96 @@ impl DaemonState {
         } else {
             MemberState::Waiting
         };
-        let op = if req_params.start {
-            RemoteDispatchOp::SpawnMember {
-                swarm_id: req_params.swarm_id.clone(),
-                project: project_slug.clone(),
-                member_name: req_params.member_name.clone(),
-                brief: req_params.brief,
-                model: resolved_model.clone(),
-                workspace_mode: req_params.workspace_mode,
-                git_bundle_b64,
-                git_ref,
-            }
-        } else {
-            RemoteDispatchOp::SpawnMemberNoStart {
-                swarm_id: req_params.swarm_id.clone(),
-                project: project_slug.clone(),
-                member_name: req_params.member_name.clone(),
-                brief: req_params.brief,
-                model: resolved_model.clone(),
-                workspace_mode: req_params.workspace_mode,
-                git_bundle_b64,
-                git_ref,
-            }
-        };
-        let signed_req = sign_dispatch_request(
-            RemoteDispatchRequest {
-                dispatch_id: dispatch_id.clone(),
-                requester_peer: local_peer_id,
+
+        let mut remote_params = json!({
+            "swarm_id": req_params.swarm_id,
+            "project": project_slug,
+            "dispatch_id": dispatch_id,
+            "name": req_params.member_name,
+            "workspace_mode": req_params.workspace_mode,
+            "brief": req_params.brief,
+            "start": req_params.start,
+            "dispatch_ttl_ms": ttl_ms,
+        });
+        if let Some(ref cfg) = resolved_model
+            && let Some(obj) = remote_params.as_object_mut()
+            && let Ok(val) = serde_json::to_value(cfg)
+        {
+            obj.insert("model".to_owned(), val);
+        }
+        if let (Some(b64), Some(gref)) = (git_bundle_b64, git_ref)
+            && let Some(obj) = remote_params.as_object_mut()
+        {
+            obj.insert("git_bundle_b64".to_owned(), Value::String(b64));
+            obj.insert("git_ref".to_owned(), Value::String(gref));
+        }
+
+        let rpc_timeout = req_params
+            .await_ack_ms
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+            .unwrap_or(crate::mesh_gateway::REMOTE_MESH_RPC_TIMEOUT);
+
+        // Register pending dispatch BEFORE issuing remote RPC so a fast concurrent approval
+        // (`MeshControlFrame::DispatchOutcome`) can NEVER be dropped as unsolicited (`PR-08`).
+        self.outbound_pending_dispatches().lock().await.insert(
+            dispatch_id.clone(),
+            crate::state::OutboundPendingDispatch {
                 target_peer: target_peer.clone(),
                 swarm_id: req_params.swarm_id.clone(),
-                project: project_slug,
-                op,
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(ttl_ms),
-                payload_sha256_hex: String::new(),
-                signature_hex: String::new(),
+                member_name: req_params.member_name.clone(),
+                requester: req_params.requester.clone(),
+                is_kill: false,
             },
-            &local_key,
-        )
-        .map_err(map_core_err)?;
+        );
 
-        let transport = self.iroh_transport().await.ok_or_else(|| {
-            RpcError::new(
-                error_codes::INVALID_STATE,
-                "live Personal Mesh IrohBusTransport is not active",
+        let remote_val = match self
+            .call_remote_mesh_rpc_with_timeout(
+                &target_peer,
+                "swarm.add",
+                remote_params,
+                rpc_timeout,
             )
-        })?;
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                self.outbound_pending_dispatches()
+                    .lock()
+                    .await
+                    .remove(&dispatch_id);
+                self.received_dispatch_outcomes()
+                    .lock()
+                    .await
+                    .remove(&dispatch_id);
+                return Err(err);
+            }
+        };
 
-        let proxy_member = {
+        let status = remote_val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("admitted");
+        let ack = remote_val.get("ack").cloned().unwrap_or(Value::Null);
+        let remote_session_id: Option<epsilon_proto::SessionId> = remote_val
+            .get("session_id")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let initial_state = if status == "pending_approval" {
+            MemberState::Waiting
+        } else {
+            self.outbound_pending_dispatches()
+                .lock()
+                .await
+                .remove(&dispatch_id);
+            remote_val
+                .get("initial_state")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or(expected_initial_state)
+        };
+
+        let mut final_member = {
             let mut swarm = swarm_arc.lock().await;
             swarm
                 .register_remote_proxy_member(
@@ -3916,64 +3810,77 @@ impl DaemonState {
                     target_peer.clone(),
                     req_params.workspace_mode,
                     resolved_model,
-                    MemberState::Waiting,
-                    None,
+                    initial_state,
+                    remote_session_id,
                 )
                 .await
                 .map_err(map_core_err)?
         };
-        self.record_outbound_dispatch_target(
-            dispatch_id.clone(),
-            OutboundDispatchTarget {
-                target_peer: target_peer.clone(),
-                swarm_id: req_params.swarm_id.clone(),
-                member_name: req_params.member_name.clone(),
-                kind: OutboundDispatchKind::Spawn {
-                    expected_initial_state,
-                },
-            },
-        )
-        .await;
-
-        let wire =
-            serde_json::to_vec(&DispatchWireFrame::Request(signed_req.clone())).map_err(|err| {
-                RpcError::new(
-                    RpcError::INTERNAL_ERROR,
-                    format!("serialize dispatch: {err}"),
-                )
-            })?;
-        transport
-            .send_scoped_frame(&target_peer, ALPN_DISPATCH, StreamScope::MeshControl, &wire)
-            .await
-            .map_err(map_core_err)?;
-
-        let ack = match req_params.await_ack_ms {
-            Some(ms) => self
-                .wait_for_dispatch_ack(&target_peer, &dispatch_id, ms)
+        // Reconcile any verified early `DispatchOutcome` that arrived before
+        // `register_remote_proxy_member` completed so fast approvals can never wedge `Waiting`.
+        if status == "pending_approval"
+            && let Some(early_ack) = self
+                .received_dispatch_outcomes()
+                .lock()
                 .await
-                .map_err(map_core_err)?,
-            None => self
-                .wait_for_dispatch_ack(&target_peer, &dispatch_id, 0)
-                .await
-                .map_err(map_core_err)?,
-        };
-
-        let final_member = {
-            let swarm = swarm_arc.lock().await;
-            swarm
-                .member(&req_params.member_name)
+                .get(&dispatch_id)
                 .cloned()
-                .unwrap_or(proxy_member)
-        };
+            && early_ack.responder_peer == target_peer
+        {
+            let mut swarm = swarm_arc.lock().await;
+            match &early_ack.status {
+                DispatchAckStatus::Admitted {
+                    session_id,
+                    member_name,
+                    initial_state,
+                } if member_name == &req_params.member_name => {
+                    if let Ok(updated) = swarm
+                        .update_remote_proxy_member(
+                            member_name,
+                            session_id.clone(),
+                            initial_state.unwrap_or(MemberState::Working),
+                        )
+                        .await
+                    {
+                        final_member = updated;
+                    }
+                }
+                DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. } => {
+                    if let Ok(updated) = swarm
+                        .update_remote_proxy_member(
+                            &req_params.member_name,
+                            None,
+                            MemberState::Stopped,
+                        )
+                        .await
+                    {
+                        final_member = updated;
+                    }
+                }
+                _ => {}
+            }
+        }
         self.flush_swarm_events(&req_params.swarm_id).await;
 
-        Ok(json!({
+        let mut resp = json!({
             "members": [final_member],
             "dispatch_id": dispatch_id,
             "target_peer": target_peer,
             "target_label": target_record.label,
+            "status": status,
             "ack": ack,
-        }))
+        });
+        if let Some(approval_id) = remote_val.get("approval_id").cloned()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("approval_id".to_owned(), approval_id);
+        }
+        if let Some(expires_at_ms) = remote_val.get("expires_at_ms").cloned()
+            && let Some(obj) = resp.as_object_mut()
+        {
+            obj.insert("expires_at_ms".to_owned(), expires_at_ms);
+        }
+        Ok(resp)
     }
 
     pub(crate) async fn dispatch_remote_kill(
@@ -4004,9 +3911,6 @@ impl DaemonState {
             (project, member)
         };
 
-        let local_key = self.load_or_generate_bus_identity_key().await?;
-        let local_peer_id = PeerId::from(local_key.public_key_hex());
-        let now_ms = self.clock().now_ms();
         let ttl_ms = req_params
             .dispatch_ttl_ms
             .unwrap_or(DEFAULT_MAX_DISPATCH_TTL_MS);
@@ -4017,235 +3921,334 @@ impl DaemonState {
             ));
         }
         let dispatch_id = self.rng().next_id("disp");
-        let signed_req = sign_dispatch_request(
-            RemoteDispatchRequest {
-                dispatch_id: dispatch_id.clone(),
-                requester_peer: local_peer_id,
-                target_peer: req_params.target_peer.clone(),
-                swarm_id: req_params.swarm_id.clone(),
-                project: project_slug,
-                op: RemoteDispatchOp::KillMember {
-                    swarm_id: req_params.swarm_id.clone(),
-                    member_name: req_params.member_name.clone(),
-                    force: req_params.force,
-                    recursive: req_params.recursive,
-                },
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms.saturating_add(ttl_ms),
-                payload_sha256_hex: String::new(),
-                signature_hex: String::new(),
-            },
-            &local_key,
-        )
-        .map_err(map_core_err)?;
+        let wait_ms = req_params
+            .await_ack_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS);
 
-        let transport = self.iroh_transport().await.ok_or_else(|| {
-            RpcError::new(
-                error_codes::INVALID_STATE,
-                "live Personal Mesh IrohBusTransport is not active",
-            )
-        })?;
+        let remote_params = json!({
+            "swarm_id": req_params.swarm_id,
+            "project": project_slug,
+            "dispatch_id": dispatch_id,
+            "member": req_params.member_name,
+            "force": req_params.force,
+            "recursive": req_params.recursive,
+            "dispatch_ttl_ms": ttl_ms,
+        });
 
-        self.record_outbound_dispatch_target(
+        // Register pending kill dispatch BEFORE issuing remote RPC so a fast concurrent approval
+        // outcome can NEVER be dropped as unsolicited (`PR-08`).
+        self.outbound_pending_dispatches().lock().await.insert(
             dispatch_id.clone(),
-            OutboundDispatchTarget {
+            crate::state::OutboundPendingDispatch {
                 target_peer: req_params.target_peer.clone(),
                 swarm_id: req_params.swarm_id.clone(),
                 member_name: req_params.member_name.clone(),
-                kind: OutboundDispatchKind::Kill,
+                requester: req_params.requester.clone(),
+                is_kill: true,
             },
-        )
-        .await;
+        );
 
-        let wire = serde_json::to_vec(&DispatchWireFrame::Request(signed_req)).map_err(|err| {
-            RpcError::new(
-                RpcError::INTERNAL_ERROR,
-                format!("serialize kill dispatch: {err}"),
-            )
-        })?;
-        transport
-            .send_scoped_frame(
+        let remote_val = match self
+            .call_remote_mesh_rpc_with_timeout(
                 &req_params.target_peer,
-                ALPN_DISPATCH,
-                StreamScope::MeshControl,
-                &wire,
+                "swarm.kill",
+                remote_params,
+                Duration::from_millis(wait_ms),
             )
             .await
-            .map_err(map_core_err)?;
+        {
+            Ok(val) => val,
+            Err(err) => {
+                self.outbound_pending_dispatches()
+                    .lock()
+                    .await
+                    .remove(&dispatch_id);
+                self.received_dispatch_outcomes()
+                    .lock()
+                    .await
+                    .remove(&dispatch_id);
+                return Err(err);
+            }
+        };
 
-        let wait_ms = req_params
-            .await_ack_ms
-            .unwrap_or(DEFAULT_REMOTE_KILL_ACK_TIMEOUT_MS);
-        let ack = self
-            .wait_for_dispatch_ack(&req_params.target_peer, &dispatch_id, wait_ms)
-            .await
-            .map_err(map_core_err)?;
+        let status = remote_val
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("killed");
+        let ack = remote_val.get("ack").cloned().unwrap_or(Value::Null);
 
-        match ack {
-            Some(ack) => match &ack.status {
-                DispatchAckStatus::Killed { .. } => {
-                    let killed = {
-                        let mut swarm = swarm_arc.lock().await;
-                        if swarm
-                            .member(&req_params.member_name)
-                            .is_some_and(|m| m.state == MemberState::Killed)
-                        {
-                            swarm
-                                .member(&req_params.member_name)
-                                .cloned()
-                                .unwrap_or(target_member)
-                        } else {
-                            swarm
-                                .mark_remote_member_killed(
-                                    &req_params.requester,
-                                    &req_params.member_name,
-                                )
-                                .await
-                                .map_err(map_core_err)?
-                        }
-                    };
-                    self.flush_swarm_events(&req_params.swarm_id).await;
-                    Ok(json!({
-                        "member": killed,
-                        "dispatch_id": dispatch_id,
-                        "target_peer": req_params.target_peer,
-                        "ack": ack,
-                    }))
-                }
-                DispatchAckStatus::DirtyWorktreeBlocked {
-                    member_name,
-                    dirty_summary,
-                } => Err(RpcError::new(
-                    error_codes::DIRTY_WORKSPACE,
-                    format!(
-                        "remote dirty worktree blocked kill of '{member_name}' on '{}': {dirty_summary}",
-                        req_params.target_peer
-                    ),
-                )
-                .with_data(json!({
-                    "dispatch_id": dispatch_id,
-                    "target_peer": req_params.target_peer,
-                    "ack": ack,
-                }))),
-                DispatchAckStatus::PendingApproval { .. } => Ok(json!({
-                    "member": target_member,
-                    "dispatch_id": dispatch_id,
-                    "target_peer": req_params.target_peer,
-                    "ack": ack,
-                    "pending": true,
-                })),
-                DispatchAckStatus::Denied { reason } | DispatchAckStatus::Expired { reason } => {
-                    Err(RpcError::new(
-                        error_codes::INVALID_STATE,
-                        format!(
-                            "remote kill of '{}' rejected by '{}': {reason}",
-                            req_params.member_name, req_params.target_peer
-                        ),
-                    )
-                    .with_data(json!({
-                        "dispatch_id": dispatch_id,
-                        "target_peer": req_params.target_peer,
-                        "ack": ack,
-                    })))
-                }
-                DispatchAckStatus::Admitted { .. } => Ok(json!({
-                    "member": target_member,
-                    "dispatch_id": dispatch_id,
-                    "target_peer": req_params.target_peer,
-                    "ack": ack,
-                })),
-            },
-            None => Ok(json!({
+        if status == "pending_approval" {
+            let mut resp = json!({
                 "member": target_member,
                 "dispatch_id": dispatch_id,
                 "target_peer": req_params.target_peer,
-                "ack": Value::Null,
+                "status": "pending_approval",
+                "ack": ack,
                 "pending": true,
-            })),
+            });
+            if let Some(approval_id) = remote_val.get("approval_id").cloned()
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("approval_id".to_owned(), approval_id);
+            }
+            if let Some(expires_at_ms) = remote_val.get("expires_at_ms").cloned()
+                && let Some(obj) = resp.as_object_mut()
+            {
+                obj.insert("expires_at_ms".to_owned(), expires_at_ms);
+            }
+            return Ok(resp);
+        }
+
+        self.outbound_pending_dispatches()
+            .lock()
+            .await
+            .remove(&dispatch_id);
+        let killed = {
+            let mut swarm = swarm_arc.lock().await;
+            if swarm
+                .member(&req_params.member_name)
+                .is_some_and(|m| m.state == MemberState::Killed)
+            {
+                swarm
+                    .member(&req_params.member_name)
+                    .cloned()
+                    .unwrap_or(target_member)
+            } else {
+                swarm
+                    .mark_remote_member_killed(&req_params.requester, &req_params.member_name)
+                    .await
+                    .map_err(map_core_err)?
+            }
+        };
+        self.flush_swarm_events(&req_params.swarm_id).await;
+        Ok(json!({
+            "member": killed,
+            "dispatch_id": dispatch_id,
+            "target_peer": req_params.target_peer,
+            "status": status,
+            "ack": ack,
+        }))
+    }
+
+    async fn send_dispatch_outcome_best_effort(
+        self: &Arc<Self>,
+        requester_peer: &PeerId,
+        ack: &DispatchAck,
+    ) {
+        let Some(transport) = self.iroh_transport().await else {
+            return;
+        };
+        let frame = crate::mesh_sync::MeshControlFrame::DispatchOutcome { ack: ack.clone() };
+        if let Ok(raw) = serde_json::to_vec(&frame) {
+            let _ = transport
+                .send_scoped_frame(
+                    requester_peer,
+                    epsilon_proto::ALPN_MESH_CTRL,
+                    epsilon_proto::StreamScope::MeshControl,
+                    &raw,
+                )
+                .await;
         }
     }
 
-    /// Event-driven wait (zero polling sleeps!) for a verified [`DispatchAck`] matching
-    /// `(expected_peer, dispatch_id)`, buffering any unrelated ALPN frames into [`InboundBusDemux`].
+    pub(crate) async fn handle_inbound_dispatch_outcome(
+        self: &Arc<Self>,
+        from_peer: &PeerId,
+        ack: DispatchAck,
+    ) -> CoreResult<()> {
+        if ack.responder_peer != *from_peer {
+            return Err(CoreError::InvalidState(format!(
+                "DispatchOutcome responder_peer '{}' does not match transport peer '{from_peer}'",
+                ack.responder_peer
+            )));
+        }
+        verify_dispatch_ack(&ack, from_peer, from_peer.as_str(), &Ed25519Verifier)?;
+
+        // Non-terminal `PendingApproval` frames are NEVER valid asynchronous outcomes and must
+        // fail closed without poisoning `received_dispatch_outcomes` or waking waiters (`PR-08`).
+        if matches!(ack.status, DispatchAckStatus::PendingApproval { .. }) {
+            return Err(CoreError::InvalidState(format!(
+                "DispatchOutcome for '{}' cannot carry non-terminal PendingApproval status",
+                ack.dispatch_id
+            )));
+        }
+
+        // Fail-closed anti-spoof check: only the exact expected target peer for `dispatch_id`
+        // may resolve it, and spoofed frames NEVER evict the legitimate pending target (`MUST #3(a)`).
+        let pending = {
+            let map = self.outbound_pending_dispatches().lock().await;
+            let Some(entry) = map.get(&ack.dispatch_id) else {
+                return Err(CoreError::InvalidState(format!(
+                    "unsolicited DispatchOutcome for unknown dispatch_id '{}'",
+                    ack.dispatch_id
+                )));
+            };
+            if entry.target_peer != *from_peer {
+                return Err(CoreError::InvalidState(format!(
+                    "DispatchOutcome for '{}' came from unexpected peer '{from_peer}' (expected '{}')",
+                    ack.dispatch_id, entry.target_peer
+                )));
+            }
+            entry.clone()
+        };
+
+        // Strict variant/operation binding & member_name validation BEFORE mutating any swarm
+        // or evicting `pending` (`PR-08`: a compromised peer cannot corrupt another peer's worker!).
+        match &ack.status {
+            DispatchAckStatus::Admitted { member_name, .. } => {
+                if pending.is_kill {
+                    return Err(CoreError::InvalidState(format!(
+                        "DispatchOutcome '{}' returned Admitted for a pending kill dispatch",
+                        ack.dispatch_id
+                    )));
+                }
+                if member_name != &pending.member_name {
+                    return Err(CoreError::InvalidState(format!(
+                        "DispatchOutcome '{}' member_name '{}' does not match pending member '{}'",
+                        ack.dispatch_id, member_name, pending.member_name
+                    )));
+                }
+            }
+            DispatchAckStatus::Killed { member_name }
+            | DispatchAckStatus::DirtyWorktreeBlocked { member_name, .. } => {
+                if !pending.is_kill {
+                    return Err(CoreError::InvalidState(format!(
+                        "DispatchOutcome '{}' returned kill status for a pending spawn dispatch",
+                        ack.dispatch_id
+                    )));
+                }
+                if member_name != &pending.member_name {
+                    return Err(CoreError::InvalidState(format!(
+                        "DispatchOutcome '{}' member_name '{}' does not match pending member '{}'",
+                        ack.dispatch_id, member_name, pending.member_name
+                    )));
+                }
+            }
+            DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. } => {}
+            DispatchAckStatus::PendingApproval { .. } => unreachable!(),
+        }
+
+        if let Ok(swarm_arc) = self.get_swarm(&pending.swarm_id).await {
+            let mut swarm = swarm_arc.lock().await;
+            if let Some(existing_member) = swarm.member(&pending.member_name) {
+                if existing_member.host_peer.as_ref() != Some(from_peer) {
+                    return Err(CoreError::InvalidState(format!(
+                        "DispatchOutcome '{}' from '{from_peer}' cannot mutate member '{}' hosted on '{:?}'",
+                        ack.dispatch_id, pending.member_name, existing_member.host_peer
+                    )));
+                }
+                match &ack.status {
+                    DispatchAckStatus::Admitted {
+                        session_id,
+                        member_name,
+                        initial_state,
+                    } => {
+                        let _ = swarm
+                            .update_remote_proxy_member(
+                                member_name,
+                                session_id.clone(),
+                                initial_state.unwrap_or(MemberState::Working),
+                            )
+                            .await;
+                    }
+                    DispatchAckStatus::Killed { member_name } => {
+                        let _ = swarm
+                            .mark_remote_member_killed(&pending.requester, member_name)
+                            .await;
+                    }
+                    DispatchAckStatus::Denied { .. } | DispatchAckStatus::Expired { .. } => {
+                        // MUST #3(b): Denied KillMember must leave running proxy member untouched!
+                        if !pending.is_kill {
+                            let _ = swarm
+                                .update_remote_proxy_member(
+                                    &pending.member_name,
+                                    None,
+                                    MemberState::Stopped,
+                                )
+                                .await;
+                        }
+                    }
+                    DispatchAckStatus::DirtyWorktreeBlocked { .. } => {}
+                    DispatchAckStatus::PendingApproval { .. } => unreachable!(),
+                }
+            }
+            drop(swarm);
+            self.flush_swarm_events(&pending.swarm_id).await;
+        }
+
+        self.outbound_pending_dispatches()
+            .lock()
+            .await
+            .remove(&ack.dispatch_id);
+        self.received_dispatch_outcomes()
+            .lock()
+            .await
+            .insert(ack.dispatch_id.clone(), ack);
+        self.dispatch_outcome_notify().notify_waiters();
+        Ok(())
+    }
+
+    /// Wait up to `timeout_ms` for a verified asynchronous `DispatchAck` outcome delivered over
+    /// `ALPN_MESH_CTRL` (after `inbox.approve` / `inbox.deny` resolves a `PendingApproval`).
     pub async fn wait_for_dispatch_ack(
         self: &Arc<Self>,
         expected_peer: &PeerId,
         dispatch_id: &str,
         timeout_ms: u64,
     ) -> CoreResult<Option<DispatchAck>> {
-        let ack_key = (expected_peer.clone(), dispatch_id.to_owned());
-        let _ = self.poll_inbound_dispatch_frames().await?;
-        if let Some(ack) = self
-            .received_dispatch_acks()
-            .lock()
-            .await
-            .get(&ack_key)
-            .cloned()
-        {
-            return Ok(Some(ack));
-        }
-        if timeout_ms == 0 {
-            return Ok(None);
-        }
-        let Some(transport) = self.iroh_transport().await else {
-            return Ok(None);
-        };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1));
         loop {
-            // Register notification waiter BEFORE checking `received_dispatch_acks` so the
-            // background `iroh` inbound supervisor (or another concurrent waiter) can NEVER
-            // cause a lost wakeup!
-            let notified = self.dispatch_ack_notify().notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
             if let Some(ack) = self
-                .received_dispatch_acks()
+                .received_dispatch_outcomes()
                 .lock()
                 .await
-                .get(&ack_key)
+                .get(dispatch_id)
                 .cloned()
+                && ack.responder_peer == *expected_peer
             {
                 return Ok(Some(ack));
             }
-
-            // When the background `iroh` inbound supervisor owns `transport.recv_frame()`,
-            // wait strictly on `dispatch_ack_notify` to avoid destructive recv races.
-            if self.is_iroh_inbound_supervisor_active() {
-                match tokio::time::timeout_at(deadline, notified.as_mut()).await {
-                    Err(_) => return Ok(None),
-                    Ok(()) => continue,
+            // Also drain any buffered/live `ALPN_MESH_CTRL` frames when the background supervisor
+            // is disabled in deterministic tests.
+            if !self.is_iroh_inbound_supervisor_active() {
+                for (peer, raw) in self.take_buffered_mesh_ctrl_frames().await {
+                    let _ = self.handle_mesh_control_frame(&peer, &raw).await;
+                }
+                if let Some(transport) = self.iroh_transport().await {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Ok(None);
+                    }
+                    match tokio::time::timeout(deadline - now, transport.recv_frame()).await {
+                        Ok(Ok(Some((peer, alpn, raw)))) => {
+                            if alpn == epsilon_proto::ALPN_MESH_CTRL {
+                                let _ = self.handle_mesh_control_frame(&peer, &raw).await;
+                            } else {
+                                self.inbound_bus_demux()
+                                    .lock()
+                                    .await
+                                    .push_raw_frame(peer, alpn, raw);
+                            }
+                        }
+                        Ok(Ok(None)) | Ok(Err(_)) | Err(_) => return Ok(None),
+                    }
+                    continue;
                 }
             }
-
-            let event = tokio::time::timeout_at(deadline, async {
-                tokio::select! {
-                    _ = notified.as_mut() => Ok(None),
-                    frame_res = transport.recv_frame() => frame_res.map(Some),
-                }
-            })
-            .await;
-
-            match event {
-                Err(_) => return Ok(None),
-                Ok(Err(err)) => return Err(err.into()),
-                Ok(Ok(None)) => continue,
-                Ok(Ok(Some(None))) => return Ok(None),
-                Ok(Ok(Some(Some((from_peer, alpn, payload))))) => {
-                    if alpn == ALPN_DISPATCH {
-                        let _ = self.handle_dispatch_frame(&from_peer, &payload).await;
-                    } else {
-                        let mut demux = self.inbound_bus_demux().lock().await;
-                        demux.push_raw_frame(from_peer, alpn, payload);
-                    }
-                }
+            let notified = self.dispatch_outcome_notify().notified();
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Ok(None);
+            }
+            if tokio::time::timeout(deadline - now, notified)
+                .await
+                .is_err()
+            {
+                return Ok(None);
             }
         }
     }
-
-    // -------------------------------------------------------------------------
-    // Internal Helpers
-    // -------------------------------------------------------------------------
 
     async fn build_signed_dispatch_ack(
         &self,
@@ -4270,21 +4273,66 @@ impl DaemonState {
         )
     }
 
-    async fn send_dispatch_ack_best_effort(&self, to_peer: &PeerId, ack: &DispatchAck) {
-        let Some(transport) = self.iroh_transport().await else {
-            return;
+    /// Determine whether an inbound `/epsilon/rpc/1` `swarm.add` / `swarm.kill` MUST pass through
+    /// the `[D68]` `InboundPolicyEngine` + `ApprovalQueueStore` + `DispatchDedupLog` gate.
+    pub(crate) async fn requires_d68_remote_dispatch_gate(
+        &self,
+        mesh_peer: &crate::mesh_authz::VerifiedMeshPeer,
+        dispatch_id: Option<&str>,
+        swarm_id: &SwarmId,
+        explicit_project: Option<&ProjectSlug>,
+    ) -> Result<bool, RpcError> {
+        if dispatch_id.is_some()
+            || mesh_peer.auth_node.trust_tier != NodeTrustTier::OwnerDevice
+            || !mesh_peer.auth_node.allowed_projects.is_empty()
+        {
+            return Ok(true);
+        }
+        let local_tier = self
+            .local_trust_tier()
+            .await
+            .unwrap_or(NodeTrustTier::OwnerDevice);
+        if local_tier == NodeTrustTier::OwnerDevice {
+            return Ok(true);
+        }
+        // Even on a non-`OwnerDevice` target (e.g. `DevServer`), honor any explicit `Off`/`Ask`
+        // restriction configured in local `0600` `inbound-policy.json` (`per_peer` or
+        // `per_project`, including `allowed_peers` exclusions) — fail closed on load error!
+        let policy = self
+            .load_inbound_policy_config()
+            .await
+            .map_err(map_core_err)?;
+        let caller_peer = &mesh_peer.auth_node.peer_id;
+        if let Some(&peer_mode) = policy.per_peer.get(caller_peer) {
+            return Ok(peer_mode != InboundPolicyMode::Auto);
+        }
+        let resolved_proj = match self.swarm_owning_project(swarm_id).await {
+            Some(existing) => Some(existing),
+            None => explicit_project.cloned(),
         };
-        let Ok(wire) = serde_json::to_vec(&DispatchWireFrame::Ack(ack.clone())) else {
-            return;
-        };
-        let _ = transport
-            .send_scoped_frame(to_peer, ALPN_DISPATCH, StreamScope::MeshControl, &wire)
-            .await;
+        if let Some(ref proj) = resolved_proj
+            && let Some(proj_policy) = policy.per_project.get(proj)
+        {
+            let allowed = proj_policy.allowed_peers.is_empty()
+                || proj_policy.allowed_peers.contains(caller_peer);
+            if !allowed || proj_policy.mode != InboundPolicyMode::Auto {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    async fn registered_project_slugs(&self) -> CoreResult<BTreeSet<ProjectSlug>> {
+    async fn registered_project_slugs_for_requester(
+        &self,
+        requester_tier: NodeTrustTier,
+    ) -> CoreResult<BTreeSet<ProjectSlug>> {
         let list = self.project_store().lock().await.list().await?;
-        Ok(list.into_iter().map(|p| p.slug).collect())
+        let mut slugs: BTreeSet<ProjectSlug> = list.into_iter().map(|p| p.slug).collect();
+        if requester_tier != NodeTrustTier::OwnerDevice {
+            let sealed = self.sealed_project_slugs().await;
+            slugs.retain(|slug| !sealed.contains(slug));
+        }
+        Ok(slugs)
     }
 
     /// Count active non-killed local workers originally spawned via inbound remote dispatch.
@@ -4321,21 +4369,6 @@ impl DaemonState {
             }
         }
         active
-    }
-
-    async fn record_outbound_dispatch_target(
-        &self,
-        dispatch_id: String,
-        target: OutboundDispatchTarget,
-    ) {
-        let mut map = self.outbound_dispatch_targets().lock().await;
-        if map.len() >= MAX_OUTBOUND_DISPATCH_TARGETS
-            && !map.contains_key(&dispatch_id)
-            && let Some(oldest) = map.keys().next().cloned()
-        {
-            map.remove(&oldest);
-        }
-        map.insert(dispatch_id, target);
     }
 
     async fn resolve_inbox_target_node(
@@ -4911,249 +4944,6 @@ fn parse_remote_card_list_fallback(
         has_boundary_attestation: false,
         verified_standard_projects: BTreeSet::new(),
     }
-}
-
-fn resolve_peer_ssh_host(peer: &PeerRecord, explicit: Option<&str>) -> Option<String> {
-    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(raw.to_owned());
-    }
-    for tag in &peer.capabilities.tags {
-        for prefix in ["ssh_host=", "ssh=", "ssh:"] {
-            if let Some(host) = tag.strip_prefix(prefix) {
-                let trimmed = host.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed.to_owned());
-                }
-            }
-        }
-    }
-    None
-}
-
-fn validate_remote_ssh_host(raw: &str) -> Result<String, RpcError> {
-    let host = raw.trim();
-    if host.is_empty() || host.len() > 255 {
-        return Err(RpcError::new(
-            RpcError::INVALID_PARAMS,
-            "ssh_host must be 1..=255 bytes",
-        ));
-    }
-    if host.starts_with('-') {
-        return Err(RpcError::new(
-            RpcError::INVALID_PARAMS,
-            format!("ssh_host '{host}' must not start with '-'"),
-        ));
-    }
-    if !host.bytes().all(|b| {
-        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':' | b'[' | b']')
-    }) {
-        return Err(RpcError::new(
-            RpcError::INVALID_PARAMS,
-            format!("ssh_host '{host}' contains disallowed characters"),
-        ));
-    }
-    Ok(host.to_owned())
-}
-
-fn posix_single_quote(arg: &str) -> String {
-    let mut out = String::with_capacity(arg.len() + 2);
-    out.push('\'');
-    for ch in arg.chars() {
-        if ch == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
-}
-
-fn quote_remote_ssh_argv(argv: &[String]) -> Result<String, RpcError> {
-    for arg in argv {
-        if arg.contains('\0') {
-            return Err(RpcError::new(
-                RpcError::INVALID_PARAMS,
-                "remote SSH argument must not contain NUL bytes",
-            ));
-        }
-    }
-    Ok(argv
-        .iter()
-        .map(|a| posix_single_quote(a))
-        .collect::<Vec<_>>()
-        .join(" "))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_remote_card_respond_ssh_cmd(
-    card_id: &str,
-    swarm_id: Option<&str>,
-    from: &str,
-    delegated_by: Option<&str>,
-    selected_choices: &[String],
-    action: Option<&str>,
-    text: Option<&str>,
-    next_state: Option<CardLifecycleState>,
-    data_json: Option<&Value>,
-) -> Result<String, RpcError> {
-    // `--json` belongs to the `card` subcommand (never top-level `RawCli`); inline `--opt=VALUE`
-    // form prevents hyphen-prefixed values from injecting Clap flags (`PR-08`).
-    let mut argv: Vec<String> = vec![
-        "epsilon".to_owned(),
-        "card".to_owned(),
-        "respond".to_owned(),
-        "--json".to_owned(),
-    ];
-    if let Some(sw) = swarm_id.map(str::trim).filter(|s| !s.is_empty()) {
-        argv.push(format!("--swarm={sw}"));
-    }
-    argv.push(format!("--from={from}"));
-    if let Some(db) = delegated_by.map(str::trim).filter(|s| !s.is_empty()) {
-        argv.push(format!("--delegated-by={db}"));
-    }
-    for choice in selected_choices {
-        argv.push(format!("--choice={choice}"));
-    }
-    if let Some(act) = action {
-        argv.push(format!("--action={act}"));
-    }
-    if let Some(st) = next_state {
-        argv.push(format!("--state={}", st.as_str()));
-    }
-    if let Some(dj) = data_json {
-        let encoded = serde_json::to_string(dj).map_err(|err| {
-            RpcError::new(
-                RpcError::INVALID_PARAMS,
-                format!("failed to serialize data_json: {err}"),
-            )
-        })?;
-        argv.push(format!("--data-json={encoded}"));
-    }
-    argv.push("--".to_owned());
-    argv.push(card_id.to_owned());
-    if let Some(txt) = text {
-        argv.push(txt.to_owned());
-    }
-    quote_remote_ssh_argv(&argv)
-}
-
-fn build_remote_card_triage_ssh_cmd(op: &CardTriageOp) -> Result<String, RpcError> {
-    // Invoke the real `epsilon card snooze` CLI subcommand (`--json` after subcommand, inline
-    // `--until=<MS>` so hyphen-prefixed args cannot inject Clap flags, `PR-08`).
-    let mut argv: Vec<String> = vec![
-        "epsilon".to_owned(),
-        "card".to_owned(),
-        "snooze".to_owned(),
-        "--json".to_owned(),
-    ];
-    if let Some(until) = op.snoozed_until_ms {
-        argv.push(format!("--until={until}"));
-    } else {
-        argv.push("--unsnooze".to_owned());
-    }
-    if !op.wake_on_activity {
-        argv.push("--no-wake-on-activity".to_owned());
-    }
-    argv.push("--".to_owned());
-    argv.push(op.card_id.clone());
-    quote_remote_ssh_argv(&argv)
-}
-
-fn build_remote_inbox_approve_ssh_cmd(
-    approval_id: &str,
-    for_swarm: bool,
-) -> Result<String, RpcError> {
-    let mut argv: Vec<String> = vec![
-        "epsilon".to_owned(),
-        "inbox".to_owned(),
-        "approve".to_owned(),
-        "--json".to_owned(),
-    ];
-    if for_swarm {
-        argv.push("--for-swarm".to_owned());
-    }
-    argv.push("--".to_owned());
-    argv.push(approval_id.to_owned());
-    quote_remote_ssh_argv(&argv)
-}
-
-fn build_remote_inbox_deny_ssh_cmd(
-    approval_id: &str,
-    reason: Option<&str>,
-) -> Result<String, RpcError> {
-    let mut argv: Vec<String> = vec![
-        "epsilon".to_owned(),
-        "inbox".to_owned(),
-        "deny".to_owned(),
-        "--json".to_owned(),
-    ];
-    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-        argv.push(format!("--reason={r}"));
-    }
-    argv.push("--".to_owned());
-    argv.push(approval_id.to_owned());
-    quote_remote_ssh_argv(&argv)
-}
-
-async fn run_remote_ssh_json_command(ssh_host: &str, remote_cmd: &str) -> Result<Value, RpcError> {
-    let host = validate_remote_ssh_host(ssh_host)?;
-    let mut cmd = tokio::process::Command::new("ssh");
-    cmd.kill_on_drop(true)
-        .arg("-o")
-        .arg("BatchMode=yes")
-        .arg("-o")
-        .arg("ConnectTimeout=5")
-        .arg("-o")
-        .arg("StrictHostKeyChecking=accept-new")
-        .arg("--")
-        .arg(&host)
-        .arg(remote_cmd);
-
-    let output = tokio::time::timeout(
-        Duration::from_millis(REMOTE_SSH_COMMAND_TIMEOUT_MS),
-        cmd.output(),
-    )
-    .await
-    .map_err(|_| {
-        RpcError::new(
-            error_codes::INVALID_STATE,
-            format!(
-                "remote ssh command to '{host}' timed out after {REMOTE_SSH_COMMAND_TIMEOUT_MS}ms"
-            ),
-        )
-    })?
-    .map_err(|err| {
-        RpcError::new(
-            error_codes::INVALID_STATE,
-            format!("failed to spawn ssh to '{host}': {err}"),
-        )
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(RpcError::new(
-            error_codes::INVALID_STATE,
-            format!(
-                "remote ssh command to '{host}' exited with {}: {detail}",
-                output.status
-            ),
-        ));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() {
-        return Ok(json!({ "ok": true }));
-    }
-    serde_json::from_str::<Value>(trimmed).map_err(|err| {
-        RpcError::new(
-            error_codes::INVALID_STATE,
-            format!("remote ssh command to '{host}' returned non-JSON output: {err}"),
-        )
-    })
 }
 
 fn peer_matches_selector(rec: &PeerRecord, selector: &str) -> bool {
@@ -6064,86 +5854,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dispatch_read_only_rpc_proxy_allows_inbox_list_without_recursion_and_telemetry_status()
-    {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let home_a = tmp.path().join("home-a");
-        let home_b = tmp.path().join("home-b");
-        fs::create_dir_all(&home_a).unwrap();
-        fs::create_dir_all(&home_b).unwrap();
-
-        let clock = Arc::new(AtomicTestClock::new(1_700_000_000_000));
-        let cfg_a = crate::DaemonConfig::for_home_dir(&home_a)
-            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
-            .with_enable_iroh_inbound_supervisor(false);
-        let cfg_b = crate::DaemonConfig::for_home_dir(&home_b)
-            .with_clock(Arc::clone(&clock) as Arc<dyn epsilon_core::Clock>)
-            .with_enable_iroh_inbound_supervisor(false);
-        let (state_a, _rx_a) = DaemonState::initialize(cfg_a).await.expect("init A");
-        let (state_b, _rx_b) = DaemonState::initialize(cfg_b).await.expect("init B");
-
-        // Pair B into A so A has an active peer in PeerStore.
-        call_daemon_rpc(&state_a, "mesh.init", json!({ "label": "node-a" })).await;
-        let peer_b = call_daemon_rpc(&state_b, "mesh.bus.id", json!({})).await["peer_id"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let inv_b = call_daemon_rpc(
-            &state_a,
-            "mesh.invite",
-            json!({
-                "peer_id": peer_b,
-                "label": "node-b",
-                "trust_tier": "dev_server",
-                "ttl_ms": 3_600_000,
-            }),
-        )
-        .await;
-        call_daemon_rpc(
-            &state_a,
-            "mesh.pair",
-            json!({
-                "cert": inv_b["token"]["issued_cert"],
-                "direct_addrs": [],
-            }),
-        )
-        .await;
-
-        // CRITICAL ANTI-LOOP INVARIANT: `dispatch_read_only_rpc_proxy("inbox.list", ...)` MUST
-        // force `include_remote = false` even when caller passes `include_remote = true`!
-        let proxied_inbox = state_a
-            .dispatch_read_only_rpc_proxy("inbox.list", json!({ "include_remote": true }))
-            .await
-            .expect("proxy inbox.list allowed");
-        assert_eq!(
-            proxied_inbox["remote_nodes"].as_array().unwrap().len(),
-            0,
-            "proxied inbox.list MUST force include_remote=false (zero recursive fan-out)"
-        );
-
-        // `telemetry.status` is allowed on the read-only proxy.
-        let proxied_telemetry = state_a
-            .dispatch_read_only_rpc_proxy("telemetry.status", json!({}))
-            .await
-            .expect("proxy telemetry.status allowed");
-        assert!(proxied_telemetry.is_object());
-
-        // Mutating inbox RPCs MUST remain blocked on the read-only proxy.
-        assert!(
-            state_a
-                .dispatch_read_only_rpc_proxy("inbox.triage", json!({ "card_id": "c1" }))
-                .await
-                .is_err()
-        );
-        assert!(
-            state_a
-                .dispatch_read_only_rpc_proxy("inbox.respond", json!({ "card_id": "c1" }))
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test]
     async fn cross_node_multi_peer_inbox_aggregation_fail_soft_and_remote_respond_guard() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let home_a = tmp.path().join("home-a");
@@ -6427,11 +6137,6 @@ mod tests {
             webauthn_credential: None,
         };
 
-        assert_eq!(
-            resolve_peer_ssh_host(&peer, None).as_deref(),
-            Some("ops@gpu-box.local")
-        );
-
         let appr = sample_approval("appr-rem-1", 1_000, ApprovalStatus::Pending);
         let remote_proj = project_inbox(InboxProjectionInput {
             approvals: vec![appr.clone()],
@@ -6460,103 +6165,6 @@ mod tests {
         assert_eq!(snap.items[0].node_label.as_deref(), Some("gpu-box"));
 
         // Validate SSH host strictness.
-        assert!(validate_remote_ssh_host("ops@gpu-box.local").is_ok());
-        for bad in [
-            "",
-            "-oProxyCommand=sh",
-            "host;rm -rf /",
-            "host $(whoami)",
-            "host`id`",
-            "host name",
-        ] {
-            assert!(
-                validate_remote_ssh_host(bad).is_err(),
-                "expected '{bad}' to be rejected"
-            );
-        }
-
-        // Verify POSIX single-quoting + inline `--flag=VALUE` + post-subcommand `--json` prevent
-        // shell and Clap flag injection across all four remote SSH command builders.
-        let cmd = build_remote_card_respond_ssh_cmd(
-            "card-$(rm -rf /)",
-            Some("sw-1"),
-            "chief-of-staff",
-            Some("user"),
-            &["-opt'a".to_owned()],
-            Some("-approve"),
-            Some("hello; echo $(id)"),
-            None,
-            None,
-        )
-        .expect("build ssh cmd");
-        assert!(cmd.starts_with("'epsilon' 'card' 'respond' '--json' "));
-        assert!(cmd.contains("'--swarm=sw-1'"));
-        assert!(cmd.contains("'--from=chief-of-staff'"));
-        assert!(cmd.contains("'--delegated-by=user'"));
-        assert!(cmd.contains("'--choice=-opt'\\''a'"));
-        assert!(cmd.contains("'--action=-approve'"));
-        assert!(cmd.contains("'--' 'card-$(rm -rf /)'"));
-        assert!(cmd.contains("'hello; echo $(id)'"));
-
-        // Triage SSH builder invokes real `epsilon card snooze --json --until=<MS> -- <card_id>`.
-        let snooze_cmd = build_remote_card_triage_ssh_cmd(&CardTriageOp {
-            card_id: "card-9".to_owned(),
-            actor: "user".to_owned(),
-            snoozed_until_ms: Some(1_700_000_060_000),
-            wake_on_activity: false,
-            updated_at_ms: 1_700_000_000_000,
-            recommendation: None,
-        })
-        .expect("build snooze cmd");
-        assert_eq!(
-            snooze_cmd,
-            "'epsilon' 'card' 'snooze' '--json' '--until=1700000060000' '--no-wake-on-activity' '--' 'card-9'"
-        );
-        let unsnooze_cmd = build_remote_card_triage_ssh_cmd(&CardTriageOp {
-            card_id: "card-9".to_owned(),
-            actor: "user".to_owned(),
-            snoozed_until_ms: None,
-            wake_on_activity: true,
-            updated_at_ms: 1_700_000_000_000,
-            recommendation: None,
-        })
-        .expect("build unsnooze cmd");
-        assert_eq!(
-            unsnooze_cmd,
-            "'epsilon' 'card' 'snooze' '--json' '--unsnooze' '--' 'card-9'"
-        );
-
-        // Approve and deny builders place `--json` after subcommand and inline `--reason=...`.
-        let approve_cmd =
-            build_remote_inbox_approve_ssh_cmd("appr-1", true).expect("build approve cmd");
-        assert_eq!(
-            approve_cmd,
-            "'epsilon' 'inbox' 'approve' '--json' '--for-swarm' '--' 'appr-1'"
-        );
-        let deny_cmd = build_remote_inbox_deny_ssh_cmd("appr-1", Some("--injected-flag"))
-            .expect("build deny cmd");
-        assert_eq!(
-            deny_cmd,
-            "'epsilon' 'inbox' 'deny' '--json' '--reason=--injected-flag' '--' 'appr-1'"
-        );
-
-        // NUL bytes must fail closed with INVALID_PARAMS across all builders.
-        let nul_err = build_remote_inbox_deny_ssh_cmd("appr-1", Some("bad\0reason"))
-            .expect_err("NUL byte must fail closed");
-        assert_eq!(nul_err.code, RpcError::INVALID_PARAMS);
-        let nul_card_err = build_remote_card_respond_ssh_cmd(
-            "card\0bad",
-            Some("sw-1"),
-            "user",
-            None,
-            &[],
-            None,
-            None,
-            None,
-            None,
-        )
-        .expect_err("NUL byte in card_id must fail closed");
-        assert_eq!(nul_card_err.code, RpcError::INVALID_PARAMS);
     }
 
     #[tokio::test]
@@ -6877,27 +6485,24 @@ mod tests {
             let state = Arc::clone(&state);
             let local_peer_id = local_peer_id.clone();
             let requester_peer = PeerId::from(dev_requester_kp.public_key_hex());
-            let req = sign_dispatch_request(
-                RemoteDispatchRequest {
-                    dispatch_id: dispatch_id.to_owned(),
-                    requester_peer,
-                    target_peer: local_peer_id,
+            let mut req = RemoteDispatchRequest {
+                dispatch_id: dispatch_id.to_owned(),
+                requester_peer,
+                target_peer: local_peer_id,
+                swarm_id: SwarmId::from(format!("sw-{project}")),
+                project: ProjectSlug::from(project),
+                op: RemoteDispatchOp::KillMember {
                     swarm_id: SwarmId::from(format!("sw-{project}")),
-                    project: ProjectSlug::from(project),
-                    op: RemoteDispatchOp::KillMember {
-                        swarm_id: SwarmId::from(format!("sw-{project}")),
-                        member_name: "ghost-worker".to_owned(),
-                        force: false,
-                        recursive: false,
-                    },
-                    issued_at_ms: now_ms,
-                    expires_at_ms: now_ms + 300_000,
-                    payload_sha256_hex: String::new(),
-                    signature_hex: String::new(),
+                    member_name: "ghost-worker".to_owned(),
+                    force: false,
+                    recursive: false,
                 },
-                &dev_requester_kp,
-            )
-            .expect("sign dispatch request");
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 300_000,
+                payload_sha256_hex: String::new(),
+                signature_hex: String::new(),
+            };
+            req.payload_sha256_hex = epsilon_core::compute_dispatch_payload_sha256_hex(&req);
             let approval_id = approval_id.to_owned();
             async move {
                 let mut store = state.load_approval_store().await.expect("load approvals");
@@ -7282,42 +6887,55 @@ mod tests {
         )
         .await;
 
+        let _ = local_peer_id;
         let requester_peer = PeerId::from(scoped_owner_kp.public_key_hex());
-        let cross_project_req = sign_dispatch_request(
-            RemoteDispatchRequest {
-                dispatch_id: "disp-cross-proj".to_owned(),
-                requester_peer: requester_peer.clone(),
-                target_peer: local_peer_id,
-                swarm_id: SwarmId::from("sw-y"),
-                project: ProjectSlug::from("proj-y"),
-                op: RemoteDispatchOp::KillMember {
-                    swarm_id: SwarmId::from("sw-y"),
-                    member_name: "worker-1".to_owned(),
-                    force: false,
-                    recursive: false,
-                },
-                issued_at_ms: now_ms,
-                expires_at_ms: now_ms + 300_000,
-                payload_sha256_hex: String::new(),
-                signature_hex: String::new(),
-            },
-            &scoped_owner_kp,
-        )
-        .expect("sign cross-project request");
-
-        let ack = state
-            .handle_inbound_dispatch_request(&requester_peer, cross_project_req)
+        let peer_store = state
+            .load_persisted_peer_store()
             .await
-            .expect("handle_inbound_dispatch_request");
-        match ack.status {
-            DispatchAckStatus::Denied { reason } => {
-                assert!(
-                    reason.contains("not authorized for project 'proj-y'"),
-                    "unexpected deny reason: {reason}"
-                );
-            }
-            other => panic!("expected Denied for cross-project scoped OwnerDevice, got {other:?}"),
-        }
+            .expect("peer store")
+            .expect("some peer store");
+        let rec = peer_store.peers().get(&requester_peer).expect("peer rec");
+        let ca_hex = state
+            .load_mesh_ca_public_key_hex()
+            .await
+            .expect("ca pubkey")
+            .expect("some ca pubkey");
+        let mut authorizer = MeshNodeAuthorizer::new(ca_hex);
+        peer_store.sync_revocations_to(&mut authorizer);
+        let auth_node = authorizer
+            .authorize(&rec.cert, &requester_peer, now_ms, &Ed25519Verifier)
+            .expect("verify scoped owner cert");
+        let caller =
+            crate::mesh_authz::RpcCallerContext::MeshPeer(crate::mesh_authz::VerifiedMeshPeer {
+                auth_node,
+                hop_count: 0,
+                negotiated_protocol: epsilon_proto::RPC_PROTOCOL_VERSION_CURRENT,
+                remote_daemon_version: None,
+            });
+        let resp = state
+            .handle_request_with_caller(
+                &caller,
+                epsilon_proto::RpcRequest::new(
+                    1u64,
+                    "swarm.add",
+                    json!({
+                        "swarm_id": "sw-y",
+                        "project": "proj-y",
+                        "name": "worker-1",
+                        "workspace_mode": "worktree",
+                        "brief": "should fail closed",
+                    }),
+                ),
+            )
+            .await;
+        let err = resp
+            .error()
+            .expect("cross-project scoped OwnerDevice swarm.add must fail closed");
+        assert!(
+            err.message.contains("not authorized for project 'proj-y'"),
+            "unexpected deny error: {}",
+            err.message
+        );
     }
 
     #[test]

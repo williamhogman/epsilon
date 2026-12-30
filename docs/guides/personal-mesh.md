@@ -48,9 +48,9 @@ Three trust tiers exist in the Personal Mesh certificate hierarchy:
 | --- | --- | --- | --- | --- |
 | **SSH stdio tunnel** | `epsilon --ssh <host> <cmd>` (optional `--ssh-key <path>`) | SSH stdio NDJSON bridge to remote daemon | Full read/write RPC control over the remote daemon | Rejects local-only commands (`web`, `daemon`, `attach`, `ssh`, `patch`); requires explicit `--repo <path>` on `swarm create`; special-cases `epsilon --ssh <host> mesh pair` |
 | **Global mesh read proxy** | `epsilon --node <label\|peer> <cmd>` | Personal Mesh `iroh` QUIC mTLS (`mesh.gateway.proxy`) | **Strictly read-only** inspection across paired peers | Fails closed on every mutation; cannot be combined with `--ssh`; blocks `task status --tail` on remote log paths |
-| **Subcommand remote routing** | `epsilon swarm add ... --node <peer\|label>` (or `--node-selector <tag>`), `epsilon card respond <id> --node <peer\|label>`, `epsilon card snooze <id> --node <peer\|label>` | Personal Mesh `iroh` QUIC mTLS (`ALPN_DISPATCH` / `inbox.respond` / `inbox.triage`) | Explicit mutating remote dispatch and remote Card triage | Subject to receiver-side `~/.epsilon/inbound-policy.json` (`off`, `ask`, or `auto`) |
+| **Subcommand remote routing** | `epsilon swarm add ... --node <peer\|label>` (or `--node-selector <tag>`), `epsilon card respond <id> --node <peer\|label>`, `epsilon card snooze <id> --node <peer\|label>` | Personal Mesh `iroh` QUIC mTLS (`/epsilon/rpc/1`: `swarm.add`, `swarm.kill`, `inbox.respond`, `inbox.triage`) | Explicit mutating remote dispatch and remote Card triage | Subject to receiver-side `~/.epsilon/inbound-policy.json` (`off`, `ask`, or `auto`) |
 
-The exact set of commands permitted under global `epsilon --node <label|peer> <cmd>` is enforced at compile time (`ReadOnlyProxyMethod`):
+The exact set of commands permitted over `/epsilon/rpc/1` is enforced at compile time (`DaemonRpcMethod` / `RpcAccessClass`):
 
 - `status`
 - `daemon status`

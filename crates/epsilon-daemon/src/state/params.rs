@@ -692,6 +692,15 @@ pub(super) struct SwarmIdParams {
 #[serde(deny_unknown_fields)]
 pub(super) struct SwarmAddParams {
     pub(super) swarm_id: SwarmId,
+    /// Optional explicit project slug for first-time remote `/epsilon/rpc/1` dispatch (`[D68]`).
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+    /// Optional caller-assigned idempotency key for remote `/epsilon/rpc/1` dispatch (`[D68]`).
+    #[serde(default)]
+    pub(super) dispatch_id: Option<String>,
+    /// Optional base64-encoded git bundle for remote `/epsilon/rpc/1` dispatch (`[D68]`).
+    #[serde(default)]
+    pub(super) git_bundle_b64: Option<String>,
     #[serde(default)]
     pub(super) requester: Option<String>,
     pub(super) name: String,
@@ -778,6 +787,12 @@ pub(super) struct SwarmModelParams {
 #[serde(deny_unknown_fields)]
 pub(super) struct SwarmKillParams {
     pub(super) swarm_id: SwarmId,
+    /// Optional explicit project slug verified against the target swarm for remote `/epsilon/rpc/1` kill.
+    #[serde(default)]
+    pub(super) project: Option<ProjectSlug>,
+    /// Optional caller-assigned idempotency key for remote `/epsilon/rpc/1` kill (`[D68]`).
+    #[serde(default)]
+    pub(super) dispatch_id: Option<String>,
     #[serde(default)]
     pub(super) requester: Option<String>,
     pub(super) member: String,

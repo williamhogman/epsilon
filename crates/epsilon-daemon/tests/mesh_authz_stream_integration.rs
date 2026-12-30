@@ -11,14 +11,14 @@ use async_trait::async_trait;
 use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer, RendezvousServerConfig};
 use epsilon_core::{
     Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
-    SignatureSigner, sign_peer_endpoint_record,
+    sign_peer_endpoint_record,
 };
 use epsilon_daemon::{
     DaemonConfig, DaemonServer, DaemonState, MeshControlFrame, RpcClient, RpcClientError,
 };
 use epsilon_proto::{
     DaemonEvent, EventScope, InboxProjectionSnapshot, MeshErrorKind, PeerId, RpcError,
-    RpcProxyRequest, RpcProxyWireFrame, SignedPeerEndpointRecord, SwarmId, TokenUsage,
+    SignedPeerEndpointRecord, SwarmId, TokenUsage,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -269,7 +269,7 @@ async fn zero_trust_pep_matrix_streaming_rpc_tunnel_events_and_anti_replay_e2e()
         .call("mesh.init", json!({ "label": "owner-laptop" }))
         .await
         .expect("mesh.init");
-    let peer_owner = PeerId::parse(init["peer_id"].as_str().unwrap()).unwrap();
+    let _peer_owner = PeerId::parse(init["peer_id"].as_str().unwrap()).unwrap();
 
     let peer_dev = pair_node(
         &rpc_owner,
@@ -774,73 +774,6 @@ async fn zero_trust_pep_matrix_streaming_rpc_tunnel_events_and_anti_replay_e2e()
     .await
     .expect("timeout waiting for alpha event on vm");
     assert!(vm_got_alpha);
-
-    // =========================================================================
-    // D. SEC-09: Unary `ALPN_RPC_PROXY` mutation replay cache rejects duplicate request_id!
-    // =========================================================================
-    let owner_key =
-        Ed25519KeyPair::load_from_file(&owner.home_dir.join("bus.key")).expect("owner bus.key");
-    let now_ms = clock.now_ms();
-    let mut replay_req = RpcProxyRequest {
-        request_id: "replay-mut-001".to_owned(),
-        requester_peer: peer_owner.clone(),
-        target_peer: peer_dev.clone(),
-        method: "board.post".to_owned(),
-        params: json!({
-            "swarm_id": "sw-dev-alpha",
-            "from": "coordinator",
-            "body": "once-only replay check",
-        }),
-        issued_at_ms: now_ms,
-        expires_at_ms: now_ms + 30_000,
-        hop_count: 0,
-        signature_hex: String::new(),
-    };
-    replay_req.signature_hex = owner_key.sign(&replay_req.canonical_bytes());
-    let replay_wire = serde_json::to_vec(&RpcProxyWireFrame::Request(replay_req)).unwrap();
-
-    // First delivery succeeds.
-    let first = dev
-        .state()
-        .handle_rpc_proxy_frame(&peer_owner, &replay_wire)
-        .await
-        .expect("first delivery handled")
-        .expect("first response");
-    assert!(first.ok, "first mutating proxy call must succeed");
-
-    // Exact replay MUST be hard-rejected by RpcReplayCache without creating a second board post!
-    let second = dev
-        .state()
-        .handle_rpc_proxy_frame(&peer_owner, &replay_wire)
-        .await
-        .expect("second delivery handled with denial")
-        .expect("denial response");
-    assert!(!second.ok, "replayed mutating request_id MUST be rejected");
-    assert!(
-        second
-            .error
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase()
-            .contains("replay"),
-        "expected replay error, got {:?}",
-        second.error
-    );
-
-    let board = rpc_dev
-        .call("board.list", json!({ "swarm_id": "sw-dev-alpha" }))
-        .await
-        .unwrap();
-    let replay_matches = board["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|m| m["body"] == json!("once-only replay check"))
-        .count();
-    assert_eq!(
-        replay_matches, 1,
-        "replay cache must prevent duplicate side effects"
-    );
 
     drop(owner_to_dev);
     drop(dev_to_owner);

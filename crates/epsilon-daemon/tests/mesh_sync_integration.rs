@@ -25,9 +25,10 @@ use epsilon_core::{
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, MeshControlFrame, RpcClient};
 use epsilon_proto::{
-    ALPN_DISPATCH, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, DaemonEvent, EpochFenceNotice,
-    EventScope, JoinCertClaims, PeerId, PeerRole, ProjectSlugResolution, RemoteProjectSummary,
-    SignedNodeCert, StreamScope, SwarmId, SyncOpKind, TokenUsage, UserAgentBackupSnapshot,
+    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, DaemonEvent,
+    EpochFenceNotice, EventScope, JoinCertClaims, PeerId, PeerRole, ProjectSlugResolution,
+    RemoteProjectSummary, SignedNodeCert, StreamScope, SwarmId, SyncOpKind, TokenUsage,
+    UserAgentBackupSnapshot,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -1157,7 +1158,7 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
 
     // 2. MUST #4(a): Multi-swarm + multi-ALPN inbound frame demux!
     //    Create `swarm_a` and `swarm_b` on both A & B, configure swarm certs on both transports,
-    //    and send frames for swarm_a, swarm_b, ALPN_MESH_CTRL, and ALPN_DISPATCH to B BEFORE B
+    //    and send frames for swarm_a, swarm_b, ALPN_MESH_CTRL, and ALPN_FILE_TRANSFER to B BEFORE B
     //    calls `swarm.sync.pull(swarm_a)`.
     for sw in [swarm_a, swarm_b, swarm_partial] {
         rpc_a
@@ -1306,15 +1307,18 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
     .expect("send mesh_ctrl frame");
     tx_a.send_scoped_frame(
         &peer_b,
-        ALPN_DISPATCH,
-        StreamScope::MeshControl,
-        b"dispatch-payload-preserved",
+        ALPN_FILE_TRANSFER,
+        StreamScope::Swarm {
+            swarm_id: SwarmId::from(swarm_a),
+            project: None,
+        },
+        b"xfer-payload-preserved",
     )
     .await
-    .expect("send dispatch frame");
+    .expect("send file-transfer frame");
 
     // Pull `swarm_a` on B — MUST apply `swarm_a`'s frame WITHOUT dropping `swarm_b`, `ALPN_MESH_CTRL`,
-    // or `ALPN_DISPATCH`!
+    // or `ALPN_FILE_TRANSFER`!
     let pull_sw_a = rpc_b
         .call("swarm.sync.pull", json!({ "swarm_id": swarm_a }))
         .await
@@ -1336,16 +1340,16 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
         "direct-frame-for-swarm-b"
     );
 
-    // `ALPN_MESH_CTRL` and `ALPN_DISPATCH` frames MUST also be preserved in `InboundBusDemux`!
+    // `ALPN_MESH_CTRL` and `ALPN_FILE_TRANSFER` frames MUST also be preserved in `InboundBusDemux`!
     let ctrl_frames = node_b.state().take_buffered_mesh_ctrl_frames().await;
     assert_eq!(ctrl_frames.len(), 1);
     assert_eq!(ctrl_frames[0].0, peer_a);
-    let dispatch_frames = node_b
+    let xfer_frames = node_b
         .state()
-        .take_buffered_alpn_frames(ALPN_DISPATCH)
+        .take_buffered_alpn_frames(ALPN_FILE_TRANSFER)
         .await;
-    assert_eq!(dispatch_frames.len(), 1);
-    assert_eq!(dispatch_frames[0].1, b"dispatch-payload-preserved");
+    assert_eq!(xfer_frames.len(), 1);
+    assert_eq!(xfer_frames[0].1, b"xfer-payload-preserved");
 
     // 3. MUST #4(b): Partial batch failure flushes committed wake-ups & `last_poll_seq`!
     rpc_b

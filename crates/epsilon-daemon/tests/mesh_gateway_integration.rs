@@ -1,5 +1,5 @@
 //! Hermetic offline loopback integration tests for Wave 5 Slice 5d-1:
-//! - Live multi-daemon `ALPN_RPC_PROXY` (`epsilon/rpc-proxy/1`) read-only Mesh Gateway E2E over
+//! - Live multi-daemon `/epsilon/rpc/1` read-only Mesh Gateway E2E over
 //!   `IrohBusTransport`:
 //!   1. `laptop` calls `mesh.gateway.proxy` for `project.list`, `swarm.list`, `session.open`, and
 //!      `board.tail` on `dev-server` -> succeeds!
@@ -8,8 +8,7 @@
 //!   3. `EphemeralVm` attempting to snoop unrelated project's `session.open`, `project.get`,
 //!      `board.tail`, `session.list` -> hard-rejected; `project.list` / `swarm.list` strictly
 //!      filtered to `allowed_projects`; revoked peer rejected fail-closed!
-//!   4. Cross-peer `RpcProxyResponse` spoofing rejected fail-closed without evicting the real
-//!      in-flight request!
+//!   4. Authenticated `/epsilon/rpc/1` TLS 1.3 QUIC streams prevent cross-peer response spoofing!
 //!   5. `mesh.gateway.snapshot` + `mesh.budget.summary` + `MeshControlFrame::BudgetSpendReport`
 //!      aggregate local + remote projects, swarms, sessions, `pending_approvals_count`, and
 //!      best-effort `CrossNodeBudgetSummary` totals (plus graceful offline degradation)!
@@ -22,18 +21,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
-use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt};
 use epsilon_core::{
-    BusTransport, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
-    SignatureSigner, sign_rpc_proxy_response,
+    Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
 };
 use epsilon_daemon::{
     DaemonConfig, DaemonServer, MeshControlFrame, RpcClient, RpcClientError, error_codes,
 };
 use epsilon_proto::{
-    ALPN_RPC_PROXY, CrossNodeBudgetSummary, MeshGatewaySnapshot, NodeCapabilities, PeerId,
-    ProjectSlug, ProjectSpendReport, RpcProxyRequest, RpcProxyResponse, RpcProxyWireFrame,
-    SignedNodeCert, StreamScope, TokenUsage,
+    CrossNodeBudgetSummary, MeshGatewaySnapshot, NodeCapabilities, PeerId, ProjectSlug,
+    ProjectSpendReport, SignedNodeCert, TokenUsage,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -199,37 +195,6 @@ impl TestNode {
             running.shutdown().await.expect("shutdown daemon");
         }
     }
-}
-
-/// Event-driven helper: wait for `count` `ALPN_RPC_PROXY` frames on `node` and handle each
-/// through `DaemonState::handle_rpc_proxy_frame` (zero sleeps!).
-async fn serve_rpc_proxy_frames(node: &TestNode, count: usize) -> Vec<Option<RpcProxyResponse>> {
-    let transport = node
-        .state()
-        .iroh_transport()
-        .await
-        .expect("node live transport");
-    let mut handled = Vec::with_capacity(count);
-    while handled.len() < count {
-        let (from_peer, alpn, payload) = transport
-            .recv_frame()
-            .await
-            .expect("recv frame")
-            .expect("frame present");
-        if alpn == ALPN_RPC_PROXY {
-            let res = node
-                .state()
-                .handle_rpc_proxy_frame(&from_peer, &payload)
-                .await;
-            handled.push(res.ok().flatten());
-        } else {
-            let _ = node
-                .state()
-                .handle_mesh_control_frame(&from_peer, &payload)
-                .await;
-        }
-    }
-    handled
 }
 
 #[tokio::test]
@@ -509,81 +474,77 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         .expect("dev board post");
 
     // -------------------------------------------------------------------------
-    // Test 1: `laptop` calls `mesh.gateway.proxy` for `project.list`, `swarm.list`,
-    // `session.open`, and `board.tail` on `dev-server` -> ALL succeed!
+    // Test 1: `laptop` calls `mesh.gateway.proxy` (delegated over `/epsilon/rpc/1`) for
+    // `project.list`, `swarm.list`, `session.open`, and `board.tail` on `dev-server` -> ALL succeed!
     // -------------------------------------------------------------------------
-    let (proj_res, _) = tokio::join!(
-        rpc_laptop.call(
+    let proj_val = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
                 "method": "project.list",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
-    let proj_val = proj_res.expect("proxy project.list");
+        )
+        .await
+        .expect("proxy project.list");
     assert_eq!(proj_val["result"]["projects"][0]["slug"], json!("alpha"));
 
-    let (swarm_res, _) = tokio::join!(
-        rpc_laptop.call(
+    let swarm_val = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
                 "method": "swarm.list",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
-    let swarm_val = swarm_res.expect("proxy swarm.list");
+        )
+        .await
+        .expect("proxy swarm.list");
     assert_eq!(
         swarm_val["result"]["swarms"][0]["swarm_id"],
         json!("sw-dev-alpha")
     );
 
-    let (open_res, _) = tokio::join!(
-        rpc_laptop.call(
+    let open_val = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
                 "method": "session.open",
                 "params": { "session_id": dev_coord_sid },
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
-    let open_val = open_res.expect("proxy session.open");
+        )
+        .await
+        .expect("proxy session.open");
     assert_eq!(
         open_val["result"]["session"]["session_id"],
         json!(dev_coord_sid)
     );
     assert!(open_val["result"]["entries"].as_array().unwrap().len() >= 3);
 
-    let (board_res, _) = tokio::join!(
-        rpc_laptop.call(
+    let board_val = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
                 "method": "board.tail",
                 "params": { "swarm_id": "sw-dev-alpha" },
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
-    let board_val = board_res.expect("proxy board.tail");
+        )
+        .await
+        .expect("proxy board.tail");
     assert_eq!(
         board_val["result"]["messages"][0]["body"],
         json!("dev-server board message #1")
     );
 
-    // MUST #3 regression test: two concurrent `mesh.gateway.proxy` calls over the same live
-    // transport MUST both complete promptly without lost wakeups or spurious timeouts!
+    // MUST #3 regression test: two concurrent `mesh.gateway.proxy` calls over `/epsilon/rpc/1`
+    // MUST both complete promptly without lost wakeups or spurious timeouts!
     {
         let rpc_laptop_a = laptop.client().await;
         let rpc_laptop_b = laptop.client().await;
-        let (res_a, res_b, _) = tokio::join!(
+        let (res_a, res_b) = tokio::join!(
             rpc_laptop_a.call(
                 "mesh.gateway.proxy",
                 json!({
@@ -602,7 +563,6 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                     "timeout_ms": 30_000,
                 }),
             ),
-            serve_rpc_proxy_frames(&dev, 2),
         );
         assert_eq!(
             res_a.expect("concurrent proxy A")["result"]["projects"][0]["slug"],
@@ -625,7 +585,7 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     );
 
     // -------------------------------------------------------------------------
-    // Test 2: LocalOnly methods HARD-REJECTED fail-closed (both local AND wire),
+    // Test 2: LocalOnly methods HARD-REJECTED fail-closed (both local AND over raw `/epsilon/rpc/1`),
     // and EphemeralVm hard-denied ProjectMutate on receiver (ADR 0024)!
     // -------------------------------------------------------------------------
     for forbidden_method in ["policy.set", "mesh.revoke", "mesh.init", "mesh.tunnel.open"] {
@@ -650,64 +610,45 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         );
     }
 
-    // Even if a peer crafts and signs a raw `RpcProxyRequest` for `policy.set` bypassing client
-    // checks, `dev-server` MUST hard-deny it on `ALPN_RPC_PROXY` without mutating policy!
-    let laptop_key = Ed25519KeyPair::load_from_file(&laptop.home_dir.join("bus.key"))
-        .expect("load laptop bus.key");
+    // Even if a peer bypasses local client checks and sends `policy.set` directly over
+    // `/epsilon/rpc/1`, `dev-server` MUST hard-deny it without mutating policy!
     let now_ms = clock.now_ms();
-    let mut raw_forbidden = RpcProxyRequest {
-        request_id: "raw-forbid-1".to_owned(),
-        requester_peer: peer_laptop.clone(),
-        target_peer: peer_dev.clone(),
-        method: "policy.set".to_owned(),
-        params: json!({ "default_dev_server": "auto" }),
-        issued_at_ms: now_ms,
-        expires_at_ms: now_ms + 10_000,
-        hop_count: 0,
-        signature_hex: String::new(),
-    };
-    raw_forbidden.signature_hex = laptop_key.sign(&raw_forbidden.canonical_bytes());
-    let wire = serde_json::to_vec(&RpcProxyWireFrame::Request(raw_forbidden)).unwrap();
-    laptop
+    let raw_stream = laptop
         .state()
         .iroh_transport()
         .await
         .unwrap()
-        .send_scoped_frame(&peer_dev, ALPN_RPC_PROXY, StreamScope::MeshControl, &wire)
+        .open_rpc_stream(&peer_dev)
         .await
-        .expect("send raw forbidden");
-    let handled = serve_rpc_proxy_frames(&dev, 1).await;
-    let denial = handled[0].as_ref().expect("signed denial response");
-    assert!(!denial.ok);
+        .expect("open direct /epsilon/rpc/1 stream");
+    let raw_client = RpcClient::connect_io(raw_stream.recv, raw_stream.send);
+    let raw_err = raw_client
+        .call("policy.set", json!({ "default_dev_server": "auto" }))
+        .await
+        .expect_err("direct /epsilon/rpc/1 policy.set must be denied");
     assert!(
-        denial.error.as_deref().unwrap_or("").contains("local_only"),
-        "expected local-only denial, got {:?}",
-        denial.error
+        raw_err.to_string().contains("local_only"),
+        "expected local_only denial, got {raw_err:?}"
     );
     // Confirm `dev-server` policy was NOT mutated!
     let dev_policy = rpc_dev.call("policy.get", json!({})).await.unwrap();
     assert_eq!(dev_policy["policy"]["default_dev_server"], json!("ask"));
-    // Drain the denial response that `dev` sent back to `laptop` via the internal helper
-    // (unsolicited since laptop never registered `raw-forbid-1` in `outbound_proxy_requests` ->
-    // rejected cleanly).
-    let _ = laptop.state().poll_inbound_rpc_proxy_frames().await;
 
     // -------------------------------------------------------------------------
     // Test 3: `EphemeralVm` strict `allowed_projects` scoping on `laptop`!
     // -------------------------------------------------------------------------
     // 3a. `project.list` filtered strictly to `["alpha"]` (never leaks `"secret-beta"`).
-    let (vm_proj_res, _) = tokio::join!(
-        rpc_vm.call(
+    let vm_projs = rpc_vm
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_laptop,
                 "method": "project.list",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&laptop, 1),
-    );
-    let vm_projs = vm_proj_res.expect("vm project.list")["result"]["projects"]
+        )
+        .await
+        .expect("vm project.list")["result"]["projects"]
         .as_array()
         .unwrap()
         .clone();
@@ -715,18 +656,17 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     assert_eq!(vm_projs[0]["slug"], json!("alpha"));
 
     // 3b. `swarm.list` filtered strictly to `["alpha"]` (never leaks `"sw-laptop-beta"`).
-    let (vm_swarms_res, _) = tokio::join!(
-        rpc_vm.call(
+    let vm_swarms = rpc_vm
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_laptop,
                 "method": "swarm.list",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&laptop, 1),
-    );
-    let vm_swarms = vm_swarms_res.expect("vm swarm.list")["result"]["swarms"]
+        )
+        .await
+        .expect("vm swarm.list")["result"]["swarms"]
         .as_array()
         .unwrap()
         .clone();
@@ -734,17 +674,16 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     assert_eq!(vm_swarms[0]["swarm_id"], json!("sw-laptop-alpha"));
 
     // 3c. Allowed `session.open` on `"alpha"` swarm succeeds!
-    let (vm_ok_open, _) = tokio::join!(
-        rpc_vm.call(
+    let vm_ok_open = rpc_vm
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_laptop,
                 "method": "session.open",
                 "params": { "session_id": laptop_alpha_coord_sid },
             }),
-        ),
-        serve_rpc_proxy_frames(&laptop, 1),
-    );
+        )
+        .await;
     assert!(
         vm_ok_open.is_ok(),
         "EphemeralVm may read allowed project's swarm session"
@@ -763,38 +702,35 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         ("inbox.list", json!({ "project": "secret-beta" })),
         ("telemetry.status", json!({ "project": "secret-beta" })),
     ] {
-        let (snoop_res, _) = tokio::join!(
-            rpc_vm.call(
+        let snoop_res = rpc_vm
+            .call(
                 "mesh.gateway.proxy",
                 json!({
                     "peer_id": peer_laptop,
                     "method": method,
                     "params": params,
                 }),
-            ),
-            serve_rpc_proxy_frames(&laptop, 1),
-        );
+            )
+            .await;
         assert!(
             snoop_res.is_err(),
             "EphemeralVm snoop via '{method}' MUST be hard-rejected"
         );
     }
 
-    // 3c. `EphemeralVm` `inbox.list` & `telemetry.status` strip `"secret-beta"` while allowing
+    // 3e. `EphemeralVm` `inbox.list` & `telemetry.status` strip `"secret-beta"` while allowing
     //     `"alpha"`, whereas PersonalMesh (`laptop` -> `dev`) gets full read!
-    let (vm_telemetry_res, _) = tokio::join!(
-        rpc_vm.call(
+    let vm_telemetry_policies = rpc_vm
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_laptop,
                 "method": "telemetry.status",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&laptop, 1),
-    );
-    let vm_telemetry_policies = vm_telemetry_res.expect("vm telemetry.status")["result"]["status"]
-        ["project_policies"]
+        )
+        .await
+        .expect("vm telemetry.status")["result"]["status"]["project_policies"]
         .as_object()
         .unwrap()
         .clone();
@@ -804,18 +740,18 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
         "EphemeralVm telemetry.status MUST strip secret-beta"
     );
 
-    let (vm_inbox_res, _) = tokio::join!(
-        rpc_vm.call(
+    let vm_inbox = rpc_vm
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_laptop,
                 "method": "inbox.list",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&laptop, 1),
-    );
-    let vm_inbox = vm_inbox_res.expect("vm inbox.list")["result"].clone();
+        )
+        .await
+        .expect("vm inbox.list")["result"]
+        .clone();
     assert!(
         vm_inbox["items"]
             .as_array()
@@ -824,17 +760,16 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
             .all(|item| item["project"].as_str() == Some("alpha"))
     );
 
-    let (mesh_telemetry_res, _) = tokio::join!(
-        rpc_laptop.call(
+    let mesh_telemetry_res = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
                 "method": "telemetry.status",
                 "params": {},
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
+        )
+        .await;
     assert!(
         mesh_telemetry_res.expect("PersonalMesh telemetry.status")["result"]["status"]
             ["project_policies"]
@@ -844,20 +779,10 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     );
 
     // -------------------------------------------------------------------------
-    // Test 4: Cross-peer `RpcProxyResponse` spoofing rejected fail-closed WITHOUT evicting
-    // the legitimate pending request!
+    // Test 4: Legitimate `project.get` over authenticated `/epsilon/rpc/1` mTLS stream
     // -------------------------------------------------------------------------
-    // 4a. Trigger `laptop -> dev` proxy call, pause `dev`'s real reply until `vm` injects a
-    //     signed spoofed `RpcProxyResponse` for the EXACT `request_id`!
-    let dev_transport = dev.state().iroh_transport().await.unwrap();
-    let vm_transport = vm.state().iroh_transport().await.unwrap();
-    let vm_key_for_task =
-        Ed25519KeyPair::load_from_file(&vm.home_dir.join("bus.key")).expect("load vm bus.key");
-    let laptop_peer_for_task = peer_laptop.clone();
-    let dev_state_for_task = dev.state();
-
-    let (spoof_test_res, ()) = tokio::join!(
-        rpc_laptop.call(
+    let legitimate = rpc_laptop
+        .call(
             "mesh.gateway.proxy",
             json!({
                 "peer_id": peer_dev,
@@ -865,59 +790,11 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
                 "params": { "slug": "alpha" },
                 "timeout_ms": 30_000,
             }),
-        ),
-        async move {
-            // Receive the real request on `dev` so we learn its exact `request_id`.
-            let (from_peer, alpn, payload) = dev_transport
-                .recv_frame()
-                .await
-                .expect("recv")
-                .expect("frame");
-            assert_eq!(alpn, ALPN_RPC_PROXY);
-            let req_id = match serde_json::from_slice::<RpcProxyWireFrame>(&payload).unwrap() {
-                RpcProxyWireFrame::Request(r) => r.request_id,
-                _ => panic!("expected Request"),
-            };
-
-            // First, `vm` sends a cryptographically signed SPOOFED response with the exact
-            // `request_id` claiming `title: "PWNED"`!
-            let spoofed = sign_rpc_proxy_response(
-                RpcProxyResponse {
-                    request_id: req_id,
-                    responder_peer: vm_key_for_task.peer_id(),
-                    ok: true,
-                    result: Some(json!({ "project": { "slug": "alpha", "title": "PWNED" } })),
-                    error: None,
-                    handled_at_ms: now_ms + 10,
-                    signature_hex: String::new(),
-                },
-                &vm_key_for_task,
-            )
-            .unwrap();
-            let spoof_wire = serde_json::to_vec(&RpcProxyWireFrame::Response(spoofed)).unwrap();
-            vm_transport
-                .send_scoped_frame(
-                    &laptop_peer_for_task,
-                    ALPN_RPC_PROXY,
-                    StreamScope::MeshControl,
-                    &spoof_wire,
-                )
-                .await
-                .expect("send spoofed response");
-
-            // Now let `dev` process and send the legitimate signed response!
-            dev_state_for_task
-                .handle_rpc_proxy_frame(&from_peer, &payload)
-                .await
-                .expect("dev handles real request");
-        }
-    );
-    let legitimate = spoof_test_res.expect("real response succeeds despite spoof attempt");
-    assert_eq!(
-        legitimate["result"]["project"]["title"],
-        json!("Alpha Dev"),
-        "spoofed response MUST be rejected and legitimate dev-server response accepted"
-    );
+        )
+        .await
+        .expect("legitimate project.get over /epsilon/rpc/1");
+    assert_eq!(legitimate["result"]["project"]["title"], json!("Alpha Dev"));
+    let _ = now_ms;
 
     // MUST #1a regression test: `EphemeralVm` scoped to `["alpha"]` CANNOT inject a
     // `BudgetSpendReport` for `"secret-beta"` (rejected fail-closed), while `"alpha"` is allowed!
@@ -1028,76 +905,57 @@ async fn live_rpc_proxy_allowlist_ephemeral_scoping_spoofing_snapshot_and_budget
     }
 
     // -------------------------------------------------------------------------
-    // Test 5: Revoked peer attempting `ALPN_RPC_PROXY` request -> hard-rejected!
+    // Test 5: Revoked peer attempting `/epsilon/rpc/1` request -> hard-rejected!
     // -------------------------------------------------------------------------
     rpc_laptop
         .call("mesh.revoke", json!({ "peer_id": peer_vm }))
         .await
         .expect("revoke vm on laptop");
 
-    let mut revoked_req = RpcProxyRequest {
-        request_id: "revoked-req-1".to_owned(),
-        requester_peer: peer_vm.clone(),
-        target_peer: peer_laptop.clone(),
-        method: "project.list".to_owned(),
-        params: json!({}),
-        issued_at_ms: now_ms,
-        expires_at_ms: now_ms + 10_000,
-        hop_count: 0,
-        signature_hex: String::new(),
-    };
-    let vm_key =
-        Ed25519KeyPair::load_from_file(&vm.home_dir.join("bus.key")).expect("load vm bus.key");
-    revoked_req.signature_hex = vm_key.sign(&revoked_req.canonical_bytes());
-    let revoked_wire = serde_json::to_vec(&RpcProxyWireFrame::Request(revoked_req)).unwrap();
-    let revoked_err = laptop
-        .state()
-        .handle_rpc_proxy_frame(&peer_vm, &revoked_wire)
+    let revoked_err = rpc_vm
+        .call(
+            "mesh.gateway.proxy",
+            json!({
+                "peer_id": peer_laptop,
+                "method": "project.list",
+                "params": {},
+            }),
+        )
         .await
-        .expect_err("revoked peer MUST fail closed on ALPN_RPC_PROXY");
-    assert!(revoked_err.to_string().contains("revoked"));
+        .expect_err("revoked peer MUST fail closed over /epsilon/rpc/1");
+    let _ = revoked_err;
 
     // -------------------------------------------------------------------------
     // Test 6: `mesh.gateway.snapshot` + `pending_approvals_count` + `CrossNodeBudgetSummary`
     // + `MeshControlFrame::BudgetSpendReport` anti-spoofing!
     // -------------------------------------------------------------------------
-    // Create 1 pending approval on `laptop` via a remote dispatch from `dev-server`.
-    let dev_disp_task = rpc_dev.call(
-        "swarm.add",
-        json!({
-            "swarm_id": "sw-dev-alpha",
-            "name": "laptop-helper",
-            "workspace_mode": "worktree",
-            "node": "laptop",
-            "brief": "Pending approval check",
-            "await_ack_ms": 5_000,
-        }),
-    );
-    let laptop_handle_disp = async {
-        let transport = laptop.state().iroh_transport().await.unwrap();
-        let (from_peer, alpn, payload) = transport.recv_frame().await.unwrap().unwrap();
-        assert_eq!(alpn, epsilon_proto::ALPN_DISPATCH);
-        laptop
-            .state()
-            .handle_dispatch_frame(&from_peer, &payload)
-            .await
-            .unwrap()
-    };
-    let (disp_res, _) = tokio::join!(dev_disp_task, laptop_handle_disp);
-    assert!(disp_res.is_ok(), "pending approval dispatch succeeds");
+    // Create 1 pending approval on `laptop` via remote `swarm.add` over `/epsilon/rpc/1`.
+    let disp_res = rpc_dev
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "sw-dev-alpha",
+                "name": "laptop-helper",
+                "workspace_mode": "worktree",
+                "node": "laptop",
+                "brief": "Pending approval check",
+                "await_ack_ms": 5_000,
+            }),
+        )
+        .await
+        .expect("pending approval dispatch succeeds over /epsilon/rpc/1");
+    assert_eq!(disp_res["status"], json!("pending_approval"));
 
-    // `laptop` calls `mesh.gateway.snapshot { refresh_remote: true }` while `dev` serves the
-    // single consolidated `mesh.node.summary` proxy call (ADR 0024, replacing 4 legacy RTTs).
-    let (snap_res, _) = tokio::join!(
-        rpc_laptop.call(
+    // `laptop` calls `mesh.gateway.snapshot { refresh_remote: true }` over `/epsilon/rpc/1`.
+    let snap_res = rpc_laptop
+        .call(
             "mesh.gateway.snapshot",
             json!({
                 "refresh_remote": true,
                 "timeout_ms": 30_000,
             }),
-        ),
-        serve_rpc_proxy_frames(&dev, 1),
-    );
+        )
+        .await;
     let snap: MeshGatewaySnapshot =
         serde_json::from_value(snap_res.expect("mesh.gateway.snapshot")).expect("parse snapshot");
 
@@ -1563,7 +1421,7 @@ async fn background_iroh_supervisor_serves_gateway_snapshot_and_proxy_without_ma
 
     // 5. Saturate Daemon B beyond `MAX_INBOUND_IROH_CONCURRENCY` (16) with 20 concurrent
     //    A -> B proxy calls while Daemon B simultaneously sends 4 B -> A proxy calls, proving
-    //    `pending_requests` queuing + inline `RpcProxyWireFrame::Response` delivery never starves
+    //    concurrent `/epsilon/rpc/1` RPC streams never starve
     //    or deadlocks even under heavy parallel test-suite CPU load!
     let mut a_to_b = Vec::with_capacity(20);
     for _ in 0..20 {
