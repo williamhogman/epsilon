@@ -11,9 +11,9 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use epsilon_proto::{
-    AgentKind, CosBoundaryPolicy, EntryId, EventScope, ModelConfig, PeerId, ProjectSlug,
-    PromptMode, RpcRequest, ScopeId, ServerFrame, SessionId, SwarmId, TaskId, ThinkingLevel,
-    WorkspaceMode,
+    AgentId, AgentKind, CosBoundaryPolicy, EntryId, EventScope, ModelConfig, PeerId,
+    PrivacyBoundary, ProjectSlug, PromptMode, RpcRequest, ScopeId, ServerFrame, SessionId, SwarmId,
+    TaskId, ThinkingLevel, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -214,6 +214,46 @@ pub enum SwarmTab {
     Chat,
     Board,
     Agents,
+}
+
+/// First-class center tab inside a unified Agent workspace (`Chat` | `Board`, ADR 0028).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentTab {
+    #[default]
+    Chat,
+    Board,
+}
+
+/// Unified `ActiveModal::SpawnAgent` form state (ADR 0028) supporting parented tree spawning,
+/// skills, memory, privacy boundary narrowing, and lazy board creation so PR 5 can delete
+/// `NewSession`, `NewSwarm`, and `PromoteSession` cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SpawnAgentModalState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
+    #[serde(default)]
+    pub workspace_mode: WorkspaceMode,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub has_memory: bool,
+    #[serde(default)]
+    pub privacy: PrivacyBoundary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief: Option<String>,
+    #[serde(default)]
+    pub persistent: bool,
+    #[serde(default)]
+    pub new_board: bool,
 }
 
 /// Legacy inspector tab enum retained for backwards-compatible UI event routing.
@@ -498,6 +538,46 @@ pub enum WebAction {
         skills: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
+    },
+    /// Canonical ADR 0028 `agent.send` RPC targeting any node by `/` path, `@sibling`, or `id:<id>`.
+    SendToAgent {
+        target: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default)]
+        wait: bool,
+    },
+    /// Canonical ADR 0028 `agent.spawn` RPC creating a child or solo `AgentNode`.
+    SpawnAgentNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+        #[serde(default)]
+        workspace_mode: WorkspaceMode,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default)]
+        has_memory: bool,
+        #[serde(default)]
+        privacy: PrivacyBoundary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<String>,
+        #[serde(default)]
+        persistent: bool,
+        #[serde(default)]
+        new_board: bool,
+    },
+    /// Canonical ADR 0028 `agent.digest` RPC summarizing an agent subtree.
+    RequestAgentDigest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
     },
 }
 
@@ -861,5 +941,59 @@ pub enum UiEvent {
     DisconnectRendezvous,
     ConnectionChanged {
         status: ConnectionStatus,
+    },
+    /// Select a canonical `AgentNode` in the unified 2-route `AgentTree` UI (ADR 0028).
+    SelectAgentNode {
+        node_id: AgentId,
+        #[serde(default)]
+        tab: Option<AgentTab>,
+    },
+    /// Collapse or expand a node's subtree in the unified `AgentTree` sidebar (ADR 0028).
+    ToggleAgentNodeCollapsed {
+        node_id: AgentId,
+    },
+    /// Send a prompt to any agent target via canonical `agent.send` (ADR 0028).
+    SendToAgent {
+        target: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default)]
+        wait: bool,
+    },
+    /// Spawn a child or solo `AgentNode` via canonical `agent.spawn` (ADR 0028).
+    SpawnAgentNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+        #[serde(default)]
+        workspace_mode: WorkspaceMode,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default)]
+        has_memory: bool,
+        #[serde(default)]
+        privacy: PrivacyBoundary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<String>,
+        #[serde(default)]
+        persistent: bool,
+        #[serde(default)]
+        new_board: bool,
+    },
+    /// Request a structured status digest for an agent subtree via `agent.digest` (ADR 0028).
+    RequestAgentDigest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+    },
+    /// Update the unified `ActiveModal::SpawnAgent` form state (ADR 0028).
+    UpdateSpawnAgentModal {
+        form: SpawnAgentModalState,
     },
 }

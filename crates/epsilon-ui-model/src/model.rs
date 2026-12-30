@@ -12,12 +12,13 @@ use epsilon_iui::{HostAction, HostBridgeValidator};
 use epsilon_proto::artifact::{EpsilonUri, parse_epsilon_uri};
 use epsilon_proto::card::CardKind;
 use epsilon_proto::{
-    ApprovalDecisionKind, BoardMessage, CosBoundaryPolicy, CrossNodeBudgetSummary, DaemonEvent,
-    EventScope, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
-    InboxTierCounts, ModelConfig, PeerId, ProjectKind, ProjectRecord, ProjectSlug, PromptMode,
-    RpcId, RpcOutcome, RpcRequest, ServerFrame, SessionId, SessionState,
-    SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage,
-    TransportPath, UserAgentRecord,
+    AgentDisposition, AgentId, AgentNode, ApprovalDecisionKind, BoardMessage, CosBoundaryPolicy,
+    CrossNodeBudgetSummary, DaemonEvent, EventScope, InboxItemKind, InboxProjectionItem,
+    InboxProjectionSnapshot, InboxTier, InboxTierCounts, MESH_COS_SCOPE_ID, ModelConfig, PeerId,
+    PrivacyBoundary, ProjectKind, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome,
+    RpcRequest, ScopeId, ServerFrame, SessionId, SessionState, SignedMobileApprovalDecision,
+    SwarmId, SwarmMember, SwarmRoster, TaskInfo, TokenUsage, TransportPath, UserAgentRecord,
+    WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -52,12 +53,12 @@ use crate::state::{
     PwaReleaseVerification, QueuedPromptChip, RelayFailoverState, RemoteInboxNodeStatus, SwarmKey,
     SwarmTreeRow, TreeNodeRow, UiTrustMode, WebCardKind, WebCardView, WebSessionSummary,
     WebTranscriptItem, WebUiState, finalize_visible_tree_topology, is_session_active,
-    match_session_to_project,
+    match_session_to_project, sanitize_fallback_agent_id,
 };
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec, QueueTransport,
-    SidebarFilterMode, SwarmTab, ThemeMode, TransportKind, UiEvent, WebAction, WebTransport,
-    WebView,
+    ActiveModal, AgentTab, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec,
+    QueueTransport, SidebarFilterMode, SpawnAgentModalState, SwarmTab, ThemeMode, TransportKind,
+    UiEvent, WebAction, WebTransport, WebView,
 };
 use crate::voice::{VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceTarget};
 
@@ -66,6 +67,14 @@ use crate::voice::{VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceTarget};
 #[serde(tag = "route", rename_all = "snake_case")]
 pub enum UiRoute {
     Inbox,
+    /// Canonical ADR 0028 route targeting any node in the unified `AgentTree` (`Chat` | `Board`).
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
+        node_id: AgentId,
+        #[serde(default)]
+        tab: AgentTab,
+    },
     ChiefOfStaff {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         peer_id: Option<PeerId>,
@@ -84,6 +93,118 @@ pub enum UiRoute {
         peer_id: Option<PeerId>,
         session_id: SessionId,
     },
+}
+
+/// Canonical 2-route ADR 0028 navigation target (`Inbox | Agent`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "route", rename_all = "snake_case")]
+pub enum CanonicalRoute {
+    Inbox,
+    Agent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<PeerId>,
+        node_id: AgentId,
+        #[serde(default)]
+        tab: AgentTab,
+    },
+}
+
+impl UiRoute {
+    /// Collapse any legacy or canonical [`UiRoute`] onto the canonical 2-route [`CanonicalRoute`]
+    /// (`Inbox | Agent`, ADR 0028) without breaking existing TUI/WebUI/Mobile callers.
+    pub fn to_canonical(&self, state: &WebUiState) -> CanonicalRoute {
+        let root_id = || AgentId::new(MESH_COS_SCOPE_ID).expect("valid root scope id");
+        match self {
+            Self::Inbox => CanonicalRoute::Inbox,
+            Self::Agent {
+                peer_id,
+                node_id,
+                tab,
+            } => CanonicalRoute::Agent {
+                peer_id: peer_id.clone(),
+                node_id: node_id.clone(),
+                tab: *tab,
+            },
+            Self::ChiefOfStaff { peer_id } => CanonicalRoute::Agent {
+                peer_id: peer_id.clone(),
+                node_id: root_id(),
+                tab: AgentTab::Chat,
+            },
+            Self::Project { peer_id, slug } => {
+                let nodes = state.effective_agent_nodes();
+                let expected_cos_id = format!("cos.{}", slug.as_str());
+                let node_id = nodes
+                    .values()
+                    .find(|n| {
+                        n.id.as_str() == expected_cos_id
+                            || (n.project.as_ref() == Some(slug)
+                                && n.parent_id
+                                    .as_ref()
+                                    .is_none_or(|p| p.as_str() == MESH_COS_SCOPE_ID)
+                                && n.has_memory)
+                    })
+                    .map(|n| n.id.clone())
+                    .unwrap_or_else(|| sanitize_fallback_agent_id(&expected_cos_id, "cos"));
+                CanonicalRoute::Agent {
+                    peer_id: peer_id.clone(),
+                    node_id,
+                    tab: AgentTab::Chat,
+                }
+            }
+            Self::Swarm { key, tab } => {
+                let nodes = state.effective_agent_nodes();
+                let board_id = sanitize_fallback_agent_id(key.swarm_id.as_str(), "swarm");
+                let node_id = state
+                    .active_session_id
+                    .as_ref()
+                    .and_then(|sid| {
+                        nodes
+                            .values()
+                            .find(|n| {
+                                n.session_id == *sid
+                                    && n.board
+                                        .as_ref()
+                                        .is_some_and(|b| b.board_scope_id == board_id)
+                            })
+                            .map(|n| n.id.clone())
+                    })
+                    .or_else(|| {
+                        nodes
+                            .values()
+                            .find(|n| {
+                                n.id == board_id
+                                    || n.board.as_ref().is_some_and(|b| {
+                                        b.board_scope_id == board_id && b.handle == "coordinator"
+                                    })
+                            })
+                            .map(|n| n.id.clone())
+                    })
+                    .unwrap_or(board_id);
+                let agent_tab = match tab {
+                    SwarmTab::Board => AgentTab::Board,
+                    SwarmTab::Chat | SwarmTab::Agents => AgentTab::Chat,
+                };
+                CanonicalRoute::Agent {
+                    peer_id: key.host_peer.clone(),
+                    node_id,
+                    tab: agent_tab,
+                }
+            }
+            Self::Session {
+                peer_id,
+                session_id,
+            } => {
+                let node_id = state
+                    .agent_node_for_session(session_id)
+                    .unwrap_or_else(|| sanitize_fallback_agent_id(session_id.as_str(), "solo"));
+                CanonicalRoute::Agent {
+                    peer_id: peer_id.clone(),
+                    node_id,
+                    tab: AgentTab::Chat,
+                }
+            }
+        }
+    }
 }
 
 /// 32-bit dirty-section bitmask (bits `0..=10` preserve WebUI `DIRTY_*` compatibility).
@@ -293,6 +414,56 @@ pub enum UiIntent {
         target_peer: PeerId,
         decision: SignedMobileApprovalDecision,
     },
+    /// Select a canonical `AgentNode` in the unified 2-route `AgentTree` UI (ADR 0028).
+    SelectAgentNode {
+        node_id: AgentId,
+        #[serde(default)]
+        tab: Option<AgentTab>,
+    },
+    /// Collapse or expand a node's subtree in the unified `AgentTree` sidebar (ADR 0028).
+    ToggleAgentNodeCollapsed { node_id: AgentId },
+    /// Send a prompt to any agent target via canonical `agent.send` (ADR 0028).
+    SendToAgent {
+        target: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
+        #[serde(default)]
+        wait: bool,
+    },
+    /// Spawn a child or solo `AgentNode` via canonical `agent.spawn` (ADR 0028).
+    SpawnAgentNode {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+        #[serde(default)]
+        workspace_mode: WorkspaceMode,
+        #[serde(default)]
+        skills: Vec<String>,
+        #[serde(default)]
+        has_memory: bool,
+        #[serde(default)]
+        privacy: PrivacyBoundary,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brief: Option<String>,
+        #[serde(default)]
+        persistent: bool,
+        #[serde(default)]
+        new_board: bool,
+    },
+    /// Request a structured status digest for an agent subtree via `agent.digest` (ADR 0028).
+    RequestAgentDigest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectSlug>,
+    },
+    /// Update the unified `ActiveModal::SpawnAgent` form state (ADR 0028).
+    UpdateSpawnAgentModal { form: SpawnAgentModalState },
 }
 
 /// Typed wire / host input fed into [`UiModel::apply_wire`].
@@ -528,6 +699,61 @@ pub struct SidebarProjectGroup {
     pub inbox_badge_count: usize,
 }
 
+/// Recursive ViewModel node for the unified `AgentTree` sidebar (ADR 0028).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTreeNodeView {
+    pub id: AgentId,
+    pub path: String,
+    pub slug: String,
+    pub label: String,
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectSlug>,
+    pub privacy: PrivacyBoundary,
+    pub disposition: AgentDisposition,
+    pub model_id: String,
+    pub workspace_mode: WorkspaceMode,
+    pub has_memory: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_scope_id: Option<ScopeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_node: Option<PeerId>,
+    pub unread_mentions: usize,
+    pub depth: usize,
+    pub collapsed: bool,
+    pub is_active: bool,
+    pub is_root: bool,
+    pub is_persistent: bool,
+    pub archived: bool,
+    #[serde(default)]
+    pub children: Vec<AgentTreeNodeView>,
+}
+
+/// Unified recursive `AgentTree` sidebar projection (ADR 0028).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentTreeSidebarView {
+    #[serde(default)]
+    pub roots: Vec<AgentTreeNodeView>,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub active_nodes: usize,
+    #[serde(default)]
+    pub unread_inbox_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_node_id: Option<AgentId>,
+}
+
+impl AgentTreeSidebarView {
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty() && self.total_nodes == 0 && self.selected_node_id.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SidebarTreeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -565,6 +791,9 @@ pub struct SidebarTreeView {
     /// Total currently running agents across Chief of Staff, all projects/swarms, and solo chats.
     #[serde(default)]
     pub running_agents_total: usize,
+    /// Unified recursive `AgentTree` sidebar projection (ADR 0028, additive).
+    #[serde(default, skip_serializing_if = "AgentTreeSidebarView::is_empty")]
+    pub agent_tree: AgentTreeSidebarView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -810,6 +1039,8 @@ pub struct ModalView {
     pub tasks: Vec<TaskInfo>,
     pub tasks_filter: String,
     pub tree_rows: Vec<TreeNodeRowView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spawn_agent: Option<SpawnAgentModalState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1635,6 +1866,54 @@ impl UiModel {
                     }],
                 )
             }
+            UiIntent::SelectAgentNode { node_id, tab } => {
+                self.dispatch_ui_event(UiEvent::SelectAgentNode { node_id, tab })
+            }
+            UiIntent::ToggleAgentNodeCollapsed { node_id } => {
+                self.dispatch_ui_event(UiEvent::ToggleAgentNodeCollapsed { node_id })
+            }
+            UiIntent::SendToAgent {
+                target,
+                prompt,
+                mode,
+                wait,
+            } => self.dispatch_ui_event(UiEvent::SendToAgent {
+                target,
+                prompt,
+                mode,
+                wait,
+            }),
+            UiIntent::SpawnAgentNode {
+                parent,
+                name,
+                project,
+                workspace_mode,
+                skills,
+                has_memory,
+                privacy,
+                model,
+                brief,
+                persistent,
+                new_board,
+            } => self.dispatch_ui_event(UiEvent::SpawnAgentNode {
+                parent,
+                name,
+                project,
+                workspace_mode,
+                skills,
+                has_memory,
+                privacy,
+                model,
+                brief,
+                persistent,
+                new_board,
+            }),
+            UiIntent::RequestAgentDigest { target, project } => {
+                self.dispatch_ui_event(UiEvent::RequestAgentDigest { target, project })
+            }
+            UiIntent::UpdateSpawnAgentModal { form } => {
+                self.dispatch_ui_event(UiEvent::UpdateSpawnAgentModal { form })
+            }
         }
     }
 
@@ -2213,8 +2492,23 @@ impl UiModel {
         }
     }
 
-    /// Derive the current canonical [`UiRoute`].
+    /// Derive the current [`UiRoute`] (emitting [`UiRoute::Agent`] when an `AgentNode` was
+    /// explicitly selected via [`UiIntent::SelectAgentNode`], and preserving legacy routes
+    /// otherwise for zero-breakage PR 4 compatibility).
     pub fn current_route(&self) -> UiRoute {
+        if self.state.active_view != WebView::Inbox
+            && let Some(node_id) = &self.state.active_agent_id
+        {
+            return UiRoute::Agent {
+                peer_id: self
+                    .state
+                    .remote_session_view
+                    .as_ref()
+                    .map(|r| r.peer_id.clone()),
+                node_id: node_id.clone(),
+                tab: self.state.active_agent_tab,
+            };
+        }
         match self.state.active_view {
             WebView::Inbox => UiRoute::Inbox,
             WebView::Project => {
@@ -2286,6 +2580,224 @@ impl UiModel {
                     UiRoute::ChiefOfStaff { peer_id: None }
                 }
             }
+        }
+    }
+
+    /// Derive the canonical 2-route ADR 0028 target (`Inbox | Agent`).
+    pub fn canonical_route(&self) -> CanonicalRoute {
+        self.current_route().to_canonical(&self.state)
+    }
+
+    /// Project the unified recursive [`AgentTreeSidebarView`] from hydrated `AgentNode`s
+    /// (with deterministic legacy fallback synthesis when connected to an older daemon, ADR 0028).
+    pub fn agent_tree_sidebar_view(&self) -> AgentTreeSidebarView {
+        let nodes = self.state.effective_agent_nodes();
+        let selected_node_id = self.state.selected_agent_node_id();
+        let unread_inbox_count = self.state.inbox_projection.counts.all_open();
+
+        let is_node_active = |node: &AgentNode| -> bool {
+            if node.archived || node.disposition.is_terminal() {
+                return false;
+            }
+            if node.disposition.is_working() {
+                return true;
+            }
+            if self.state.active_session_id.as_ref() == Some(&node.session_id)
+                && is_session_active(self.state.session_state)
+            {
+                return true;
+            }
+            self.state
+                .sessions
+                .iter()
+                .any(|s| s.session_id == node.session_id && is_session_active(s.state))
+        };
+
+        let is_node_persistent = |node: &AgentNode| -> bool {
+            let is_root = node.id.as_str() == MESH_COS_SCOPE_ID;
+            node.policy.persistent.unwrap_or(false)
+                || (!node.ephemeral && (node.has_memory || is_root))
+        };
+
+        let unread_mentions_for = |node: &AgentNode| -> usize {
+            let Some(board) = &node.board else {
+                return 0;
+            };
+            let sw_id = SwarmId::from(board.board_scope_id.as_str());
+            let key_with_peer = SwarmKey {
+                host_peer: node.pinned_node.clone(),
+                swarm_id: sw_id.clone(),
+            };
+            let local_key = SwarmKey::local(sw_id);
+            let map = self
+                .state
+                .unread_mentions_by_swarm
+                .get(&key_with_peer)
+                .or_else(|| self.state.unread_mentions_by_swarm.get(&local_key));
+            map.and_then(|m| m.get(&board.handle).or_else(|| m.get(&node.slug)))
+                .copied()
+                .unwrap_or(0)
+        };
+
+        // Group children by effective parent (missing parents become roots).
+        let mut children_by_parent: BTreeMap<Option<AgentId>, Vec<AgentId>> = BTreeMap::new();
+        let mut total_nodes = 0usize;
+        let mut active_nodes = 0usize;
+        for (id, node) in &nodes {
+            total_nodes += 1;
+            if is_node_active(node) {
+                active_nodes += 1;
+            }
+            let effective_parent = node
+                .parent_id
+                .as_ref()
+                .filter(|pid| *pid != id && nodes.contains_key(*pid))
+                .cloned();
+            children_by_parent
+                .entry(effective_parent)
+                .or_default()
+                .push(id.clone());
+        }
+
+        let sort_ids = |ids: &mut Vec<AgentId>| {
+            ids.sort_by(|a, b| {
+                let na = &nodes[a];
+                let nb = &nodes[b];
+                let a_root = na.id.as_str() == MESH_COS_SCOPE_ID;
+                let b_root = nb.id.as_str() == MESH_COS_SCOPE_ID;
+                let a_active = is_node_active(na);
+                let b_active = is_node_active(nb);
+                let a_persistent = is_node_persistent(na);
+                let b_persistent = is_node_persistent(nb);
+                (!a_root)
+                    .cmp(&(!b_root))
+                    .then_with(|| na.archived.cmp(&nb.archived))
+                    .then_with(|| (!a_active).cmp(&(!b_active)))
+                    .then_with(|| (!a_persistent).cmp(&(!b_persistent)))
+                    .then_with(|| na.slug.cmp(&nb.slug))
+                    .then_with(|| na.id.cmp(&nb.id))
+            });
+        };
+
+        #[allow(clippy::too_many_arguments)]
+        fn build_view_subtree(
+            state: &WebUiState,
+            id: &AgentId,
+            depth: usize,
+            nodes: &BTreeMap<AgentId, AgentNode>,
+            children_by_parent: &BTreeMap<Option<AgentId>, Vec<AgentId>>,
+            visited: &mut BTreeSet<AgentId>,
+            sort_ids: &dyn Fn(&mut Vec<AgentId>),
+            is_node_active: &dyn Fn(&AgentNode) -> bool,
+            is_node_persistent: &dyn Fn(&AgentNode) -> bool,
+            unread_mentions_for: &dyn Fn(&AgentNode) -> usize,
+        ) -> AgentTreeNodeView {
+            let node = &nodes[id];
+            let is_root = node.id.as_str() == MESH_COS_SCOPE_ID;
+            let mut child_ids = if depth < 32 {
+                children_by_parent
+                    .get(&Some(id.clone()))
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            sort_ids(&mut child_ids);
+            let mut children = Vec::with_capacity(child_ids.len());
+            for cid in child_ids {
+                if visited.insert(cid.clone()) {
+                    children.push(build_view_subtree(
+                        state,
+                        &cid,
+                        depth + 1,
+                        nodes,
+                        children_by_parent,
+                        visited,
+                        sort_ids,
+                        is_node_active,
+                        is_node_persistent,
+                        unread_mentions_for,
+                    ));
+                }
+            }
+            AgentTreeNodeView {
+                id: node.id.clone(),
+                path: state.canonical_agent_path(id, nodes),
+                slug: node.slug.clone(),
+                label: node.label.clone(),
+                session_id: node.session_id.clone(),
+                parent_id: node.parent_id.clone(),
+                project: node.project.clone(),
+                privacy: node.privacy,
+                disposition: node.disposition.clone(),
+                model_id: node.model.model.clone(),
+                workspace_mode: node.workspace_mode,
+                has_memory: node.has_memory,
+                board_scope_id: node.board.as_ref().map(|b| b.board_scope_id.clone()),
+                board_handle: node.board.as_ref().map(|b| b.handle.clone()),
+                pinned_node: node.pinned_node.clone(),
+                unread_mentions: unread_mentions_for(node),
+                depth,
+                collapsed: state.collapsed_agent_nodes.contains(id),
+                is_active: is_node_active(node),
+                is_root,
+                is_persistent: is_node_persistent(node),
+                archived: node.archived,
+                children,
+            }
+        }
+
+        let mut root_ids = children_by_parent.get(&None).cloned().unwrap_or_default();
+        sort_ids(&mut root_ids);
+        let mut visited = BTreeSet::new();
+        let mut roots = Vec::with_capacity(root_ids.len());
+        for rid in root_ids {
+            if visited.insert(rid.clone()) {
+                roots.push(build_view_subtree(
+                    &self.state,
+                    &rid,
+                    0,
+                    &nodes,
+                    &children_by_parent,
+                    &mut visited,
+                    &sort_ids,
+                    &is_node_active,
+                    &is_node_persistent,
+                    &unread_mentions_for,
+                ));
+            }
+        }
+
+        // Guard against disconnected cycles: surface any unvisited nodes deterministically as roots.
+        let mut remaining: Vec<AgentId> = nodes
+            .keys()
+            .filter(|id| !visited.contains(*id))
+            .cloned()
+            .collect();
+        sort_ids(&mut remaining);
+        for rid in remaining {
+            if visited.insert(rid.clone()) {
+                roots.push(build_view_subtree(
+                    &self.state,
+                    &rid,
+                    0,
+                    &nodes,
+                    &children_by_parent,
+                    &mut visited,
+                    &sort_ids,
+                    &is_node_active,
+                    &is_node_persistent,
+                    &unread_mentions_for,
+                ));
+            }
+        }
+
+        AgentTreeSidebarView {
+            roots,
+            total_nodes,
+            active_nodes,
+            unread_inbox_count,
+            selected_node_id,
         }
     }
 
@@ -2866,6 +3378,7 @@ impl UiModel {
             standalone_idle_swarms,
             active_solo_sessions,
             running_agents_total,
+            agent_tree: self.agent_tree_sidebar_view(),
         }
     }
 
@@ -3249,6 +3762,8 @@ impl UiModel {
                 .into_iter()
                 .map(TreeNodeRowView::from)
                 .collect(),
+            spawn_agent: (self.state.active_modal == ActiveModal::SpawnAgent)
+                .then(|| self.state.spawn_agent_modal.clone()),
         }
     }
 
@@ -3817,6 +4332,14 @@ impl UiModel {
     fn compact_tab_for_route(route: &UiRoute) -> CompactTab {
         match route {
             UiRoute::Inbox => CompactTab::Inbox,
+            UiRoute::Agent {
+                tab: AgentTab::Board,
+                ..
+            } => CompactTab::Swarms,
+            UiRoute::Agent {
+                tab: AgentTab::Chat,
+                ..
+            } => CompactTab::Chat,
             UiRoute::Swarm { .. } | UiRoute::Project { .. } => CompactTab::Swarms,
             UiRoute::ChiefOfStaff { .. } | UiRoute::Session { .. } => CompactTab::Chat,
         }
@@ -3826,6 +4349,19 @@ impl UiModel {
         match route {
             UiRoute::Inbox => {
                 self.state.handle_ui_event(UiEvent::OpenInbox, transport);
+            }
+            UiRoute::Agent {
+                peer_id: _,
+                node_id,
+                tab,
+            } => {
+                self.state.handle_ui_event(
+                    UiEvent::SelectAgentNode {
+                        node_id,
+                        tab: Some(tab),
+                    },
+                    transport,
+                );
             }
             UiRoute::ChiefOfStaff { .. } => {
                 self.state

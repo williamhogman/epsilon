@@ -2,7 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use epsilon_proto::{MemberState, SessionId, SessionState, ThinkingLevel};
+use epsilon_proto::{
+    MemberState, PrivacyBoundary, ProjectSlug, SessionId, SessionState, ThinkingLevel,
+    WorkspaceMode,
+};
 
 use crate::state::{SwarmKey, WebSessionSummary, WebUiState};
 use crate::transport::{ActiveModal, InspectorTab};
@@ -64,9 +67,21 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
         takes_arg: false,
     },
     SlashCommandSpec {
+        name: "/send",
+        usage: "/send <target> [--no-wait] [--mode <normal|steer|follow_up>] <message>",
+        description: "Send a message to any agent by tree path (/, /<project>, @sibling, id:<id>)",
+        takes_arg: true,
+    },
+    SlashCommandSpec {
         name: "/tree",
-        usage: "/tree",
-        description: "Open the Session Branches timeline modal",
+        usage: "/tree [path|branches]",
+        description: "Refresh or jump within the unified AgentTree (or '/tree branches' alias)",
+        takes_arg: false,
+    },
+    SlashCommandSpec {
+        name: "/branches",
+        usage: "/branches",
+        description: "Open the intra-session JSONL Branches timeline modal",
         takes_arg: false,
     },
     SlashCommandSpec {
@@ -77,14 +92,14 @@ pub const SLASH_COMMANDS: &[SlashCommandSpec] = &[
     },
     SlashCommandSpec {
         name: "/spawn",
-        usage: "/spawn",
-        description: "Spawn a unified agent with --skill and workspace mode",
+        usage: "/spawn [name] [--parent <path>] [--skill <tag>] [--memory] [--privacy <tier>] [--new-board]",
+        description: "Spawn a child or solo AgentNode with skills, memory, and privacy boundary",
         takes_arg: false,
     },
     SlashCommandSpec {
-        name: "/user-agent",
-        usage: "/user-agent",
-        description: "Focus or initialize the persistent User Agent",
+        name: "/digest",
+        usage: "/digest [target] [--project <slug>]",
+        description: "Request a structured status digest for an agent subtree",
         takes_arg: false,
     },
     SlashCommandSpec {
@@ -170,6 +185,299 @@ pub fn parse_toggle_arg(raw: &str, current: bool) -> Option<bool> {
         "on" | "true" | "1" | "enable" => Some(true),
         "off" | "false" | "0" | "disable" => Some(false),
         _ => None,
+    }
+}
+
+/// Parsed inline arguments for `/spawn <name> [flags...]` (ADR 0028).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnSlashArgs {
+    pub parent: Option<String>,
+    pub name: String,
+    pub project: Option<ProjectSlug>,
+    pub workspace_mode: WorkspaceMode,
+    pub skills: Vec<String>,
+    pub has_memory: bool,
+    pub privacy: PrivacyBoundary,
+    pub model: Option<String>,
+    pub brief: Option<String>,
+    pub persistent: bool,
+    pub new_board: bool,
+}
+
+/// Parsed canonical ADR 0028 AgentTree slash command (`/send`, `/tree`, `/spawn`, `/digest`,
+/// `/branches`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedSlashCommand {
+    Send {
+        target: String,
+        prompt: String,
+        mode: Option<String>,
+        wait: bool,
+    },
+    Tree {
+        target: Option<String>,
+    },
+    Branches,
+    Spawn {
+        args: Option<SpawnSlashArgs>,
+    },
+    Digest {
+        target: Option<String>,
+        project: Option<ProjectSlug>,
+    },
+}
+
+fn parse_workspace_mode_flag(raw: &str) -> Result<WorkspaceMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" => Ok(WorkspaceMode::None),
+        "isolated" => Ok(WorkspaceMode::Isolated),
+        "inherit" => Ok(WorkspaceMode::Inherit),
+        "worktree" => Ok(WorkspaceMode::Worktree),
+        "fork" => Ok(WorkspaceMode::Fork),
+        _ => Err(format!(
+            "invalid workspace mode '{raw}': expected none, isolated, inherit, worktree, or fork"
+        )),
+    }
+}
+
+/// Parse canonical ADR 0028 slash commands (`/send`, `/tree`, `/spawn`, `/digest`, `/branches`).
+///
+/// Returns `Ok(None)` when `raw` is not one of the five canonical ADR 0028 commands so callers
+/// can fall through to other slash commands (`/model`, `/thinking`, `/compact`, etc.).
+pub fn parse_slash_command(raw: &str) -> Result<Option<ParsedSlashCommand>, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('/') {
+        return Ok(None);
+    }
+    let (cmd, rest) = match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+        None => (trimmed, ""),
+    };
+    match cmd.to_ascii_lowercase().as_str() {
+        "/branches" => Ok(Some(ParsedSlashCommand::Branches)),
+        "/tree" => {
+            if rest.is_empty() {
+                Ok(Some(ParsedSlashCommand::Tree { target: None }))
+            } else if matches!(rest.to_ascii_lowercase().as_str(), "branches" | "session") {
+                // Keep `/tree branches` alias compat while `/branches` is canonical.
+                Ok(Some(ParsedSlashCommand::Branches))
+            } else {
+                Ok(Some(ParsedSlashCommand::Tree {
+                    target: Some(rest.to_owned()),
+                }))
+            }
+        }
+        "/send" => {
+            if rest.is_empty() {
+                return Err(
+                    "Usage: /send <target> [--no-wait] [--mode <normal|steer|follow_up>] <message>"
+                        .to_owned(),
+                );
+            }
+            let mut wait = true;
+            let mut mode: Option<String> = None;
+            let mut target: Option<String> = None;
+            let mut prompt_tokens: Vec<&str> = Vec::new();
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut i = 0usize;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if prompt_tokens.is_empty() && tok == "--no-wait" {
+                    wait = false;
+                    i += 1;
+                    continue;
+                }
+                if prompt_tokens.is_empty() && tok == "--wait" {
+                    wait = true;
+                    i += 1;
+                    continue;
+                }
+                if prompt_tokens.is_empty() && tok == "--mode" {
+                    let Some(next) = tokens.get(i + 1) else {
+                        return Err("Usage: --mode requires <normal|steer|follow_up>".to_owned());
+                    };
+                    mode = Some((*next).to_owned());
+                    i += 2;
+                    continue;
+                }
+                if target.is_none() {
+                    target = Some(tok.to_owned());
+                } else {
+                    prompt_tokens.push(tok);
+                }
+                i += 1;
+            }
+            let Some(target) = target else {
+                return Err("Usage: /send <target> [--no-wait] <message>".to_owned());
+            };
+            let prompt = prompt_tokens.join(" ");
+            if prompt.trim().is_empty() {
+                return Err("Usage: /send <target> [--no-wait] <message>".to_owned());
+            }
+            Ok(Some(ParsedSlashCommand::Send {
+                target,
+                prompt,
+                mode,
+                wait,
+            }))
+        }
+        "/digest" => {
+            if rest.is_empty() {
+                return Ok(Some(ParsedSlashCommand::Digest {
+                    target: None,
+                    project: None,
+                }));
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut target: Option<String> = None;
+            let mut project: Option<ProjectSlug> = None;
+            let mut i = 0usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--project" | "-p" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: /digest [target] [--project <slug>]".to_owned());
+                        };
+                        project = Some(ProjectSlug::from(*val));
+                        i += 2;
+                    }
+                    tok => {
+                        if target.is_none() {
+                            target = Some(tok.to_owned());
+                            i += 1;
+                        } else {
+                            return Err("Usage: /digest [target] [--project <slug>]".to_owned());
+                        }
+                    }
+                }
+            }
+            Ok(Some(ParsedSlashCommand::Digest { target, project }))
+        }
+        "/spawn" => {
+            if rest.is_empty() {
+                return Ok(Some(ParsedSlashCommand::Spawn { args: None }));
+            }
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut parent: Option<String> = None;
+            let mut name: Option<String> = None;
+            let mut project: Option<ProjectSlug> = None;
+            let mut workspace_mode = WorkspaceMode::default();
+            let mut skills: Vec<String> = Vec::new();
+            let mut has_memory = false;
+            let mut privacy = PrivacyBoundary::Standard;
+            let mut model: Option<String> = None;
+            let mut brief_tokens: Vec<&str> = Vec::new();
+            let mut persistent = false;
+            let mut new_board = false;
+            let mut i = 0usize;
+            while i < tokens.len() {
+                match tokens[i] {
+                    "--parent" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: --parent requires <path|id>".to_owned());
+                        };
+                        parent = Some((*val).to_owned());
+                        i += 2;
+                    }
+                    "--project" | "-p" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: --project requires <slug>".to_owned());
+                        };
+                        project = Some(ProjectSlug::from(*val));
+                        i += 2;
+                    }
+                    "--workspace-mode" | "--workspace" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: --workspace-mode requires <none|isolated|inherit|worktree|fork>".to_owned());
+                        };
+                        workspace_mode = parse_workspace_mode_flag(val)?;
+                        i += 2;
+                    }
+                    "--skill" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: --skill requires <tag>".to_owned());
+                        };
+                        skills.push((*val).to_owned());
+                        i += 2;
+                    }
+                    "--memory" => {
+                        has_memory = true;
+                        i += 1;
+                    }
+                    "--sealed" => {
+                        privacy = PrivacyBoundary::Sealed;
+                        i += 1;
+                    }
+                    "--privacy" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err(
+                                "Usage: --privacy requires <standard|owner_private|sealed>"
+                                    .to_owned(),
+                            );
+                        };
+                        privacy = PrivacyBoundary::parse(val)?;
+                        i += 2;
+                    }
+                    "--model" => {
+                        let Some(val) = tokens.get(i + 1) else {
+                            return Err("Usage: --model requires <model-id>".to_owned());
+                        };
+                        model = Some((*val).to_owned());
+                        i += 2;
+                    }
+                    "--persistent" => {
+                        persistent = true;
+                        i += 1;
+                    }
+                    "--new-board" => {
+                        new_board = true;
+                        i += 1;
+                    }
+                    "--brief" => {
+                        if i + 1 >= tokens.len() {
+                            return Err("Usage: --brief requires <text>".to_owned());
+                        }
+                        brief_tokens.extend_from_slice(&tokens[i + 1..]);
+                        break;
+                    }
+                    tok if tok.starts_with("--") => {
+                        return Err(format!("Unknown /spawn flag '{tok}'"));
+                    }
+                    tok => {
+                        if name.is_none() {
+                            name = Some(tok.to_owned());
+                        } else {
+                            brief_tokens.push(tok);
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            let Some(name) = name else {
+                return Err("Usage: /spawn <name> [--parent <path>] [--skill <tag>] [--memory] [--privacy <tier>] [--new-board]".to_owned());
+            };
+            let brief = if brief_tokens.is_empty() {
+                None
+            } else {
+                Some(brief_tokens.join(" "))
+            };
+            Ok(Some(ParsedSlashCommand::Spawn {
+                args: Some(SpawnSlashArgs {
+                    parent,
+                    name,
+                    project,
+                    workspace_mode,
+                    skills,
+                    has_memory,
+                    privacy,
+                    model,
+                    brief,
+                    persistent,
+                    new_board,
+                }),
+            }))
+        }
+        _ => Ok(None),
     }
 }
 

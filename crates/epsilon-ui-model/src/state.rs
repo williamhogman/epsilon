@@ -7,19 +7,21 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use epsilon_proto::{
-    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, ArtifactGetParams,
-    ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice, AssistantPart, BashArgs,
-    BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CosBoundaryPolicy, CosRecord, CosSummary,
-    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope,
-    FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef, GatewayNodeSnapshot,
-    InboundPolicyConfig, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
-    InboxTierCounts, LiveFileSnapshotHint, LiveFileStatus, MESH_COS_SCOPE_ID, MemberState,
-    MeshGatewaySnapshot, MeshRelaySummary, ModelConfig, NodeHealthState, NodeTrustTier, PeerId,
-    PeerRecord, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome, RpcRequest, RpcResponse,
-    ScopeId, ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, Sha256Digest,
-    SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId,
-    TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult, TransportPath,
-    UserAgentPlacement, UserAgentRecord, ViewImageArgs, WorkspaceMode, parse_epsilon_uri,
+    AgentDisposition, AgentId, AgentKind, AgentNode, AgentRecord, ApprovalRecord, ApprovalStatus,
+    ArtifactGetParams, ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice, AssistantPart,
+    BashArgs, BoardBinding, BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CosBoundaryPolicy,
+    CosRecord, CosSummary, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri,
+    EventEnvelope, EventScope, FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef,
+    GatewayNodeSnapshot, InboundPolicyConfig, InboxItemKind, InboxProjectionItem,
+    InboxProjectionSnapshot, InboxTier, InboxTierCounts, LiveFileSnapshotHint, LiveFileStatus,
+    MESH_COS_SCOPE_ID, MemberFaultCounters, MemberState, MeshGatewaySnapshot, MeshRelaySummary,
+    ModelConfig, NodeHealthState, NodeTrustTier, PeerId, PeerRecord, PrivacyBoundary,
+    ProjectRecord, ProjectSlug, PromptMode, ReplicationScope, RpcId, RpcOutcome, RpcRequest,
+    RpcResponse, ScopeId, ScopePolicy, ServerFrame, SessionEntry, SessionId, SessionMeta,
+    SessionState, Sha256Digest, SignedNodeCert, StreamChannel, SwarmId, SwarmMember, SwarmRoster,
+    SystemNoticeKind, TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+    TransportPath, UserAgentPlacement, UserAgentRecord, ViewImageArgs, WaitReason, WorkspaceMode,
+    parse_epsilon_uri,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -31,8 +33,8 @@ use crate::artifact_state::{
     ArtifactTabItem, TurnArtifactItem, WebArtifactFileSummary, detect_preview_kind,
 };
 use crate::commands::{
-    PaletteAction, build_palette_items, filter_slash_commands, is_reflection_session,
-    parse_thinking_level, parse_toggle_arg,
+    PaletteAction, ParsedSlashCommand, build_palette_items, filter_slash_commands,
+    is_reflection_session, parse_slash_command, parse_thinking_level, parse_toggle_arg,
 };
 use crate::remote_stream::{
     PeerSubscriptionKey, PeerSubscriptionRecord, ReadOnlyReason, RpcAccessClass, TargetNode,
@@ -40,8 +42,9 @@ use crate::remote_stream::{
 };
 use crate::sanitize::{build_safe_image_data_uri, sanitize_human_label};
 use crate::transport::{
-    ActiveModal, ConnectionStatus, InboxFilter, InspectorTab, ProjectTab, SidebarFilterMode,
-    SwarmTab, ThemeMode, UiEvent, WebAction, WebTransport, WebView,
+    ActiveModal, AgentTab, ConnectionStatus, InboxFilter, InspectorTab, ProjectTab,
+    SidebarFilterMode, SpawnAgentModalState, SwarmTab, ThemeMode, UiEvent, WebAction, WebTransport,
+    WebView,
 };
 use crate::voice::VoiceBarState;
 
@@ -1541,12 +1544,22 @@ enum PendingRequest {
         snoozed_until_ms: Option<u64>,
         wake_on_activity: bool,
     },
-    AgentList,
-    AgentTree,
+    AgentList {
+        scoped: bool,
+    },
+    AgentTree {
+        scoped: bool,
+    },
     AgentSpawn {
         kind: AgentKind,
         workspace_path: String,
         title: Option<String>,
+    },
+    AgentSend {
+        target: String,
+    },
+    AgentDigest {
+        target: Option<String>,
     },
     ArtifactCardShow {
         card_id: String,
@@ -1613,9 +1626,11 @@ impl PendingRequest {
             } => "card.respond",
             Self::RespondCard { .. } => "inbox.respond",
             Self::TriageInbox { .. } => "inbox.triage",
-            Self::AgentList => "agent.list",
-            Self::AgentTree => "agent.tree",
+            Self::AgentList { .. } => "agent.list",
+            Self::AgentTree { .. } => "agent.tree",
             Self::AgentSpawn { .. } => "agent.spawn",
+            Self::AgentSend { .. } => "agent.send",
+            Self::AgentDigest { .. } => "agent.digest",
             Self::ArtifactCardShow { .. } => "card.show",
             Self::ArtifactRead { method, .. } => method,
             Self::FileRead { .. } => "file.read",
@@ -1642,7 +1657,8 @@ impl PendingRequest {
             | Self::BoardPost
             | Self::RespondCard { .. }
             | Self::TriageInbox { .. }
-            | Self::AgentSpawn { .. } => true,
+            | Self::AgentSpawn { .. }
+            | Self::AgentSend { .. } => true,
             Self::ProxyRemoteRpc { method, .. } => !matches!(
                 method.as_str(),
                 "session.open"
@@ -1686,8 +1702,9 @@ impl PendingRequest {
             | Self::MeshStatus
             | Self::PolicyGet
             | Self::MeshBudgetSummary
-            | Self::AgentList
-            | Self::AgentTree
+            | Self::AgentList { .. }
+            | Self::AgentTree { .. }
+            | Self::AgentDigest { .. }
             | Self::ArtifactCardShow { .. }
             | Self::ArtifactRead { .. }
             | Self::FileRead { .. } => false,
@@ -1790,8 +1807,22 @@ pub struct WebUiState {
     pub inbox_expanded_ids: BTreeSet<String>,
     pub inbox_card_errors: BTreeMap<String, String>,
     pub show_retired_workers: BTreeSet<SwarmKey>,
-    pub agents: Vec<AgentRecord>,
-    pub agent_tree: Vec<AgentTreeNode>,
+    /// Live canonical `AgentNode` registry hydrated from `agent.tree` / `agent.list` `"nodes"`
+    /// (ADR 0028). When empty, [`WebUiState::effective_agent_nodes`] synthesizes a deterministic
+    /// fallback tree from legacy `user_agent`, `cos_instances`, `swarms`, and `sessions`.
+    pub agent_nodes: BTreeMap<AgentId, AgentNode>,
+    /// Daemon-reported canonical `/` paths for hydrated `AgentNode`s (ADR 0028).
+    pub agent_node_paths: BTreeMap<AgentId, String>,
+    /// Collapsed node IDs in the unified recursive `AgentTree` sidebar (ADR 0028).
+    pub collapsed_agent_nodes: BTreeSet<AgentId>,
+    /// Explicitly selected `AgentNode` under the canonical 2-route `UiRoute::Agent` flow.
+    pub active_agent_id: Option<AgentId>,
+    /// Active center tab (`Chat` | `Board`) for the selected `AgentNode`.
+    pub active_agent_tab: AgentTab,
+    /// Unified `ActiveModal::SpawnAgent` form state (ADR 0028).
+    pub spawn_agent_modal: SpawnAgentModalState,
+    /// Most recent `agent.digest` response payload for subtree status inspection (ADR 0028).
+    pub last_agent_digest: Option<Value>,
     pub divergent_branch: Option<DivergentBranchNotice>,
     pub remote_session_view: Option<RemoteSessionContext>,
     pub promote_target_session: Option<SessionId>,
@@ -2009,8 +2040,13 @@ impl WebUiState {
             inbox_expanded_ids: BTreeSet::new(),
             inbox_card_errors: BTreeMap::new(),
             show_retired_workers: BTreeSet::new(),
-            agents: Vec::new(),
-            agent_tree: Vec::new(),
+            agent_nodes: BTreeMap::new(),
+            agent_node_paths: BTreeMap::new(),
+            collapsed_agent_nodes: BTreeSet::new(),
+            active_agent_id: None,
+            active_agent_tab: AgentTab::Chat,
+            spawn_agent_modal: SpawnAgentModalState::default(),
+            last_agent_digest: None,
             divergent_branch: None,
             remote_session_view: None,
             promote_target_session: None,
@@ -2889,6 +2925,11 @@ impl WebUiState {
             | UiEvent::SetSidebarQuery { .. }
             | UiEvent::ToggleProjectIdleSwarms { .. } => Some(DIRTY_SIDEBAR),
             UiEvent::ToggleSwarmTreeNode { .. } => Some(DIRTY_SIDEBAR | DIRTY_AGENTS_ROSTER),
+            UiEvent::ToggleAgentNodeCollapsed { .. } => Some(DIRTY_SIDEBAR),
+            UiEvent::UpdateSpawnAgentModal { .. } => Some(DIRTY_MODAL),
+            UiEvent::SelectAgentNode { .. } => Some(
+                DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_TRANSCRIPT | DIRTY_SHELL,
+            ),
             UiEvent::SetBoardUrgent { .. } | UiEvent::SetModelPopoverOpen { .. } => {
                 Some(DIRTY_NONE)
             }
@@ -2916,6 +2957,23 @@ impl WebUiState {
     }
 
     fn handle_ui_event_inner<T: WebTransport>(&mut self, event: UiEvent, transport: &mut T) {
+        // Keep legacy route derivation intact when navigating via legacy views; `SelectAgentNode`
+        // installs `active_agent_id` explicitly for `UiRoute::Agent`.
+        if matches!(
+            event,
+            UiEvent::OpenInbox
+                | UiEvent::OpenUserAgent
+                | UiEvent::OpenProject { .. }
+                | UiEvent::OpenProjectCos { .. }
+                | UiEvent::OpenSwarm { .. }
+                | UiEvent::OpenSession { .. }
+                | UiEvent::JumpToWorker { .. }
+                | UiEvent::SwitchView {
+                    view: WebView::Inbox
+                }
+        ) {
+            self.active_agent_id = None;
+        }
         // Retire the request on cancellation, including navigation away and back
         // without opening another session. Late replies cannot revive the brief.
         if matches!(
@@ -3464,12 +3522,34 @@ impl WebUiState {
                             .dispatch_action(WebAction::ListTasks { session_id: None }, transport);
                     }
                     ActiveModal::SpawnAgent => {
-                        let _ = self.dispatch_action(
-                            WebAction::ListAgents {
-                                swarm_id: self.active_swarm_id.clone(),
-                            },
-                            transport,
-                        );
+                        let nodes = self.effective_agent_nodes();
+                        let selected = self.selected_agent_node_id();
+                        let parent_node = selected.as_ref().and_then(|id| nodes.get(id));
+                        let parent_id = selected
+                            .as_ref()
+                            .map(|id| self.canonical_agent_path(id, &nodes));
+                        let project = self
+                            .modal_project_slug
+                            .clone()
+                            .or_else(|| parent_node.and_then(|n| n.project.clone()));
+                        let privacy = parent_node
+                            .map(|n| n.privacy)
+                            .unwrap_or(PrivacyBoundary::Standard);
+                        self.spawn_agent_modal = SpawnAgentModalState {
+                            parent_id,
+                            name: String::new(),
+                            project,
+                            workspace_mode: WorkspaceMode::default(),
+                            skills: Vec::new(),
+                            has_memory: false,
+                            privacy,
+                            model: None,
+                            brief: None,
+                            persistent: false,
+                            new_board: false,
+                        };
+                        let _ = self
+                            .dispatch_action(WebAction::AgentTree { swarm_id: None }, transport);
                     }
                     ActiveModal::Nodes => {
                         if matches!(self.connection, ConnectionStatus::Connected) {
@@ -3493,6 +3573,7 @@ impl WebUiState {
             UiEvent::CloseModal => {
                 self.active_modal = ActiveModal::None;
                 self.modal_project_slug = None;
+                self.spawn_agent_modal = SpawnAgentModalState::default();
                 self.palette_query.clear();
                 self.palette_selected_index = 0;
             }
@@ -5228,6 +5309,175 @@ impl WebUiState {
                     self.resubscribe_after_reconnect(transport);
                 }
             }
+            UiEvent::SelectAgentNode { node_id, tab } => {
+                let effective = self.effective_agent_nodes();
+                let resolved_tab = tab.unwrap_or(AgentTab::Chat);
+                self.active_agent_id = Some(node_id.clone());
+                self.active_agent_tab = resolved_tab;
+                if let Some(node) = effective.get(&node_id).cloned() {
+                    self.active_project_slug = node.project.clone();
+                    if let Some(board) = &node.board {
+                        let swarm_id = SwarmId::from(board.board_scope_id.as_str());
+                        self.active_swarm_id = Some(swarm_id.clone());
+                        if resolved_tab == AgentTab::Board {
+                            self.active_view = WebView::Swarm;
+                            self.swarm_tab = SwarmTab::Board;
+                            let _ = self.dispatch_action(
+                                WebAction::ListBoard {
+                                    swarm_id,
+                                    since_seq: 0,
+                                },
+                                transport,
+                            );
+                        } else {
+                            self.active_view = WebView::Transcript;
+                            self.swarm_tab = SwarmTab::Chat;
+                        }
+                    } else {
+                        self.active_view = WebView::Transcript;
+                    }
+                    self.active_session_id = Some(node.session_id.clone());
+                    let _ = self.dispatch_action(
+                        WebAction::OpenSession {
+                            session_id: node.session_id,
+                        },
+                        transport,
+                    );
+                } else {
+                    self.active_view = WebView::Transcript;
+                    self.set_info_banner(format!(
+                        "Selected agent '{}'; refreshing AgentTree…",
+                        node_id.as_str()
+                    ));
+                    let _ =
+                        self.dispatch_action(WebAction::AgentTree { swarm_id: None }, transport);
+                }
+            }
+            UiEvent::ToggleAgentNodeCollapsed { node_id } => {
+                if !self.collapsed_agent_nodes.remove(&node_id) {
+                    self.collapsed_agent_nodes.insert(node_id);
+                }
+            }
+            UiEvent::SendToAgent {
+                target,
+                prompt,
+                mode,
+                wait,
+            } => {
+                if self.guard_remote_mutation() {
+                    return;
+                }
+                let clean_target = target.trim();
+                let clean_prompt = prompt.trim();
+                if clean_target.is_empty() || clean_prompt.is_empty() {
+                    self.set_info_banner("Usage: /send <target> [--no-wait] <message>");
+                    return;
+                }
+                let clean_mode = mode.and_then(|m| {
+                    let t = m.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::SendToAgent {
+                        target: clean_target.to_owned(),
+                        prompt: clean_prompt.to_owned(),
+                        mode: clean_mode,
+                        wait,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::SpawnAgentNode {
+                parent,
+                name,
+                project,
+                workspace_mode,
+                skills,
+                has_memory,
+                privacy,
+                model,
+                brief,
+                persistent,
+                new_board,
+            } => {
+                if self.guard_remote_mutation() {
+                    self.active_modal = ActiveModal::None;
+                    return;
+                }
+                let clean_name = name.trim();
+                if clean_name.is_empty() {
+                    self.set_info_banner("Agent name is required.");
+                    return;
+                }
+                let clean_parent = parent.and_then(|p| {
+                    let t = p.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                let clean_skills = normalize_skill_tags(&skills);
+                let clean_model = model.and_then(|m| {
+                    let t = m.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                let clean_brief = brief.and_then(|b| {
+                    let t = b.trim();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t.to_owned())
+                    }
+                });
+                self.active_modal = ActiveModal::None;
+                self.modal_project_slug = None;
+                self.spawn_agent_modal = SpawnAgentModalState::default();
+                let _ = self.dispatch_action(
+                    WebAction::SpawnAgentNode {
+                        parent: clean_parent,
+                        name: clean_name.to_owned(),
+                        project,
+                        workspace_mode,
+                        skills: clean_skills,
+                        has_memory,
+                        privacy,
+                        model: clean_model,
+                        brief: clean_brief,
+                        persistent,
+                        new_board,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::RequestAgentDigest { target, project } => {
+                let clean_target = target.and_then(|t| {
+                    let s = t.trim();
+                    if s.is_empty() {
+                        None
+                    } else {
+                        Some(s.to_owned())
+                    }
+                });
+                let _ = self.dispatch_action(
+                    WebAction::RequestAgentDigest {
+                        target: clean_target,
+                        project,
+                    },
+                    transport,
+                );
+            }
+            UiEvent::UpdateSpawnAgentModal { form } => {
+                self.spawn_agent_modal = form;
+            }
         }
     }
 
@@ -5998,23 +6248,27 @@ impl WebUiState {
                 transport.enqueue_request(req)?;
             }
             WebAction::ListAgents { swarm_id } => {
+                let scoped = swarm_id.is_some();
                 let mut params = json!({});
                 if let Some(sw) = swarm_id
                     && let Some(obj) = params.as_object_mut()
                 {
                     obj.insert("swarm_id".to_owned(), json!(sw));
                 }
-                let req = self.alloc_request("agent.list", params, PendingRequest::AgentList);
+                let req =
+                    self.alloc_request("agent.list", params, PendingRequest::AgentList { scoped });
                 transport.enqueue_request(req)?;
             }
             WebAction::AgentTree { swarm_id } => {
+                let scoped = swarm_id.is_some();
                 let mut params = json!({});
                 if let Some(sw) = swarm_id
                     && let Some(obj) = params.as_object_mut()
                 {
                     obj.insert("swarm_id".to_owned(), json!(sw));
                 }
-                let req = self.alloc_request("agent.tree", params, PendingRequest::AgentTree);
+                let req =
+                    self.alloc_request("agent.tree", params, PendingRequest::AgentTree { scoped });
                 transport.enqueue_request(req)?;
             }
             WebAction::SpawnAgent {
@@ -6060,6 +6314,92 @@ impl WebUiState {
                         workspace_path,
                         title,
                     },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::SendToAgent {
+                target,
+                prompt,
+                mode,
+                wait,
+            } => {
+                let mut params = json!({
+                    "target": target,
+                    "prompt": prompt,
+                    "wait": wait,
+                });
+                if let Some(m) = mode
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("mode".to_owned(), Value::String(m));
+                }
+                let req =
+                    self.alloc_request("agent.send", params, PendingRequest::AgentSend { target });
+                transport.enqueue_request(req)?;
+            }
+            WebAction::SpawnAgentNode {
+                parent,
+                name,
+                project,
+                workspace_mode,
+                skills,
+                has_memory,
+                privacy,
+                model,
+                brief,
+                persistent,
+                new_board,
+            } => {
+                let mut params = json!({
+                    "name": name,
+                    "workspace_mode": workspace_mode,
+                    "has_memory": has_memory,
+                    "privacy": privacy,
+                    "persistent": persistent,
+                    "new_board": new_board,
+                });
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(p) = parent {
+                        obj.insert("parent".to_owned(), Value::String(p));
+                    }
+                    if let Some(proj) = project {
+                        obj.insert("project".to_owned(), json!(proj));
+                    }
+                    if !skills.is_empty() {
+                        obj.insert("skills".to_owned(), json!(skills));
+                    }
+                    if let Some(m) = model {
+                        obj.insert("model".to_owned(), Value::String(m));
+                    }
+                    if let Some(b) = brief {
+                        obj.insert("brief".to_owned(), Value::String(b));
+                    }
+                }
+                let req = self.alloc_request(
+                    "agent.spawn",
+                    params,
+                    PendingRequest::AgentSpawn {
+                        kind: AgentKind::Solo,
+                        workspace_path: String::new(),
+                        title: Some(name),
+                    },
+                );
+                transport.enqueue_request(req)?;
+            }
+            WebAction::RequestAgentDigest { target, project } => {
+                let mut params = json!({});
+                if let Some(obj) = params.as_object_mut() {
+                    if let Some(ref t) = target {
+                        obj.insert("target".to_owned(), Value::String(t.clone()));
+                    }
+                    if let Some(proj) = project {
+                        obj.insert("project".to_owned(), json!(proj));
+                    }
+                }
+                let req = self.alloc_request(
+                    "agent.digest",
+                    params,
+                    PendingRequest::AgentDigest { target },
                 );
                 transport.enqueue_request(req)?;
             }
@@ -8394,23 +8734,94 @@ impl WebUiState {
                 };
                 self.handle_ui_event(UiEvent::CompactSession { focus }, transport);
             }
-            "/tree" => {
-                self.handle_ui_event(UiEvent::OpenBranchesModal, transport);
+            "/send" | "/tree" | "/branches" | "/spawn" | "/digest" => {
+                match parse_slash_command(trimmed) {
+                    Ok(Some(ParsedSlashCommand::Send {
+                        target,
+                        prompt,
+                        mode,
+                        wait,
+                    })) => {
+                        self.handle_ui_event(
+                            UiEvent::SendToAgent {
+                                target,
+                                prompt,
+                                mode,
+                                wait,
+                            },
+                            transport,
+                        );
+                    }
+                    Ok(Some(ParsedSlashCommand::Branches)) => {
+                        self.handle_ui_event(UiEvent::OpenBranchesModal, transport);
+                    }
+                    Ok(Some(ParsedSlashCommand::Tree { target })) => {
+                        if let Some(target_path) = target {
+                            if let Some(node_id) = self.resolve_agent_target_id(&target_path) {
+                                self.handle_ui_event(
+                                    UiEvent::SelectAgentNode {
+                                        node_id,
+                                        tab: Some(AgentTab::Chat),
+                                    },
+                                    transport,
+                                );
+                            } else {
+                                self.set_info_banner(format!(
+                                    "Agent target '{target_path}' not found; refreshing AgentTree…"
+                                ));
+                                let _ = self.dispatch_action(
+                                    WebAction::AgentTree { swarm_id: None },
+                                    transport,
+                                );
+                            }
+                        } else {
+                            let _ = self.dispatch_action(
+                                WebAction::AgentTree { swarm_id: None },
+                                transport,
+                            );
+                        }
+                    }
+                    Ok(Some(ParsedSlashCommand::Spawn { args: None })) => {
+                        self.handle_ui_event(
+                            UiEvent::OpenModal {
+                                modal: ActiveModal::SpawnAgent,
+                                project: None,
+                            },
+                            transport,
+                        );
+                    }
+                    Ok(Some(ParsedSlashCommand::Spawn { args: Some(args) })) => {
+                        self.handle_ui_event(
+                            UiEvent::SpawnAgentNode {
+                                parent: args.parent,
+                                name: args.name,
+                                project: args.project,
+                                workspace_mode: args.workspace_mode,
+                                skills: args.skills,
+                                has_memory: args.has_memory,
+                                privacy: args.privacy,
+                                model: args.model,
+                                brief: args.brief,
+                                persistent: args.persistent,
+                                new_board: args.new_board,
+                            },
+                            transport,
+                        );
+                    }
+                    Ok(Some(ParsedSlashCommand::Digest { target, project })) => {
+                        self.handle_ui_event(
+                            UiEvent::RequestAgentDigest { target, project },
+                            transport,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(msg) => {
+                        self.set_info_banner(msg);
+                    }
+                }
             }
             "/tasks" => {
                 self.handle_ui_event(UiEvent::OpenTasksModal, transport);
-            }
-            "/spawn" => {
-                self.handle_ui_event(
-                    UiEvent::OpenModal {
-                        modal: ActiveModal::SpawnAgent,
-                        project: None,
-                    },
-                    transport,
-                );
-            }
-            "/user-agent" => {
-                self.handle_ui_event(UiEvent::OpenUserAgent, transport);
             }
             "/new-session" => {
                 if rest.is_empty() {
@@ -9203,8 +9614,9 @@ impl WebUiState {
                             self.dirty_mask |= DIRTY_WORKSPACE;
                         }
                     }
-                    Some(PendingRequest::AgentList) => {
-                        self.apply_agent_list_payload(&val);
+                    Some(PendingRequest::AgentList { scoped }) => {
+                        self.apply_agent_list_payload(&val, scoped);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
                         if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Agents
                         {
                             self.dirty_mask |= DIRTY_WORKSPACE;
@@ -9213,16 +9625,28 @@ impl WebUiState {
                             self.dirty_mask |= DIRTY_MODAL;
                         }
                     }
-                    Some(PendingRequest::AgentTree) => {
-                        self.apply_agent_tree_payload(&val);
+                    Some(PendingRequest::AgentTree { scoped }) => {
+                        self.apply_agent_tree_payload(&val, scoped);
+                        self.dirty_mask |= DIRTY_SIDEBAR;
                         if self.active_view == WebView::Swarm && self.swarm_tab == SwarmTab::Agents
                         {
                             self.dirty_mask |= DIRTY_WORKSPACE;
+                        }
+                        if self.active_modal == ActiveModal::SpawnAgent {
+                            self.dirty_mask |= DIRTY_MODAL;
                         }
                     }
                     Some(PendingRequest::AgentSpawn { .. }) => {
                         self.apply_agent_spawn_payload(&val);
                         self.dirty_mask |= DIRTY_WORKSPACE | DIRTY_SIDEBAR | DIRTY_HEADER;
+                    }
+                    Some(PendingRequest::AgentSend { target }) => {
+                        self.apply_agent_send_payload(&target, &val);
+                        self.dirty_mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_COMPOSER;
+                    }
+                    Some(PendingRequest::AgentDigest { target }) => {
+                        self.apply_agent_digest_payload(target.as_deref(), &val);
+                        self.dirty_mask |= DIRTY_SIDEBAR | DIRTY_HEADER | DIRTY_TOASTS;
                     }
                     Some(PendingRequest::Cancel) => {
                         self.queued_prompts.clear();
@@ -10629,29 +11053,61 @@ impl WebUiState {
         });
     }
 
-    fn apply_agent_list_payload(&mut self, val: &Value) {
-        if let Some(agents) = val
-            .get("agents")
-            .and_then(|v| serde_json::from_value::<Vec<AgentRecord>>(v.clone()).ok())
-            .or_else(|| serde_json::from_value::<Vec<AgentRecord>>(val.clone()).ok())
-        {
-            self.agents = agents;
+    fn hydrate_agent_nodes_from_payload(&mut self, val: &Value, scoped: bool) {
+        let Some((nodes, paths)) = parse_agent_nodes_payload(val) else {
+            return;
+        };
+        if scoped {
+            for (id, node) in nodes {
+                self.agent_nodes.insert(id, node);
+            }
+            for (id, path) in paths {
+                self.agent_node_paths.insert(id, path);
+            }
+        } else {
+            self.agent_nodes = nodes;
+            self.agent_node_paths = paths;
+            // Prune stale collapse markers for nodes no longer present in the full tree.
+            self.collapsed_agent_nodes
+                .retain(|id| self.agent_nodes.contains_key(id));
         }
     }
 
-    fn apply_agent_tree_payload(&mut self, val: &Value) {
-        if let Some(tree) = val
-            .get("tree")
-            .or_else(|| val.get("roots"))
-            .and_then(|v| serde_json::from_value::<Vec<AgentTreeNode>>(v.clone()).ok())
-            .or_else(|| serde_json::from_value::<Vec<AgentTreeNode>>(val.clone()).ok())
-        {
-            self.agent_tree = tree;
-        }
+    fn apply_agent_list_payload(&mut self, val: &Value, scoped: bool) {
+        self.hydrate_agent_nodes_from_payload(val, scoped);
+    }
+
+    fn apply_agent_tree_payload(&mut self, val: &Value, scoped: bool) {
+        self.hydrate_agent_nodes_from_payload(val, scoped);
     }
 
     fn apply_agent_spawn_payload(&mut self, val: &Value) {
-        if let Some(session_val) = val.get("session") {
+        if let Some(node) = val
+            .get("node")
+            .and_then(|v| serde_json::from_value::<AgentNode>(v.clone()).ok())
+        {
+            let node_id = node.id.clone();
+            let sid = node.session_id.clone();
+            let label = node.label.clone();
+            if let Some(path) = val.get("path").and_then(Value::as_str)
+                && !path.trim().is_empty()
+            {
+                self.agent_node_paths
+                    .insert(node_id.clone(), path.trim().to_owned());
+            }
+            self.agent_nodes.insert(node_id.clone(), node);
+            self.active_agent_id = Some(node_id);
+            self.active_agent_tab = AgentTab::Chat;
+            if let Some(session_val) = val.get("session") {
+                self.apply_session_create_payload(session_val);
+            } else {
+                self.active_view = WebView::Transcript;
+                self.active_session_id = Some(sid.clone());
+                self.pending_followups
+                    .push(WebAction::OpenSession { session_id: sid });
+            }
+            self.set_info_banner(format!("Spawned agent '{label}'."));
+        } else if let Some(session_val) = val.get("session") {
             self.apply_session_create_payload(session_val);
         } else if let Some(agent) = val
             .get("agent")
@@ -10659,20 +11115,662 @@ impl WebUiState {
         {
             let sid = agent.session_id.clone();
             self.set_info_banner(format!("Spawned agent '{}' ({sid}).", agent.name));
-            self.agents.retain(|a| a.agent_id != agent.agent_id);
-            self.agents.push(agent);
             self.active_view = WebView::Transcript;
             self.active_session_id = Some(sid.clone());
             self.pending_followups
                 .push(WebAction::OpenSession { session_id: sid });
         }
-        self.pending_followups.push(WebAction::ListAgents {
-            swarm_id: self.active_swarm_id.clone(),
-        });
+        self.pending_followups
+            .push(WebAction::AgentTree { swarm_id: None });
         if let Some(sw) = self.active_swarm_id.clone() {
             self.pending_followups
                 .push(WebAction::OpenSwarm { swarm_id: sw });
         }
+    }
+
+    fn apply_agent_send_payload(&mut self, target: &str, val: &Value) {
+        let status = val.get("status").and_then(Value::as_str).unwrap_or("sent");
+        let path = val.get("path").and_then(Value::as_str).unwrap_or(target);
+        self.set_info_banner(format!("Message to {path}: {status}."));
+        if let Some(raw_id) = val.get("agent_id").and_then(Value::as_str)
+            && let Ok(agent_id) = AgentId::new(raw_id)
+            && let Some(node) = self.agent_nodes.get_mut(&agent_id)
+            && status == "queued"
+        {
+            node.disposition = AgentDisposition::Working;
+        }
+        self.pending_followups
+            .push(WebAction::AgentTree { swarm_id: None });
+    }
+
+    fn apply_agent_digest_payload(&mut self, target: Option<&str>, val: &Value) {
+        self.last_agent_digest = Some(val.clone());
+        let label = val
+            .get("target")
+            .and_then(Value::as_str)
+            .or(target)
+            .unwrap_or("/");
+        let total = val.get("total_nodes").and_then(Value::as_u64).unwrap_or(0);
+        let working = val.get("working").and_then(Value::as_u64).unwrap_or(0);
+        let blocked = val
+            .get("blocked_or_faulted")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.set_info_banner(format!(
+            "Digest for {label}: {total} nodes ({working} working, {blocked} blocked)."
+        ));
+    }
+
+    /// Return the live hydrated canonical `AgentNode` map when available, or deterministically
+    /// synthesize an equivalent `AgentTree` from legacy `user_agent`, `cos_instances`, `swarms`,
+    /// `swarm_rosters`, and `sessions` when connected to an older daemon or legacy fixture
+    /// (ADR 0028).
+    pub fn effective_agent_nodes(&self) -> BTreeMap<AgentId, AgentNode> {
+        if !self.agent_nodes.is_empty() {
+            return self.agent_nodes.clone();
+        }
+        self.synthesize_legacy_agent_nodes()
+    }
+
+    /// Compute the canonical `/` tree path for `id` within `nodes`, preferring any daemon-supplied
+    /// path in `self.agent_node_paths` and falling back to deterministic ancestor-slug assembly.
+    pub fn canonical_agent_path(
+        &self,
+        id: &AgentId,
+        nodes: &BTreeMap<AgentId, AgentNode>,
+    ) -> String {
+        if id.as_str() == MESH_COS_SCOPE_ID {
+            return "/".to_owned();
+        }
+        if let Some(path) = self.agent_node_paths.get(id)
+            && !path.is_empty()
+        {
+            return path.clone();
+        }
+        let Some(node) = nodes.get(id) else {
+            return format!("id:{}", id.as_str());
+        };
+        let mut segments = Vec::new();
+        let mut visited = BTreeSet::new();
+        visited.insert(id.clone());
+        let mut cur = node.parent_id.as_ref();
+        while let Some(pid) = cur {
+            if visited.len() >= 32 || !visited.insert(pid.clone()) {
+                break;
+            }
+            let Some(parent) = nodes.get(pid) else {
+                break;
+            };
+            if parent.id.as_str() != MESH_COS_SCOPE_ID {
+                segments.push(parent.slug.as_str());
+            }
+            cur = parent.parent_id.as_ref();
+        }
+        segments.reverse();
+        segments.push(node.slug.as_str());
+        format!("/{}", segments.join("/"))
+    }
+
+    /// Find the `AgentId` owning `session_id` across the effective canonical `AgentTree`.
+    pub fn agent_node_for_session(&self, session_id: &SessionId) -> Option<AgentId> {
+        let nodes = self.effective_agent_nodes();
+        nodes
+            .values()
+            .find(|n| n.session_id == *session_id)
+            .map(|n| n.id.clone())
+    }
+
+    /// Return the currently selected `AgentId` in the unified sidebar (if any).
+    pub fn selected_agent_node_id(&self) -> Option<AgentId> {
+        if self.active_view == WebView::Inbox {
+            return None;
+        }
+        let nodes = self.effective_agent_nodes();
+        if let Some(id) = &self.active_agent_id
+            && nodes.contains_key(id)
+        {
+            return Some(id.clone());
+        }
+        if let Some(sid) = &self.active_session_id
+            && let Some(found) = nodes.values().find(|n| n.session_id == *sid)
+        {
+            return Some(found.id.clone());
+        }
+        if self.active_view == WebView::Project
+            && let Some(slug) = &self.active_project_slug
+            && let Some(found) = nodes.values().find(|n| {
+                n.id.as_str() == format!("cos.{}", slug.as_str())
+                    || (n.project.as_ref() == Some(slug)
+                        && n.parent_id
+                            .as_ref()
+                            .is_none_or(|p| p.as_str() == MESH_COS_SCOPE_ID)
+                        && n.has_memory)
+            })
+        {
+            return Some(found.id.clone());
+        }
+        self.active_agent_id.clone()
+    }
+
+    /// Resolve a user-typed `/` path, `id:<id>`, or unambiguous slug/id against the effective
+    /// `AgentTree`.
+    pub fn resolve_agent_target_id(&self, raw_target: &str) -> Option<AgentId> {
+        let target = raw_target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let nodes = self.effective_agent_nodes();
+        if target == "/" {
+            let root = AgentId::new(MESH_COS_SCOPE_ID).ok()?;
+            return nodes.contains_key(&root).then_some(root);
+        }
+        if let Some(raw_id) = target.strip_prefix("id:") {
+            let id = AgentId::new(raw_id.trim()).ok()?;
+            return nodes.contains_key(&id).then_some(id);
+        }
+        if let Ok(direct_id) = AgentId::new(target)
+            && nodes.contains_key(&direct_id)
+        {
+            return Some(direct_id);
+        }
+        // Match exact canonical `/` path.
+        for id in nodes.keys() {
+            if self.canonical_agent_path(id, &nodes) == target {
+                return Some(id.clone());
+            }
+        }
+        // Fallback: unambiguous slug match.
+        let mut slug_matches: Vec<AgentId> = nodes
+            .values()
+            .filter(|n| n.slug == target)
+            .map(|n| n.id.clone())
+            .collect();
+        if slug_matches.len() == 1 {
+            return slug_matches.pop();
+        }
+        None
+    }
+
+    /// Synthesize a deterministic fallback `AgentTree` from legacy `user_agent`, `cos_instances`,
+    /// `projects`, `swarms`/`swarm_rosters`, and standalone `sessions` (ADR 0028).
+    fn synthesize_legacy_agent_nodes(&self) -> BTreeMap<AgentId, AgentNode> {
+        let mut nodes: BTreeMap<AgentId, AgentNode> = BTreeMap::new();
+        let mut owned_sessions: BTreeSet<SessionId> = BTreeSet::new();
+        let root_id = AgentId::new(MESH_COS_SCOPE_ID).expect("valid root scope id");
+
+        let mut projects_by_slug: BTreeMap<ProjectSlug, &ProjectRecord> = BTreeMap::new();
+        let mut sealed_projects: BTreeSet<ProjectSlug> = BTreeSet::new();
+        for proj in &self.projects {
+            projects_by_slug.insert(proj.slug.clone(), proj);
+            if proj.is_sealed()
+                || proj
+                    .cos
+                    .as_ref()
+                    .is_some_and(|c| c.boundary == CosBoundaryPolicy::Sealed)
+            {
+                sealed_projects.insert(proj.slug.clone());
+            }
+        }
+        for cos in self.cos_instances.values() {
+            if cos.boundary == CosBoundaryPolicy::Sealed
+                && let Some(slug) = &cos.project
+            {
+                sealed_projects.insert(slug.clone());
+            }
+        }
+
+        let live_state_for = |sid: &SessionId| -> Option<SessionState> {
+            if self.active_session_id.as_ref() == Some(sid) {
+                Some(self.session_state)
+            } else {
+                self.sessions
+                    .iter()
+                    .find(|s| s.session_id == *sid)
+                    .map(|s| s.state)
+            }
+        };
+
+        // 1. Root Chief of Staff (`user_agent` or `cos_instances` root entry).
+        if let Some(ua) = &self.user_agent {
+            owned_sessions.insert(ua.session_id.clone());
+            let disp = session_state_to_disposition(
+                live_state_for(&ua.session_id).unwrap_or(SessionState::Idle),
+            );
+            let UserAgentPlacement::Pinned { server_id } = &ua.placement;
+            let pinned_node = Some(PeerId::from(server_id.as_str()));
+            nodes.insert(
+                root_id.clone(),
+                AgentNode {
+                    id: root_id.clone(),
+                    slug: "root".to_owned(),
+                    parent_id: None,
+                    session_id: ua.session_id.clone(),
+                    label: "Chief of Staff".to_owned(),
+                    project: None,
+                    privacy: PrivacyBoundary::Standard,
+                    replication: ReplicationScope::MeshWide,
+                    single_voice: false,
+                    policy: ScopePolicy {
+                        default_model: Some(ua.model.clone()),
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    model: ua.model.clone(),
+                    workspace_mode: WorkspaceMode::Isolated,
+                    workspace_path: ua.home_dir.clone(),
+                    branch: None,
+                    direnv_mode: None,
+                    shared_cached_content: None,
+                    has_memory: true,
+                    boot_skills: Vec::new(),
+                    board: Some(BoardBinding {
+                        board_scope_id: root_id.clone(),
+                        handle: "chief-of-staff".to_owned(),
+                        last_board_seq: 0,
+                    }),
+                    disposition: disp,
+                    dispatch_epoch: 0,
+                    fault_counters: MemberFaultCounters::default(),
+                    ephemeral: false,
+                    enabled: true,
+                    archived: false,
+                    archived_at_ms: None,
+                    provenance: None,
+                    pinned_node,
+                    lease_epoch: ua.epoch,
+                    remote_dispatched: false,
+                    created_at_ms: ua.created_at_ms,
+                    updated_at_ms: ua.created_at_ms,
+                },
+            );
+        }
+
+        // 2. Project Chief of Staff instances (`cos.<slug>`, or root if `user_agent` absent).
+        let mut project_cos_ids: BTreeMap<ProjectSlug, AgentId> = BTreeMap::new();
+        for cos in self.cos_instances.values() {
+            owned_sessions.insert(cos.session_id.clone());
+            let cos_model = self
+                .sessions
+                .iter()
+                .find(|s| s.session_id == cos.session_id)
+                .and_then(|s| s.model.clone())
+                .unwrap_or_else(|| ModelConfig::new(DEFAULT_MODEL_NAME));
+            if cos.cos_id.as_str() == MESH_COS_SCOPE_ID {
+                if !nodes.contains_key(&root_id) {
+                    let disp = session_state_to_disposition(
+                        live_state_for(&cos.session_id).unwrap_or(SessionState::Idle),
+                    );
+                    nodes.insert(
+                        root_id.clone(),
+                        AgentNode {
+                            id: root_id.clone(),
+                            slug: "root".to_owned(),
+                            parent_id: None,
+                            session_id: cos.session_id.clone(),
+                            label: if cos.label.is_empty() {
+                                "Chief of Staff".to_owned()
+                            } else {
+                                cos.label.clone()
+                            },
+                            project: None,
+                            privacy: PrivacyBoundary::Standard,
+                            replication: cos.replication_scope,
+                            single_voice: false,
+                            policy: ScopePolicy {
+                                default_model: Some(cos_model.clone()),
+                                persistent: Some(true),
+                                ..ScopePolicy::default()
+                            },
+                            model: cos_model,
+                            workspace_mode: WorkspaceMode::Isolated,
+                            workspace_path: String::new(),
+                            branch: None,
+                            direnv_mode: None,
+                            shared_cached_content: None,
+                            has_memory: true,
+                            boot_skills: Vec::new(),
+                            board: Some(BoardBinding {
+                                board_scope_id: root_id.clone(),
+                                handle: "chief-of-staff".to_owned(),
+                                last_board_seq: 0,
+                            }),
+                            disposition: disp,
+                            dispatch_epoch: 0,
+                            fault_counters: MemberFaultCounters::default(),
+                            ephemeral: false,
+                            enabled: cos.enabled,
+                            archived: false,
+                            archived_at_ms: None,
+                            provenance: None,
+                            pinned_node: cos.pinned_node.clone(),
+                            lease_epoch: cos.epoch,
+                            remote_dispatched: false,
+                            created_at_ms: 0,
+                            updated_at_ms: 0,
+                        },
+                    );
+                }
+                continue;
+            }
+            let Some(proj_slug) = cos.project.clone() else {
+                continue;
+            };
+            let is_sealed = sealed_projects.contains(&proj_slug);
+            let privacy = if is_sealed {
+                PrivacyBoundary::Sealed
+            } else {
+                PrivacyBoundary::Standard
+            };
+            let slug = sanitize_fallback_slug(proj_slug.as_str(), "project");
+            let parent_id = nodes.contains_key(&root_id).then(|| root_id.clone());
+            let proj_opt = projects_by_slug.get(&proj_slug).copied();
+            let label = if !cos.label.is_empty() {
+                cos.label.clone()
+            } else if let Some(proj) = proj_opt {
+                format!("{} CoS", proj.title)
+            } else {
+                format!("{} CoS", proj_slug.as_str())
+            };
+            let workspace_path = proj_opt.map(|p| p.repo_path.clone()).unwrap_or_default();
+            let disp = session_state_to_disposition(
+                live_state_for(&cos.session_id).unwrap_or(SessionState::Idle),
+            );
+            project_cos_ids.insert(proj_slug.clone(), cos.cos_id.clone());
+            nodes.insert(
+                cos.cos_id.clone(),
+                AgentNode {
+                    id: cos.cos_id.clone(),
+                    slug,
+                    parent_id,
+                    session_id: cos.session_id.clone(),
+                    label,
+                    project: Some(proj_slug),
+                    privacy,
+                    replication: cos.replication_scope,
+                    single_voice: true,
+                    policy: ScopePolicy {
+                        default_model: Some(cos_model.clone()),
+                        persistent: Some(true),
+                        ..ScopePolicy::default()
+                    },
+                    model: cos_model,
+                    workspace_mode: WorkspaceMode::Isolated,
+                    workspace_path,
+                    branch: None,
+                    direnv_mode: None,
+                    shared_cached_content: None,
+                    has_memory: true,
+                    boot_skills: Vec::new(),
+                    board: None,
+                    disposition: disp,
+                    dispatch_epoch: 0,
+                    fault_counters: MemberFaultCounters::default(),
+                    ephemeral: false,
+                    enabled: cos.enabled,
+                    archived: false,
+                    archived_at_ms: None,
+                    provenance: None,
+                    pinned_node: cos.pinned_node.clone(),
+                    lease_epoch: cos.epoch,
+                    remote_dispatched: false,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            );
+        }
+
+        // 3. Swarms and their rosters (Coordinator -> nested Workers).
+        for sw in &self.swarms {
+            let key = sw.key();
+            let roster = self.swarm_rosters.get(&key).or_else(|| {
+                self.swarm_roster
+                    .as_ref()
+                    .filter(|r| r.swarm_id == sw.swarm_id && key.host_peer.is_none())
+            });
+            let project = sw
+                .project
+                .clone()
+                .or_else(|| roster.and_then(|r| r.project.clone()));
+            let privacy = if project
+                .as_ref()
+                .is_some_and(|p| sealed_projects.contains(p))
+            {
+                PrivacyBoundary::Sealed
+            } else {
+                PrivacyBoundary::Standard
+            };
+            let coord_parent = project
+                .as_ref()
+                .and_then(|p| project_cos_ids.get(p).cloned())
+                .or_else(|| nodes.contains_key(&root_id).then(|| root_id.clone()));
+            let board_scope_id = sanitize_fallback_agent_id(sw.swarm_id.as_str(), "swarm");
+
+            if let Some(roster) = roster {
+                let mut member_ids: BTreeMap<String, AgentId> = BTreeMap::new();
+                for name in roster.members.keys() {
+                    let raw = if name == "coordinator" {
+                        sw.swarm_id.as_str().to_owned()
+                    } else {
+                        format!("{}.{}", sw.swarm_id.as_str(), name)
+                    };
+                    member_ids.insert(name.clone(), sanitize_fallback_agent_id(&raw, "member"));
+                }
+                let coord_id = member_ids.get("coordinator").cloned();
+                for (name, member) in &roster.members {
+                    owned_sessions.insert(member.session_id.clone());
+                    let node_id = member_ids[name].clone();
+                    let parent_id = if name == "coordinator" {
+                        coord_parent.clone()
+                    } else {
+                        member
+                            .parent
+                            .as_deref()
+                            .or(member.spawned_by.as_deref())
+                            .and_then(|p| member_ids.get(p).cloned())
+                            .filter(|pid| pid != &node_id)
+                            .or_else(|| coord_id.clone().filter(|cid| cid != &node_id))
+                            .or_else(|| coord_parent.clone())
+                    };
+                    let slug = if name == "coordinator" {
+                        sanitize_fallback_slug(sw.swarm_id.as_str(), "coordinator")
+                    } else {
+                        sanitize_fallback_slug(name, "worker")
+                    };
+                    let label = if name == "coordinator" && !sw.title.is_empty() {
+                        sw.title.clone()
+                    } else {
+                        name.clone()
+                    };
+                    let disposition = member
+                        .disposition
+                        .clone()
+                        .unwrap_or_else(|| member_state_to_disposition(member.state));
+                    nodes.insert(
+                        node_id.clone(),
+                        AgentNode {
+                            id: node_id,
+                            slug,
+                            parent_id,
+                            session_id: member.session_id.clone(),
+                            label,
+                            project: project.clone(),
+                            privacy,
+                            replication: if privacy == PrivacyBoundary::Sealed {
+                                ReplicationScope::OwnerDevicesOnly
+                            } else {
+                                ReplicationScope::MeshWide
+                            },
+                            single_voice: false,
+                            policy: ScopePolicy::default(),
+                            model: member.model.clone(),
+                            workspace_mode: member.workspace_mode,
+                            workspace_path: member.workspace_path.clone(),
+                            branch: member.branch.clone(),
+                            direnv_mode: None,
+                            shared_cached_content: None,
+                            has_memory: false,
+                            boot_skills: Vec::new(),
+                            board: Some(BoardBinding {
+                                board_scope_id: board_scope_id.clone(),
+                                handle: member.name.clone(),
+                                last_board_seq: member.last_board_seq,
+                            }),
+                            disposition,
+                            dispatch_epoch: member.dispatch_epoch,
+                            fault_counters: member.fault_counters,
+                            ephemeral: member.ephemeral,
+                            enabled: true,
+                            archived: roster.archived,
+                            archived_at_ms: roster.archived_at_ms,
+                            provenance: None,
+                            pinned_node: member.host_peer.clone().or_else(|| sw.host_peer.clone()),
+                            lease_epoch: 0,
+                            remote_dispatched: false,
+                            created_at_ms: roster.created_at_ms,
+                            updated_at_ms: roster.created_at_ms,
+                        },
+                    );
+                }
+            } else {
+                let node_id = board_scope_id.clone();
+                let label = if sw.title.is_empty() {
+                    sw.swarm_id.as_str().to_owned()
+                } else {
+                    sw.title.clone()
+                };
+                nodes.insert(
+                    node_id.clone(),
+                    AgentNode {
+                        id: node_id,
+                        slug: sanitize_fallback_slug(sw.swarm_id.as_str(), "swarm"),
+                        parent_id: coord_parent,
+                        session_id: SessionId::from(format!("swarm-{}", sw.swarm_id.as_str())),
+                        label,
+                        project,
+                        privacy,
+                        replication: if privacy == PrivacyBoundary::Sealed {
+                            ReplicationScope::OwnerDevicesOnly
+                        } else {
+                            ReplicationScope::MeshWide
+                        },
+                        single_voice: false,
+                        policy: ScopePolicy::default(),
+                        model: ModelConfig::new(DEFAULT_MODEL_NAME),
+                        workspace_mode: WorkspaceMode::Inherit,
+                        workspace_path: String::new(),
+                        branch: None,
+                        direnv_mode: None,
+                        shared_cached_content: None,
+                        has_memory: false,
+                        boot_skills: Vec::new(),
+                        board: Some(BoardBinding {
+                            board_scope_id,
+                            handle: "coordinator".to_owned(),
+                            last_board_seq: 0,
+                        }),
+                        disposition: AgentDisposition::Idle {
+                            implicit: false,
+                            summary: None,
+                        },
+                        dispatch_epoch: 0,
+                        fault_counters: MemberFaultCounters::default(),
+                        ephemeral: false,
+                        enabled: true,
+                        archived: false,
+                        archived_at_ms: None,
+                        provenance: None,
+                        pinned_node: sw.host_peer.clone(),
+                        lease_epoch: 0,
+                        remote_dispatched: false,
+                        created_at_ms: 0,
+                        updated_at_ms: 0,
+                    },
+                );
+            }
+        }
+
+        // 4. Detached standalone solo sessions not already owned by CoS or Swarm members.
+        for sess in &self.sessions {
+            if owned_sessions.contains(&sess.session_id) || sess.swarm_id.is_some() {
+                continue;
+            }
+            let node_id = sanitize_fallback_agent_id(sess.session_id.as_str(), "solo");
+            if nodes.contains_key(&node_id) {
+                continue;
+            }
+            let label = sess
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| sess.session_id.as_str())
+                .to_owned();
+            let slug = sanitize_fallback_slug(sess.session_id.as_str(), "solo");
+            let project = sess
+                .project_key
+                .as_deref()
+                .and_then(|pk| {
+                    self.projects
+                        .iter()
+                        .find(|p| p.slug.as_str() == pk)
+                        .map(|p| p.slug.clone())
+                })
+                .or_else(|| match_session_to_project(sess, &self.projects));
+            let privacy = if project
+                .as_ref()
+                .is_some_and(|p| sealed_projects.contains(p))
+            {
+                PrivacyBoundary::Sealed
+            } else {
+                PrivacyBoundary::Standard
+            };
+            nodes.insert(
+                node_id.clone(),
+                AgentNode {
+                    id: node_id,
+                    slug,
+                    parent_id: None,
+                    session_id: sess.session_id.clone(),
+                    label,
+                    project,
+                    privacy,
+                    replication: if privacy == PrivacyBoundary::Sealed {
+                        ReplicationScope::OwnerDevicesOnly
+                    } else {
+                        ReplicationScope::MeshWide
+                    },
+                    single_voice: false,
+                    policy: ScopePolicy::default(),
+                    model: sess
+                        .model
+                        .clone()
+                        .unwrap_or_else(|| ModelConfig::new(DEFAULT_MODEL_NAME)),
+                    workspace_mode: WorkspaceMode::Inherit,
+                    workspace_path: sess.workspace_path.clone(),
+                    branch: None,
+                    direnv_mode: None,
+                    shared_cached_content: None,
+                    has_memory: false,
+                    boot_skills: Vec::new(),
+                    board: None,
+                    disposition: session_state_to_disposition(sess.state),
+                    dispatch_epoch: 0,
+                    fault_counters: MemberFaultCounters::default(),
+                    ephemeral: false,
+                    enabled: true,
+                    archived: false,
+                    archived_at_ms: None,
+                    provenance: None,
+                    pinned_node: sess.host_peer.clone(),
+                    lease_epoch: 0,
+                    remote_dispatched: false,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                },
+            );
+        }
+
+        nodes
     }
 
     fn apply_promote_session_payload(
@@ -14171,6 +15269,119 @@ pub fn truncate_single_line(s: &str, max_chars: usize) -> String {
     } else {
         single
     }
+}
+
+/// Parse PR 2's canonical `agent.tree` / `agent.list` `"nodes"` payload:
+/// - `{"nodes": [{"path": "/...", "node": AgentNode}, ...]}` (PR 2 daemon wire format)
+/// - `{"nodes": [AgentNode, ...]}` (flat node array)
+/// - `{"nodes": {"<id>": AgentNode, ...}}` (`AgentTreeSnapshot` map format)
+fn parse_agent_nodes_payload(
+    val: &Value,
+) -> Option<(BTreeMap<AgentId, AgentNode>, BTreeMap<AgentId, String>)> {
+    let raw_nodes = val.get("nodes")?;
+    let mut nodes: BTreeMap<AgentId, AgentNode> = BTreeMap::new();
+    let mut paths: BTreeMap<AgentId, String> = BTreeMap::new();
+
+    match raw_nodes {
+        Value::Array(items) => {
+            for item in items {
+                if let Some(node_val) = item.get("node")
+                    && let Ok(node) = serde_json::from_value::<AgentNode>(node_val.clone())
+                {
+                    if let Some(p) = item.get("path").and_then(Value::as_str)
+                        && !p.trim().is_empty()
+                    {
+                        paths.insert(node.id.clone(), p.trim().to_owned());
+                    }
+                    nodes.insert(node.id.clone(), node);
+                } else if let Ok(node) = serde_json::from_value::<AgentNode>(item.clone()) {
+                    nodes.insert(node.id.clone(), node);
+                }
+            }
+            Some((nodes, paths))
+        }
+        Value::Object(map) => {
+            for node_val in map.values() {
+                if let Ok(node) = serde_json::from_value::<AgentNode>(node_val.clone()) {
+                    nodes.insert(node.id.clone(), node);
+                }
+            }
+            Some((nodes, paths))
+        }
+        _ => None,
+    }
+}
+
+fn session_state_to_disposition(state: SessionState) -> AgentDisposition {
+    match state {
+        SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting => {
+            AgentDisposition::Working
+        }
+        SessionState::Waiting => AgentDisposition::Waiting {
+            reason: WaitReason::ExternalEvent,
+        },
+        SessionState::Idle => AgentDisposition::Idle {
+            implicit: false,
+            summary: None,
+        },
+    }
+}
+
+fn member_state_to_disposition(state: MemberState) -> AgentDisposition {
+    match state {
+        MemberState::Working => AgentDisposition::Working,
+        MemberState::Waiting => AgentDisposition::Waiting {
+            reason: WaitReason::ExternalEvent,
+        },
+        MemberState::Stopped => AgentDisposition::Stopped {
+            reason: "stopped".to_owned(),
+        },
+        MemberState::Killed => AgentDisposition::Killed {
+            reason: "killed".to_owned(),
+        },
+    }
+}
+
+pub(crate) fn sanitize_fallback_slug(raw: &str, default_slug: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let mapped = if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            prev_dot = false;
+            lower
+        } else if matches!(lower, '.' | '_' | '-') {
+            if lower == '.' && prev_dot {
+                continue;
+            }
+            prev_dot = lower == '.';
+            lower
+        } else {
+            prev_dot = false;
+            '-'
+        };
+        if out.is_empty() && !(mapped.is_ascii_lowercase() || mapped.is_ascii_digit()) {
+            continue;
+        }
+        out.push(mapped);
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        default_slug.to_owned()
+    } else {
+        out
+    }
+}
+
+pub(crate) fn sanitize_fallback_agent_id(raw: &str, default_prefix: &str) -> AgentId {
+    if let Ok(id) = AgentId::new(raw) {
+        return id;
+    }
+    let clean = sanitize_fallback_slug(raw, default_prefix);
+    AgentId::new(&clean)
+        .unwrap_or_else(|_| AgentId::new(default_prefix).expect("valid fallback id"))
 }
 
 #[cfg(test)]
