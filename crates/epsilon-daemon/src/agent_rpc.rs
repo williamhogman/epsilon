@@ -12,10 +12,10 @@ use std::sync::Arc;
 use epsilon_core::{
     BarrierEvaluation, BarrierStatus, BranchKey, BranchLatch, CausalSnapshot,
     DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, DisarmReason, DiscoveryConfig, JoinPredicate,
-    ScopeStore, USER_AGENT_AGENT_ID, VictimRank, WaitRequirement, WfgNode,
-    build_agent_tree_from_records, cos_to_agent_record, detect_deadlocked_nodes, discover_context,
-    format_boot_skills_prompt, project_cos_agent_id, resolve_boot_skills,
-    validate_non_human_wait_timeout, validate_reactive_hop, validate_spawn_provenance,
+    ScopeStore, USER_AGENT_AGENT_ID, VictimRank, WaitRequirement, WfgNode, cos_to_agent_record,
+    detect_deadlocked_nodes, discover_context, format_boot_skills_prompt, project_cos_agent_id,
+    resolve_boot_skills, validate_non_human_wait_timeout, validate_reactive_hop,
+    validate_spawn_provenance,
 };
 use epsilon_proto::{
     AgentDisposition, AgentKind, AgentLifecycleState, AgentRecord, AgentTreeNode,
@@ -28,8 +28,8 @@ use serde_json::{Map, Value, json};
 
 use crate::SessionSummary;
 use crate::state::{
-    ArmedBarrierRecord, CallerIdentity, CallerKind, DaemonState, error_codes, map_core_err,
-    map_serde_err, parse_optional_params, validate_id_slug,
+    ArmedBarrierRecord, CallerIdentity, CallerKind, DaemonState, current_verified_mesh_peer,
+    error_codes, map_core_err, map_serde_err, parse_optional_params, validate_id_slug,
 };
 
 #[derive(Debug, Default, Deserialize)]
@@ -50,6 +50,8 @@ struct AgentGetParams {
     agent_id: Option<String>,
     #[serde(default)]
     session_id: Option<SessionId>,
+    #[serde(default)]
+    target: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -223,55 +225,75 @@ impl DaemonState {
             None => None,
         };
 
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
-        let caller_project_cos = Self::caller_project_cos_slug(&caller);
-        let sealed = if caller_is_global_cos {
-            self.sealed_project_slugs().await
-        } else {
-            BTreeSet::new()
-        };
-
-        let agents: Vec<AgentRecord> = self
-            .collect_all_agents()
-            .await?
+        let _ = self.sync_agent_tree_snapshot().await;
+        let peer_ctx = current_verified_mesh_peer();
+        let swarm_ids: BTreeSet<SwarmId> = self.swarms_map().lock().await.keys().cloned().collect();
+        let live_states: BTreeMap<SessionId, AgentLifecycleState> = self
+            .collect_session_summaries(None)
+            .await
+            .unwrap_or_default()
             .into_iter()
-            .filter(|agent| {
-                if let Some(ref cos_slug) = caller_project_cos {
-                    agent.project.as_ref() == Some(cos_slug)
-                } else if caller_is_global_cos {
-                    !agent.project.as_ref().is_some_and(|p| sealed.contains(p))
-                } else {
-                    true
+            .map(|s| (s.session_id, AgentLifecycleState::from(s.state)))
+            .collect();
+        let live_dispositions = self.session_dispositions_snapshot();
+
+        let (agents, nodes): (Vec<AgentRecord>, Vec<Value>) = {
+            let tree = self.agent_tree.lock().await;
+            let mut recs = Vec::new();
+            let mut node_views = Vec::new();
+            for (id, node) in tree.iter() {
+                if !self.is_agent_node_visible(&caller, peer_ctx.as_ref(), node, &tree) {
+                    continue;
                 }
-            })
-            .filter(|agent| params.kind.is_none_or(|kind| agent.kind == kind))
-            .filter(|agent| {
-                params
+                let rec = Self::project_node_to_agent_record(
+                    node,
+                    &tree,
+                    &swarm_ids,
+                    &live_states,
+                    &live_dispositions,
+                );
+                if params.kind.is_some_and(|kind| rec.kind != kind) {
+                    continue;
+                }
+                if params
                     .swarm_id
                     .as_ref()
-                    .is_none_or(|swarm_id| agent.swarm_id.as_ref() == Some(swarm_id))
-            })
-            .filter(|agent| {
-                project_filter
+                    .is_some_and(|sw| rec.swarm_id.as_ref() != Some(sw))
+                {
+                    continue;
+                }
+                if project_filter
                     .as_ref()
-                    .is_none_or(|project| agent.project.as_ref() == Some(project))
-            })
-            .collect();
+                    .is_some_and(|proj| rec.project.as_ref() != Some(proj))
+                {
+                    continue;
+                }
+                let path = tree.canonical_path(id);
+                node_views.push(json!({
+                    "path": path,
+                    "node": node,
+                }));
+                recs.push(rec);
+            }
+            recs.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
+            (recs, node_views)
+        };
 
         let count = agents.len();
         Ok(json!({
             "agents": agents,
             "count": count,
+            "nodes": nodes,
         }))
     }
 
     pub(crate) async fn rpc_agent_get(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: AgentGetParams = parse_optional_params(params)?;
-        if params.agent_id.is_none() && params.session_id.is_none() {
+        if params.agent_id.is_none() && params.session_id.is_none() && params.target.is_none() {
             return Err(RpcError::new(
                 RpcError::INVALID_PARAMS,
-                "agent.get requires 'agent_id' or 'session_id'",
+                "agent.get requires 'agent_id', 'session_id', or 'target'",
             ));
         }
         if let Some(ref agent_id) = params.agent_id
@@ -290,48 +312,111 @@ impl DaemonState {
                 "session_id must not be empty",
             ));
         }
+        if let Some(ref target) = params.target
+            && target.trim().is_empty()
+        {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                "target must not be empty",
+            ));
+        }
 
-        let target = params
-            .agent_id
+        let target_label = params
+            .target
             .as_deref()
+            .or(params.agent_id.as_deref())
             .or_else(|| params.session_id.as_ref().map(SessionId::as_str))
             .unwrap_or("unknown");
-        let not_found_msg = format!("agent '{target}' not found");
+        let not_found_msg = format!("agent '{target_label}' not found");
 
-        let agents = self.collect_all_agents().await?;
-        let found = agents.into_iter().find(|agent| {
-            params
-                .agent_id
-                .as_deref()
-                .is_none_or(|id| agent.agent_id == id)
-                && params
-                    .session_id
-                    .as_ref()
-                    .is_none_or(|sid| &agent.session_id == sid)
-        });
+        let _ = self.sync_agent_tree_snapshot().await;
+        let peer_ctx = current_verified_mesh_peer();
+        let swarm_ids: BTreeSet<SwarmId> = self.swarms_map().lock().await.keys().cloned().collect();
+        let live_states: BTreeMap<SessionId, AgentLifecycleState> = self
+            .collect_session_summaries(None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.session_id, AgentLifecycleState::from(s.state)))
+            .collect();
+        let live_dispositions = self.session_dispositions_snapshot();
 
-        match found {
-            Some(agent) => {
-                self.enforce_single_voice_and_project_boundary(
-                    &caller,
-                    agent.project.as_ref(),
-                    false,
-                    "agent.get",
-                    Some(&not_found_msg),
-                )
-                .await?;
+        let resolved: Option<(AgentRecord, epsilon_proto::AgentNode, String)> = {
+            let tree = self.agent_tree.lock().await;
+            if let Some(ref raw_target) = params.target {
+                match self.resolve_visible_agent_node(raw_target, &caller, peer_ctx.as_ref(), &tree)
+                {
+                    Ok(id) => tree.get(&id).map(|node| {
+                        let rec = Self::project_node_to_agent_record(
+                            node,
+                            &tree,
+                            &swarm_ids,
+                            &live_states,
+                            &live_dispositions,
+                        );
+                        (rec, node.clone(), tree.canonical_path(&id))
+                    }),
+                    Err(err) if err.code == error_codes::NOT_FOUND => None,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                let mut found = None;
+                for (id, node) in tree.iter() {
+                    if !self.is_agent_node_visible(&caller, peer_ctx.as_ref(), node, &tree) {
+                        continue;
+                    }
+                    let rec = Self::project_node_to_agent_record(
+                        node,
+                        &tree,
+                        &swarm_ids,
+                        &live_states,
+                        &live_dispositions,
+                    );
+                    let id_matches = params
+                        .agent_id
+                        .as_deref()
+                        .is_none_or(|req| rec.agent_id == req || node.id.as_str() == req);
+                    let sid_matches = params
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|sid| &node.session_id == sid);
+                    if id_matches && sid_matches {
+                        found = Some((rec, node.clone(), tree.canonical_path(id)));
+                        break;
+                    }
+                }
+                found
+            }
+        };
+
+        match resolved {
+            Some((agent, node, path)) => {
                 let (boot_skills, provenance, scope_id) = {
                     let scopes = self.scope_store().lock().await;
-                    (
-                        scopes.agent_boot_skills(&agent.agent_id).to_vec(),
-                        scopes.agent_provenance(&agent.agent_id).cloned(),
-                        scopes.agent_scope(&agent.agent_id).cloned(),
-                    )
+                    let bs = if !node.boot_skills.is_empty() {
+                        node.boot_skills.clone()
+                    } else {
+                        scopes.agent_boot_skills(&agent.agent_id).to_vec()
+                    };
+                    let prov = node
+                        .provenance
+                        .clone()
+                        .or_else(|| scopes.agent_provenance(&agent.agent_id).cloned());
+                    let sid = scopes
+                        .agent_scope(&agent.agent_id)
+                        .cloned()
+                        .or_else(|| Some(node.id.clone()));
+                    (bs, prov, sid)
                 };
                 let mut payload = Map::new();
                 payload.insert(
                     "agent".to_owned(),
                     serde_json::to_value(agent).map_err(map_serde_err)?,
+                );
+                payload.insert("path".to_owned(), json!(path));
+                payload.insert(
+                    "node".to_owned(),
+                    serde_json::to_value(node).map_err(map_serde_err)?,
                 );
                 if !boot_skills.is_empty() {
                     payload.insert(
@@ -371,34 +456,127 @@ impl DaemonState {
             .await?;
         }
 
-        let caller_is_global_cos = Self::is_global_cos_caller(&caller);
-        let caller_project_cos = Self::caller_project_cos_slug(&caller);
-        let sealed = if caller_is_global_cos {
-            self.sealed_project_slugs().await
-        } else {
-            BTreeSet::new()
+        let _ = self.sync_agent_tree_snapshot().await;
+        let peer_ctx = current_verified_mesh_peer();
+        let swarm_ids: BTreeSet<SwarmId> = self.swarms_map().lock().await.keys().cloned().collect();
+        let live_states: BTreeMap<SessionId, AgentLifecycleState> = self
+            .collect_session_summaries(None)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| (s.session_id, AgentLifecycleState::from(s.state)))
+            .collect();
+        let live_dispositions = self.session_dispositions_snapshot();
+
+        let (roots, nodes_with_paths): (Vec<AgentTreeNode>, Vec<Value>) = {
+            let tree = self.agent_tree.lock().await;
+            let mut visible_by_id: BTreeMap<
+                epsilon_proto::AgentId,
+                (AgentRecord, epsilon_proto::AgentNode),
+            > = BTreeMap::new();
+            let mut node_views = Vec::new();
+
+            for (id, node) in tree.iter() {
+                if !self.is_agent_node_visible(&caller, peer_ctx.as_ref(), node, &tree) {
+                    continue;
+                }
+                let rec = Self::project_node_to_agent_record(
+                    node,
+                    &tree,
+                    &swarm_ids,
+                    &live_states,
+                    &live_dispositions,
+                );
+                if let Some(ref sw_filter) = params.swarm_id
+                    && rec.swarm_id.as_ref() != Some(sw_filter)
+                {
+                    continue;
+                }
+                node_views.push(json!({
+                    "path": tree.canonical_path(id),
+                    "node": node,
+                }));
+                visible_by_id.insert(id.clone(), (rec, node.clone()));
+            }
+
+            let mut children_by_parent: BTreeMap<
+                Option<epsilon_proto::AgentId>,
+                Vec<epsilon_proto::AgentId>,
+            > = BTreeMap::new();
+            for (id, (_, node)) in &visible_by_id {
+                let effective_parent = node
+                    .parent_id
+                    .as_ref()
+                    .filter(|pid| visible_by_id.contains_key(*pid))
+                    .cloned();
+                children_by_parent
+                    .entry(effective_parent)
+                    .or_default()
+                    .push(id.clone());
+            }
+
+            fn kind_rank(kind: AgentKind) -> u8 {
+                match kind {
+                    AgentKind::UserAgent => 0,
+                    AgentKind::SwarmMember => 1,
+                    AgentKind::Solo => 2,
+                }
+            }
+
+            fn build_subtree(
+                id: &epsilon_proto::AgentId,
+                visible_by_id: &BTreeMap<
+                    epsilon_proto::AgentId,
+                    (AgentRecord, epsilon_proto::AgentNode),
+                >,
+                children_by_parent: &BTreeMap<
+                    Option<epsilon_proto::AgentId>,
+                    Vec<epsilon_proto::AgentId>,
+                >,
+            ) -> AgentTreeNode {
+                let (rec, _) = &visible_by_id[id];
+                let mut child_ids = children_by_parent
+                    .get(&Some(id.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                child_ids.sort_by(|a, b| {
+                    let ra = &visible_by_id[a].0;
+                    let rb = &visible_by_id[b].0;
+                    kind_rank(ra.kind)
+                        .cmp(&kind_rank(rb.kind))
+                        .then_with(|| ra.agent_id.cmp(&rb.agent_id))
+                });
+                let children = child_ids
+                    .iter()
+                    .map(|cid| build_subtree(cid, visible_by_id, children_by_parent))
+                    .collect();
+                AgentTreeNode {
+                    agent: rec.clone(),
+                    children,
+                }
+            }
+
+            let mut root_ids = children_by_parent.get(&None).cloned().unwrap_or_default();
+            root_ids.sort_by(|a, b| {
+                let ra = &visible_by_id[a].0;
+                let rb = &visible_by_id[b].0;
+                kind_rank(ra.kind)
+                    .cmp(&kind_rank(rb.kind))
+                    .then_with(|| ra.agent_id.cmp(&rb.agent_id))
+            });
+            let roots = root_ids
+                .iter()
+                .map(|rid| build_subtree(rid, &visible_by_id, &children_by_parent))
+                .collect();
+            (roots, node_views)
         };
 
-        let agents: Vec<AgentRecord> = self
-            .collect_all_agents()
-            .await?
-            .into_iter()
-            .filter(|agent| {
-                if let Some(ref cos_slug) = caller_project_cos {
-                    agent.project.as_ref() == Some(cos_slug)
-                } else if caller_is_global_cos {
-                    !agent.project.as_ref().is_some_and(|p| sealed.contains(p))
-                } else {
-                    true
-                }
-            })
-            .collect();
-        let roots = build_agent_tree_from_records(agents, params.swarm_id.as_ref());
         let total = count_tree_nodes(&roots);
 
         Ok(json!({
             "roots": roots,
             "total": total,
+            "nodes": nodes_with_paths,
         }))
     }
 
@@ -426,6 +604,12 @@ impl DaemonState {
         // client-supplied `raw_provenance` JSON parameter and enforces server-side provenance +
         // `ScopeRecoveryBudgetState`.
         let caller = self.resolve_caller_kind(&mut map)?;
+
+        // ADR 0028: real `--parent` spawning under ANY existing node (with lazy Board attachment
+        // and monotonic narrowing).
+        if map.get("parent").is_some_and(|v| !v.is_null()) {
+            return self.spawn_agent_with_parent(map, caller).await;
+        }
 
         let explicit_kind: Option<AgentKind> = match map.remove("kind") {
             Some(raw_kind) => Some(serde_json::from_value(raw_kind).map_err(|err| {
@@ -1719,6 +1903,7 @@ fn count_tree_nodes(nodes: &[AgentTreeNode]) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use epsilon_core::build_agent_tree_from_records;
     use epsilon_proto::{ModelConfig, WorkspaceMode};
 
     use super::*;

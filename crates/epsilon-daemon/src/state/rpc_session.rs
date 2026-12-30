@@ -622,6 +622,7 @@ impl DaemonState {
             }
         }
         self.persist_scope_store().await.map_err(map_core_err)?;
+        let _ = self.sync_agent_tree_snapshot().await;
 
         serde_json::to_value(summary).map_err(map_serde_err)
     }
@@ -990,7 +991,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_session_cancel(
+    pub(crate) async fn rpc_session_cancel(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1090,7 +1091,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_session_tree(
+    pub(crate) async fn rpc_session_tree(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1220,7 +1221,7 @@ impl DaemonState {
         })
     }
 
-    pub(super) async fn rpc_session_switch_branch(
+    pub(crate) async fn rpc_session_switch_branch(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1262,7 +1263,7 @@ impl DaemonState {
         }))
     }
 
-    pub(super) async fn rpc_session_compact(
+    pub(crate) async fn rpc_session_compact(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1899,7 +1900,7 @@ impl DaemonState {
         Ok(())
     }
 
-    pub(super) async fn rpc_session_set_model(
+    pub(crate) async fn rpc_session_set_model(
         self: &Arc<Self>,
         params: Value,
     ) -> Result<Value, RpcError> {
@@ -1975,6 +1976,7 @@ impl DaemonState {
             }
         }
         drop(agent);
+        let _ = self.sync_agent_tree_snapshot().await;
 
         Ok(json!({
             "session_id": params.session_id,
@@ -2702,7 +2704,7 @@ impl DaemonState {
         )
     }
 
-    pub(super) async fn ensure_session_loaded(
+    pub(crate) async fn ensure_session_loaded(
         self: &Arc<Self>,
         session_id: &SessionId,
     ) -> CoreResult<Arc<SessionRecord>> {
@@ -2779,7 +2781,7 @@ impl DaemonState {
         Err(CoreError::NotFound(format!("session '{session_id}'")))
     }
 
-    pub(super) async fn ensure_cos_session_loaded(
+    pub(crate) async fn ensure_cos_session_loaded(
         self: &Arc<Self>,
         cos_record: &CosRecord,
         _session_path: &str,

@@ -3,6 +3,7 @@
 //! (ADR 0003..0009, ADR 0013, ADR 0016, PR-03..PR-09).
 
 pub mod agent_rpc;
+pub mod agent_tree_rpc;
 pub mod artifact_rpc;
 pub mod blob_store;
 pub mod board_v2;

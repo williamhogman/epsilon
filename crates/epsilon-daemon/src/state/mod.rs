@@ -21,8 +21,8 @@ use std::time::Duration;
 
 use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, IrohBusTransport};
 use epsilon_core::{
-    ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, BarrierStatus, BranchKey,
-    BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, CosRegistryStore,
+    ActiveWriterLease, AgentControlHandle, AgentLoop, AgentRuntimeDeps, AgentTree, BarrierStatus,
+    BranchKey, BranchLatch, CausalSnapshot, Clock, CoreError, CoreResult, CosRegistryStore,
     DEFAULT_MESH_SCOPE_ID, JoinPredicate, McpClient, ModelClient, NonHumanWaitTimeoutPolicy,
     ProcessRunner, ProjectStore, ProviderCircuitBreaker, QueuedSystemNotice, RngSource,
     RpcReplayCache, SafeFileReader, Scheduler, SchedulerTrigger, ScopeRecoveryBudgetConfig,
@@ -138,10 +138,18 @@ pub(crate) struct VerifiedRemoteCosCaller {
 
 tokio::task_local! {
     pub(crate) static VERIFIED_MESH_COS_CALLER: Option<VerifiedRemoteCosCaller>;
+    pub(crate) static VERIFIED_MESH_PEER_CALLER: Option<crate::mesh_authz::VerifiedMeshPeer>;
 }
 
 pub(crate) fn current_verified_mesh_cos_caller() -> Option<VerifiedRemoteCosCaller> {
     VERIFIED_MESH_COS_CALLER
+        .try_with(|opt| opt.clone())
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn current_verified_mesh_peer() -> Option<crate::mesh_authz::VerifiedMeshPeer> {
+    VERIFIED_MESH_PEER_CALLER
         .try_with(|opt| opt.clone())
         .ok()
         .flatten()
@@ -528,7 +536,7 @@ impl SessionRecord {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = handle;
     }
 
-    fn summary(&self) -> SessionSummary {
+    pub(crate) fn summary(&self) -> SessionSummary {
         self.snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -583,6 +591,7 @@ pub struct DaemonState {
     /// `cos_init_lock(slug) -> per_session_load_lock -> record.agent -> cos_registry`.
     cos_init_locks: StdMutex<BTreeMap<ProjectSlug, Arc<AsyncMutex<()>>>>,
     scope_store: AsyncMutex<ScopeStore>,
+    pub(crate) agent_tree: AsyncMutex<AgentTree>,
     swarms: AsyncMutex<BTreeMap<SwarmId, Arc<AsyncMutex<SwarmManager>>>>,
     swarm_event_flushers: StdMutex<BTreeMap<SwarmId, mpsc::UnboundedSender<oneshot::Sender<()>>>>,
     swarm_workspace_overrides: StdMutex<BTreeMap<SwarmId, Arc<StdMutex<Option<String>>>>>,
@@ -971,6 +980,7 @@ impl DaemonState {
             cos_registry: AsyncMutex::new(cos_registry),
             cos_init_locks: StdMutex::new(BTreeMap::new()),
             scope_store: AsyncMutex::new(scope_store),
+            agent_tree: AsyncMutex::new(AgentTree::new()),
             swarms: AsyncMutex::new(BTreeMap::new()),
             swarm_event_flushers: StdMutex::new(BTreeMap::new()),
             swarm_workspace_overrides: StdMutex::new(BTreeMap::new()),
@@ -1058,6 +1068,7 @@ impl DaemonState {
         state.hydrate_scope_store().await?;
         let reviving_sessions = state.peek_reviving_session_ids().await;
         state.reload_persisted_swarms(&reviving_sessions).await?;
+        state.hydrate_agent_tree_on_boot().await?;
         state.reload_persisted_mesh().await?;
         state.autostart_rendezvous_service_if_configured().await;
         state.revive_from_drain_manifest().await;
@@ -2331,6 +2342,8 @@ impl DaemonState {
             ReadOnlyProxyMethod::AgentList => self.rpc_agent_list(params).await,
             ReadOnlyProxyMethod::AgentGet => self.rpc_agent_get(params).await,
             ReadOnlyProxyMethod::AgentTree => self.rpc_agent_tree(params).await,
+            ReadOnlyProxyMethod::AgentDigest => Box::pin(self.rpc_agent_digest(params)).await,
+            ReadOnlyProxyMethod::AgentBranches => Box::pin(self.rpc_agent_branches(params)).await,
             ReadOnlyProxyMethod::BoardTail => self.rpc_board_tail(params).await,
             ReadOnlyProxyMethod::BoardList => self.rpc_board_list(params).await,
             ReadOnlyProxyMethod::BoardThreads => self.rpc_board_threads(params).await,
@@ -3328,7 +3341,7 @@ impl DaemonState {
 
     /// Revoke stale tokens for `identity.session_id` (if any) and mint a fresh
     /// `EPSILON_CALLER_TOKEN` bound to `identity`.
-    pub(super) fn mint_session_caller_token(&self, identity: CallerIdentity) -> String {
+    pub(crate) fn mint_session_caller_token(&self, identity: CallerIdentity) -> String {
         self.revoke_caller_tokens_for_session(&identity.session_id);
         self.mint_caller_token(identity)
     }
@@ -4572,6 +4585,15 @@ impl DaemonState {
                 | DaemonRpcMethod::AgentList
                 | DaemonRpcMethod::AgentGet
                 | DaemonRpcMethod::AgentTree
+                | DaemonRpcMethod::AgentSend
+                | DaemonRpcMethod::AgentDigest
+                | DaemonRpcMethod::AgentKill
+                | DaemonRpcMethod::AgentArchive
+                | DaemonRpcMethod::AgentMigrate
+                | DaemonRpcMethod::AgentModel
+                | DaemonRpcMethod::AgentBranches
+                | DaemonRpcMethod::AgentSwitchBranch
+                | DaemonRpcMethod::AgentCompact
                 | DaemonRpcMethod::AgentHealth
                 | DaemonRpcMethod::AgentForensics
                 | DaemonRpcMethod::AgentSnoozeGrace
@@ -4800,6 +4822,15 @@ impl DaemonState {
             "agent.get" => self.rpc_agent_get(params).await,
             "agent.tree" => self.rpc_agent_tree(params).await,
             "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
+            "agent.send" => Box::pin(self.rpc_agent_send(params)).await,
+            "agent.digest" => Box::pin(self.rpc_agent_digest(params)).await,
+            "agent.kill" => Box::pin(self.rpc_agent_kill(params)).await,
+            "agent.archive" => Box::pin(self.rpc_agent_archive(params)).await,
+            "agent.migrate" => Box::pin(self.rpc_agent_migrate(params)).await,
+            "agent.model" => Box::pin(self.rpc_agent_model(params)).await,
+            "agent.branches" => Box::pin(self.rpc_agent_branches(params)).await,
+            "agent.switch_branch" => Box::pin(self.rpc_agent_switch_branch(params)).await,
+            "agent.compact" => Box::pin(self.rpc_agent_compact(params)).await,
             "agent.health" | "agent.forensics" | "agent.snooze_grace" | "agent.nudge"
             | "agent.unstick" | "agent.salvage" => {
                 crate::liveness::rpc::dispatch_liveness_rpc(self, method, params).await
@@ -5633,6 +5664,13 @@ impl DaemonState {
             .unwrap_or_else(|p| p.into_inner())
             .get(session_id)
             .cloned()
+    }
+
+    pub(crate) fn session_dispositions_snapshot(&self) -> BTreeMap<SessionId, AgentDisposition> {
+        self.session_dispositions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     pub fn set_recovery_budget_config(&self, cfg: ScopeRecoveryBudgetConfig) {

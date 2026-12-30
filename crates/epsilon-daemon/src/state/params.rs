@@ -125,7 +125,7 @@ pub(crate) fn parse_optional_params<T: for<'de> Deserialize<'de>>(
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ModelConfigInput {
+pub(crate) struct ModelConfigInput {
     pub(super) model: String,
     #[serde(default)]
     pub(super) thinking_level: ThinkingLevel,
@@ -169,13 +169,13 @@ impl ModelConfigInput {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
-pub(super) enum ModelInput {
+pub(crate) enum ModelInput {
     Name(String),
     Config(ModelConfigInput),
 }
 
 impl ModelInput {
-    pub(super) fn into_config(self) -> ModelConfig {
+    pub(crate) fn into_config(self) -> ModelConfig {
         match self {
             Self::Name(name) => ModelConfig::new(name),
             Self::Config(cfg) => cfg.into_config(false),
