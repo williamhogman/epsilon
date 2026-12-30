@@ -40,9 +40,9 @@ pub use calm_mode::{
 };
 pub use capabilities::{CompactTab, LayoutMode, SurfaceCapabilities, SurfaceKind};
 pub use commands::{
-    PALETTE_MAX_ITEMS, PaletteAction, PaletteItem, SLASH_COMMANDS, SlashCommandSpec,
-    build_palette_items, filter_slash_commands, is_reflection_session, parse_thinking_level,
-    parse_toggle_arg,
+    PALETTE_MAX_ITEMS, PaletteAction, PaletteItem, ParsedSlashCommand, SLASH_COMMANDS,
+    SlashCommandSpec, SpawnSlashArgs, build_palette_items, filter_slash_commands,
+    is_reflection_session, parse_slash_command, parse_thinking_level, parse_toggle_arg,
 };
 pub use diagnostics::{
     JoinedPeer, JoinedPeerSummary, budget_bar_bucket, collect_joined_peers,
@@ -54,12 +54,13 @@ pub use iui::{
 };
 pub use markdown_split::{MAX_RICH_TAIL_BYTES, MarkdownSplit, StreamingMarkdownSplitter};
 pub use model::{
-    AgentsRosterView, BoardView, ComposerView, ConversationHeaderView, DiagnosticsView,
-    DirtySections, FileDrawerView, InboxView, InspectorView, ModalView, PaletteItemView,
-    PaletteView, ShellChromeView, SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView,
-    SlashCommandItemView, SlashMenuView, StreamingTailView, ToastItem, ToastsView,
-    TranscriptSnapshot, TranscriptView, UiEffect, UiHotPatch, UiHotPatchKind, UiIntent, UiModel,
-    UiRoute, UiUpdate, UiWireInput, find_swarm_member, sort_inbox_snapshot,
+    AgentTreeNodeView, AgentTreeSidebarView, AgentsRosterView, BoardView, CanonicalRoute,
+    ComposerView, ConversationHeaderView, DiagnosticsView, DirtySections, FileDrawerView,
+    InboxView, InspectorView, ModalView, PaletteItemView, PaletteView, ShellChromeView,
+    SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView, SlashCommandItemView, SlashMenuView,
+    StreamingTailView, ToastItem, ToastsView, TranscriptSnapshot, TranscriptView, UiEffect,
+    UiHotPatch, UiHotPatchKind, UiIntent, UiModel, UiRoute, UiUpdate, UiWireInput,
+    find_swarm_member, sort_inbox_snapshot,
 };
 pub use onboarding::{
     DaemonOfflineRecoveryView, EmptyStateKind, EmptyStateView, ONBOARDING_TOTAL_STEPS,
@@ -96,9 +97,9 @@ pub use state::{
     opaque_redacted_notification_id, thinking_level_label, truncate_single_line,
 };
 pub use transport::{
-    ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
-    ProjectTab, QueueTransport, SidebarFilterMode, SwarmTab, ThemeMode, TransportError,
-    TransportKind, UiEvent, WebAction, WebTransport, WebView,
+    ActiveModal, AgentTab, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab,
+    PlaintextJsonCodec, ProjectTab, QueueTransport, SidebarFilterMode, SpawnAgentModalState,
+    SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport, WebView,
 };
 pub use voice::{
     VoiceBarState, VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceSessionPhase, VoiceTarget,
