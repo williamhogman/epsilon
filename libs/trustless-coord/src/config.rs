@@ -68,6 +68,9 @@ pub const DEFAULT_RELAY_INITIAL_CREDITS: u32 = 32;
 /// Default maximum per-stream directional credit window cap (in `Data` frames).
 pub const DEFAULT_RELAY_MAX_CREDITS: u32 = 256;
 
+/// Default maximum watched daemon slots per relay client via `RelayOp::WatchSlot` (ADR 0029).
+pub const DEFAULT_MAX_WATCHED_SLOTS_PER_CLIENT: usize = 16;
+
 /// Bounded DoS and memory limits for the blind E2EE WSS stream relay (`/v1/relay/*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayStreamLimits {
@@ -79,6 +82,8 @@ pub struct RelayStreamLimits {
     pub initial_stream_credits: u32,
     pub max_stream_credits: u32,
     pub auth_timeout_ms: u64,
+    /// Hard cap on slots a single client WebSocket may watch via `RelayOp::WatchSlot` (ADR 0029).
+    pub max_watched_slots_per_client: usize,
 }
 
 impl Default for RelayStreamLimits {
@@ -92,6 +97,7 @@ impl Default for RelayStreamLimits {
             initial_stream_credits: DEFAULT_RELAY_INITIAL_CREDITS,
             max_stream_credits: DEFAULT_RELAY_MAX_CREDITS,
             auth_timeout_ms: DEFAULT_RELAY_AUTH_TIMEOUT_MS,
+            max_watched_slots_per_client: DEFAULT_MAX_WATCHED_SLOTS_PER_CLIENT,
         }
     }
 }
@@ -133,6 +139,11 @@ impl RelayStreamLimits {
         if self.auth_timeout_ms == 0 {
             return Err(CoordError::InvalidInput(
                 "relay auth_timeout_ms must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_watched_slots_per_client == 0 {
+            return Err(CoordError::InvalidInput(
+                "relay max_watched_slots_per_client must be >= 1".to_owned(),
             ));
         }
         Ok(())
@@ -226,6 +237,12 @@ pub struct OpenModeConfig {
     /// Required leading zero bits on `SHA256("eps-pow-v1" || ...)` (`0..=32`).
     /// Live deployment difficulty is `"TBD, measure first"`.
     pub pow_difficulty_bits: u8,
+    /// Body size threshold (in bytes) above which `pow_large_body_extra_bits` is added to the
+    /// required PoW difficulty for large snapshot/directory writes (`"TBD, measure first"`).
+    pub pow_large_body_threshold_bytes: usize,
+    /// Optional additional PoW leading zero bits required when request body length is at least
+    /// `pow_large_body_threshold_bytes` (clamped at 32; `"TBD, measure first"`).
+    pub pow_large_body_extra_bits: u8,
     /// Validity window for PoW timestamps in milliseconds.
     pub pow_ttl_ms: u64,
     /// Per-client token bucket burst capacity.
@@ -238,9 +255,27 @@ impl Default for OpenModeConfig {
     fn default() -> Self {
         Self {
             pow_difficulty_bits: 12,
+            pow_large_body_threshold_bytes: 16 * 1024,
+            pow_large_body_extra_bits: 0,
             pow_ttl_ms: 120_000,
             rate_limit_capacity: 60,
             rate_limit_refill_per_sec: 10.0,
+        }
+    }
+}
+
+impl OpenModeConfig {
+    /// Compute the effective body-size-tiered PoW difficulty for a request of `body_len` bytes.
+    pub fn effective_pow_difficulty_bits(&self, body_len: usize) -> u8 {
+        if self.pow_difficulty_bits == 0 {
+            return 0;
+        }
+        if self.pow_large_body_extra_bits > 0 && body_len >= self.pow_large_body_threshold_bytes {
+            self.pow_difficulty_bits
+                .saturating_add(self.pow_large_body_extra_bits)
+                .min(32)
+        } else {
+            self.pow_difficulty_bits.min(32)
         }
     }
 }
@@ -261,12 +296,14 @@ impl HostingMode {
     }
 }
 
-/// Bounded limits for the blinded endpoint directory store.
+/// Bounded limits for the blinded endpoint directory store (v1 & Sealed Directory v2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirectoryLimits {
     pub max_entries: usize,
     pub max_ttl_ms: u64,
     pub max_direct_addrs: usize,
+    /// Maximum decoded AEAD ciphertext byte length for Sealed Directory v2 records (default 8 KiB).
+    pub max_sealed_ciphertext_bytes: usize,
 }
 
 impl Default for DirectoryLimits {
@@ -275,6 +312,7 @@ impl Default for DirectoryLimits {
             max_entries: 10_000,
             max_ttl_ms: 24 * 60 * 60 * 1000,
             max_direct_addrs: 16,
+            max_sealed_ciphertext_bytes: 8 * 1024,
         }
     }
 }
@@ -328,7 +366,8 @@ impl PairingLimits {
     }
 }
 
-/// Bounded ring-buffer and global byte/TTL caps for the zero-knowledge mailbox store.
+/// Bounded ring-buffer, per-tenant isolation, and global byte/TTL caps for the zero-knowledge
+/// mailbox store (ADR 0027, ADR 0029).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailboxLimits {
     pub max_envelopes_per_mailbox: usize,
@@ -338,6 +377,10 @@ pub struct MailboxLimits {
     pub max_envelope_bytes: usize,
     pub max_ttl_ms: u64,
     pub default_ttl_ms: u64,
+    /// Maximum distinct mailboxes attributable to a single client key (`"TBD, measure first"`).
+    pub max_mailboxes_per_client: usize,
+    /// Maximum total buffered bytes attributable to a single client key (`"TBD, measure first"`).
+    pub max_bytes_per_client: usize,
 }
 
 impl Default for MailboxLimits {
@@ -350,7 +393,61 @@ impl Default for MailboxLimits {
             max_envelope_bytes: 64 * 1024,
             max_ttl_ms: 7 * 24 * 60 * 60 * 1000,
             default_ttl_ms: 24 * 60 * 60 * 1000,
+            max_mailboxes_per_client: 64,
+            max_bytes_per_client: 2 * 1024 * 1024,
         }
+    }
+}
+
+/// Separate bounded resource pool for cold-open `SnapshotSlot + DeltaTail` storage (ADR 0029).
+/// Operational defaults are `"TBD, measure first"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotLimits {
+    pub max_slots: usize,
+    pub max_base_snapshot_bytes: usize,
+    pub max_deltas_per_slot: usize,
+    pub max_delta_tail_bytes: usize,
+    pub max_total_bytes: usize,
+    pub max_ttl_ms: u64,
+}
+
+impl Default for SnapshotLimits {
+    fn default() -> Self {
+        Self {
+            max_slots: 1_024,
+            max_base_snapshot_bytes: 128 * 1024,
+            max_deltas_per_slot: 32,
+            max_delta_tail_bytes: 128 * 1024,
+            max_total_bytes: 32 * 1024 * 1024,
+            max_ttl_ms: 7 * 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
+impl SnapshotLimits {
+    /// Validate snapshot limits fail-closed before binding.
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.max_slots == 0 {
+            return Err(CoordError::InvalidInput(
+                "snapshot max_slots must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_base_snapshot_bytes < 4096 {
+            return Err(CoordError::InvalidInput(
+                "snapshot max_base_snapshot_bytes must be >= 4096".to_owned(),
+            ));
+        }
+        if self.max_total_bytes < self.max_base_snapshot_bytes {
+            return Err(CoordError::InvalidInput(
+                "snapshot max_total_bytes must be >= max_base_snapshot_bytes".to_owned(),
+            ));
+        }
+        if self.max_ttl_ms == 0 {
+            return Err(CoordError::InvalidInput(
+                "snapshot max_ttl_ms must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -363,9 +460,13 @@ pub struct CoordServerConfig {
     pub directory_limits: DirectoryLimits,
     pub pairing_limits: PairingLimits,
     pub mailbox_limits: MailboxLimits,
+    pub snapshot_limits: SnapshotLimits,
     pub relay_limits: RelayStreamLimits,
     /// Optional path for pure-Rust atomic snapshot persistence of unexpired encrypted mailbox state.
     pub storage_path: Option<PathBuf>,
+    /// Optional directory for per-slot atomic `SnapshotSlot + DeltaTail` files
+    /// (`<dir>/snapshots/<slot_id>.json`).
+    pub snapshot_storage_dir: Option<PathBuf>,
     pub max_body_bytes: usize,
     /// When `false` (default), ignore `X-Forwarded-For` and rate-limit strictly by TCP `peer_addr.ip()`.
     /// When `true`, extract the rightmost valid IP from `X-Forwarded-For` (resisting client-side
@@ -393,8 +494,10 @@ impl Default for CoordServerConfig {
             directory_limits: DirectoryLimits::default(),
             pairing_limits: PairingLimits::default(),
             mailbox_limits: MailboxLimits::default(),
+            snapshot_limits: SnapshotLimits::default(),
             relay_limits: RelayStreamLimits::default(),
             storage_path: None,
+            snapshot_storage_dir: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             trust_forwarded_for: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -453,6 +556,7 @@ impl CoordServerConfig {
         }
         self.effective_well_known_coords()?;
         self.pairing_limits.validate()?;
+        self.snapshot_limits.validate()?;
         self.relay_limits.validate()?;
         self.ui_serve.validate()?;
         Ok(())
@@ -559,6 +663,10 @@ pub struct CoordServerInfo {
     pub pow_difficulty_bits: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pow_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_large_body_threshold_bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pow_large_body_extra_bits: Option<u8>,
     pub relay: RelayConfig,
     pub max_envelope_bytes: usize,
     pub max_mailbox_ttl_ms: u64,

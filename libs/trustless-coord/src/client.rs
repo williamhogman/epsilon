@@ -19,7 +19,10 @@ use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 use crate::auth::{CoordAuth, build_auth_headers_with_brand};
 use crate::brand::CoordBrandConfig;
 use crate::config::CoordServerInfo;
-use crate::directory::{DirectoryEpochTracker, NodeAnnouncement, blinded_directory_key};
+use crate::directory::{
+    BatchDirectoryRequest, BatchDirectoryResponse, DirectoryEpochTracker, NodeAnnouncement,
+    SealedDirectoryRecord, SealedDirectoryTracker, blinded_directory_key,
+};
 use crate::error::{CoordError, CoordResult};
 use crate::http_hardening::{
     COORD_DEFAULT_TIMEOUT, COORD_JSON_MAX_BODY_BYTES, DISCOVERY_MAX_BODY_BYTES, DnsLookupFn,
@@ -35,6 +38,10 @@ use crate::pairing::{
     PairSlotPollResponse, Spake2Host, Spake2Joiner, SubmitPairAttemptRequest,
     SubmitPairAttemptResponse, SubmitPairConfirmRequest, open_pair_confirm_frame_with_domain,
     seal_pair_confirm_frame_with_domain,
+};
+use crate::snapshot::{
+    SealedSnapshotRecord, SnapshotHead, SnapshotHeadTracker, SnapshotStateResponse,
+    SnapshotWriteResponse,
 };
 
 /// Result of a completed SPAKE2/PIN pairing handshake.
@@ -141,6 +148,26 @@ impl CoordClient {
         body_bytes: Vec<u8>,
         timeout: Duration,
     ) -> CoordResult<(StatusCode, Vec<u8>)> {
+        self.send_json_request_with_headers_and_timeout(
+            method,
+            path,
+            query,
+            body_bytes,
+            &[],
+            timeout,
+        )
+        .await
+    }
+
+    async fn send_json_request_with_headers_and_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body_bytes: Vec<u8>,
+        extra_headers: &[(&str, &str)],
+        timeout: Duration,
+    ) -> CoordResult<(StatusCode, Vec<u8>)> {
         let url = match query {
             Some(q) if !q.is_empty() => format!("{}{path}?{q}", self.base_url),
             _ => format!("{}{path}", self.base_url),
@@ -167,16 +194,22 @@ impl CoordClient {
         for (k, v) in auth_headers {
             builder = builder.header(k, v);
         }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
         let resp = builder
             .send()
             .await
             .map_err(|e| CoordError::Transport(e.to_string()))?;
         let status = resp.status();
-        if status.is_redirection() {
+        if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
             return Err(CoordError::Transport(format!(
                 "HTTP redirect ({status}) from '{}' rejected without following (fail-closed)",
                 self.base_url
             )));
+        }
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok((status, Vec::new()));
         }
         let bytes = read_bounded_response_body(resp, COORD_JSON_MAX_BODY_BYTES).await?;
         Ok((status, bytes))
@@ -597,11 +630,185 @@ impl CoordClient {
         mailbox_id: &str,
         envelope: &SealedMailboxEnvelope,
     ) -> CoordResult<MailboxPushResponse> {
+        self.push_mailbox_with_claim(mailbox_id, envelope, None)
+            .await
+    }
+
+    /// Push a sealed mailbox envelope with an optional write-claim token pinned on mailbox
+    /// creation via `brand.header_write_claim` (ADR 0029).
+    pub async fn push_mailbox_with_claim(
+        &self,
+        mailbox_id: &str,
+        envelope: &SealedMailboxEnvelope,
+        write_claim_token: Option<&str>,
+    ) -> CoordResult<MailboxPushResponse> {
         let path = format!("/v1/mailbox/{mailbox_id}");
         let body =
             serde_json::to_vec(envelope).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra = match write_claim_token {
+            Some(tok) => vec![(self.brand.header_write_claim, tok)],
+            None => Vec::new(),
+        };
         let (status, bytes) = self
-            .send_json_request(Method::POST, &path, None, body)
+            .send_json_request_with_headers_and_timeout(
+                Method::POST,
+                &path,
+                None,
+                body,
+                &extra,
+                COORD_DEFAULT_TIMEOUT,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    // ---- Sealed Directory v2 methods (ADR 0029) ----
+
+    pub async fn put_sealed_directory(
+        &self,
+        blinded_key: &str,
+        record: &SealedDirectoryRecord,
+    ) -> CoordResult<()> {
+        let path = format!("/v1/dir/v2/{blinded_key}");
+        let body =
+            serde_json::to_vec(record).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let (status, bytes) = self
+            .send_json_request(Method::PUT, &path, None, body)
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        Ok(())
+    }
+
+    pub async fn get_sealed_directory(
+        &self,
+        blinded_key: &str,
+    ) -> CoordResult<SealedDirectoryRecord> {
+        let path = format!("/v1/dir/v2/{blinded_key}");
+        let (status, bytes) = self
+            .send_json_request(Method::GET, &path, None, Vec::new())
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    pub async fn batch_get_sealed_directory(
+        &self,
+        keys: &[String],
+    ) -> CoordResult<BatchDirectoryResponse> {
+        let req = BatchDirectoryRequest {
+            keys: keys.to_vec(),
+        };
+        let body =
+            serde_json::to_vec(&req).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let (status, bytes) = self
+            .send_json_request(Method::POST, "/v1/dir/v2/batch", None, body)
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    // ---- Instant Cold-Open SnapshotSlot + DeltaTail methods (ADR 0029) ----
+
+    pub async fn put_snapshot(
+        &self,
+        slot_id: &str,
+        claim_token: &str,
+        record: &SealedSnapshotRecord,
+    ) -> CoordResult<SnapshotWriteResponse> {
+        let path = format!("/v1/state/{slot_id}/snapshot");
+        let body =
+            serde_json::to_vec(record).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra = [(self.brand.header_slot_claim, claim_token)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::PUT,
+                &path,
+                None,
+                body,
+                &extra,
+                COORD_DEFAULT_TIMEOUT,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    pub async fn push_snapshot_delta(
+        &self,
+        slot_id: &str,
+        claim_token: &str,
+        record: &SealedSnapshotRecord,
+    ) -> CoordResult<SnapshotWriteResponse> {
+        let path = format!("/v1/state/{slot_id}/delta");
+        let body =
+            serde_json::to_vec(record).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let extra = [(self.brand.header_slot_claim, claim_token)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::POST,
+                &path,
+                None,
+                body,
+                &extra,
+                COORD_DEFAULT_TIMEOUT,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    /// Fetch `GET /v1/state/{slot_id}?after_seq=<N>`. Returns `Ok(None)` on `304 Not Modified`.
+    pub async fn get_snapshot_state(
+        &self,
+        slot_id: &str,
+        after_seq: u64,
+        if_none_match: Option<&str>,
+    ) -> CoordResult<Option<SnapshotStateResponse>> {
+        let path = format!("/v1/state/{slot_id}");
+        let query = format!("after_seq={after_seq}");
+        let etag_val = if_none_match.map(|h| format!("\"{}\"", h.trim_matches('"')));
+        let extra: Vec<(&str, &str)> = match etag_val.as_deref() {
+            Some(v) => vec![("if-none-match", v)],
+            None => Vec::new(),
+        };
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::GET,
+                &path,
+                Some(&query),
+                Vec::new(),
+                &extra,
+                COORD_DEFAULT_TIMEOUT,
+            )
+            .await?;
+        if status == StatusCode::NOT_MODIFIED {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        let resp: SnapshotStateResponse =
+            serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        Ok(Some(resp))
+    }
+
+    pub async fn get_snapshot_head(&self, slot_id: &str) -> CoordResult<SnapshotHead> {
+        let path = format!("/v1/state/{slot_id}/head");
+        let (status, bytes) = self
+            .send_json_request(Method::GET, &path, None, Vec::new())
             .await?;
         if !status.is_success() {
             return Err(Self::map_http_error(status, &bytes));
@@ -900,5 +1107,387 @@ impl MultiCoordClient {
             return Err(CoordError::AllCoordinatorsFailed(errors));
         }
         Ok(dedup.into_values().collect())
+    }
+
+    // ---- Sealed Directory v2 multi-coordinator failover & anti-equivocation (ADR 0029) ----
+
+    pub async fn put_sealed_directory(
+        &self,
+        blinded_key: &str,
+        record: &SealedDirectoryRecord,
+    ) -> CoordResult<usize> {
+        let mut successes = 0usize;
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client.put_sealed_directory(blinded_key, record).await {
+                Ok(()) => successes += 1,
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if successes == 0 {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+        Ok(successes)
+    }
+
+    /// Fetch a Sealed Directory v2 record across `[coordA, coordB, ...]`, enforcing per-coordinator
+    /// outer/writer verification (so a single malicious coordinator fails over cleanly), monotonic
+    /// epoch progression, and fail-closed cross-coordinator anti-equivocation via `tracker`.
+    pub async fn get_sealed_directory(
+        &self,
+        blinded_key: &str,
+        expected_writer_pubkey_hex: Option<&str>,
+        tracker: &mut SealedDirectoryTracker,
+    ) -> CoordResult<SealedDirectoryRecord> {
+        let max_ct = *crate::directory::SEALED_DIR_V2_CIPHERTEXT_BUCKETS
+            .last()
+            .unwrap_or(&8192);
+        let effective_expected =
+            expected_writer_pubkey_hex.or_else(|| tracker.pinned_writer_pubkey(blinded_key));
+
+        let mut verified_candidates = Vec::new();
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client.get_sealed_directory(blinded_key).await {
+                Ok(rec) => {
+                    let now_ms = client.clock.now_ms();
+                    if let Err(e) = rec.verify_outer(blinded_key, now_ms, max_ct) {
+                        errors.push(format!("{}: invalid outer record: {e}", client.base_url()));
+                        continue;
+                    }
+                    if let Some(exp) = effective_expected
+                        && !mesh_crypto::constant_time_eq(
+                            rec.writer_pubkey_hex.as_bytes(),
+                            exp.as_bytes(),
+                        )
+                    {
+                        errors.push(format!(
+                            "{}: writer pubkey mismatch (expected {exp}, got {})",
+                            client.base_url(),
+                            rec.writer_pubkey_hex
+                        ));
+                        continue;
+                    }
+                    match rec.record_digest_hex(blinded_key) {
+                        Ok(digest) => verified_candidates.push((now_ms, rec, digest)),
+                        Err(e) => errors.push(format!("{}: digest error: {e}", client.base_url())),
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if verified_candidates.is_empty() {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+        // Fail closed on genuine same-epoch equivocation by the expected writer across coordinators
+        // or against previously recorded tracker digests.
+        let mut best: Option<(u64, SealedDirectoryRecord)> = None;
+        let mut by_epoch: BTreeMap<u64, String> = BTreeMap::new();
+        for (now_ms, rec, digest) in verified_candidates {
+            tracker.check_equivocation_only(blinded_key, &rec, &digest)?;
+            if let Some(existing) = by_epoch.get(&rec.epoch) {
+                if existing != &digest {
+                    return Err(CoordError::EquivocationDetected {
+                        sender_node_id: blinded_key.to_owned(),
+                        causal_seq: rec.epoch,
+                        existing_head_hash: existing.clone(),
+                        conflicting_head_hash: digest,
+                    });
+                }
+            } else {
+                by_epoch.insert(rec.epoch, digest);
+            }
+            if best.as_ref().is_none_or(|(_, b)| rec.epoch > b.epoch) {
+                best = Some((now_ms, rec));
+            }
+        }
+        let (chosen_now_ms, chosen) = best.expect("non-empty verified candidates");
+        tracker.verify_and_record(
+            blinded_key,
+            &chosen,
+            expected_writer_pubkey_hex,
+            chosen_now_ms,
+        )?;
+        Ok(chosen)
+    }
+
+    /// 1-RTT batch lookup across `[coordA, coordB, ...]` with per-coordinator validation/failover,
+    /// requested-key filtering, monotonic epoch, and cross-coordinator anti-equivocation checks.
+    pub async fn batch_get_sealed_directory(
+        &self,
+        keys: &[String],
+        expected_writers: &BTreeMap<String, String>,
+        tracker: &mut SealedDirectoryTracker,
+    ) -> CoordResult<BTreeMap<String, SealedDirectoryRecord>> {
+        let requested: std::collections::BTreeSet<&str> = keys.iter().map(String::as_str).collect();
+        let mut reachable = 0usize;
+        let mut errors = Vec::new();
+        let mut per_key_epochs: BTreeMap<String, BTreeMap<u64, String>> = BTreeMap::new();
+        let mut best_by_key: BTreeMap<String, (u64, SealedDirectoryRecord)> = BTreeMap::new();
+        let max_ct = *crate::directory::SEALED_DIR_V2_CIPHERTEXT_BUCKETS
+            .last()
+            .unwrap_or(&8192);
+
+        for client in &self.clients {
+            match client.batch_get_sealed_directory(keys).await {
+                Ok(resp) => {
+                    let now_ms = client.clock.now_ms();
+                    let mut staged = Vec::new();
+                    let mut coord_invalid: Option<String> = None;
+                    for (key, rec) in resp.records {
+                        // Filter strictly to requested keys so a malicious coordinator cannot
+                        // inject arbitrary unrequested keys.
+                        if !requested.contains(key.as_str()) {
+                            continue;
+                        }
+                        if let Err(e) = rec.verify_outer(&key, now_ms, max_ct) {
+                            coord_invalid = Some(format!("invalid outer record for {key}: {e}"));
+                            break;
+                        }
+                        let effective_expected = expected_writers
+                            .get(&key)
+                            .map(String::as_str)
+                            .or_else(|| tracker.pinned_writer_pubkey(&key));
+                        if let Some(exp) = effective_expected
+                            && !mesh_crypto::constant_time_eq(
+                                rec.writer_pubkey_hex.as_bytes(),
+                                exp.as_bytes(),
+                            )
+                        {
+                            coord_invalid = Some(format!(
+                                "writer pubkey mismatch for {key} (expected {exp}, got {})",
+                                rec.writer_pubkey_hex
+                            ));
+                            break;
+                        }
+                        match rec.record_digest_hex(&key) {
+                            Ok(digest) => staged.push((key, rec, digest)),
+                            Err(e) => {
+                                coord_invalid = Some(format!("digest error for {key}: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(reason) = coord_invalid {
+                        errors.push(format!("{}: {reason}", client.base_url()));
+                        continue;
+                    }
+                    reachable += 1;
+                    for (key, rec, digest) in staged {
+                        tracker.check_equivocation_only(&key, &rec, &digest)?;
+                        let epochs = per_key_epochs.entry(key.clone()).or_default();
+                        if let Some(existing) = epochs.get(&rec.epoch) {
+                            if existing != &digest {
+                                return Err(CoordError::EquivocationDetected {
+                                    sender_node_id: key,
+                                    causal_seq: rec.epoch,
+                                    existing_head_hash: existing.clone(),
+                                    conflicting_head_hash: digest,
+                                });
+                            }
+                        } else {
+                            epochs.insert(rec.epoch, digest);
+                        }
+                        let replace = best_by_key
+                            .get(&key)
+                            .is_none_or(|(_, cur)| rec.epoch > cur.epoch);
+                        if replace {
+                            best_by_key.insert(key, (now_ms, rec));
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if reachable == 0 {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+        let mut out = BTreeMap::new();
+        for (key, (now_ms, rec)) in best_by_key {
+            let expected = expected_writers.get(&key).map(String::as_str);
+            tracker.verify_and_record(&key, &rec, expected, now_ms)?;
+            out.insert(key, rec);
+        }
+        Ok(out)
+    }
+
+    // ---- SnapshotSlot + DeltaTail multi-coordinator methods (ADR 0029) ----
+
+    pub async fn put_snapshot(
+        &self,
+        slot_id: &str,
+        claim_token: &str,
+        record: &SealedSnapshotRecord,
+    ) -> CoordResult<Vec<(String, SnapshotWriteResponse)>> {
+        let mut ok = Vec::new();
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client.put_snapshot(slot_id, claim_token, record).await {
+                Ok(resp) => ok.push((client.base_url().to_owned(), resp)),
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if ok.is_empty() {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+        Ok(ok)
+    }
+
+    pub async fn push_snapshot_delta(
+        &self,
+        slot_id: &str,
+        claim_token: &str,
+        record: &SealedSnapshotRecord,
+    ) -> CoordResult<Vec<(String, SnapshotWriteResponse)>> {
+        let mut ok = Vec::new();
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client
+                .push_snapshot_delta(slot_id, claim_token, record)
+                .await
+            {
+                Ok(resp) => ok.push((client.base_url().to_owned(), resp)),
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if ok.is_empty() {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+        Ok(ok)
+    }
+
+    /// Cross-verify `GET /v1/state/{slot_id}/head` across `[coordA, coordB, ...]`, failing closed
+    /// on genuine same-seq hash equivocation or highest-head rollback while tolerating lagging
+    /// secondaries and failing over past invalid/malicious single coordinators.
+    pub async fn verify_snapshot_head_across_coords(
+        &self,
+        slot_id: &str,
+        expected_writer_pubkey_hex: Option<&str>,
+        tracker: &mut SnapshotHeadTracker,
+    ) -> CoordResult<SnapshotHead> {
+        let effective_expected =
+            expected_writer_pubkey_hex.or_else(|| tracker.pinned_writer_pubkey(slot_id));
+        let mut verified_heads = Vec::new();
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client.get_snapshot_head(slot_id).await {
+                Ok(head) => {
+                    let now_ms = client.clock.now_ms();
+                    if let Err(e) = head.verify(slot_id, effective_expected, now_ms) {
+                        errors.push(format!("{}: invalid snapshot head: {e}", client.base_url()));
+                        continue;
+                    }
+                    verified_heads.push((now_ms, head));
+                }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if verified_heads.is_empty() {
+            return Err(CoordError::AllCoordinatorsFailed(errors));
+        }
+
+        // Check same-seq equivocation across all valid heads AND against previously recorded
+        // tracker hashes, without rejecting a lagging secondary (`seq < tracker.last_seen_seq`).
+        let mut by_seq: BTreeMap<u64, String> = BTreeMap::new();
+        let mut best: Option<(u64, SnapshotHead)> = None;
+        for (now_ms, head) in verified_heads {
+            tracker.check_equivocation_only(&head, slot_id)?;
+            if let Some(existing_hash) = by_seq.get(&head.causal_seq) {
+                if existing_hash != &head.head_hash_hex {
+                    return Err(CoordError::EquivocationDetected {
+                        sender_node_id: slot_id.to_owned(),
+                        causal_seq: head.causal_seq,
+                        existing_head_hash: existing_hash.clone(),
+                        conflicting_head_hash: head.head_hash_hex,
+                    });
+                }
+            } else {
+                by_seq.insert(head.causal_seq, head.head_hash_hex.clone());
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, b)| head.causal_seq > b.causal_seq)
+            {
+                best = Some((now_ms, head));
+            }
+        }
+
+        // Enforce monotonic `>= tracker.last_seen_seq` strictly on the HIGHEST verified head.
+        let (best_now_ms, best_head) = best.expect("non-empty verified heads");
+        tracker.verify_and_record(&best_head, slot_id, expected_writer_pubkey_hex, best_now_ms)?;
+        Ok(best_head)
+    }
+
+    /// Fetch cold-open `SnapshotSlot + DeltaTail` state with automatic failover across
+    /// `[coordA, coordB, ...]` and fail-closed head anti-equivocation verification.
+    pub async fn get_snapshot_state(
+        &self,
+        slot_id: &str,
+        after_seq: u64,
+        if_none_match: Option<&str>,
+        expected_writer_pubkey_hex: Option<&str>,
+        tracker: &mut SnapshotHeadTracker,
+    ) -> CoordResult<Option<SnapshotStateResponse>> {
+        // First cross-check heads across all reachable coordinators so split-view equivocation
+        // is detected before accepting state from any single coordinator.
+        let latest_head = self
+            .verify_snapshot_head_across_coords(slot_id, expected_writer_pubkey_hex, tracker)
+            .await?;
+
+        // Compare `if_none_match` against the verified `latest_head` upfront: only short-circuit
+        // with `Ok(None)` (`304`) if the caller ALREADY has the latest head across the fleet.
+        if let Some(inm) = if_none_match
+            && crate::snapshot::normalize_etag(inm) == latest_head.head_hash_hex
+        {
+            return Ok(None);
+        }
+
+        let effective_expected =
+            expected_writer_pubkey_hex.or_else(|| tracker.pinned_writer_pubkey(slot_id));
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            // We already verified a newer head exists (`if_none_match != latest_head`), so omit
+            // `If-None-Match` here so a stale coordinator's `304` can NEVER mask an update!
+            match client.get_snapshot_state(slot_id, after_seq, None).await {
+                Ok(None) => {
+                    errors.push(format!(
+                        "{}: unexpected 304 Not Modified while seeking latest seq {}",
+                        client.base_url(),
+                        latest_head.causal_seq
+                    ));
+                }
+                Ok(Some(state)) => {
+                    let now_ms = client.clock.now_ms();
+                    if let Err(e) = state.head.verify(slot_id, effective_expected, now_ms) {
+                        errors.push(format!(
+                            "{}: invalid snapshot state head: {e}",
+                            client.base_url()
+                        ));
+                        continue;
+                    }
+                    tracker.check_equivocation_only(&state.head, slot_id)?;
+                    if state.head.causal_seq == latest_head.causal_seq {
+                        if state.head.head_hash_hex != latest_head.head_hash_hex {
+                            return Err(CoordError::EquivocationDetected {
+                                sender_node_id: slot_id.to_owned(),
+                                causal_seq: state.head.causal_seq,
+                                existing_head_hash: latest_head.head_hash_hex.clone(),
+                                conflicting_head_hash: state.head.head_hash_hex,
+                            });
+                        }
+                        return Ok(Some(state));
+                    }
+                    // Continue searching for a coordinator holding `latest_head`.
+                    errors.push(format!(
+                        "{}: stale head seq {} < {}",
+                        client.base_url(),
+                        state.head.causal_seq,
+                        latest_head.causal_seq
+                    ));
+                }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        Err(CoordError::AllCoordinatorsFailed(errors))
     }
 }

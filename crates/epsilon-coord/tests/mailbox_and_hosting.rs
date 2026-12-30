@@ -181,6 +181,7 @@ async fn ring_buffer_caps_ttl_expiry_and_durable_file_persistence_across_restart
             max_envelope_bytes: 8 * 1024,
             max_ttl_ms: 120_000,
             default_ttl_ms: 60_000,
+            ..MailboxLimits::default()
         },
         storage_path: Some(storage_path.clone()),
         ..CoordServerConfig::default()
@@ -478,6 +479,7 @@ async fn private_mode_auth_and_open_kind_soul_pow_and_rate_limits_enforced() {
                 pow_ttl_ms: 60_000,
                 rate_limit_capacity: 2,
                 rate_limit_refill_per_sec: 0.0,
+                ..OpenModeConfig::default()
             }),
             ..CoordServerConfig::default()
         },

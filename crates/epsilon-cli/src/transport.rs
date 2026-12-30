@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
+use epsilon_coord::{FleetRouteCache, RouteDecision, resolve_best_node_for_path};
 pub use epsilon_core::ENV_EPSILON_NODE;
 use epsilon_daemon::{RpcClient, RpcClientError};
 use epsilon_proto::{
@@ -32,12 +33,46 @@ const MAX_TUNNEL_HANDSHAKE_LINE_BYTES: usize = 1024 * 1024;
 /// Bounded timeout waiting for the local daemon's `mesh.tunnel.open` upgrade response.
 const TUNNEL_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Origin of the active daemon transport target selection (ADR 0024).
+/// Local fleet routing cache filename stored under `<home_dir>/fleet-route-cache.json` (ADR 0029).
+pub const FLEET_ROUTE_CACHE_FILENAME: &str = "fleet-route-cache.json";
+
+/// Maximum accepted byte size for the local fleet routing cache file (512 KiB).
+const MAX_FLEET_ROUTE_CACHE_BYTES: u64 = 512 * 1024;
+
+/// Origin of the active daemon transport target selection (ADR 0024, ADR 0029).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetSource {
     CliFlag,
     EnvVar,
+    AutoRoute,
     Default,
+}
+
+/// Safely load an optional local [`FleetRouteCache`] from `<home_dir>/fleet-route-cache.json`
+/// without following symlinks or reading unbounded files. Returns `None` if absent or invalid.
+pub fn load_fleet_route_cache(home_dir: &Path) -> Option<FleetRouteCache> {
+    let path = home_dir.join(FLEET_ROUTE_CACHE_FILENAME);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_FLEET_ROUTE_CACHE_BYTES
+    {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn infer_cli_target_tree_path(cli: &Cli) -> Option<String> {
+    if let Some(ref swarm) = cli.swarm {
+        let trimmed = swarm.trim();
+        if !trimmed.is_empty() {
+            return Some(if trimmed.starts_with('/') {
+                trimmed.to_owned()
+            } else {
+                format!("/{trimmed}")
+            });
+        }
+    }
+    None
 }
 
 /// Transport-agnostic daemon endpoint selector resolved once at top-level CLI dispatch (ADR 0024).
@@ -172,16 +207,39 @@ fn is_local_selector_alias(sel: &str) -> bool {
 
 impl DaemonTransport {
     /// Resolve the single canonical [`DaemonTransport`] once at top-level CLI dispatch,
-    /// reading `$EPSILON_NODE` from the process environment (ADR 0024).
+    /// reading `$EPSILON_NODE` from the process environment and consulting the optional local
+    /// fleet routing cache when no explicit transport override is supplied (ADR 0024, ADR 0029).
     pub fn resolve(cli: &Cli, endpoints: DaemonEndpoints, autostart: bool) -> CliResult<Self> {
         let env_node = std::env::var(ENV_EPSILON_NODE).ok();
-        Self::resolve_from(cli, env_node.as_deref(), endpoints, autostart)
+        let fleet_cache = load_fleet_route_cache(&endpoints.home_dir);
+        let inferred_path = infer_cli_target_tree_path(cli);
+        Self::resolve_with_fleet_route(
+            cli,
+            env_node.as_deref(),
+            inferred_path.as_deref(),
+            fleet_cache.as_ref(),
+            endpoints,
+            autostart,
+        )
     }
 
     /// Pure deterministic transport resolver suitable for unit tests without mutating process env.
     pub fn resolve_from(
         cli: &Cli,
         env_node: Option<&str>,
+        endpoints: DaemonEndpoints,
+        autostart: bool,
+    ) -> CliResult<Self> {
+        Self::resolve_with_fleet_route(cli, env_node, None, None, endpoints, autostart)
+    }
+
+    /// Pure deterministic transport resolver incorporating ADR 0029 `AgentTree` fleet auto-routing
+    /// whenever `--node`, `$EPSILON_NODE`, `--local`, and `--ssh` are not explicitly forced.
+    pub fn resolve_with_fleet_route(
+        cli: &Cli,
+        env_node: Option<&str>,
+        target_tree_path: Option<&str>,
+        fleet_cache: Option<&FleetRouteCache>,
         endpoints: DaemonEndpoints,
         autostart: bool,
     ) -> CliResult<Self> {
@@ -279,6 +337,19 @@ impl DaemonTransport {
             });
         }
 
+        if !is_strictly_local_command(cli.command.as_ref())
+            && let (Some(tree_path), Some(cache)) = (target_tree_path, fleet_cache)
+            && let RouteDecision::RemoteLive { peer_id, .. } =
+                resolve_best_node_for_path(tree_path, None, &cache.local, &cache.peers)
+        {
+            return Ok(Self::IrohMesh {
+                endpoints,
+                autostart,
+                node_selector: peer_id.as_str().to_owned(),
+                source: TargetSource::AutoRoute,
+            });
+        }
+
         Ok(Self::LocalSocket {
             endpoints,
             autostart,
@@ -345,7 +416,7 @@ impl DaemonTransport {
             } => {
                 let origin = match source {
                     TargetSource::EnvVar => format!("`{ENV_EPSILON_NODE}={node_selector}`"),
-                    TargetSource::CliFlag | TargetSource::Default => {
+                    TargetSource::CliFlag | TargetSource::Default | TargetSource::AutoRoute => {
                         format!("`--node {node_selector}`")
                     }
                 };
@@ -1081,5 +1152,120 @@ mod tests {
         };
         let rendered_mesh = format_rpc_client_error(&mesh_err);
         assert!(rendered_mesh.contains("-32043") && rendered_mesh.contains("hint:"));
+    }
+
+    #[test]
+    fn resolve_with_fleet_route_auto_routes_and_respects_explicit_overrides() {
+        use std::collections::BTreeMap;
+
+        use epsilon_coord::{
+            FleetPeerEntry, FleetRouteCache, LocalNodeRouteState, NodeAnnouncement,
+            NodeLifecycleState, PowerClass, PresenceBeaconV1, ProtocolVersionRange,
+            SubtreePlacementHint, SubtreeRole,
+        };
+        use epsilon_crypto::Ed25519KeyPair;
+        use epsilon_proto::ProjectSlug;
+
+        let ep = test_endpoints();
+        let local_kp = Ed25519KeyPair::from_secret_bytes(&[0x11; 32]);
+        let remote_kp = Ed25519KeyPair::from_secret_bytes(&[0x22; 32]);
+        let ann = NodeAnnouncement::sign(
+            remote_kp.peer_id(),
+            &remote_kp,
+            None,
+            vec![],
+            1,
+            1_800_000_000_000,
+        )
+        .unwrap();
+        let beacon = PresenceBeaconV1 {
+            announcement: ann,
+            relay_slot_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            daemon_static_x25519_pub: "bb".repeat(32),
+            daemon_version: "0.9.0".to_owned(),
+            protocol_range: ProtocolVersionRange {
+                min_version: 1,
+                max_version: 2,
+            },
+            power_class: PowerClass::AlwaysOn,
+            lifecycle_state: NodeLifecycleState::Live,
+            placement_hints: vec![SubtreePlacementHint {
+                tree_prefix: "/alpha".to_owned(),
+                project_slug: ProjectSlug::from("alpha"),
+                role: SubtreeRole::Authoritative,
+                active_session_count: 1,
+                active_swarms: vec![],
+            }],
+        };
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            remote_kp.peer_id(),
+            FleetPeerEntry {
+                beacon,
+                cached_rtt_ms: Some(20),
+            },
+        );
+        let cache = FleetRouteCache {
+            local: LocalNodeRouteState {
+                peer_id: local_kp.peer_id(),
+                placement_hints: vec![],
+            },
+            peers,
+        };
+
+        let cli = parse_cli_from(["epsilon", "swarm", "list"]).unwrap();
+        let auto = DaemonTransport::resolve_with_fleet_route(
+            &cli,
+            None,
+            Some("/alpha/worker"),
+            Some(&cache),
+            ep.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            auto,
+            DaemonTransport::IrohMesh {
+                endpoints: ep.clone(),
+                autostart: true,
+                node_selector: remote_kp.peer_id().as_str().to_owned(),
+                source: TargetSource::AutoRoute,
+            }
+        );
+
+        // Explicit --node overrides auto-route!
+        let cli_node =
+            parse_cli_from(["epsilon", "--node", "custom-box", "swarm", "list"]).unwrap();
+        let forced = DaemonTransport::resolve_with_fleet_route(
+            &cli_node,
+            None,
+            Some("/alpha/worker"),
+            Some(&cache),
+            ep.clone(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            forced,
+            DaemonTransport::IrohMesh {
+                endpoints: ep.clone(),
+                autostart: true,
+                node_selector: "custom-box".to_owned(),
+                source: TargetSource::CliFlag,
+            }
+        );
+
+        // Explicit --local overrides auto-route!
+        let cli_local = parse_cli_from(["epsilon", "--local", "swarm", "list"]).unwrap();
+        let local = DaemonTransport::resolve_with_fleet_route(
+            &cli_local,
+            None,
+            Some("/alpha/worker"),
+            Some(&cache),
+            ep,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(local, DaemonTransport::LocalSocket { .. }));
     }
 }

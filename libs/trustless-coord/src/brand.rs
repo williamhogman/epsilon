@@ -39,6 +39,10 @@ pub struct CoordBrandConfig {
     pub header_pow: &'static str,
     /// Blind-relay daemon slot ownership claim HTTP header name (lowercase).
     pub header_relay_claim: &'static str,
+    /// Optional mailbox write-claim pinning HTTP header name (lowercase).
+    pub header_write_claim: &'static str,
+    /// SnapshotSlot write-claim pinning HTTP header name (lowercase).
+    pub header_slot_claim: &'static str,
     /// Domain separation bytes for canonical Private-mode request auth signing payloads.
     pub auth_domain: &'static [u8],
     /// Domain separation bytes for stateless Open-mode PoW digests.
@@ -65,6 +69,8 @@ impl CoordBrandConfig {
         header_node_cert: "x-epsilon-node-cert",
         header_pow: "x-epsilon-pow",
         header_relay_claim: "x-epsilon-relay-claim",
+        header_write_claim: "x-epsilon-write-claim",
+        header_slot_claim: "x-epsilon-slot-claim",
         auth_domain: b"eps-coord-auth-v1",
         pow_domain: b"eps-pow-v1",
         wasm_asset_filename: "epsilon_web_ui.wasm",
@@ -135,6 +141,8 @@ impl CoordBrandConfig {
             ("header_node_cert", self.header_node_cert),
             ("header_pow", self.header_pow),
             ("header_relay_claim", self.header_relay_claim),
+            ("header_write_claim", self.header_write_claim),
+            ("header_slot_claim", self.header_slot_claim),
         ] {
             if val.is_empty() || val != val.to_ascii_lowercase() {
                 return Err(CoordError::InvalidInput(format!(

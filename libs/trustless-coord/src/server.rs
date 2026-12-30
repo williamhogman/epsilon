@@ -26,20 +26,28 @@ use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tracing::warn;
 
-use crate::auth::{CertVerifier, MeshCaCertVerifier, RateLimiter, authorize_request_with};
+use crate::auth::{
+    CertVerifier, MeshCaCertVerifier, RateLimiter, SpentPowCache, authorize_request_with_pow_cache,
+};
 use crate::config::OpenModeConfig;
 use crate::config::{CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip};
-use crate::directory::{DirectoryStore, NodeAnnouncement};
+use crate::directory::{
+    BatchDirectoryRequest, DirectoryStore, NodeAnnouncement, SealedDirectoryRecord,
+};
 use crate::discovery::{WELL_KNOWN_EPSILON_VERSION, WellKnownEpsilonDoc};
 use crate::error::{CoordError, CoordResult};
-use crate::mailbox::{MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope};
+use crate::mailbox::{
+    MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope, validate_mailbox_id,
+};
 use crate::pairing::{
     CreatePairSlotRequest, PairingBroker, SubmitPairAttemptRequest, SubmitPairConfirmRequest,
 };
 use crate::relay::{
-    RelayHub, check_relay_upgrade_headers, parse_claim_token_header, serve_relay_client_ws,
-    serve_relay_daemon_ws,
+    RelayAuthFrame, RelayFrame, RelayHub, RelayOp, check_relay_upgrade_headers,
+    parse_claim_token_header, parse_named_claim_token_header, serve_relay_client_ws,
+    serve_relay_daemon_ws, verify_relay_auth_frame,
 };
+use crate::snapshot::{SealedSnapshotRecord, SnapshotStore};
 use crate::ui_static::{RELAY_CLIENT_WS_PATH, UiStaticBundle};
 
 const MAX_LONG_POLL_WAIT_MS: u64 = 30_000;
@@ -49,9 +57,11 @@ struct SharedState {
     cert_verifier: Arc<dyn CertVerifier>,
     clock: Arc<dyn Clock>,
     rate_limiter: Mutex<RateLimiter>,
+    spent_pow: Arc<Mutex<SpentPowCache>>,
     directory: Mutex<DirectoryStore>,
     pairing: Mutex<PairingBroker>,
     mailbox: Mutex<MailboxStore>,
+    snapshots: Mutex<SnapshotStore>,
     relay_hub: Arc<RelayHub>,
     ui_bundle: Option<Arc<UiStaticBundle>>,
     well_known_json: Option<Bytes>,
@@ -108,6 +118,11 @@ impl CoordServerHandle {
             config.storage_path.clone(),
             now_ms,
         )?;
+        let snapshot_store = SnapshotStore::open(
+            config.snapshot_limits.clone(),
+            config.snapshot_storage_dir.clone(),
+            now_ms,
+        )?;
         let listener = TcpListener::bind(config.bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, _) = broadcast::channel(8);
@@ -119,10 +134,12 @@ impl CoordServerHandle {
             directory: Mutex::new(DirectoryStore::new(config.directory_limits.clone())),
             pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
             mailbox: Mutex::new(mailbox_store),
+            snapshots: Mutex::new(snapshot_store),
             relay_hub: Arc::clone(&relay_hub),
             ui_bundle,
             well_known_json,
             rate_limiter: Mutex::new(RateLimiter::default()),
+            spent_pow: Arc::new(Mutex::new(SpentPowCache::default())),
             config,
             cert_verifier,
             clock,
@@ -280,12 +297,17 @@ fn well_known_json_response(payload: &Bytes, head_only: bool) -> Resp {
 fn error_response(err: &CoordError) -> Resp {
     let status = match err {
         CoordError::InvalidInput(_)
+        | CoordError::InvalidSignature(_)
+        | CoordError::IdentityMismatch { .. }
         | CoordError::InvalidPakePoint
         | CoordError::InvalidPin(_)
         | CoordError::Serialization(_) => StatusCode::BAD_REQUEST,
         CoordError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
         CoordError::InvalidPow(_) => StatusCode::FORBIDDEN,
         CoordError::NotFound | CoordError::SlotNotFound => StatusCode::NOT_FOUND,
+        CoordError::EpochRollback { .. }
+        | CoordError::CausalChainBroken(_)
+        | CoordError::EquivocationDetected { .. } => StatusCode::CONFLICT,
         CoordError::SlotBurned | CoordError::SlotCompleted | CoordError::SlotExpired => {
             StatusCode::GONE
         }
@@ -363,15 +385,27 @@ async fn read_body_limited(req: Request<Incoming>, max_bytes: usize) -> CoordRes
 }
 
 fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
-    let (pow_difficulty_bits, pow_ttl_ms) = match &cfg.hosting_mode {
-        HostingMode::Open(o) => (Some(o.pow_difficulty_bits), Some(o.pow_ttl_ms)),
-        HostingMode::Private(_) => (None, None),
+    let (
+        pow_difficulty_bits,
+        pow_ttl_ms,
+        pow_large_body_threshold_bytes,
+        pow_large_body_extra_bits,
+    ) = match &cfg.hosting_mode {
+        HostingMode::Open(o) => (
+            Some(o.pow_difficulty_bits),
+            Some(o.pow_ttl_ms),
+            (o.pow_large_body_extra_bits > 0).then_some(o.pow_large_body_threshold_bytes),
+            (o.pow_large_body_extra_bits > 0).then_some(o.pow_large_body_extra_bits),
+        ),
+        HostingMode::Private(_) => (None, None, None, None),
     };
     CoordServerInfo {
         protocol_version: cfg.brand.protocol_version.to_owned(),
         hosting_mode: cfg.hosting_mode.label().to_owned(),
         pow_difficulty_bits,
         pow_ttl_ms,
+        pow_large_body_threshold_bytes,
+        pow_large_body_extra_bits,
         relay: cfg.relay.clone(),
         max_envelope_bytes: cfg.mailbox_limits.max_envelope_bytes,
         max_mailbox_ttl_ms: cfg.mailbox_limits.max_ttl_ms,
@@ -417,25 +451,31 @@ fn check_auth(
     path: &str,
     body: &[u8],
     now_ms: u64,
-) -> CoordResult<()> {
+) -> CoordResult<String> {
     let client_key =
         extract_client_ip(peer_addr, headers, state.config.trust_forwarded_for).to_string();
     let mut limiter = state
         .rate_limiter
         .lock()
         .map_err(|_| CoordError::Transport("rate limiter lock poisoned".to_owned()))?;
-    authorize_request_with(
+    let mut spent_pow = state
+        .spent_pow
+        .lock()
+        .map_err(|_| CoordError::Transport("spent PoW lock poisoned".to_owned()))?;
+    authorize_request_with_pow_cache(
         &state.config.hosting_mode,
         &state.config.brand,
         state.cert_verifier.as_ref(),
         &mut limiter,
+        Some(&mut spent_pow),
         &client_key,
         headers,
         method.as_str(),
         path,
         body,
         now_ms,
-    )
+    )?;
+    Ok(client_key)
 }
 
 async fn handle_request(
@@ -498,17 +538,17 @@ async fn handle_request(
     }
 
     // WebSocket upgrade route: `GET /v1/mailbox/{mailbox_id}/ws?after_seq=<N>`
+    // Supports BOTH native HTTP upgrade auth headers AND browser first-frame JSON `Auth` (ADR 0029).
     if method == Method::GET
         && let Some(rest) = path.strip_prefix("/v1/mailbox/")
         && let Some(mailbox_id) = rest.strip_suffix("/ws")
     {
-        if let Err(err) = check_auth(&state, peer_addr, &headers, &method, &path, &[], now_ms) {
-            return Ok(error_response(&err));
-        }
         return Ok(handle_mailbox_ws_upgrade(
             state,
+            peer_addr,
             req,
             mailbox_id.to_owned(),
+            path,
             query.as_deref(),
             now_ms,
             conn_permit,
@@ -549,12 +589,22 @@ async fn handle_request(
         Err(err) => return Ok(error_response(&err)),
     };
 
-    if let Err(err) = check_auth(&state, peer_addr, &headers, &method, &path, &body, now_ms) {
-        return Ok(error_response(&err));
-    }
+    let client_key = match check_auth(&state, peer_addr, &headers, &method, &path, &body, now_ms) {
+        Ok(ck) => ck,
+        Err(err) => return Ok(error_response(&err)),
+    };
 
-    let resp = match dispatch_authenticated(state, &method, &path, query.as_deref(), &body, now_ms)
-        .await
+    let resp = match dispatch_authenticated(
+        state,
+        &client_key,
+        &headers,
+        &method,
+        &path,
+        query.as_deref(),
+        &body,
+        now_ms,
+    )
+    .await
     {
         Ok(r) => r,
         Err(err) => error_response(&err),
@@ -562,16 +612,61 @@ async fn handle_request(
     Ok(resp)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_authenticated(
     state: Arc<SharedState>,
+    client_key: &str,
+    headers: &HeaderMap,
     method: &Method,
     path: &str,
     query: Option<&str>,
     body: &[u8],
     now_ms: u64,
 ) -> CoordResult<Resp> {
-    // 1. Blinded Endpoint Directory: PUT/GET /v1/dir/{blinded_key}
-    if let Some(blinded_key) = path.strip_prefix("/v1/dir/") {
+    // 1a. Sealed Directory v2 (ADR 0029):
+    //     POST /v1/dir/v2/batch
+    //     PUT  /v1/dir/v2/{blinded_key}
+    //     GET  /v1/dir/v2/{blinded_key}
+    if path == "/v1/dir/v2/batch" && method == Method::POST {
+        let req: BatchDirectoryRequest =
+            serde_json::from_slice(body).map_err(|e| CoordError::Serialization(e.to_string()))?;
+        let mut dir = state
+            .directory
+            .lock()
+            .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
+        let resp = dir.batch_get_v2(&req.keys, now_ms)?;
+        return Ok(json_response(StatusCode::OK, &resp));
+    }
+    if let Some(blinded_key) = path.strip_prefix("/v1/dir/v2/")
+        && !blinded_key.contains('/')
+    {
+        if method == Method::PUT {
+            let rec: SealedDirectoryRecord = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut dir = state
+                .directory
+                .lock()
+                .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
+            dir.put_v2(blinded_key, rec, now_ms)?;
+            return Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "status": "ok" }),
+            ));
+        }
+        if method == Method::GET {
+            let mut dir = state
+                .directory
+                .lock()
+                .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
+            let rec = dir.get_v2(blinded_key, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &rec));
+        }
+    }
+
+    // 1b. Blinded Endpoint Directory v1: PUT/GET /v1/dir/{blinded_key}
+    if let Some(blinded_key) = path.strip_prefix("/v1/dir/")
+        && !blinded_key.contains('/')
+    {
         if method == Method::PUT {
             let ann: NodeAnnouncement = serde_json::from_slice(body)
                 .map_err(|e| CoordError::Serialization(e.to_string()))?;
@@ -592,6 +687,110 @@ async fn dispatch_authenticated(
                 .map_err(|_| CoordError::Transport("directory lock poisoned".to_owned()))?;
             let ann = dir.get(blinded_key, now_ms)?;
             return Ok(json_response(StatusCode::OK, &ann));
+        }
+    }
+
+    // 1c. Instant Cold-Open SnapshotSlot + DeltaTail (ADR 0029):
+    //     PUT  /v1/state/{slot_id}/snapshot
+    //     POST /v1/state/{slot_id}/delta
+    //     GET  /v1/state/{slot_id}/head
+    //     GET  /v1/state/{slot_id}?after_seq=<N>
+    if let Some(rest) = path.strip_prefix("/v1/state/") {
+        if let Some(slot_id) = rest.strip_suffix("/snapshot")
+            && !slot_id.contains('/')
+            && method == Method::PUT
+        {
+            let claim_hash =
+                parse_named_claim_token_header(headers, state.config.brand.header_slot_claim)?
+                    .ok_or_else(|| {
+                        CoordError::Unauthorized(format!(
+                            "missing required {} header",
+                            state.config.brand.header_slot_claim
+                        ))
+                    })?;
+            let rec: SealedSnapshotRecord = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut snaps = state
+                .snapshots
+                .lock()
+                .map_err(|_| CoordError::Transport("snapshots lock poisoned".to_owned()))?;
+            let resp = snaps.put_snapshot(slot_id, claim_hash, rec, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &resp));
+        }
+
+        if let Some(slot_id) = rest.strip_suffix("/delta")
+            && !slot_id.contains('/')
+            && method == Method::POST
+        {
+            let claim_hash =
+                parse_named_claim_token_header(headers, state.config.brand.header_slot_claim)?
+                    .ok_or_else(|| {
+                        CoordError::Unauthorized(format!(
+                            "missing required {} header",
+                            state.config.brand.header_slot_claim
+                        ))
+                    })?;
+            let rec: SealedSnapshotRecord = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut snaps = state
+                .snapshots
+                .lock()
+                .map_err(|_| CoordError::Transport("snapshots lock poisoned".to_owned()))?;
+            let resp = snaps.push_delta(slot_id, claim_hash, rec, now_ms)?;
+            return Ok(json_response(StatusCode::CREATED, &resp));
+        }
+
+        if let Some(slot_id) = rest.strip_suffix("/head")
+            && !slot_id.contains('/')
+            && method == Method::GET
+        {
+            let mut snaps = state
+                .snapshots
+                .lock()
+                .map_err(|_| CoordError::Transport("snapshots lock poisoned".to_owned()))?;
+            let head = snaps.get_head(slot_id, now_ms)?;
+            let etag = format!("\"{}\"", head.head_hash_hex);
+            let encoded =
+                serde_json::to_vec(&head).map_err(|e| CoordError::Serialization(e.to_string()))?;
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::ETAG, etag)
+                .body(Full::new(Bytes::from(encoded)))
+                .expect("valid HTTP response"));
+        }
+
+        if !rest.contains('/') && method == Method::GET {
+            let after_seq = parse_query_u64(query, "after_seq").unwrap_or(0);
+            let if_none_match = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok());
+            let mut snaps = state
+                .snapshots
+                .lock()
+                .map_err(|_| CoordError::Transport("snapshots lock poisoned".to_owned()))?;
+            match snaps.get_state(rest, after_seq, if_none_match, now_ms)? {
+                None => {
+                    let mut builder = Response::builder().status(StatusCode::NOT_MODIFIED);
+                    if let Some(inm) = if_none_match {
+                        builder = builder.header(header::ETAG, inm);
+                    }
+                    return Ok(builder
+                        .body(Full::new(Bytes::new()))
+                        .expect("valid 304 response"));
+                }
+                Some(resp) => {
+                    let etag = format!("\"{}\"", resp.head.head_hash_hex);
+                    let encoded = serde_json::to_vec(&resp)
+                        .map_err(|e| CoordError::Serialization(e.to_string()))?;
+                    return Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header(header::ETAG, etag)
+                        .body(Full::new(Bytes::from(encoded)))
+                        .expect("valid HTTP response"));
+                }
+            }
         }
     }
 
@@ -689,8 +888,13 @@ async fn dispatch_authenticated(
                         .lock()
                         .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
                     let cur_now = state.clock.now_ms();
-                    let (resp, notify_opt) =
-                        mbox.poll_with_waiter(mailbox_id, after_seq, cur_now, wait_ms > 0)?;
+                    let (resp, notify_opt) = mbox.poll_with_waiter_for_client(
+                        mailbox_id,
+                        after_seq,
+                        cur_now,
+                        wait_ms > 0,
+                        Some(client_key),
+                    )?;
                     if wait_ms == 0 || !resp.envelopes.is_empty() {
                         return Ok(json_response(StatusCode::OK, &resp));
                     }
@@ -721,11 +925,14 @@ async fn dispatch_authenticated(
         if !rest.contains('/') && method == Method::POST {
             let env: SealedMailboxEnvelope = serde_json::from_slice(body)
                 .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let write_claim_hash =
+                parse_named_claim_token_header(headers, state.config.brand.header_write_claim)?;
             let mut mbox = state
                 .mailbox
                 .lock()
                 .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
-            let pushed = mbox.push(rest, env, now_ms)?;
+            let pushed =
+                mbox.push_with_context(rest, env, now_ms, Some(client_key), write_claim_hash)?;
             return Ok(json_response(StatusCode::CREATED, &pushed));
         }
     }
@@ -733,14 +940,35 @@ async fn dispatch_authenticated(
     Err(CoordError::NotFound)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_mailbox_ws_upgrade(
     state: Arc<SharedState>,
+    peer_addr: SocketAddr,
     req: Request<Incoming>,
     mailbox_id: String,
+    path: String,
     query: Option<&str>,
     now_ms: u64,
     conn_permit: Arc<OwnedSemaphorePermit>,
 ) -> Resp {
+    if let Err(err) = validate_mailbox_id(&mailbox_id) {
+        return error_response(&err);
+    }
+    if let Err(err) = check_relay_rate_limit(&state, peer_addr, req.headers(), now_ms) {
+        return error_response(&err);
+    }
+    let already_authenticated = match check_relay_upgrade_headers(
+        &state.config.hosting_mode,
+        &state.config.brand,
+        state.cert_verifier.as_ref(),
+        Some(state.spent_pow.as_ref()),
+        req.headers(),
+        &path,
+        now_ms,
+    ) {
+        Ok(flag) => flag,
+        Err(err) => return error_response(&err),
+    };
     let Some(ws_key) = req
         .headers()
         .get(header::SEC_WEBSOCKET_KEY)
@@ -752,16 +980,24 @@ fn handle_mailbox_ws_upgrade(
         ));
     };
 
+    let client_key =
+        extract_client_ip(peer_addr, req.headers(), state.config.trust_forwarded_for).to_string();
     let after_seq = parse_query_u64(query, "after_seq").unwrap_or(0);
-    let sub_result = {
-        let Ok(mut mbox) = state.mailbox.lock() else {
-            return error_response(&CoordError::Transport("mailbox lock poisoned".to_owned()));
+    // For native callers already authenticated via HTTP upgrade headers, subscribe eagerly so
+    // quota errors (`507`) surface immediately before 101 Switching Protocols.
+    let pre_subscribed = if already_authenticated {
+        let sub_result = {
+            let Ok(mut mbox) = state.mailbox.lock() else {
+                return error_response(&CoordError::Transport("mailbox lock poisoned".to_owned()));
+            };
+            mbox.subscribe_ws_for_client(&mailbox_id, after_seq, now_ms, Some(&client_key))
         };
-        mbox.subscribe_ws(&mailbox_id, after_seq, now_ms)
-    };
-    let (backlog, rx) = match sub_result {
-        Ok(pair) => pair,
-        Err(err) => return error_response(&err),
+        match sub_result {
+            Ok(pair) => Some(pair),
+            Err(err) => return error_response(&err),
+        }
+    } else {
+        None
     };
 
     let accept_key = derive_accept_key(ws_key.as_bytes());
@@ -772,7 +1008,17 @@ fn handle_mailbox_ws_upgrade(
         let _permit = conn_permit;
         match on_upgrade.await {
             Ok(upgraded) => {
-                serve_mailbox_ws(upgraded, backlog, rx, shutdown_rx).await;
+                serve_mailbox_ws(
+                    upgraded,
+                    state,
+                    mailbox_id,
+                    path,
+                    after_seq,
+                    client_key,
+                    pre_subscribed,
+                    shutdown_rx,
+                )
+                .await;
             }
             Err(err) => {
                 warn!(error = %err, "mailbox WebSocket upgrade failed");
@@ -831,6 +1077,7 @@ fn handle_relay_daemon_ws_upgrade(
         &state.config.hosting_mode,
         &state.config.brand,
         state.cert_verifier.as_ref(),
+        Some(state.spent_pow.as_ref()),
         req.headers(),
         &path,
         now_ms,
@@ -859,6 +1106,7 @@ fn handle_relay_daemon_ws_upgrade(
     let hosting_mode = state.config.hosting_mode.clone();
     let brand = state.config.brand;
     let cert_verifier = Arc::clone(&state.cert_verifier);
+    let spent_pow = Arc::clone(&state.spent_pow);
     let clock = Arc::clone(&state.clock);
     let shutdown_rx = state.shutdown_tx.subscribe();
 
@@ -872,6 +1120,7 @@ fn handle_relay_daemon_ws_upgrade(
                     hosting_mode,
                     brand,
                     cert_verifier,
+                    spent_pow,
                     clock,
                     slot_id,
                     path,
@@ -911,6 +1160,7 @@ fn handle_relay_client_ws_upgrade(
         &state.config.hosting_mode,
         &state.config.brand,
         state.cert_verifier.as_ref(),
+        Some(state.spent_pow.as_ref()),
         req.headers(),
         &path,
         now_ms,
@@ -935,6 +1185,7 @@ fn handle_relay_client_ws_upgrade(
     let hosting_mode = state.config.hosting_mode.clone();
     let brand = state.config.brand;
     let cert_verifier = Arc::clone(&state.cert_verifier);
+    let spent_pow = Arc::clone(&state.spent_pow);
     let clock = Arc::clone(&state.clock);
     let shutdown_rx = state.shutdown_tx.subscribe();
 
@@ -948,6 +1199,7 @@ fn handle_relay_client_ws_upgrade(
                     hosting_mode,
                     brand,
                     cert_verifier,
+                    spent_pow,
                     clock,
                     path,
                     already_authenticated,
@@ -970,13 +1222,122 @@ fn handle_relay_client_ws_upgrade(
         .expect("valid 101 Switching Protocols response")
 }
 
+async fn close_mailbox_ws_policy(ws: &mut WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>) {
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    let _ = ws
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Policy,
+            reason: "".into(),
+        })))
+        .await;
+    let _ = ws.close(None).await;
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn serve_mailbox_ws(
     upgraded: hyper::upgrade::Upgraded,
-    backlog: Vec<StoredMailboxEnvelope>,
-    mut rx: broadcast::Receiver<StoredMailboxEnvelope>,
+    state: Arc<SharedState>,
+    mailbox_id: String,
+    path: String,
+    after_seq: u64,
+    client_key: String,
+    pre_subscribed: Option<(
+        Vec<StoredMailboxEnvelope>,
+        broadcast::Receiver<StoredMailboxEnvelope>,
+    )>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
-    let mut ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, None).await;
+    // Strictly bound pre-auth and post-auth WebSocket frame/message sizes (never default 64 MiB!).
+    let max_ws_frame = state
+        .config
+        .max_body_bytes
+        .min(state.config.relay_limits.max_relay_frame_bytes)
+        .clamp(1024, 64 * 1024);
+    let mut ws_cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
+    ws_cfg.max_message_size = Some(max_ws_frame);
+    ws_cfg.max_frame_size = Some(max_ws_frame);
+    let mut ws =
+        WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(ws_cfg)).await;
+
+    let (backlog, mut rx) = match pre_subscribed {
+        Some(pair) => pair,
+        None => {
+            // Browser WebSocket first-frame JSON `Auth` within `auth_timeout_ms` (ADR 0029).
+            let deadline = Duration::from_millis(state.config.relay_limits.auth_timeout_ms);
+            let first = match tokio::time::timeout(deadline, ws.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                _ => {
+                    close_mailbox_ws_policy(&mut ws).await;
+                    return;
+                }
+            };
+            let auth_frame: RelayAuthFrame = match first {
+                Message::Text(text) => match serde_json::from_str(text.as_str()) {
+                    Ok(a) => a,
+                    Err(_) => {
+                        close_mailbox_ws_policy(&mut ws).await;
+                        return;
+                    }
+                },
+                Message::Binary(bytes) => {
+                    match RelayFrame::decode(
+                        &bytes,
+                        state.config.relay_limits.max_relay_frame_bytes,
+                    )
+                    .and_then(|f| {
+                        if f.stream_id != 0 || f.op != RelayOp::Auth {
+                            Err(CoordError::Unauthorized(
+                                "expected first-frame Auth".to_owned(),
+                            ))
+                        } else {
+                            RelayFrame::parse_auth(&f.payload)
+                        }
+                    }) {
+                        Ok(a) => a,
+                        Err(_) => {
+                            close_mailbox_ws_policy(&mut ws).await;
+                            return;
+                        }
+                    }
+                }
+                _ => {
+                    close_mailbox_ws_policy(&mut ws).await;
+                    return;
+                }
+            };
+            let now_ms = state.clock.now_ms();
+            if verify_relay_auth_frame(
+                &state.config.hosting_mode,
+                &state.config.brand,
+                state.cert_verifier.as_ref(),
+                Some(state.spent_pow.as_ref()),
+                &auth_frame,
+                &path,
+                now_ms,
+            )
+            .is_err()
+            {
+                close_mailbox_ws_policy(&mut ws).await;
+                return;
+            }
+            let sub = {
+                let Ok(mut mbox) = state.mailbox.lock() else {
+                    close_mailbox_ws_policy(&mut ws).await;
+                    return;
+                };
+                mbox.subscribe_ws_for_client(&mailbox_id, after_seq, now_ms, Some(&client_key))
+            };
+            match sub {
+                Ok(pair) => pair,
+                Err(_) => {
+                    close_mailbox_ws_policy(&mut ws).await;
+                    return;
+                }
+            }
+        }
+    };
+
     let mut last_sent_seq = 0u64;
 
     for item in backlog {

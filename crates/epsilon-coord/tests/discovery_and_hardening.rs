@@ -96,6 +96,8 @@ fn sample_info_json(ui_hosted: bool) -> Bytes {
         hosting_mode: "open".to_owned(),
         pow_difficulty_bits: Some(12),
         pow_ttl_ms: Some(120_000),
+        pow_large_body_threshold_bytes: None,
+        pow_large_body_extra_bits: None,
         relay: epsilon_coord::RelayConfig::default(),
         max_envelope_bytes: 65_536,
         max_mailbox_ttl_ms: 86_400_000,
