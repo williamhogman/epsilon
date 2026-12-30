@@ -24,7 +24,7 @@ mod tests_cli;
 mod tests_runtime;
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use epsilon_proto::{DirenvMode, SessionId, SwarmId};
@@ -247,13 +247,37 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             run_ssh_tui_command(args, ssh_key.as_deref()).await
         }
         Some(Commands::Run(args)) => run_prompt_command(&transport, args, json_out).await,
+        Some(Commands::Send(args)) => {
+            let conn = transport.connect().await?;
+            crate::agent::run_send_command(conn.client(), args, json_out).await
+        }
+        Some(Commands::Tree(args)) => {
+            let conn = transport.connect().await?;
+            crate::agent::run_tree_command(conn.client(), args, json_out).await
+        }
+        Some(Commands::Spawn(args)) => {
+            let conn = transport.connect().await?;
+            crate::agent::run_spawn_command(conn.client(), conn.is_remote(), args, json_out).await
+        }
+        Some(Commands::Digest(args)) => {
+            let conn = transport.connect().await?;
+            crate::agent::run_digest_command(conn.client(), args, json_out).await
+        }
         Some(Commands::Agent(args)) => {
             let conn = transport.connect().await?;
             crate::agent::run_agent_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Session(args)) => {
             let conn = transport.connect().await?;
-            run_session_cli_command(conn.client(), args, json_out).await
+            let res = run_session_command(conn.client(), args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note(
+                    "session",
+                    "epsilon agent {list,get,branches,compact}",
+                    json_out,
+                );
+            }
+            res
         }
         Some(Commands::Project(ProjectArgs {
             command: ProjectCommands::Init(init_args),
@@ -279,11 +303,27 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 ));
             }
             let conn = transport.connect().await?;
-            run_swarm_command(conn.client(), conn.is_remote(), args, json_out).await
+            let res = run_swarm_command(conn.client(), conn.is_remote(), args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note(
+                    "swarm",
+                    "epsilon tree | epsilon spawn --parent | epsilon send",
+                    json_out,
+                );
+            }
+            res
         }
         Some(Commands::UserAgent(args)) => {
             let conn = transport.connect().await?;
-            run_user_agent_command(conn.client(), args, json_out).await
+            let res = run_user_agent_command(conn.client(), args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note(
+                    "cos",
+                    "epsilon send / | epsilon digest | epsilon agent",
+                    json_out,
+                );
+            }
+            res
         }
         Some(Commands::Board(args)) => {
             let conn = transport.connect().await?;
@@ -709,184 +749,28 @@ pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-async fn run_session_cli_command(
-    client: &epsilon_daemon::RpcClient,
-    args: SessionCliArgs,
-    json_out: bool,
-) -> CliResult<()> {
-    match args.command {
-        SessionCliCommands::List { include_system } => {
-            let mut params = serde_json::Map::new();
-            if include_system {
-                params.insert("include_system".to_owned(), json!(true));
-            }
-            let val = client.call("session.list", Value::Object(params)).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let sessions = val
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if sessions.is_empty() {
-                    println!("no sessions");
-                } else {
-                    for item in sessions {
-                        let meta = item.get("meta").unwrap_or(item);
-                        let sid = meta
-                            .get("session_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        let model = meta
-                            .get("model")
-                            .and_then(|m| m.get("model"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        let state = item.get("state").and_then(Value::as_str).unwrap_or("idle");
-                        let title = meta
-                            .get("title")
-                            .or_else(|| meta.get("agent_name"))
-                            .or_else(|| meta.get("project_key"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("-");
-                        println!("{sid}\t{state}\tmodel={model}\t{title}");
-                    }
-                }
-            }
-            Ok(())
-        }
-        SessionCliCommands::Open {
-            session_id,
-            tail_limit,
-            before_entry_id,
-        } => {
-            let sid = resolve_session_id(session_id)?;
-            let limit = tail_limit.map(|n| n.get()).or((!json_out).then_some(0));
-            let val = session::open_snapshot(client, &sid, limit, before_entry_id).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let summary = val.get("session").unwrap_or(&val);
-                let model = summary
-                    .pointer("/model/model")
-                    .or_else(|| val.pointer("/meta/model/model"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                let state = summary
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .ok_or_else(|| CliError::Usage("session.open missing state".into()))?;
-                let total = val
-                    .get("total_entries")
-                    .or_else(|| summary.get("entries_count"))
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| CliError::Usage("session.open missing entry count".into()))?;
-                let mut line = format!("session {sid} state={state} model={model} entries={total}");
-                if tail_limit.is_some() {
-                    let entries = val["entries"]
-                        .as_array()
-                        .ok_or_else(|| CliError::Usage("session.open missing page".into()))?;
-                    line.push_str(&format!(" page_entries={}", entries.len()));
-                    if let Some(cursor) = val["next_before_id"].as_str() {
-                        line.push_str(&format!(" next_before_id={cursor}"));
-                    }
-                }
-                println!("{line}");
-            }
-            Ok(())
-        }
-        SessionCliCommands::Tree { session_id } => {
-            let sid = resolve_session_id(session_id)?;
-            let val = client
-                .call("session.tree", json!({ "session_id": sid }))
-                .await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let entries = val
-                    .get("entries")
-                    .and_then(Value::as_array)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if entries.is_empty() {
-                    println!("session {sid}: no tree entries");
-                } else {
-                    println!("session {sid}: {} tree entry/entries", entries.len());
-                    for entry in entries {
-                        let id = entry.get("id").and_then(Value::as_str).unwrap_or("-");
-                        let parent = entry
-                            .get("parent_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("root");
-                        println!("  {id} (parent={parent})");
-                    }
-                }
-            }
-            Ok(())
-        }
-        SessionCliCommands::Tools {
-            session,
-            tools,
-            persistent,
-            no_persistent,
-        } => {
-            run_session_command(
-                client,
-                SessionArgs {
-                    command: SessionCommands::Tools {
-                        session,
-                        tools,
-                        persistent,
-                        no_persistent,
-                    },
-                },
-                json_out,
-            )
-            .await
-        }
-        SessionCliCommands::Compact {
-            session,
-            keep_recent,
-            summary,
-            focus,
-        } => {
-            run_session_command(
-                client,
-                SessionArgs {
-                    command: SessionCommands::Compact {
-                        session,
-                        keep_recent,
-                        summary,
-                        focus,
-                    },
-                },
-                json_out,
-            )
-            .await
-        }
-        SessionCliCommands::Promote {
-            session_id,
-            swarm,
-            title,
-            project,
-        } => {
-            run_session_command(
-                client,
-                SessionArgs {
-                    command: SessionCommands::Promote {
-                        session_id,
-                        swarm,
-                        title,
-                        project,
-                    },
-                },
-                json_out,
-            )
-            .await
-        }
+/// Environment variable suppressing deprecation notices for compatibility aliases (`cos`, `swarm`,
+/// `session`).
+pub const ENV_EPSILON_SUPPRESS_DEPRECATION: &str = "EPSILON_SUPPRESS_DEPRECATION";
+
+/// Format a bounded deprecation notice for compatibility aliases (`[D88]`, ADR 0028).
+pub(crate) fn format_deprecated_alias_note(old_cmd: &str, replacement: &str) -> String {
+    format!(
+        "note: `epsilon {old_cmd}` is a compatibility alias; prefer `{replacement}` (set {ENV_EPSILON_SUPPRESS_DEPRECATION}=1 to silence)"
+    )
+}
+
+/// Emit a single concise deprecation line to `stderr` when running a compatibility alias in human
+/// mode (suppressed under `--json` or when `EPSILON_SUPPRESS_DEPRECATION` is set).
+pub(crate) fn emit_deprecated_alias_note(old_cmd: &str, replacement: &str, json_out: bool) {
+    if json_out || std::env::var_os(ENV_EPSILON_SUPPRESS_DEPRECATION).is_some() {
+        return;
     }
+    let _ = writeln!(
+        io::stderr(),
+        "{}",
+        format_deprecated_alias_note(old_cmd, replacement)
+    );
 }
 
 pub(crate) fn read_optional_text_or_file(

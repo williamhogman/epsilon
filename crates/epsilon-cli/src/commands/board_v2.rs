@@ -18,7 +18,6 @@ use super::board_routing::{
     extract_woken_members_from_post_response, format_board_routing_report,
     format_post_routing_lines, may_have_earlier_response,
 };
-use super::swarm::run_board_command_legacy;
 use super::{
     BoardArgs, BoardCommands, CliError, CliResult, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM,
     non_empty_env_string, print_json, read_optional_text_or_file, resolve_swarm_id,
@@ -292,21 +291,47 @@ pub(super) async fn run_board_v2_command(
                 ));
             }
             if kind.is_none() && thread.is_none() && !open_only {
-                return run_board_command_legacy(
-                    client,
-                    BoardArgs {
-                        command: BoardCommands::Tail {
-                            swarm,
-                            since,
-                            limit,
-                            kind,
-                            thread,
-                            open_only,
-                        },
-                    },
-                    json_out,
-                )
-                .await;
+                let swarm_id = resolve_swarm_id(swarm)?;
+                let mut params = json!({ "swarm_id": swarm_id });
+                if let Some(seq) = since
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("since_seq".to_owned(), json!(seq));
+                }
+                if let Some(n) = limit
+                    && let Some(obj) = params.as_object_mut()
+                {
+                    obj.insert("limit".to_owned(), json!(n));
+                }
+                let mut val = client.call("board.tail", params).await?;
+                if let Some(n) = limit
+                    && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)
+                    && arr.len() > n
+                {
+                    let drop_count = arr.len() - n;
+                    arr.drain(..drop_count);
+                }
+                if json_out {
+                    print_json(&val)?;
+                } else {
+                    let messages: Vec<BoardMessage> = val
+                        .get("messages")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value(v).ok())
+                        .unwrap_or_default();
+                    for msg in messages {
+                        let delegated_suffix = msg
+                            .delegated_by
+                            .as_deref()
+                            .map(|d| format!(" [delegated by {d}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "#{} [{}]{} {}",
+                            msg.seq, msg.from, delegated_suffix, msg.body
+                        );
+                    }
+                }
+                return Ok(());
             }
 
             let swarm_id = resolve_swarm_id(swarm)?;

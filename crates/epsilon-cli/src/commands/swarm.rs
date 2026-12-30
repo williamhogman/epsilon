@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use epsilon_daemon::{RpcClient, RpcClientError, RpcClientResult};
 use epsilon_proto::{
-    BoardMessage, DaemonEvent, DaemonRpcMethod, DirenvMode, EntryId, EventEnvelope, EventScope,
-    MemberState, ProjectRecord, ProjectSlugResolution, ReflectionPolicy, RpcError, SessionId,
-    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord,
-    WorkspaceMode,
+    DaemonEvent, DaemonRpcMethod, DirenvMode, EntryId, EventEnvelope, EventScope, MemberState,
+    ProjectRecord, ProjectSlugResolution, ReflectionPolicy, RpcError, SessionId, SwarmId,
+    SwarmMember, SwarmRoster, SwarmTreeNode, UserAgentPlacement, UserAgentRecord, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,10 +20,10 @@ use tokio::time::Instant;
 
 use super::board_v2::resolve_cli_board_sender;
 use super::{
-    BoardArgs, BoardCommands, CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT,
-    ENV_EPSILON_SWARM, ProjectArgs, ProjectCommands, SwarmArgs, SwarmCommands, UserAgentArgs,
-    UserAgentCommands, bool_toggle_pair, non_empty_env_string, print_json,
-    read_optional_text_or_file, resolve_local_workspace, resolve_requester, resolve_swarm_id,
+    CliError, CliResult, CliWorkspaceMode, ENV_EPSILON_AGENT, ENV_EPSILON_SWARM, ProjectArgs,
+    ProjectCommands, SwarmArgs, SwarmCommands, UserAgentArgs, UserAgentCommands, bool_toggle_pair,
+    non_empty_env_string, print_json, read_optional_text_or_file, resolve_local_workspace,
+    resolve_requester, resolve_swarm_id,
 };
 
 /// Resolve and fail-closed validate an optional `--prompt` / `--prompt-file` BEFORE creating a
@@ -1148,50 +1147,10 @@ pub fn format_swarm_wait_result(result: &SwarmWaitResult) -> String {
     out
 }
 
-/// Format a [`SwarmTreeNode`] hierarchy as a deterministic ASCII tree showing depth, state,
-/// model, workspace mode, branch, and session ID (`[D45]`, ADR 0014).
+/// Format a [`SwarmTreeNode`] hierarchy as a deterministic ASCII tree via the unified tree
+/// formatter in [`crate::agent`].
 pub fn format_swarm_tree(root: &SwarmTreeNode) -> String {
-    fn render_node(
-        node: &SwarmTreeNode,
-        prefix: &str,
-        is_root: bool,
-        is_last: bool,
-        out: &mut String,
-    ) {
-        let connector = if is_root {
-            ""
-        } else if is_last {
-            "`-- "
-        } else {
-            "|-- "
-        };
-        let branch = node.branch.as_deref().unwrap_or("-");
-        out.push_str(&format!(
-            "{prefix}{connector}{} [{}] depth={} model={} mode={:?} branch={} session={}\n",
-            node.name,
-            member_state_str(node.state),
-            node.depth,
-            node.model,
-            node.workspace_mode,
-            branch,
-            node.session_id
-        ));
-        let child_prefix = if is_root {
-            String::new()
-        } else if is_last {
-            format!("{prefix}    ")
-        } else {
-            format!("{prefix}|   ")
-        };
-        let len = node.children.len();
-        for (idx, child) in node.children.iter().enumerate() {
-            render_node(child, &child_prefix, false, idx + 1 == len, out);
-        }
-    }
-
-    let mut out = String::new();
-    render_node(root, "", true, true, &mut out);
-    out
+    crate::agent::format_swarm_tree_via_unified(root)
 }
 
 // -----------------------------------------------------------------------------
@@ -2099,154 +2058,6 @@ pub(super) async fn run_user_agent_command(
             } else {
                 print_json(&val)?;
             }
-        }
-    }
-    Ok(())
-}
-
-// -----------------------------------------------------------------------------
-// Board commands
-// -----------------------------------------------------------------------------
-
-pub(super) async fn run_board_command_legacy(
-    client: &RpcClient,
-    args: BoardArgs,
-    json_out: bool,
-) -> CliResult<()> {
-    match args.command {
-        BoardCommands::Post {
-            swarm,
-            from,
-            delegated_by,
-            to,
-            urgent,
-            file,
-            message,
-            ..
-        } => {
-            let swarm_id = resolve_swarm_id(swarm)?;
-            let sender = from
-                .or_else(|| non_empty_env_string(ENV_EPSILON_AGENT))
-                .unwrap_or_else(|| "user".to_owned());
-
-            let inline = if message.is_empty() {
-                None
-            } else {
-                Some(message.join(" "))
-            };
-            let body = match read_optional_text_or_file(inline, file.as_deref())? {
-                Some(text) if !text.trim().is_empty() => text,
-                _ => {
-                    return Err(CliError::Usage(
-                        "`epsilon board post` requires a non-empty message or `--file <path|->`"
-                            .to_owned(),
-                    ));
-                }
-            };
-
-            let mut params = json!({
-                "swarm_id": swarm_id,
-                "from": sender,
-                "body": body,
-                "urgent": urgent,
-            });
-            if let Some(obj) = params.as_object_mut() {
-                if !to.is_empty() {
-                    obj.insert("to".to_owned(), json!(to));
-                }
-                if let Some(ref d) = delegated_by {
-                    obj.insert("delegated_by".to_owned(), json!(d));
-                }
-            }
-
-            let val = client.call("board.post", params).await?;
-            if json_out {
-                print_json(&val)?;
-            } else if let Some(msg) = val
-                .get("message")
-                .and_then(|v| serde_json::from_value::<BoardMessage>(v.clone()).ok())
-            {
-                let delegated_suffix = msg
-                    .delegated_by
-                    .as_deref()
-                    .map(|d| format!(" [delegated by {d}]"))
-                    .unwrap_or_default();
-                println!("#{} from @{}{} posted", msg.seq, msg.from, delegated_suffix);
-                let woken = super::board_routing::extract_woken_members_from_post_response(&val);
-                let analysis = super::board_routing::analyze_post_routing(
-                    &msg.body,
-                    epsilon_proto::BoardEntryKind::Message,
-                    Some(&to),
-                    &msg.mentions,
-                    woken,
-                );
-                for line in super::board_routing::format_post_routing_lines(&analysis) {
-                    println!("{line}");
-                }
-            } else {
-                print_json(&val)?;
-            }
-        }
-        BoardCommands::Tail {
-            swarm,
-            since,
-            limit,
-            ..
-        } => {
-            if limit == Some(0) {
-                return Err(CliError::Usage(
-                    "`--limit` / `-n` must be greater than 0".to_owned(),
-                ));
-            }
-            let swarm_id = resolve_swarm_id(swarm)?;
-            let mut params = json!({ "swarm_id": swarm_id });
-            if let Some(seq) = since
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("since_seq".to_owned(), json!(seq));
-            }
-            if let Some(n) = limit
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("limit".to_owned(), json!(n));
-            }
-            let mut val = client.call("board.tail", params).await?;
-            if let Some(n) = limit
-                && let Some(arr) = val.get_mut("messages").and_then(Value::as_array_mut)
-                && arr.len() > n
-            {
-                let drop_count = arr.len() - n;
-                arr.drain(..drop_count);
-            }
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let messages: Vec<BoardMessage> = val
-                    .get("messages")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default();
-                for msg in messages {
-                    let delegated_suffix = msg
-                        .delegated_by
-                        .as_deref()
-                        .map(|d| format!(" [delegated by {d}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "#{} [{}]{} {}",
-                        msg.seq, msg.from, delegated_suffix, msg.body
-                    );
-                }
-            }
-        }
-        BoardCommands::Get { .. }
-        | BoardCommands::Resolve { .. }
-        | BoardCommands::Threads { .. }
-        | BoardCommands::Open { .. }
-        | BoardCommands::Routing { .. } => {
-            return Err(CliError::Usage(
-                "board v2 subcommand pending implementation".to_owned(),
-            ));
         }
     }
     Ok(())

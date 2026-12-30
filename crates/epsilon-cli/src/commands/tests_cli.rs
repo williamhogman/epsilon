@@ -966,7 +966,7 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
     .expect("parse session tools --no-persistent");
     match sess_tools.command {
         Some(Commands::Session(args)) => match args.command {
-            SessionCliCommands::Tools {
+            SessionCommands::Tools {
                 persistent,
                 no_persistent,
                 ..
@@ -974,7 +974,7 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
                 assert!(!persistent);
                 assert!(no_persistent);
             }
-            other => panic!("expected SessionCliCommands::Tools, got {other:?}"),
+            other => panic!("expected SessionCommands::Tools, got {other:?}"),
         },
         other => panic!("expected Session, got {other:?}"),
     }
@@ -2153,7 +2153,7 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
         match cli.command {
             Some(Commands::Agent(args)) => match args.command {
                 AgentCommands::Spawn(spawn) => {
-                    assert_eq!(spawn.workspace, expected);
+                    assert_eq!(spawn.workspace, Some(expected));
                     assert_eq!(spawn.name.as_deref(), Some("chief-of-staff"));
                     assert_eq!(
                         spawn.skills,
@@ -2167,14 +2167,14 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
 
                     let payload = build_agent_spawn_params(&spawn).expect("build payload");
                     assert_eq!(payload["kind"], "solo");
+                    assert_eq!(payload["parent"], "mesh");
                     assert_eq!(payload["workspace_mode"], raw_mode);
                     assert_eq!(
                         payload["skills"],
                         serde_json::json!(["builtin:chief-of-staff", "global:review"])
                     );
                     assert_eq!(payload["pinned_node"], "dev-box");
-                    assert_eq!(payload["persistent_mode"], true);
-                    assert_eq!(payload["start"], false);
+                    assert_eq!(payload["persistent"], true);
                 }
                 other => panic!("expected AgentCommands::Spawn, got {other:?}"),
             },
@@ -2878,10 +2878,10 @@ fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_syste
         .expect("parse session list --include-system");
     match cli.command {
         Some(Commands::Session(s)) => match s.command {
-            SessionCliCommands::List { include_system } => {
+            SessionCommands::List { include_system } => {
                 assert!(include_system);
             }
-            other => panic!("expected SessionCliCommands::List, got {other:?}"),
+            other => panic!("expected SessionCommands::List, got {other:?}"),
         },
         other => panic!("expected Commands::Session, got {other:?}"),
     }
@@ -2889,10 +2889,10 @@ fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_syste
     let cli = parse_cli_from(["epsilon", "session", "list"]).expect("parse session list default");
     match cli.command {
         Some(Commands::Session(s)) => match s.command {
-            SessionCliCommands::List { include_system } => {
+            SessionCommands::List { include_system } => {
                 assert!(!include_system);
             }
-            other => panic!("expected SessionCliCommands::List, got {other:?}"),
+            other => panic!("expected SessionCommands::List, got {other:?}"),
         },
         other => panic!("expected Commands::Session, got {other:?}"),
     }
@@ -4317,4 +4317,274 @@ fn cli_global_json_works_before_and_after_subcommands_and_cache_is_retired() {
         err.to_string().contains("cache"),
         "expected clap error mentioning `cache`, got: {err}"
     );
+}
+
+#[test]
+fn parse_flagship_send_all_target_forms_flags_and_hyphenated_prose() {
+    for target in [
+        "/",
+        "root",
+        "cos",
+        "/epsilon",
+        "/epsilon/lib/maker-1",
+        "..",
+        ".",
+        "./child",
+        "@sibling",
+        "id:sess-1",
+        "sess-1",
+        "maker-1",
+    ] {
+        let cli = parse_cli_from(["epsilon", "send", target, "hello", "world"])
+            .unwrap_or_else(|e| panic!("failed to parse target '{target}': {e}"));
+        match cli.command {
+            Some(Commands::Send(args)) => {
+                assert_eq!(args.target, target);
+                assert_eq!(args.message, vec!["hello", "world"]);
+                assert!(!args.no_wait);
+                assert_eq!(args.timeout_ms, crate::agent::DEFAULT_SEND_TIMEOUT_MS);
+            }
+            other => panic!("expected Commands::Send, got {other:?}"),
+        }
+    }
+
+    // Hyphenated prose after `--`
+    let dashed = parse_cli_from(["epsilon", "send", "/", "--", "check", "--all", "-v"])
+        .expect("send with -- hyphenated prose");
+    match dashed.command {
+        Some(Commands::Send(args)) => {
+            assert_eq!(args.target, "/");
+            assert_eq!(args.message, vec!["check", "--all", "-v"]);
+        }
+        other => panic!("expected Commands::Send, got {other:?}"),
+    }
+
+    // All optional flags
+    let flagged = parse_cli_from([
+        "epsilon",
+        "send",
+        "/proj/worker",
+        "--no-wait",
+        "--steer",
+        "--urgent",
+        "--board",
+        "--timeout-ms",
+        "30000",
+        "--expected-epoch",
+        "7",
+        "--delegated-by",
+        "coordinator",
+        "--file",
+        "-",
+    ])
+    .expect("send with full flag set");
+    match flagged.command {
+        Some(Commands::Send(args)) => {
+            assert_eq!(args.target, "/proj/worker");
+            assert!(args.no_wait);
+            assert!(args.steer);
+            assert!(!args.follow_up);
+            assert!(args.urgent);
+            assert!(args.board);
+            assert_eq!(args.timeout_ms, 30_000);
+            assert_eq!(args.expected_epoch, Some(7));
+            assert_eq!(args.delegated_by.as_deref(), Some("coordinator"));
+            assert_eq!(args.file.as_deref(), Some("-"));
+            assert!(args.message.is_empty());
+        }
+        other => panic!("expected Commands::Send, got {other:?}"),
+    }
+
+    // Follow-up mode
+    let follow_up = parse_cli_from(["epsilon", "send", "@peer", "--follow-up", "after", "turn"])
+        .expect("send --follow-up");
+    match follow_up.command {
+        Some(Commands::Send(args)) => {
+            assert!(args.follow_up);
+            assert!(!args.steer);
+            assert_eq!(args.message, vec!["after", "turn"]);
+        }
+        other => panic!("expected Commands::Send, got {other:?}"),
+    }
+
+    // Invalid mutually exclusive or out-of-range flag combinations fail closed at parse time
+    for invalid in [
+        vec!["epsilon", "send", "/", "--wait", "--no-wait", "hi"],
+        vec!["epsilon", "send", "/", "--steer", "--follow-up", "hi"],
+        vec!["epsilon", "send", "/", "--timeout-ms", "500", "hi"],
+        vec!["epsilon", "send", "/", "--timeout-ms", "700000", "hi"],
+    ] {
+        assert!(
+            parse_cli_from(&invalid).is_err(),
+            "expected clap error for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn parse_top_level_tree_spawn_digest_and_complete_agent_subcommands() {
+    // Top-level `epsilon tree`
+    let tree = parse_cli_from([
+        "epsilon",
+        "tree",
+        "/epsilon",
+        "--project",
+        "epsilon",
+        "--swarm",
+        "sw-1",
+    ])
+    .expect("parse top-level tree");
+    match tree.command {
+        Some(Commands::Tree(args)) => {
+            assert_eq!(args.target.as_deref(), Some("/epsilon"));
+            assert_eq!(args.project.as_deref(), Some("epsilon"));
+            assert_eq!(args.swarm.as_deref(), Some("sw-1"));
+        }
+        other => panic!("expected Commands::Tree, got {other:?}"),
+    }
+
+    // Top-level `epsilon spawn --parent` with new tree flags
+    let spawn = parse_cli_from([
+        "epsilon",
+        "spawn",
+        "--parent",
+        "/epsilon",
+        "--name",
+        "maker-3",
+        "--memory",
+        "--privacy",
+        "owner_private",
+        "--ephemeral",
+        "--new-board",
+        "--workspace",
+        "worktree",
+        "--brief",
+        "implement PR 3",
+    ])
+    .expect("parse top-level spawn --parent");
+    match spawn.command {
+        Some(Commands::Spawn(args)) => {
+            assert_eq!(args.parent.as_deref(), Some("/epsilon"));
+            assert_eq!(args.name.as_deref(), Some("maker-3"));
+            assert!(args.memory);
+            assert_eq!(
+                args.privacy,
+                Some(crate::agent::CliPrivacyBoundary::OwnerPrivate)
+            );
+            assert!(args.ephemeral);
+            assert!(args.new_board);
+            assert_eq!(args.workspace, Some(CliWorkspaceMode::Worktree));
+            assert_eq!(args.brief.as_deref(), Some("implement PR 3"));
+        }
+        other => panic!("expected Commands::Spawn, got {other:?}"),
+    }
+
+    // Top-level `epsilon digest`
+    let digest = parse_cli_from([
+        "epsilon",
+        "digest",
+        "/epsilon",
+        "--project",
+        "epsilon",
+        "--no-memory",
+    ])
+    .expect("parse top-level digest");
+    match digest.command {
+        Some(Commands::Digest(args)) => {
+            assert_eq!(args.target.as_deref(), Some("/epsilon"));
+            assert_eq!(args.project.as_deref(), Some("epsilon"));
+            assert!(args.no_memory);
+        }
+        other => panic!("expected Commands::Digest, got {other:?}"),
+    }
+
+    // Full `epsilon agent` subcommands
+    for argv in [
+        vec!["epsilon", "agent", "send", "/", "hello"],
+        vec!["epsilon", "agent", "digest", "/", "--no-memory"],
+        vec![
+            "epsilon",
+            "agent",
+            "kill",
+            "/epsilon/maker-3",
+            "--recursive",
+            "--force",
+            "--reason",
+            "done",
+        ],
+        vec!["epsilon", "agent", "archive", "/epsilon/maker-3"],
+        vec![
+            "epsilon",
+            "agent",
+            "archive",
+            "/epsilon/maker-3",
+            "--unarchive",
+        ],
+        vec![
+            "epsilon",
+            "agent",
+            "migrate",
+            "/epsilon",
+            "--pin",
+            "node-2",
+            "--expected-epoch",
+            "3",
+        ],
+        vec!["epsilon", "agent", "model", "/", "gemini-4-pro"],
+        vec!["epsilon", "agent", "branches", "/"],
+        vec![
+            "epsilon",
+            "agent",
+            "switch-branch",
+            "/",
+            "entry-001",
+            "--summary",
+            "rewind",
+        ],
+        vec![
+            "epsilon",
+            "agent",
+            "compact",
+            "/",
+            "--keep-recent",
+            "12",
+            "--summary",
+            "checkpoint",
+            "--focus",
+            "cli",
+        ],
+    ] {
+        let parsed =
+            parse_cli_from(&argv).unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert!(
+            matches!(parsed.command, Some(Commands::Agent(_))),
+            "expected Commands::Agent for {argv:?}"
+        );
+    }
+}
+
+#[test]
+fn top_level_and_flagship_subcommand_help_have_zero_internal_citations() {
+    use clap::CommandFactory;
+
+    let cmd = Cli::command();
+    let mut help_texts = vec![(
+        "top-level".to_owned(),
+        cmd.clone().render_long_help().to_string(),
+    )];
+    for name in ["send", "tree", "spawn", "digest", "agent"] {
+        let sub = cmd
+            .find_subcommand(name)
+            .unwrap_or_else(|| panic!("missing top-level subcommand '{name}'"));
+        help_texts.push((name.to_owned(), sub.clone().render_long_help().to_string()));
+    }
+
+    for (label, text) in help_texts {
+        for forbidden in ["[D", "ADR ", "PR-", "OPP-"] {
+            assert!(
+                !text.contains(forbidden),
+                "{label} --help leaked internal citation '{forbidden}':\n{text}"
+            );
+        }
+    }
 }
