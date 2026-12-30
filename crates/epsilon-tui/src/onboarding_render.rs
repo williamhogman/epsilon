@@ -695,7 +695,7 @@ fn push_stage2_lines(
     )));
     lines.push(Line::from(Span::styled(
         truncate_chars(
-            &format!("Registered projects: {}", state.projects.len()),
+            &format!("Registered projects: {}", state.projects().len()),
             width,
         ),
         Style::default().fg(Color::DarkGray),

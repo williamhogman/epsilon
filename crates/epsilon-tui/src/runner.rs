@@ -823,7 +823,7 @@ async fn dispatch_one_action<T: TuiTransport>(
                     } else if let Some(model_val) = val.get("model").cloned()
                         && let Ok(updated) = serde_json::from_value::<ModelConfig>(model_val)
                     {
-                        state.model_config = updated;
+                        state.ui_model.state_mut().model_config = updated;
                     }
                 }
                 Err(err) => {
@@ -1661,9 +1661,9 @@ fn apply_inbox_list_response(state: &mut AppState, val: Value) {
         return;
     }
 
-    let pending_count = state.pending_approvals_count;
+    let pending_count = state.pending_approvals_count();
     let approval_summary: Vec<String> = state
-        .inbox_approvals
+        .inbox_approvals()
         .iter()
         .filter(|a| a.status == ApprovalStatus::Pending)
         .take(4)

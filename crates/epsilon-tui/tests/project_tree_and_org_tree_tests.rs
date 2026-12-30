@@ -649,9 +649,7 @@ fn project_tree_keybindings_drive_ui_model_intents_and_direct_jumps() {
 fn swarm_overlay_org_tree_summary_bar_role_badges_live_glyphs_and_retired_toggle() {
     let mut state = AppState::new(ConnectionTarget::Local);
     let remote_peer = PeerId::from("peer-gpu-9");
-    state
-        .peer_labels
-        .insert(remote_peer.clone(), "gpu-box".to_owned());
+
     state
         .ui_model
         .state_mut()

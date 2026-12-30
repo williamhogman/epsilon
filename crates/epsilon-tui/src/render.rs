@@ -7,7 +7,10 @@ use epsilon_proto::{
     AgentDisposition, InboxTier, MemberState, PrivacyBoundary, PromptMode, SessionState,
     SystemNoticeKind, WorkspaceMode, is_forbidden_bidi_or_invisible,
 };
-use epsilon_ui_model::{IuiBlockView, IuiTextSegment, SidebarFilterMode, split_iui_segments};
+use epsilon_ui_model::{
+    AssistantTurnView, BashBlockView, ImageMarkerView, IuiBlockView, IuiTextSegment,
+    SidebarFilterMode, TurnArtifactItem, WebTranscriptItem, split_iui_segments,
+};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -19,9 +22,8 @@ use crate::onboarding_render::{
     push_onboarding_empty_transcript_lines, render_inbox_empty_state, render_onboarding_overlay,
 };
 use crate::state::{
-    ActiveView, AgentTreeNavRow, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem,
-    ProjectTreeNavRow, SessionsNavigatorMode, SwarmBoardTab, TranscriptItem, TuiArtifactItem,
-    member_state_label, session_state_label, thinking_level_label,
+    ActiveView, AgentTreeNavRow, AppState, ProjectTreeNavRow, SessionsNavigatorMode, SwarmBoardTab,
+    TuiArtifactItem, member_state_label, session_state_label, thinking_level_label,
 };
 use crate::transport::ConnectionStatus;
 
@@ -186,9 +188,10 @@ fn render_connection_banner(frame: &mut Frame<'_>, area: Rect, state: &AppState)
 
 fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let ui_state = state.ui_model.state();
 
-    if state.transcript.is_empty() {
-        let project = state
+    if ui_state.transcript.is_empty() && ui_state.turn_artifacts.is_empty() {
+        let project = ui_state
             .session_meta
             .as_ref()
             .map(|m| m.workspace_path.as_str())
@@ -197,16 +200,22 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         push_onboarding_empty_transcript_lines(
             &mut lines,
             &onboarding,
-            state.ui_model.state().daemon_info.is_some(),
+            ui_state.daemon_info.is_some(),
             project,
             area.width as usize,
         );
     } else {
-        for (idx, item) in state.transcript.iter().enumerate() {
+        for (idx, item) in ui_state.transcript.iter().enumerate() {
             if idx > 0 {
                 lines.push(Line::default());
             }
             push_transcript_item_lines(&mut lines, item, state, area.width);
+        }
+        for artifact in &ui_state.turn_artifacts {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
+            push_turn_artifact_lines(&mut lines, artifact, state);
         }
     }
 
@@ -222,14 +231,65 @@ fn render_transcript(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(paragraph.scroll((scroll_y, 0)), area);
 }
 
+fn push_turn_artifact_lines(
+    lines: &mut Vec<Line<'static>>,
+    artifact: &TurnArtifactItem,
+    state: &AppState,
+) {
+    let count_suffix = if artifact.file_count > 1 {
+        format!(" ({} files)", artifact.file_count)
+    } else {
+        String::new()
+    };
+    if let Some((index, label, is_snapshot)) = state.badge_for_card_id(&artifact.card_id) {
+        let clean_label = sanitize_tui_single_line(&label);
+        let badge_color = if is_snapshot {
+            Color::Yellow
+        } else {
+            Color::Cyan
+        };
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("[{index}] "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{clean_label}{count_suffix}"),
+                Style::default().fg(badge_color),
+            ),
+            Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
+        ]));
+    } else {
+        let clean_card_id = sanitize_tui_single_line(&artifact.card_id);
+        let clean_title = sanitize_tui_single_line(&artifact.title);
+        lines.push(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                format!("[{clean_card_id}] "),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{clean_title} · snap{count_suffix}"),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
+        ]));
+    }
+}
+
 fn push_transcript_item_lines(
     lines: &mut Vec<Line<'static>>,
-    item: &TranscriptItem,
+    item: &WebTranscriptItem,
     state: &AppState,
     available_width: u16,
 ) {
     match item {
-        TranscriptItem::UserMessage { text, mode, .. } => {
+        WebTranscriptItem::UserMessage { text, mode, .. } => {
             let mode_tag = match mode {
                 PromptMode::Normal => None,
                 PromptMode::Steer => Some("[steer] "),
@@ -266,64 +326,15 @@ fn push_transcript_item_lines(
             }
             push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(text));
         }
-        TranscriptItem::AssistantTurn(turn) => {
+        WebTranscriptItem::AssistantTurn(turn) => {
             push_assistant_turn_lines(lines, turn, state, available_width);
             push_inline_artifact_badges_line(lines, &state.inline_badges_for_text(&turn.text));
         }
-        TranscriptItem::CardRef {
-            card_id,
-            title,
-            file_count,
-            ..
-        } => {
-            let count_suffix = match file_count {
-                Some(n) if *n > 1 => format!(" ({n} files)"),
-                _ => String::new(),
-            };
-            if let Some((index, label, is_snapshot)) = state.badge_for_card_id(card_id) {
-                let clean_label = sanitize_tui_single_line(&label);
-                let badge_color = if is_snapshot {
-                    Color::Yellow
-                } else {
-                    Color::Cyan
-                };
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("[{index}] "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{clean_label}{count_suffix}"),
-                        Style::default().fg(badge_color),
-                    ),
-                    Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
-                ]));
-            } else {
-                let clean_card_id = sanitize_tui_single_line(card_id);
-                let raw_title = title.as_deref().unwrap_or(card_id.as_str());
-                let clean_title = sanitize_tui_single_line(raw_title);
-                lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("[{clean_card_id}] "),
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        format!("{clean_title} · snap{count_suffix}"),
-                        Style::default().fg(Color::Yellow),
-                    ),
-                    Span::styled("  [Ctrl+F]", Style::default().fg(Color::DarkGray)),
-                ]));
-            }
+        WebTranscriptItem::BashBlock(block) => {
+            push_bash_block_lines(lines, block, state.default_bash_collapsed);
         }
-        TranscriptItem::BashBlock(block) => push_bash_block_lines(lines, block),
-        TranscriptItem::ImageAttachment(img) => push_image_marker_lines(lines, img),
-        TranscriptItem::SystemNotice {
+        WebTranscriptItem::ImageAttachment(img) => push_image_marker_lines(lines, img),
+        WebTranscriptItem::SystemNotice {
             kind, source, body, ..
         } => {
             let kind_label = match kind {
@@ -342,7 +353,7 @@ fn push_transcript_item_lines(
                 Span::styled(body.clone(), Style::default().fg(Color::Gray)),
             ]));
         }
-        TranscriptItem::Compaction {
+        WebTranscriptItem::Compaction {
             summary,
             replaces_through_id,
             ..
@@ -364,7 +375,7 @@ fn push_transcript_item_lines(
                 }
             }
         }
-        TranscriptItem::BranchSummary {
+        WebTranscriptItem::BranchSummary {
             summary,
             abandoned_head_id,
             ..
@@ -380,7 +391,7 @@ fn push_transcript_item_lines(
                 )));
             }
         }
-        TranscriptItem::ModelChange { model, .. } => {
+        WebTranscriptItem::ModelChange { model, .. } => {
             let badges = format_server_tool_badges(model);
             let badge_suffix = if badges.is_empty() {
                 String::new()
@@ -396,7 +407,7 @@ fn push_transcript_item_lines(
                 Style::default().fg(Color::DarkGray),
             )));
         }
-        TranscriptItem::Cancelled { reason, .. } => {
+        WebTranscriptItem::Cancelled { reason, .. } => {
             let suffix = reason
                 .as_deref()
                 .map(|r| format!(": {r}"))
@@ -408,7 +419,7 @@ fn push_transcript_item_lines(
                     .add_modifier(Modifier::BOLD),
             )));
         }
-        TranscriptItem::Error { message } => {
+        WebTranscriptItem::TurnError { message } => {
             let style = Style::default().fg(Color::Red).add_modifier(Modifier::BOLD);
             for (line_idx, raw_line) in message.split('\n').enumerate() {
                 if line_idx == 0 {
@@ -429,7 +440,7 @@ fn push_transcript_item_lines(
 
 fn push_assistant_turn_lines(
     lines: &mut Vec<Line<'static>>,
-    turn: &AssistantTurnItem,
+    turn: &AssistantTurnView,
     state: &AppState,
     available_width: u16,
 ) {
@@ -438,7 +449,12 @@ fn push_assistant_turn_lines(
         let thought_style = Style::default()
             .fg(Color::DarkGray)
             .add_modifier(Modifier::ITALIC);
-        if thought.collapsed {
+        let collapsed = if thought.user_toggled {
+            thought.collapsed
+        } else {
+            state.default_thoughts_collapsed
+        };
+        if collapsed {
             lines.push(Line::from(Span::styled(
                 format!("  ▸ thought ({count} lines) [Ctrl+T]"),
                 thought_style,
@@ -533,7 +549,7 @@ fn push_assistant_turn_lines(
 
 fn find_iui_block_for_turn<'a>(
     blocks: &'a [IuiBlockView],
-    turn: &AssistantTurnItem,
+    turn: &AssistantTurnView,
     block_index: usize,
 ) -> Option<&'a IuiBlockView> {
     if turn.streaming {
@@ -588,8 +604,17 @@ fn push_markdown_text_lines(lines: &mut Vec<Line<'static>>, text: &str, trailing
     }
 }
 
-fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) {
-    let glyph = if block.collapsed { "▸" } else { "▾" };
+fn push_bash_block_lines(
+    lines: &mut Vec<Line<'static>>,
+    block: &BashBlockView,
+    default_collapsed: bool,
+) {
+    let collapsed = if block.user_toggled {
+        block.collapsed
+    } else {
+        default_collapsed
+    };
+    let glyph = if collapsed { "▸" } else { "▾" };
     let (badge_text, badge_style) = if block.skipped {
         ("[skipped]".to_owned(), Style::default().fg(Color::Yellow))
     } else if block.running {
@@ -618,7 +643,11 @@ fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) 
             Style::default().fg(Color::DarkGray),
         ),
         Span::styled(
-            block.command.clone(),
+            if block.command.is_empty() {
+                "(bash)".to_owned()
+            } else {
+                block.command.clone()
+            },
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
@@ -634,8 +663,8 @@ fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) 
         ));
     }
 
-    let line_count = block.output_line_count();
-    if block.collapsed && line_count > 0 {
+    let line_count = block.line_count();
+    if collapsed && line_count > 0 {
         header_spans.push(Span::styled(
             format!(" ({line_count} lines, Ctrl+O)"),
             Style::default().fg(Color::DarkGray),
@@ -643,7 +672,7 @@ fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) 
     }
     lines.push(Line::from(header_spans));
 
-    if !block.collapsed {
+    if !collapsed {
         if !block.stdout.is_empty() {
             for out_line in block.stdout.lines() {
                 lines.push(Line::from(Span::styled(
@@ -680,7 +709,7 @@ fn push_bash_block_lines(lines: &mut Vec<Line<'static>>, block: &BashBlockItem) 
     }
 }
 
-fn push_image_marker_lines(lines: &mut Vec<Line<'static>>, img: &ImageMarkerItem) {
+fn push_image_marker_lines(lines: &mut Vec<Line<'static>>, img: &ImageMarkerView) {
     let target = img.path.as_deref().unwrap_or("inline");
     let status = if img.skipped {
         " [skipped]".to_owned()
@@ -838,12 +867,13 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     }
 
     let mut segments: Vec<String> = Vec::with_capacity(8);
-    segments.push(state.model_config.model.clone());
+    let model_cfg = state.model_config();
+    segments.push(model_cfg.model.clone());
     segments.push(format!(
         "think:{}",
-        thinking_level_label(state.model_config.thinking_level)
+        thinking_level_label(model_cfg.thinking_level)
     ));
-    let tool_badges = format_server_tool_badges(&state.model_config);
+    let tool_badges = format_server_tool_badges(model_cfg);
     if !tool_badges.is_empty() {
         segments.push(tool_badges);
     }
@@ -902,9 +932,9 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         {
             segments.push(format!("[mesh:{}]", cb.aggregate_spent_total));
         }
-    } else if !state.cross_node_budgets.is_empty() {
+    } else if !state.cross_node_budgets().is_empty() {
         let total: u64 = state
-            .cross_node_budgets
+            .cross_node_budgets()
             .iter()
             .fold(0u64, |acc, b| acc.saturating_add(b.aggregate_spent_total));
         if total > 0 {
@@ -912,8 +942,8 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         }
     }
 
-    if !state.mesh_nodes.is_empty() {
-        segments.push(format!("mesh:{} nodes", state.mesh_nodes.len()));
+    if !state.mesh_nodes().is_empty() {
+        segments.push(format!("mesh:{} nodes", state.mesh_nodes().len()));
     }
     let inbox_open = state.inbox_active_count();
     if inbox_open > 0 {
@@ -932,8 +962,8 @@ fn render_status_bar(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
         segments.push("solo".to_owned());
     }
 
-    if state.session_state != SessionState::Idle {
-        segments.push(format!("[{}]", session_state_label(state.session_state)));
+    if state.session_state() != SessionState::Idle {
+        segments.push(format!("[{}]", session_state_label(state.session_state())));
     }
 
     let bar_text = format!(" {} ", segments.join(" | "));
@@ -1247,7 +1277,7 @@ fn render_swarm_roster(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
                 Some(branch) => format!("{ws_mode}:{}", sanitize_tui_single_line(branch)),
                 None => ws_mode.to_owned(),
             };
-            let active_marker = if state.active_session_id.as_ref() == Some(&tree_row.session_id) {
+            let active_marker = if state.active_session_id() == Some(&tree_row.session_id) {
                 "*"
             } else {
                 " "
@@ -1856,7 +1886,7 @@ fn render_project_tree_row(
             } else {
                 String::new()
             };
-            let active_star = if state.active_session_id.as_ref() == Some(&agent.session_id) {
+            let active_star = if state.active_session_id() == Some(&agent.session_id) {
                 "*"
             } else {
                 ""
@@ -2429,7 +2459,7 @@ fn render_inbox_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 }
 
 fn format_token_usage(state: &AppState) -> String {
-    let usage = state.token_usage;
+    let usage = state.token_usage();
     let total = if usage.total_tokens > 0 {
         usage.total_tokens
     } else {

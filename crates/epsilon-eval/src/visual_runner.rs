@@ -206,9 +206,9 @@ fn scenario_tui_budget_activity_no_clip() -> Result<u64, String> {
         let mut state = AppState::new(ConnectionTarget::Local);
         let mut mc = ModelConfig::new("gpt-5");
         mc.thinking_level = ThinkingLevel::High;
-        state.model_config = mc;
-        state.session_state = SessionState::Streaming;
-        state.token_usage = TokenUsage {
+        state.ui_model.state_mut().model_config = mc;
+        state.ui_model.state_mut().session_state = SessionState::Streaming;
+        state.ui_model.state_mut().total_usage = TokenUsage {
             prompt_tokens: 12_400,
             output_tokens: 1_850,
             total_tokens: 14_250,

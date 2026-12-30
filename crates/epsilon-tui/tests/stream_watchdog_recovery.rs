@@ -5,7 +5,7 @@ use epsilon_proto::{
     AssistantPart, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, FaultClass,
     ModelConfig, SessionEntry, SessionId, SessionMeta, SessionState,
 };
-use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, TranscriptItem};
+use epsilon_tui::{AppState, ConnectionTarget, SessionSnapshot, WebTranscriptItem};
 use serde_json::json;
 
 fn sample_meta_entry(sid: &SessionId, head_id: Option<&EntryId>) -> SessionEntry {
@@ -61,11 +61,11 @@ fn tui_daemon_snapshot_catch_up_without_top_level_meta_applies_and_clears_frozen
             delta: "frozen partial".to_owned(),
         },
     }));
-    assert_eq!(app.session_state, SessionState::Streaming);
+    assert_eq!(app.session_state(), SessionState::Streaming);
     assert_eq!(app.last_seq(&scope), 40);
-    assert!(app.transcript.iter().any(|item| matches!(
+    assert!(app.transcript().iter().any(|item| matches!(
         item,
-        TranscriptItem::AssistantTurn(turn) if turn.streaming && turn.text == "frozen partial"
+        WebTranscriptItem::AssistantTurn(turn) if turn.streaming && turn.text == "frozen partial"
     )));
 
     // Exact daemon `build_snapshot_consistent` JSON shape:
@@ -117,26 +117,26 @@ fn tui_daemon_snapshot_catch_up_without_top_level_meta_applies_and_clears_frozen
         "daemon SnapshotCatchUp JSON without top-level meta must apply cleanly"
     );
 
-    assert_eq!(app.session_state, SessionState::Idle);
+    assert_eq!(app.session_state(), SessionState::Idle);
     assert_eq!(app.last_seq(&scope), 55);
     assert!(
-        !app.transcript
+        !app.transcript()
             .iter()
-            .any(|item| matches!(item, TranscriptItem::AssistantTurn(turn) if turn.streaming)),
+            .any(|item| matches!(item, WebTranscriptItem::AssistantTurn(turn) if turn.streaming)),
         "frozen streaming spinner/turn must be cleared after catch-up"
     );
     assert!(
-        app.transcript.iter().any(|item| matches!(
+        app.transcript().iter().any(|item| matches!(
             item,
-            TranscriptItem::AssistantTurn(turn)
+            WebTranscriptItem::AssistantTurn(turn)
                 if !turn.streaming && turn.text == "Recovered final answer"
         )),
         "transcript must reflect recovered committed turn"
     );
     assert!(
-        !app.transcript.iter().any(|item| matches!(
+        !app.transcript().iter().any(|item| matches!(
             item,
-            TranscriptItem::AssistantTurn(turn) if turn.text.contains("frozen partial")
+            WebTranscriptItem::AssistantTurn(turn) if turn.text.contains("frozen partial")
         )),
         "frozen partial text must not linger after catch-up"
     );
@@ -234,10 +234,10 @@ fn tui_turn_retry_scheduled_clears_partial_draft_before_attempt_two() {
     }));
 
     let active_turns: Vec<_> = app
-        .transcript
+        .transcript()
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::AssistantTurn(turn) => Some(turn),
+            WebTranscriptItem::AssistantTurn(turn) => Some(turn),
             _ => None,
         })
         .collect();

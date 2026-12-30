@@ -16,7 +16,7 @@ use epsilon_cli::ssh::{
 use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, serve_stream};
 use epsilon_proto::{DaemonEvent, EventScope, SessionId, SessionState};
 use epsilon_tui::{
-    AppState, ConnectionStatus, ConnectionTarget, TranscriptItem, TransportEvent, TuiTransport,
+    AppState, ConnectionStatus, ConnectionTarget, TransportEvent, TuiTransport, WebTranscriptItem,
     run_tui_loop,
 };
 use ratatui::Terminal;
@@ -1071,10 +1071,10 @@ async fn reconnecting_transport_drop_reconnect_and_after_seq_replay_pr05() {
         "expected final transition to Connected, got {transitions:?}"
     );
     let combined_text: String = final_state
-        .transcript
+        .transcript()
         .iter()
         .filter_map(|item| match item {
-            TranscriptItem::AssistantTurn(turn) => Some(turn.text.as_str()),
+            WebTranscriptItem::AssistantTurn(turn) => Some(turn.text.as_str()),
             _ => None,
         })
         .collect();
