@@ -9,45 +9,7 @@ use crate::reflection::ReflectionPolicy;
 /// Maximum length in bytes for a validated [`ProjectSlug`].
 pub const MAX_PROJECT_SLUG_LEN: usize = 64;
 
-/// Fail-closed `direnv` integration mode for spawned `bash` tool invocations (`PR-08`).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DirenvMode {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
-
-impl DirenvMode {
-    /// Parse a `direnv` mode string fail-closed (`"auto"`, `"on"`, or `"off"`).
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            _ => Err(format!(
-                "invalid direnv mode '{raw}': expected one of 'auto', 'on', 'off'"
-            )),
-        }
-    }
-
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-}
-
-impl fmt::Display for DirenvMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
+pub use worktree_env::DirenvMode;
 
 /// Validated lowercase ASCII slug identifying a first-class `Project` boundary (ADR 0014, `[D58]`).
 ///

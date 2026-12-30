@@ -8,7 +8,9 @@ license.workspace = true
 mesh-wire = { workspace = true }
 proc-liveness = { workspace = true }
 qr-pure = { workspace = true }
+safe-file = { workspace = true }
 serde = { workspace = true }
+worktree-env = { workspace = true, default-features = false }
 serde_json = { workspace = true }
 
 [lints.clippy]

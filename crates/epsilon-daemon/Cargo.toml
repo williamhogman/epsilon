@@ -30,6 +30,7 @@ noise-ws-tunnel = { workspace = true, features = ["server"] }
 proc-liveness = { workspace = true, features = ["os"] }
 rand = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+safe-file = { workspace = true, features = ["os"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
@@ -39,6 +40,7 @@ tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
 tracing = { workspace = true }
 url = { workspace = true }
 webpki-roots = "1.0"
+worktree-env = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
