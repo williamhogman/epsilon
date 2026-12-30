@@ -15,7 +15,7 @@ use epsilon_bus::{
 use epsilon_proto::{
     ALPN_FILE_TRANSFER, ALPN_SWARM_SYNC, CausalClock, FileTransferChunk, FileTransferHeader,
     JoinCertClaims, MemberState, PeerId, PeerRole, ProjectSlug, SignedJoinCert, SwarmId,
-    SyncEnvelope, SyncOpKind, TransportLayer,
+    TransportLayer,
 };
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
@@ -40,10 +40,44 @@ impl Clock for FixedClock {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum TestSyncOpKind {
+    BoardPost {
+        from: String,
+        mentions: Vec<String>,
+        body: String,
+    },
+    MemberStateUpdate {
+        member: String,
+        state: MemberState,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct TestSyncEnvelope {
+    op_id: String,
+    swarm_id: SwarmId,
+    author_peer: PeerId,
+    lamport_ts: u64,
+    clock: CausalClock,
+    created_at_ms: u64,
+    kind: TestSyncOpKind,
+    signature_hex: String,
+}
+
+impl TestSyncEnvelope {
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut copy = self.clone();
+        copy.signature_hex.clear();
+        serde_json::to_vec(&copy).expect("canonical test envelope bytes")
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct SyncWireFrame {
     cert: SignedJoinCert,
-    envelope: SyncEnvelope,
+    envelope: TestSyncEnvelope,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -57,7 +91,7 @@ enum FileWireFrame {
 struct TestSyncLog {
     swarm_id: SwarmId,
     clock: CausalClock,
-    ops: BTreeMap<String, SyncEnvelope>,
+    ops: BTreeMap<String, TestSyncEnvelope>,
 }
 
 impl TestSyncLog {
@@ -74,12 +108,12 @@ impl TestSyncLog {
         op_id: &str,
         author_peer: PeerId,
         created_at_ms: u64,
-        kind: SyncOpKind,
+        kind: TestSyncOpKind,
         signer: &dyn SignatureSigner,
-    ) -> SyncEnvelope {
+    ) -> TestSyncEnvelope {
         let mut next_clock = self.clock.clone();
         let lamport_ts = next_clock.tick(&author_peer);
-        let mut env = SyncEnvelope {
+        let mut env = TestSyncEnvelope {
             op_id: op_id.to_owned(),
             swarm_id: self.swarm_id.clone(),
             author_peer,
@@ -95,7 +129,7 @@ impl TestSyncLog {
 
     fn apply(
         &mut self,
-        envelope: SyncEnvelope,
+        envelope: TestSyncEnvelope,
         cert: &SignedJoinCert,
         now_ms: u64,
         authz: &JoinCertAuthorizer,
@@ -447,7 +481,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         "op-a-1",
         peer_a_key.peer_id(),
         now_ms + 10,
-        SyncOpKind::BoardPost {
+        TestSyncOpKind::BoardPost {
             from: "coordinator".to_owned(),
             mentions: vec!["worker-b".to_owned()],
             body: "kick off wave 3b verification".to_owned(),
@@ -460,7 +494,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         "op-a-2",
         peer_a_key.peer_id(),
         now_ms + 20,
-        SyncOpKind::MemberStateUpdate {
+        TestSyncOpKind::MemberStateUpdate {
             member: "worker-b".to_owned(),
             state: MemberState::Working,
         },
@@ -472,7 +506,7 @@ async fn test2_iroh_quic_offline_sync_convergence_and_chunked_file_transfer() {
         "op-b-1",
         peer_b_key.peer_id(),
         now_ms + 15,
-        SyncOpKind::BoardPost {
+        TestSyncOpKind::BoardPost {
             from: "worker-b".to_owned(),
             mentions: vec!["coordinator".to_owned()],
             body: "iroh quic mTLS link ready".to_owned(),

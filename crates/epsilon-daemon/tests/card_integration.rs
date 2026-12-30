@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use epsilon_bus::{Ed25519KeyPair, Ed25519KeyPairExt, RendezvousServer};
 use epsilon_core::{
-    ApprovalQueueStore, Clock, sign_approval_card_response, sign_mobile_approval_decision,
+    Clock, LocalApprovalScope, sign_approval_card_response, sign_mobile_approval_decision,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, OsWorkspaceFs, RpcClient};
 use epsilon_proto::{
@@ -563,18 +563,20 @@ async fn attention_inbox_projects_open_user_cards_and_board_decisions_end_to_end
         .await
         .expect("inbox.list");
     assert_eq!(inbox["pending_count"].as_u64(), Some(0));
-    assert_eq!(inbox["open_cards_count"].as_u64(), Some(1));
-    assert_eq!(inbox["open_decisions_count"].as_u64(), Some(1));
+    // Under W1-3 unified ScopeSyncLog, DecisionRequest is upcasted to CardKind::Question,
+    // so both the Question card and the upcasted DecisionRequest appear in open_cards (2 total)
+    // without double-counting in `items`.
+    assert_eq!(inbox["open_cards_count"].as_u64(), Some(2));
+    assert_eq!(inbox["open_decisions_count"].as_u64(), Some(2));
     let items: Vec<InboxItem> = serde_json::from_value(inbox["items"].clone()).expect("items");
+    assert_eq!(items.len(), 2);
     assert!(
         items.iter().any(|i| i.kind == InboxItemKind::Card
             && i.target_op_id.as_deref() == Some(card_id.as_str()))
     );
     assert!(
-        items
-            .iter()
-            .any(|i| i.kind == InboxItemKind::DecisionRequest
-                && i.target_op_id.as_deref() == Some(dec_op_id.as_str()))
+        items.iter().any(|i| i.kind == InboxItemKind::Card
+            && i.target_op_id.as_deref() == Some(dec_op_id.as_str()))
     );
 
     // Kind filter works for `card`.
@@ -584,8 +586,8 @@ async fn attention_inbox_projects_open_user_cards_and_board_decisions_end_to_end
         .expect("inbox.list kind=card");
     let filtered: Vec<InboxItem> =
         serde_json::from_value(card_only["items"].clone()).expect("filtered items");
-    assert_eq!(filtered.len(), 1);
-    assert_eq!(filtered[0].kind, InboxItemKind::Card);
+    assert_eq!(filtered.len(), 2);
+    assert!(filtered.iter().all(|i| i.kind == InboxItemKind::Card));
 
     // Respond to the card & resolve the decision -> both clear cleanly from inbox.list!
     client
@@ -831,11 +833,19 @@ async fn two_daemon_offline_swarm_sync_converges_card_and_card_response() {
 }
 
 async fn write_approval_store_record(home_dir: &std::path::Path, record: &ApprovalRecord) {
-    let mesh_dir = home_dir.join("mesh");
-    fs::create_dir_all(&mesh_dir).expect("create mesh dir");
-    let path = mesh_dir.join("approvals.jsonl");
-    let mut store = ApprovalQueueStore::new(path.to_str().unwrap());
+    let scopes_dir = home_dir
+        .join("scopes")
+        .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID);
+    fs::create_dir_all(&scopes_dir).expect("create local approvals scope dir");
+    let path = scopes_dir.join("sync.jsonl");
     let os_fs = OsWorkspaceFs::new();
+    let mut store = if path.exists() {
+        LocalApprovalScope::load(&os_fs, path.to_str().unwrap())
+            .await
+            .expect("load existing local approvals")
+    } else {
+        LocalApprovalScope::new(path.to_str().unwrap())
+    };
     store
         .enqueue_pending(
             &os_fs,
@@ -844,6 +854,8 @@ async fn write_approval_store_record(home_dir: &std::path::Path, record: &Approv
             record.requester_tier,
             record.request.clone(),
             record.created_at_ms,
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue_pending");
@@ -979,13 +991,17 @@ async fn approval_card_rejects_invalid_payloads_before_deciding_or_acknowledging
     )
     .expect("sign mobile denial");
 
-    let approvals = mesh_dir.join("approvals.jsonl");
+    let approvals = node
+        .home_dir
+        .join("scopes")
+        .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+        .join("sync.jsonl");
     let dedup = mesh_dir.join("dispatch_dedup.jsonl");
     let board = node
         .home_dir
         .join("swarms")
         .join(swarm_id)
-        .join("board.jsonl");
+        .join("sync.jsonl");
     let pending = fs::read(&approvals).unwrap();
     let open = fs::read(&board).unwrap();
     let invalid_fields = [
@@ -1054,7 +1070,7 @@ async fn approval_card_rejects_invalid_payloads_before_deciding_or_acknowledging
     assert_eq!(decided["card"]["responses"].as_array().unwrap().len(), 1);
     assert_eq!(decided["response"]["action"], "deny");
     assert_eq!(decided["response"]["selected_choices"], json!(["same"]));
-    let store = ApprovalQueueStore::load(&OsWorkspaceFs::new(), approvals.to_str().unwrap())
+    let store = LocalApprovalScope::load(&OsWorkspaceFs::new(), approvals.to_str().unwrap())
         .await
         .unwrap();
     assert_eq!(
@@ -1298,11 +1314,27 @@ async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isola
     })
     .expect("serialize forged entry");
 
-    let board_path = node
+    let sync_path = node
         .home_dir
         .join("swarms")
         .join("sw-appr-sec")
-        .join("board.jsonl");
+        .join("sync.jsonl");
+    let forged_entry: BoardEntry = serde_json::from_str(&forged_line).expect("parse forged entry");
+    let mut forged_clock = epsilon_proto::CausalClock::new();
+    let forged_peer = PeerId::from("c".repeat(64));
+    forged_clock.tick(&forged_peer);
+    let forged_env = epsilon_core::ScopeSyncEnvelope {
+        op_id: forged_entry.op_id.clone().unwrap(),
+        scope_id: epsilon_proto::ScopeId::new("sw-appr-sec").unwrap(),
+        swarm_id: Some(SwarmId::from("sw-appr-sec")),
+        author_peer: forged_peer,
+        lamport_ts: 99,
+        clock: forged_clock,
+        created_at_ms: 51_000,
+        kind: epsilon_core::upcast_board_entry_to_op(&forged_entry),
+        signature_hex: "forged-sig".to_owned(),
+    };
+    let forged_env_line = serde_json::to_string(&forged_env).expect("serialize forged envelope");
     let TestNode {
         _tmp,
         home_dir: home_dir_clone,
@@ -1316,9 +1348,9 @@ async fn approval_card_enforces_receiver_store_anti_spoofing_ttl_and_inbox_isola
         use std::io::Write;
         let mut f = fs::OpenOptions::new()
             .append(true)
-            .open(&board_path)
-            .expect("open board.jsonl");
-        writeln!(f, "{forged_line}").expect("append forged approval");
+            .open(&sync_path)
+            .expect("open sync.jsonl");
+        writeln!(f, "{forged_env_line}").expect("append forged approval");
     }
 
     let restarted = DaemonServer::bind(
@@ -2662,4 +2694,273 @@ async fn card_01_03_05_06_non_swarm_inbox_qualified_ids_triage_and_dedup() {
 
     drop(client);
     running.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn w1_3_fix_round1_must4_inbox_triage_routes_to_owning_scope_wakes_on_activity_and_unsnoozes_cross_rpc()
+ {
+    let clock = Arc::new(ManualClock::new(1_770_500_000_000));
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .expect("git init")
+            .success()
+    );
+
+    let cfg = DaemonConfig::for_home_dir(&home)
+        .with_clock(Arc::clone(&clock) as Arc<dyn Clock>)
+        .with_model(Arc::new(StubTestModel))
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(cfg).await.expect("bind");
+    let socket = home.join("daemon.sock");
+    let running = server.spawn();
+    let client = RpcClient::connect_unix(&socket).await.expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "sw-triage-fix",
+                "title": "Triage Fix",
+                "base_repo_path": repo.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    // (a) Post Question Card #1 on local swarm -> snooze via `inbox.triage` -> verify snoozed
+    //     -> post causal activity (`card.respond`) -> verify automatic wake out of `snoozed`!
+    let c1 = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-triage-fix",
+                "from": "coordinator",
+                "to": ["user"],
+                "prompt": "Wake on activity test?",
+                "choices": [{"id": "yes", "label": "Yes"}],
+            }),
+        )
+        .await
+        .expect("card.ask c1");
+    let c1_id = c1["card_id"].as_str().expect("c1_id").to_owned();
+
+    let snooze_until = clock.now_ms() + 3_600_000;
+    client
+        .call(
+            "inbox.triage",
+            json!({
+                "card_id": c1_id,
+                "snoozed_until_ms": snooze_until,
+                "wake_on_activity": true,
+            }),
+        )
+        .await
+        .expect("inbox.triage snooze c1");
+
+    let inbox_snoozed = client
+        .call(
+            "inbox.list",
+            json!({ "pending_only": true, "include_snoozed": true }),
+        )
+        .await
+        .expect("inbox.list snoozed");
+    let find_tier = |resp: &serde_json::Value, cid: &str| -> Option<String> {
+        resp["projection"]["items"].as_array().and_then(|arr| {
+            arr.iter()
+                .find(|i| i["card_id"].as_str() == Some(cid))
+                .and_then(|i| i["tier"].as_str().map(str::to_owned))
+        })
+    };
+    assert_eq!(
+        find_tier(&inbox_snoozed, &c1_id).as_deref(),
+        Some("snoozed"),
+        "c1 snoozed via inbox.triage must appear in snoozed tier"
+    );
+
+    // Advance clock and append a causal reply referencing c1 -> MUST automatically wake c1!
+    clock.advance(5_000);
+    client
+        .call(
+            "board.post",
+            json!({
+                "swarm_id": "sw-triage-fix",
+                "from": "coordinator",
+                "reply_to": c1_id,
+                "body": "New update on this question!",
+            }),
+        )
+        .await
+        .expect("causal reply on c1");
+
+    let inbox_woken = client
+        .call(
+            "inbox.list",
+            json!({ "pending_only": true, "include_snoozed": true }),
+        )
+        .await
+        .expect("inbox.list woken");
+    assert_ne!(
+        find_tier(&inbox_woken, &c1_id).as_deref(),
+        Some("snoozed"),
+        "c1 snoozed via inbox.triage MUST automatically wake on causal reply activity"
+    );
+
+    // (b) Cross-RPC snooze/unsnooze parity on BOTH swarm card and standalone non-swarm scope card:
+    //     snooze via `card.triage` -> unsnooze via `inbox.triage`, and vice versa!
+    let c2 = client
+        .call(
+            "card.ask",
+            json!({
+                "swarm_id": "sw-triage-fix",
+                "from": "coordinator",
+                "to": ["user"],
+                "prompt": "Cross RPC parity swarm card?",
+            }),
+        )
+        .await
+        .expect("card.ask c2");
+    let c2_id = c2["card_id"].as_str().expect("c2_id").to_owned();
+
+    let c3 = client
+        .call(
+            "card.post",
+            json!({
+                "scope_id": "standalone-triage-scope",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Cross RPC parity standalone scope card?",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("card.post c3");
+    let c3_id = c3["card_id"].as_str().expect("c3_id").to_owned();
+
+    for (cid, scope_param_key, scope_param_val) in [
+        (&c2_id, "swarm_id", "sw-triage-fix"),
+        (&c3_id, "scope_id", "standalone-triage-scope"),
+    ] {
+        // 1. Snooze via `card.triage` -> unsnooze via `inbox.triage`
+        clock.advance(1_000);
+        let until = clock.now_ms() + 3_600_000;
+        client
+            .call(
+                "card.triage",
+                json!({
+                    scope_param_key: scope_param_val,
+                    "card_id": cid,
+                    "actor": "user",
+                    "snoozed_until_ms": until,
+                    "wake_on_activity": true,
+                }),
+            )
+            .await
+            .expect("card.triage snooze");
+        let after_snz = client
+            .call(
+                "inbox.list",
+                json!({ "pending_only": true, "include_snoozed": true }),
+            )
+            .await
+            .expect("inbox.list");
+        assert_eq!(find_tier(&after_snz, cid).as_deref(), Some("snoozed"));
+
+        clock.advance(1_000);
+        client
+            .call(
+                "inbox.triage",
+                json!({
+                    "card_id": cid,
+                    "snoozed_until_ms": null,
+                }),
+            )
+            .await
+            .expect("inbox.triage unsnooze");
+        let after_unsnz = client
+            .call(
+                "inbox.list",
+                json!({ "pending_only": true, "include_snoozed": true }),
+            )
+            .await
+            .expect("inbox.list");
+        assert_ne!(
+            find_tier(&after_unsnz, cid).as_deref(),
+            Some("snoozed"),
+            "unsnoozing {cid} via inbox.triage after card.triage snooze must take effect immediately"
+        );
+
+        // 2. Reverse: snooze via `inbox.triage` -> unsnooze via `card.triage`
+        clock.advance(1_000);
+        let until2 = clock.now_ms() + 3_600_000;
+        client
+            .call(
+                "inbox.triage",
+                json!({
+                    "card_id": cid,
+                    "snoozed_until_ms": until2,
+                    "wake_on_activity": true,
+                }),
+            )
+            .await
+            .expect("inbox.triage snooze 2");
+        let after_snz2 = client
+            .call(
+                "inbox.list",
+                json!({ "pending_only": true, "include_snoozed": true }),
+            )
+            .await
+            .expect("inbox.list");
+        assert_eq!(find_tier(&after_snz2, cid).as_deref(), Some("snoozed"));
+
+        clock.advance(1_000);
+        client
+            .call(
+                "card.triage",
+                json!({
+                    scope_param_key: scope_param_val,
+                    "card_id": cid,
+                    "actor": "user",
+                    "snoozed_until_ms": null,
+                }),
+            )
+            .await
+            .expect("card.triage unsnooze 2");
+        let after_unsnz2 = client
+            .call(
+                "inbox.list",
+                json!({ "pending_only": true, "include_snoozed": true }),
+            )
+            .await
+            .expect("inbox.list");
+        assert_ne!(
+            find_tier(&after_unsnz2, cid).as_deref(),
+            Some("snoozed"),
+            "unsnoozing {cid} via card.triage after inbox.triage snooze must take effect immediately"
+        );
+    }
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

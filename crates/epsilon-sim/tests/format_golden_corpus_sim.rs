@@ -18,10 +18,10 @@ use epsilon_core::{
     ScopeSyncOpKind, SessionTree,
 };
 use epsilon_proto::{
-    BashArgs, BoardEntry, BoardMessage, BoardPayload, Card, CardTriageOp, DaemonEvent, EntryId,
-    EventEnvelope, InboxProjectionItem, RpcRequest, RpcResponse, ScheduleInfo, ScopeKind,
-    ScopeNode, ServerFrame, SessionEntry, SignedJoinCert, SwarmRoster, SwarmTreeNode, TaskInfo,
-    ToolCall, ViewImageArgs, WorkspaceMode,
+    BashArgs, BoardEntry, BoardPayload, Card, CardTriageOp, DaemonEvent, EntryId, EventEnvelope,
+    InboxProjectionItem, RpcRequest, RpcResponse, ScheduleInfo, ScopeKind, ScopeNode, ServerFrame,
+    SessionEntry, SignedJoinCert, SwarmRoster, SwarmTreeNode, TaskInfo, ToolCall, ViewImageArgs,
+    WorkspaceMode,
 };
 use serde_json::Value;
 
@@ -222,7 +222,7 @@ fn verify_board_v2_fixture(expected_count: usize) {
         seen_types.insert(record_type.clone());
         match record_type.as_str() {
             "board_message" => {
-                let _msg = assert_canonical_roundtrip!(BoardMessage, &ctx, &payload);
+                let _msg = assert_canonical_roundtrip!(BoardEntry, &ctx, &payload);
             }
             "board_entry" => {
                 let entry = assert_canonical_roundtrip!(BoardEntry, &ctx, &payload);

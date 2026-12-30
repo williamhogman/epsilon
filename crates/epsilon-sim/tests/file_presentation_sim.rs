@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use epsilon_core::bus::{SignatureSigner, SignatureVerifier};
 use epsilon_core::session_tree::SessionTree;
 use epsilon_proto::{
-    ArtifactRef, AssistantPart, BoardMessage, CardKind, CardPayload, CardRefRole, EntryId,
-    EntryKind, EpsilonUri, FileAnchor, FilePresentationRef, FileRef, FileRootRef,
+    ArtifactRef, AssistantPart, BoardEntry, CardKind, CardPayload, CardRefRole, EntryId, EntryKind,
+    EpsilonUri, FileAnchor, FilePresentationRef, FileRef, FileRootRef,
     MAX_PRESENTED_FILES_PER_CARD, ModelConfig, PresentationDisposition, PresentedFile, ProjectSlug,
     PromptMode, ScopeId, SessionEntry, SessionId, SessionMeta, Sha256Digest, SwarmId,
     parse_epsilon_uri,
@@ -1127,7 +1127,7 @@ fn web_ui_end_to_end_strip_chronological_board_and_sandboxed_drawer_light_and_da
         state.active_swarm_id = Some(SwarmId::from("swarm-fp-sim"));
         state.artifact_drawer.close();
         state.board_messages = vec![
-            BoardMessage {
+            BoardEntry {
                 swarm_id: SwarmId::from("swarm-fp-sim"),
                 seq: 1,
                 from: "planner".to_owned(),
@@ -1138,8 +1138,14 @@ fn web_ui_end_to_end_strip_chronological_board_and_sandboxed_drawer_light_and_da
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
-            BoardMessage {
+            BoardEntry {
                 swarm_id: SwarmId::from("swarm-fp-sim"),
                 seq: 2,
                 from: "reviewer".to_owned(),
@@ -1150,6 +1156,12 @@ fn web_ui_end_to_end_strip_chronological_board_and_sandboxed_drawer_light_and_da
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
         ];
         let mut art_card = build_board_artifact_card();

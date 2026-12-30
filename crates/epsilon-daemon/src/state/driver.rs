@@ -11,7 +11,7 @@ use epsilon_core::{
     classify_turn_exit, is_cos_agent_id,
 };
 use epsilon_proto::{
-    AgentDisposition, AssistantPart, BoardMessage, BoardPayload, CausalProvenance, DaemonEvent,
+    AgentDisposition, AssistantPart, BoardEntry, BoardPayload, CausalProvenance, DaemonEvent,
     EntryId, EntryKind, EventScope, FaultClass, MemberState, PromptMode, ScheduleId, SessionEntry,
     SessionId, SessionMeta, SessionOutcome, SessionState, SwarmId, SystemNoticeKind, TaskInfo,
     TaskState, TokenUsage, WorkspaceMode,
@@ -728,7 +728,7 @@ impl DaemonState {
     /// Record exact board messages returned to `session_id` by `rpc_board_tail` and prune any
     /// already-read `PendingSessionWork::SwarmMention` entries for `swarm_id` from
     /// `dispatch.inbox` so they are not re-delivered after turn end (`PR-06`).
-    pub(super) async fn record_board_tail_read(
+    pub(crate) async fn record_board_tail_read(
         &self,
         session_id: &SessionId,
         swarm_id: &SwarmId,
@@ -3300,7 +3300,7 @@ pub(super) fn prune_swarm_mention_work(
     swarm_id: SwarmId,
     from: String,
     board_seq: u64,
-    unread_messages: Vec<BoardMessage>,
+    unread_messages: Vec<BoardEntry>,
     idempotency_key: Option<String>,
     mut is_read: impl FnMut(u64) -> bool,
 ) -> Option<PendingSessionWork> {
@@ -3317,7 +3317,7 @@ pub(super) fn prune_swarm_mention_work(
             })
         };
     }
-    let remaining: Vec<BoardMessage> = unread_messages
+    let remaining: Vec<BoardEntry> = unread_messages
         .into_iter()
         .filter(|msg| !is_read(msg.seq))
         .collect();
@@ -3413,7 +3413,7 @@ pub(super) fn coalesce_next_work(
             unread_messages,
             idempotency_key: None,
         } => {
-            let mut by_seq: BTreeMap<u64, BoardMessage> = BTreeMap::new();
+            let mut by_seq: BTreeMap<u64, BoardEntry> = BTreeMap::new();
             for msg in unread_messages {
                 by_seq.insert(msg.seq, msg);
             }
@@ -3448,7 +3448,7 @@ pub(super) fn coalesce_next_work(
             if senders.len() > 1 {
                 from = senders.join(",");
             }
-            let merged_unread: Vec<BoardMessage> = by_seq.into_values().collect();
+            let merged_unread: Vec<BoardEntry> = by_seq.into_values().collect();
             if let Some(last) = merged_unread.last()
                 && last.seq > board_seq
             {
@@ -3497,7 +3497,7 @@ fn joined_byte_len(lines: &[String]) -> usize {
 
 fn format_swarm_mention_entry_marker(
     swarm_id: &SwarmId,
-    unread: &BoardMessage,
+    unread: &BoardEntry,
     omitted_bytes: usize,
 ) -> String {
     let since_seq = unread.seq.saturating_sub(1);
@@ -3525,7 +3525,7 @@ fn format_swarm_mention_entry_marker(
 
 fn format_swarm_mention_aggregate_marker(
     swarm_id: &SwarmId,
-    omitted_messages: &[&BoardMessage],
+    omitted_messages: &[&BoardEntry],
 ) -> String {
     debug_assert!(!omitted_messages.is_empty());
     let first = omitted_messages[0];
@@ -3557,7 +3557,7 @@ fn format_swarm_mention_aggregate_marker(
 
 fn format_swarm_mention_entry(
     swarm_id: &SwarmId,
-    unread: &BoardMessage,
+    unread: &BoardEntry,
     max_bytes: usize,
 ) -> (String, bool) {
     let header = format!("[#{} from @{}] ", unread.seq, unread.from);
@@ -3604,7 +3604,7 @@ fn format_swarm_mention_entry(
 
 fn format_swarm_mention_body(
     swarm_id: &SwarmId,
-    messages: &[&BoardMessage],
+    messages: &[&BoardEntry],
     entry_max_bytes: usize,
     total_max_bytes: usize,
 ) -> (String, bool) {
@@ -3702,14 +3702,14 @@ pub(super) fn build_swarm_mention_notice(
     swarm_id: &SwarmId,
     from: &str,
     board_seq: u64,
-    unread_messages: &[BoardMessage],
+    unread_messages: &[BoardEntry],
     coalesced_count: usize,
 ) -> QueuedSystemNotice {
-    let mut by_seq: BTreeMap<u64, &BoardMessage> = BTreeMap::new();
+    let mut by_seq: BTreeMap<u64, &BoardEntry> = BTreeMap::new();
     for unread in unread_messages {
         by_seq.insert(unread.seq, unread);
     }
-    let ordered: Vec<&BoardMessage> = by_seq.values().copied().collect();
+    let ordered: Vec<&BoardEntry> = by_seq.values().copied().collect();
     let (body, truncated) = format_swarm_mention_body(
         swarm_id,
         &ordered,

@@ -435,6 +435,14 @@ pub enum DisarmReason {
 pub struct ScopeBoardEventPayload {
     pub kind: BoardEventKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member: Option<String>,
     #[serde(default)]
     pub dispatch_epoch: u64,
@@ -452,6 +460,28 @@ pub struct ScopeBoardEventPayload {
     pub metadata: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<CausalProvenance>,
+}
+
+impl ScopeBoardEventPayload {
+    /// Construct a minimal typed Board Event payload for `kind`.
+    pub fn new(kind: BoardEventKind) -> Self {
+        Self {
+            kind,
+            from: None,
+            mentions: Vec::new(),
+            thread_id: None,
+            reply_to: None,
+            member: None,
+            dispatch_epoch: 0,
+            fault_epoch: 0,
+            disposition: None,
+            branch_key: None,
+            branch_outcome: None,
+            summary: None,
+            metadata: BTreeMap::new(),
+            provenance: None,
+        }
+    }
 }
 
 /// Replicated subscription lifecycle operation inside `ScopeSyncOpKind::SubscriptionOp`
@@ -1305,16 +1335,8 @@ mod tests {
                     kind: ScopeSyncOpKind::BoardEvent {
                         dedup_key,
                         event: ScopeBoardEventPayload {
-                            kind: BoardEventKind::External,
-                            member: None,
-                            dispatch_epoch: 0,
-                            fault_epoch: 0,
-                            disposition: None,
-                            branch_key: None,
-                            branch_outcome: None,
                             summary: Some(format!("trial-{trial}-op-{idx}")),
-                            metadata: BTreeMap::new(),
-                            provenance: None,
+                            ..ScopeBoardEventPayload::new(BoardEventKind::External)
                         },
                     },
                     signature_hex: String::new(),
@@ -1703,19 +1725,13 @@ mod tests {
             ScopeSyncOpKind::BoardEvent {
                 dedup_key: None,
                 event: ScopeBoardEventPayload {
-                    kind: BoardEventKind::MemberStateChanged,
                     member: Some("w1".to_owned()),
                     dispatch_epoch: 1,
                     disposition: Some(AgentDisposition::Idle {
                         summary: Some("w1 done".to_owned()),
                         implicit: false,
                     }),
-                    fault_epoch: 0,
-                    branch_key: None,
-                    branch_outcome: None,
-                    summary: None,
-                    metadata: BTreeMap::new(),
-                    provenance: Default::default(),
+                    ..ScopeBoardEventPayload::new(BoardEventKind::MemberStateChanged)
                 },
             },
             &DummySigner,
@@ -1812,19 +1828,13 @@ mod tests {
             ScopeSyncOpKind::BoardEvent {
                 dedup_key: None,
                 event: ScopeBoardEventPayload {
-                    kind: BoardEventKind::MemberStateChanged,
                     member: Some("w1".to_owned()),
                     dispatch_epoch: 1,
                     disposition: Some(AgentDisposition::Idle {
                         summary: Some("w1 ok".to_owned()),
                         implicit: false,
                     }),
-                    fault_epoch: 0,
-                    branch_key: None,
-                    branch_outcome: None,
-                    summary: None,
-                    metadata: BTreeMap::new(),
-                    provenance: Default::default(),
+                    ..ScopeBoardEventPayload::new(BoardEventKind::MemberStateChanged)
                 },
             },
             &DummySigner,
@@ -1865,19 +1875,13 @@ mod tests {
             ScopeSyncOpKind::BoardEvent {
                 dedup_key: None,
                 event: ScopeBoardEventPayload {
-                    kind: BoardEventKind::MemberStateChanged,
                     member: Some("w2".to_owned()),
                     dispatch_epoch: 1,
                     disposition: Some(AgentDisposition::Idle {
                         summary: Some("w2 ok".to_owned()),
                         implicit: false,
                     }),
-                    fault_epoch: 0,
-                    branch_key: None,
-                    branch_outcome: None,
-                    summary: None,
-                    metadata: BTreeMap::new(),
-                    provenance: Default::default(),
+                    ..ScopeBoardEventPayload::new(BoardEventKind::MemberStateChanged)
                 },
             },
             &DummySigner,

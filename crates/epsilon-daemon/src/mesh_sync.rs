@@ -13,13 +13,13 @@ use epsilon_bus::{
     RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
-    AppliedSyncOutcome, BusTransport, CoreError, CoreResult, WakeUpDelivery, join_posix_path,
-    validate_project_slug, verify_signed_peer_endpoint_record,
+    AppliedSyncOutcome, BusTransport, CoreError, CoreResult, ScopeSyncEnvelope, WakeUpDelivery,
+    join_posix_path, validate_project_slug, verify_signed_peer_endpoint_record,
 };
 use epsilon_proto::{
-    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardEntry, BoardMessage, CosBoundaryPolicy, EpochFenceNotice,
+    ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardEntry, CosBoundaryPolicy, EpochFenceNotice,
     NodeTrustTier, PeerId, ProjectSpendReport, RemoteProjectSummary, ReplicationScope, RpcError,
-    ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId, SyncEnvelope, UserAgentBackupSnapshot,
+    ScopeId, SignedPeerEndpointRecord, StreamScope, SwarmId, UserAgentBackupSnapshot,
 };
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};
@@ -58,17 +58,21 @@ const MAX_DEMUX_KEYS: usize = 256;
 /// or `ALPN_FILE_TRANSFER`.
 #[derive(Debug, Default)]
 pub(crate) struct InboundBusDemux {
-    swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, SyncEnvelope)>>,
+    swarm_sync: BTreeMap<SwarmId, VecDeque<(PeerId, ScopeSyncEnvelope)>>,
     mesh_ctrl: VecDeque<(PeerId, Vec<u8>)>,
     other_alpn: BTreeMap<String, VecDeque<(PeerId, Vec<u8>)>>,
 }
 
 impl InboundBusDemux {
-    fn push_swarm_sync(&mut self, from: PeerId, env: SyncEnvelope) {
-        if !self.swarm_sync.contains_key(&env.swarm_id) && self.swarm_sync.len() >= MAX_DEMUX_KEYS {
+    fn push_swarm_sync(&mut self, from: PeerId, env: ScopeSyncEnvelope) {
+        let sid = env
+            .swarm_id
+            .clone()
+            .unwrap_or_else(|| SwarmId::from(env.scope_id.as_str()));
+        if !self.swarm_sync.contains_key(&sid) && self.swarm_sync.len() >= MAX_DEMUX_KEYS {
             return;
         }
-        let q = self.swarm_sync.entry(env.swarm_id.clone()).or_default();
+        let q = self.swarm_sync.entry(sid).or_default();
         if q.len() >= MAX_DEMUX_QUEUE_PER_KEY {
             q.pop_front();
         }
@@ -105,7 +109,7 @@ impl InboundBusDemux {
         _auth_node: Option<AuthorizedNode>,
     ) {
         if alpn == ALPN_SWARM_SYNC {
-            match serde_json::from_slice::<SyncEnvelope>(&payload) {
+            match serde_json::from_slice::<ScopeSyncEnvelope>(&payload) {
                 Ok(env) => self.push_swarm_sync(from_peer, env),
                 Err(err) => {
                     warn!(
@@ -302,7 +306,7 @@ struct PullSummary {
     applied_count: usize,
     duplicate_count: usize,
     last_poll_seq: u64,
-    new_messages: Vec<BoardMessage>,
+    new_messages: Vec<BoardEntry>,
     new_entries: Vec<BoardEntry>,
     wake_ups: Vec<WakeUpDelivery>,
 }
@@ -556,7 +560,7 @@ impl DaemonState {
                 continue;
             }
             let plaintext = serde_json::to_vec(&env).map_err(|err| {
-                CoreError::InvalidEntry(format!("serialize SyncEnvelope failed: {err}"))
+                CoreError::InvalidEntry(format!("serialize ScopeSyncEnvelope failed: {err}"))
             })?;
             let nonce = ChaCha20Poly1305Cipher::try_generate_nonce()?;
             let now_ms = self.clock().now_ms();
@@ -654,7 +658,7 @@ impl DaemonState {
     pub async fn take_buffered_swarm_sync_frames(
         &self,
         swarm_id: &SwarmId,
-    ) -> Vec<(PeerId, SyncEnvelope)> {
+    ) -> Vec<(PeerId, ScopeSyncEnvelope)> {
         let mut demux = self.inbound_bus_demux().lock().await;
         demux
             .swarm_sync
@@ -774,7 +778,7 @@ impl DaemonState {
         //    already-committed envelopes (`PR-06`, `PR-08`).
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
-        let mut new_messages: Vec<BoardMessage> = Vec::new();
+        let mut new_messages: Vec<BoardEntry> = Vec::new();
         let mut new_entries: Vec<BoardEntry> = Vec::new();
         let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
         let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();
@@ -795,12 +799,12 @@ impl DaemonState {
                     });
                     break;
                 }
-                let env: SyncEnvelope = match serde_json::from_slice(&plaintext) {
+                let env: ScopeSyncEnvelope = match serde_json::from_slice(&plaintext) {
                     Ok(env) => env,
                     Err(err) => {
                         first_error.get_or_insert_with(|| {
                             CoreError::InvalidEntry(format!(
-                                "corrupt decrypted SyncEnvelope at rendezvous seq {seq}: {err}"
+                                "corrupt decrypted ScopeSyncEnvelope at rendezvous seq {seq}: {err}"
                             ))
                         });
                         break;
@@ -916,7 +920,7 @@ impl DaemonState {
         outcome: AppliedSyncOutcome,
         applied_count: &mut usize,
         duplicate_count: &mut usize,
-        new_messages: &mut Vec<BoardMessage>,
+        new_messages: &mut Vec<BoardEntry>,
         new_entries: &mut Vec<BoardEntry>,
         all_wake_ups: &mut Vec<WakeUpDelivery>,
         pending_deliveries: &mut Vec<PendingWakeupBatch>,
@@ -961,7 +965,7 @@ impl DaemonState {
     /// Ingest one direct inbound `ALPN_SWARM_SYNC` frame fail-closed (`[D40]`, `[D71]`, `PR-08`).
     ///
     /// If the target `SwarmId` is currently loaded on this daemon, applies the signed causal
-    /// [`SyncEnvelope`] immediately and delivers reactive `@mention` wake-ups in real time;
+    /// [`ScopeSyncEnvelope`] immediately and delivers reactive `@mention` wake-ups in real time;
     /// otherwise buffers the verified envelope safely in [`InboundBusDemux`] for later pull.
     pub(crate) async fn ingest_direct_swarm_sync_frame(
         self: &Arc<Self>,
@@ -973,12 +977,16 @@ impl DaemonState {
                 "inbound ALPN_SWARM_SYNC frame from '{from_peer}' exceeded {MAX_SYNC_FRAME_BYTES} bytes"
             )));
         }
-        let env: SyncEnvelope = serde_json::from_slice(payload).map_err(|err| {
+        let env: ScopeSyncEnvelope = serde_json::from_slice(payload).map_err(|err| {
             CoreError::InvalidEntry(format!(
                 "malformed direct ALPN_SWARM_SYNC frame from '{from_peer}': {err}"
             ))
         })?;
-        validate_id_slug("swarm_id", env.swarm_id.as_str())
+        let swarm_id = env
+            .swarm_id
+            .clone()
+            .unwrap_or_else(|| SwarmId::from(env.scope_id.as_str()));
+        validate_id_slug("swarm_id", swarm_id.as_str())
             .map_err(|err| CoreError::InvalidEntry(err.message))?;
 
         let local_peer = self
@@ -991,7 +999,6 @@ impl DaemonState {
         Self::check_sync_author_allowed(from_peer, &local_peer, peer_store_opt.as_ref())?;
         Self::check_sync_author_allowed(&env.author_peer, &local_peer, peer_store_opt.as_ref())?;
 
-        let swarm_id = env.swarm_id.clone();
         let Some(swarm_arc) = self.get_swarm(&swarm_id).await.ok() else {
             let mut demux = self.inbound_bus_demux().lock().await;
             demux.push_swarm_sync(from_peer.clone(), env);
@@ -1011,7 +1018,7 @@ impl DaemonState {
         let verifier = Ed25519Verifier;
         let mut applied_count = 0usize;
         let mut duplicate_count = 0usize;
-        let mut new_messages: Vec<BoardMessage> = Vec::new();
+        let mut new_messages: Vec<BoardEntry> = Vec::new();
         let mut new_entries: Vec<BoardEntry> = Vec::new();
         let mut all_wake_ups: Vec<WakeUpDelivery> = Vec::new();
         let mut pending_deliveries: Vec<PendingWakeupBatch> = Vec::new();

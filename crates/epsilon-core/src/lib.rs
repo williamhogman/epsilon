@@ -28,6 +28,7 @@ pub mod safe_file;
 pub mod safety;
 pub mod scheduler;
 pub mod scope;
+pub mod scope_stream;
 pub mod seams;
 pub mod session_tree;
 pub mod stream_watchdog;
@@ -71,15 +72,14 @@ pub use bubble::{
     plan_unsubscribed_fault_delivery, validate_reactive_hop,
 };
 pub use bus::{
-    ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport,
-    CardTriageState as ScopeCardTriageState, DEFAULT_LEASE_HEARTBEAT_MS,
-    DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS, DEFAULT_LEASE_TTL_MS, DELEGATION_CHAIN_SEP,
-    DelegationChain, EnvelopeCipher, FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord,
-    LeaseGuardDecision, MAX_DELEGATED_BY_LEN, MAX_DELEGATION_HOP_LEN, MAX_DELEGATION_HOPS,
-    MemoryConflict, MemoryMaterialization, OfflineSwarmSync, ScopeSyncEnvelope, ScopeSyncLog,
-    ScopeSyncOpKind, SessionDagProjection, SignatureSigner, SignatureVerifier,
-    chunk_file_for_transfer, constant_time_eq, hash_swarm_id, issue_join_cert,
-    open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
+    ActiveWriterLease, ActiveWriterLeasePolicy, BusTransport, CardDeliveryConfirmOp,
+    CardTriageState, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS,
+    DEFAULT_LEASE_TTL_MS, DELEGATION_CHAIN_SEP, DelegationChain, EnvelopeCipher,
+    FileTransferReceiver, JoinCertAuthorizer, LeaseGrantRecord, LeaseGuardDecision,
+    MAX_DELEGATED_BY_LEN, MAX_DELEGATION_HOP_LEN, MAX_DELEGATION_HOPS, MemoryConflict,
+    MemoryMaterialization, ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind, SessionDagProjection,
+    SignatureSigner, SignatureVerifier, chunk_file_for_transfer, constant_time_eq, hash_swarm_id,
+    issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256, sha256_hex,
     validate_transfer_rel_path,
 };
 pub use circuit_breaker::{
@@ -122,8 +122,8 @@ pub use discovery::{
     resolve_boot_skills, resolve_boot_skills_with_options,
 };
 pub use dispatch::{
-    ApprovalQueueStore, DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext,
-    InboundPolicyEngine, InboundRequesterInfo, compute_dispatch_payload_sha256_hex,
+    DispatchDedupEntry, DispatchDedupLog, InboundDecision, InboundEvalContext, InboundPolicyEngine,
+    InboundRequesterInfo, LocalApprovalScope, compute_dispatch_payload_sha256_hex,
     sign_dispatch_ack, sign_dispatch_request, sign_mobile_approval_decision,
     validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
     verify_mobile_approval_decision,
@@ -131,10 +131,10 @@ pub use dispatch::{
 pub use epsilon_crypto::{CryptoError, CryptoResult};
 pub use error::{CoreError, CoreResult};
 pub use inbox::{
-    CardTriageStore, InboxProjectionInput, META_ANSWER_DELIVERY_STATUS,
-    META_ANSWER_RESUMED_TARGETS, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
-    META_COS_TRIAGE_TS_MS, META_DEDUP_KEY, META_PROJECT_SEALED, META_QUIET_HANDOFF,
-    canonical_cos_triage_by, cmp_inbox_projection_items, merge_inbox_snapshots, project_inbox,
+    InboxProjectionInput, META_ANSWER_DELIVERY_STATUS, META_ANSWER_RESUMED_TARGETS,
+    META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION, META_COS_TRIAGE_TS_MS, META_DEDUP_KEY,
+    META_PROJECT_SEALED, META_QUIET_HANDOFF, canonical_cos_triage_by, cmp_inbox_projection_items,
+    merge_inbox_snapshots, project_inbox,
 };
 pub use liveness::{
     ExplicitWaitHint, ExternalUnixIpc, ExternalWaitReason, FileLockWait, LivenessClassification,
@@ -203,6 +203,10 @@ pub use scope::{
     parse_project_cos_scope_id, project_cos_agent_id, project_cos_scope_id, sort_agent_records,
     validate_spawn_provenance,
 };
+pub use scope_stream::{
+    ScopeStreamProjection, compute_thread_assignments, envelope_to_board_entry,
+    project_scope_stream, upcast_board_entry_to_op,
+};
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,
     ModelEventStream, ModelMessage, ModelMessageRole, ModelPart, ModelRequest, ModelStreamEvent,
@@ -228,12 +232,12 @@ pub use subprocess_watchdog::{
 pub use swarm::{
     AddWorkerRequest, AppliedSyncOutcome, BOARD_EVENT_TYPE_TAG, BROADCAST_TARGET_NAME,
     BUILTIN_SCOPE_SKILL_ACTORS, BoardEventPayload, CARD_DELIVERY_CONFIRM_TYPE_TAG,
-    CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME, CanonicalBoardKind, CardDeliveryConfirmOp,
-    CardTriageState, CreateSwarmConfig, LEGACY_TASK_CARD_TYPE_TAG, OWNER_ACTOR_NAME,
-    RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME, SwarmDeps, SwarmManager, SwarmStallAlert,
-    WakeUpDelivery, WakeUpMode, canonical_approval_card_response_bytes, canonical_board_kind,
-    card_matches_scoped_dedup, extract_board_event, extract_card_delivery_confirm,
-    extract_card_triage, is_authorized_system_actor, is_authorized_system_actor_for_project,
+    CARD_TRIAGE_TYPE_TAG, COORDINATOR_NAME, CanonicalBoardKind, CreateSwarmConfig,
+    LEGACY_TASK_CARD_TYPE_TAG, OWNER_ACTOR_NAME, RESERVED_SYSTEM_ACTORS, SYSTEM_ACTOR_NAME,
+    SwarmDeps, SwarmManager, SwarmStallAlert, WakeUpDelivery, WakeUpMode,
+    canonical_approval_card_response_bytes, canonical_board_kind, card_matches_scoped_dedup,
+    extract_board_event, extract_card_delivery_confirm, extract_card_triage,
+    is_authorized_system_actor, is_authorized_system_actor_for_project,
     is_internal_board_meta_card, is_reserved_system_slug, parse_mentions,
     sign_approval_card_response, upcast_board_entry, upcast_legacy_entry_to_card_payload,
     validate_member_slug, verify_approval_card_response_signature,

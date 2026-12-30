@@ -18,7 +18,7 @@ use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use epsilon_proto::{
-    AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, BoardMessage, BoardThreadSummary,
+    AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, BoardEntry, BoardThreadSummary,
     Card, EventScope, MeshGatewaySnapshot, ModelConfig, ProjectRecord, ProjectSlug,
     ResolvedBoardEntry, ServerFrame, SessionEntry, SessionId, SwarmRoster, UserAgentRecord,
     validate_artifact_filename,
@@ -1642,7 +1642,7 @@ fn apply_swarm_status_response(state: &mut AppState, val: Value) {
 }
 
 fn apply_board_tail_response(state: &mut AppState, val: Value) {
-    let messages: Option<Vec<BoardMessage>> =
+    let messages: Option<Vec<BoardEntry>> =
         serde_json::from_value(val.clone()).ok().or_else(|| {
             val.get("messages")
                 .cloned()

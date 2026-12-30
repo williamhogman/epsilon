@@ -12,13 +12,13 @@ use std::sync::Arc;
 
 use epsilon_core::{
     BusTransport, Clock, CoreError, CryptoError, FileTransferReceiver, JoinCertAuthorizer,
-    OfflineSwarmSync, SignatureSigner, chunk_file_for_transfer, encode_base64, issue_join_cert,
-    open_rendezvous_envelope, seal_rendezvous_envelope, sha256_hex,
+    ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind, SignatureSigner, chunk_file_for_transfer,
+    encode_base64, issue_join_cert, open_rendezvous_envelope, seal_rendezvous_envelope, sha256_hex,
 };
 use epsilon_proto::{
     ALPN_FILE_TRANSFER, ALPN_RENDEZVOUS, ALPN_SWARM_SYNC, CausalClock, FileTransferChunk,
     FileTransferHeader, JoinCertClaims, MemberState, PeerId, PeerRole, ProjectSlug,
-    RendezvousEnvelope, SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind, TransportLayer,
+    RendezvousEnvelope, ScopeId, SignedJoinCert, SwarmId, TransportLayer,
 };
 use epsilon_sim::{
     FakeBusNetwork, FakeBusStats, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier,
@@ -216,7 +216,7 @@ struct PeerNode {
     signer: FakeEd25519Signer,
     cert: SignedJoinCert,
     transport: FakeBusTransport,
-    sync: OfflineSwarmSync,
+    sync: ScopeSyncLog,
 }
 
 async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, FakeBusStats) {
@@ -260,7 +260,7 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
             signer,
             cert,
             transport,
-            sync: OfflineSwarmSync::new(swarm_id.clone()),
+            sync: ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap()),
         });
     }
 
@@ -291,10 +291,13 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
             format!("op-a-{round}"),
             id_a.clone(),
             now,
-            SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "owner-a".to_owned(),
                 mentions: vec!["@coord-b".to_owned()],
                 body: format!("partition-1 owner update #{round}"),
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
             },
             &peers[0].signer,
         );
@@ -312,10 +315,13 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
             format!("op-b-{round}"),
             id_b.clone(),
             now,
-            SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "coord-b".to_owned(),
                 mentions: vec!["@worker-c".to_owned()],
                 body: format!("partition-1 coordinator note #{round}"),
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
             },
             &peers[1].signer,
         );
@@ -350,7 +356,8 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
                 .expect("recv connected")
             {
                 assert_eq!(alpn, ALPN_SWARM_SYNC);
-                let env: SyncEnvelope = serde_json::from_slice(&payload).expect("decode envelope");
+                let env: ScopeSyncEnvelope =
+                    serde_json::from_slice(&payload).expect("decode envelope");
                 assert_eq!(env.author_peer, from_peer);
                 let cert = certs_by_peer.get(&from_peer).expect("sender cert");
                 peers[peer_idx]
@@ -367,10 +374,13 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
             format!("op-c-{round}"),
             id_c.clone(),
             now,
-            SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "worker-c".to_owned(),
                 mentions: vec!["@owner-a".to_owned()],
                 body: format!("partition-2 offline worker commit #{round}"),
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
             },
             &peers[2].signer,
         );
@@ -389,7 +399,7 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
         "op-c-state-1",
         id_c.clone(),
         clock.now_ms(),
-        SyncOpKind::MemberStateUpdate {
+        ScopeSyncOpKind::MemberStateUpdate {
             member: "worker-c".to_owned(),
             state: MemberState::Waiting,
         },
@@ -404,9 +414,24 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
     );
 
     // Before heal: partitions diverged.
-    assert_eq!(peers[0].sync.ordered_board_posts().len(), 6);
-    assert_eq!(peers[1].sync.ordered_board_posts().len(), 6);
-    assert_eq!(peers[2].sync.ordered_board_posts().len(), 3);
+    assert_eq!(
+        epsilon_core::project_scope_stream(&peers[0].sync, 0)
+            .entries
+            .len(),
+        6
+    );
+    assert_eq!(
+        epsilon_core::project_scope_stream(&peers[1].sync, 0)
+            .entries
+            .len(),
+        6
+    );
+    assert_eq!(
+        epsilon_core::project_scope_stream(&peers[2].sync, 0)
+            .entries
+            .len(),
+        3
+    );
 
     // Heal partition and inject packet drops, duplicate deliveries, and out-of-order jitter!
     network.heal(&id_a, &id_c);
@@ -457,7 +482,8 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
                 .expect("recv synced frame")
             {
                 assert_eq!(alpn, ALPN_SWARM_SYNC);
-                let env: SyncEnvelope = serde_json::from_slice(&payload).expect("decode envelope");
+                let env: ScopeSyncEnvelope =
+                    serde_json::from_slice(&payload).expect("decode envelope");
                 let author_cert = certs_by_peer.get(&env.author_peer).expect("author cert");
                 let applied = peer
                     .sync
@@ -490,9 +516,10 @@ async fn run_partition_convergence_sim(seed: u64) -> (Vec<String>, CausalClock, 
     let serialized_logs: Vec<String> = peers
         .iter()
         .map(|p| {
-            let posts = p.sync.ordered_board_posts();
+            let posts = epsilon_core::project_scope_stream(&p.sync, 0).entries;
             assert_eq!(posts.len(), 9);
-            for (idx, (seq, _)) in posts.iter().enumerate() {
+            for (idx, entry) in posts.iter().enumerate() {
+                let seq = &entry.seq;
                 assert_eq!(*seq, (idx as u64) + 1);
             }
             serde_json::to_string(&posts).expect("serialize ordered board posts")
@@ -584,18 +611,21 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         .register_peer(coord.peer_id(), TransportLayer::IrohQuic)
         .expect("reg coord");
 
-    let mut owner_sync = OfflineSwarmSync::new(swarm_id.clone());
-    let mut coord_sync = OfflineSwarmSync::new(swarm_id.clone());
+    let mut owner_sync = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
+    let mut coord_sync = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
 
     // Observer cannot post to board, update member state, or revoke certs.
     let obs_post = owner_sync.create_signed_envelope(
         "op-obs-post",
         observer.peer_id(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "observer".to_owned(),
             mentions: Vec::new(),
             body: "unauthorized post".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &observer,
     );
@@ -609,7 +639,7 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-obs-rev",
         observer.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-worker".to_owned(),
         },
         &observer,
@@ -631,7 +661,7 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-worker-rev",
         worker.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-owner".to_owned(),
         },
         &worker,
@@ -652,7 +682,7 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-forged",
         owner.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-coord".to_owned(),
         },
         &worker,
@@ -668,10 +698,13 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-worker-ok",
         worker.peer_id(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "valid work report".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -693,7 +726,7 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-owner-rev-worker",
         owner.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-worker".to_owned(),
         },
         &owner,
@@ -725,7 +758,8 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         .expect("recv revocation")
         .expect("revocation frame present");
     assert_eq!(alpn, ALPN_SWARM_SYNC);
-    let received_revoke: SyncEnvelope = serde_json::from_slice(&frame).expect("decode revocation");
+    let received_revoke: ScopeSyncEnvelope =
+        serde_json::from_slice(&frame).expect("decode revocation");
     assert!(
         coord_sync
             .apply(
@@ -744,7 +778,7 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-coord-rev-obs",
         coord.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-observer".to_owned(),
         },
         &coord,
@@ -761,10 +795,13 @@ async fn role_scoped_revocation_enforces_capabilities_and_propagates_across_bus(
         "op-worker-after-revoke",
         worker.peer_id(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "post after revocation".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1116,12 +1153,13 @@ fn sign_custom_envelope(
     lamport_ts: u64,
     clock: CausalClock,
     created_at_ms: u64,
-    kind: SyncOpKind,
+    kind: ScopeSyncOpKind,
     signer: &FakeEd25519Signer,
-) -> SyncEnvelope {
-    let mut env = SyncEnvelope {
+) -> ScopeSyncEnvelope {
+    let mut env = ScopeSyncEnvelope {
         op_id: op_id.to_owned(),
-        swarm_id: swarm_id.clone(),
+        scope_id: ScopeId::new(swarm_id.as_str()).unwrap(),
+        swarm_id: Some(swarm_id.clone()),
         author_peer: signer.peer_id(),
         lamport_ts,
         clock,
@@ -1161,15 +1199,18 @@ fn sync_rejects_same_peer_equivocation_and_cross_peer_op_id_hijacking() {
         (1_000, 100_000),
     );
 
-    let mut sync = OfflineSwarmSync::new(swarm_id.clone());
+    let mut sync = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     let op_a_honest = sync.create_signed_envelope(
         "op-shared-1",
         peer_a.peer_id(),
         10_000,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-a".to_owned(),
             mentions: Vec::new(),
             body: "honest message".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_a,
     );
@@ -1192,10 +1233,13 @@ fn sync_rejects_same_peer_equivocation_and_cross_peer_op_id_hijacking() {
         op_a_honest.lamport_ts,
         op_a_honest.clock.clone(),
         10_000,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-a".to_owned(),
             mentions: Vec::new(),
             body: "CONFLICTING equivocated message".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_a,
     );
@@ -1213,10 +1257,13 @@ fn sync_rejects_same_peer_equivocation_and_cross_peer_op_id_hijacking() {
         2,
         clock_b,
         10_003,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-b".to_owned(),
             mentions: Vec::new(),
             body: "hijacked op_id".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_b,
     );
@@ -1226,9 +1273,9 @@ fn sync_rejects_same_peer_equivocation_and_cross_peer_op_id_hijacking() {
     assert!(matches!(err, CoreError::InvalidState(ref msg) if msg.contains("hijacking")));
 
     // Original honest op remains intact and no corrupted state was committed.
-    let posts = sync.ordered_board_posts();
+    let posts = epsilon_core::project_scope_stream(&sync, 0).entries;
     assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0].1, &op_a_honest);
+    assert_eq!(posts[0].op_id.as_deref(), Some(op_a_honest.op_id.as_str()));
     assert_eq!(sync.clock().get(&peer_a.peer_id()), 1);
     assert_eq!(sync.clock().get(&peer_b.peer_id()), 0);
 }
@@ -1282,15 +1329,18 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
     );
 
     // (a) Out-of-order same-author delivery: {A:2} arrives before {A:1}.
-    let mut sync_a = OfflineSwarmSync::new(swarm_id.clone());
+    let mut sync_a = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     let op_a1 = sync_a.create_signed_envelope(
         "op-a-1",
         peer_a.peer_id(),
         10_000,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-a".to_owned(),
             mentions: Vec::new(),
             body: "a seq 1".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_a,
     );
@@ -1303,10 +1353,13 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         "op-a-2",
         peer_a.peer_id(),
         10_010,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-a".to_owned(),
             mentions: Vec::new(),
             body: "a seq 2".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_a,
     );
@@ -1316,7 +1369,7 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
             .expect("apply a2 on A")
     );
 
-    let mut sync_y = OfflineSwarmSync::new(swarm_id.clone());
+    let mut sync_y = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     assert!(
         sync_y
             .apply(op_a2.clone(), &cert_a, 10_020, &authz, &verifier)
@@ -1340,7 +1393,7 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
     assert!(sync_a.diff_since(sync_y.clock()).is_empty());
 
     // (b) Transitive delivery: B:1 citing {A:1, B:1} arrives before A:1.
-    let mut sync_b = OfflineSwarmSync::new(swarm_id.clone());
+    let mut sync_b = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     assert!(
         sync_b
             .apply(op_a1.clone(), &cert_a, 10_040, &authz, &verifier)
@@ -1350,10 +1403,13 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         "op-b-1",
         peer_b.peer_id(),
         10_050,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "peer-b".to_owned(),
             mentions: Vec::new(),
             body: "b citing a1".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &peer_b,
     );
@@ -1365,7 +1421,7 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
             .expect("apply b1 on B")
     );
 
-    let mut sync_z = OfflineSwarmSync::new(swarm_id.clone());
+    let mut sync_z = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     assert!(
         sync_z
             .apply(op_b1, &cert_b, 10_060, &authz, &verifier)
@@ -1398,10 +1454,13 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         10,
         poisoned_clock,
         10_080,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "attempting owner clock poison".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1417,15 +1476,18 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         "malicious worker must never poison local clock[owner]"
     );
 
-    let mut owner_sync = OfflineSwarmSync::new(swarm_id.clone());
+    let mut owner_sync = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     let op_owner_1 = owner_sync.create_signed_envelope(
         "op-owner-1",
         owner.peer_id(),
         10_090,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "owner".to_owned(),
             mentions: Vec::new(),
             body: "owner directive must still sync".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &owner,
     );
@@ -1457,10 +1519,13 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         11,
         CausalClock::new(),
         10_110,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "zero author_seq".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1477,10 +1542,13 @@ fn sync_causal_clock_contiguous_prefix_and_anti_poisoning() {
         12,
         dup_seq_clock,
         10_120,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "duplicate author_seq with different op_id".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1537,10 +1605,13 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
         1,
         w_clock_1.clone(),
         20_000,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "worker post 1 before revocation".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1552,10 +1623,13 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
         50,
         w_clock_2,
         20_010,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "worker".to_owned(),
             mentions: Vec::new(),
             body: "worker post 2 before revocation".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &worker,
     );
@@ -1569,10 +1643,13 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
         3,
         c_clock,
         20_020,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "coord".to_owned(),
             mentions: Vec::new(),
             body: "coordinator post remains intact".to_owned(),
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &coord,
     );
@@ -1586,14 +1663,14 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
         4,
         o_clock,
         20_030,
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-worker".to_owned(),
         },
         &owner,
     );
 
     // Peer X receives worker ops BEFORE RevokeCert: (op_w1, op_w2, op_c1, op_rev).
-    let mut peer_x = OfflineSwarmSync::new(swarm_id.clone());
+    let mut peer_x = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     assert!(
         peer_x
             .apply(op_w1.clone(), &worker_cert, 20_040, &authz, &verifier)
@@ -1609,7 +1686,10 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
             .apply(op_c1.clone(), &coord_cert, 20_040, &authz, &verifier)
             .expect("X applies c1")
     );
-    assert_eq!(peer_x.ordered_board_posts().len(), 3);
+    assert_eq!(
+        epsilon_core::project_scope_stream(&peer_x, 0).entries.len(),
+        3
+    );
     assert_eq!(peer_x.clock().get(&worker.peer_id()), 2);
     assert_eq!(peer_x.max_lamport_ts(), 50);
 
@@ -1618,13 +1698,16 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
             .apply(op_rev.clone(), &owner_cert, 20_050, &authz, &verifier)
             .expect("X applies revocation and retroactively purges worker ops")
     );
-    assert_eq!(peer_x.ordered_board_posts().len(), 1);
+    assert_eq!(
+        epsilon_core::project_scope_stream(&peer_x, 0).entries.len(),
+        1
+    );
     assert_eq!(peer_x.clock().get(&worker.peer_id()), 0);
     assert!(!peer_x.clock().entries.contains_key(&worker.peer_id()));
     assert_eq!(peer_x.max_lamport_ts(), 4);
 
     // Peer Y receives RevokeCert BEFORE worker ops: (op_rev, op_c1, op_w1, op_w2).
-    let mut peer_y = OfflineSwarmSync::new(swarm_id);
+    let mut peer_y = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap());
     assert!(
         peer_y
             .apply(op_rev, &owner_cert, 20_040, &authz, &verifier)
@@ -1646,8 +1729,10 @@ fn out_of_order_revoke_cert_converges_byte_identically() {
 
     // Peer X and Peer Y MUST converge 100% byte-identically across all sync state!
     assert_eq!(
-        serde_json::to_string(&peer_x.ordered_board_posts()).expect("serialize X posts"),
-        serde_json::to_string(&peer_y.ordered_board_posts()).expect("serialize Y posts"),
+        serde_json::to_string(&epsilon_core::project_scope_stream(&peer_x, 0).entries)
+            .expect("serialize X posts"),
+        serde_json::to_string(&epsilon_core::project_scope_stream(&peer_y, 0).entries)
+            .expect("serialize Y posts"),
     );
     assert_eq!(
         serde_json::to_string(peer_x.clock()).expect("serialize X clock"),

@@ -1906,14 +1906,14 @@ fn validate_fix_post(
     swarm_id: &str,
     target: &SwarmWaitTarget,
     prompt: &str,
-) -> Result<epsilon_proto::BoardMessage, String> {
+) -> Result<epsilon_proto::BoardEntry, String> {
     use epsilon_core::{WakeUpDelivery, WakeUpMode};
-    use epsilon_proto::{BoardEntry, BoardMessage, MemberState};
+    use epsilon_proto::{BoardEntry, MemberState};
 
     #[derive(serde::Deserialize)]
     struct Post {
         entry: BoardEntry,
-        message: BoardMessage,
+        message: BoardEntry,
         wake_ups: Vec<WakeUpDelivery>,
     }
     let post: Post =
@@ -1927,7 +1927,7 @@ fn validate_fix_post(
         || prompt.trim().is_empty()
         || msg.body != prompt
         || msg.mentions != epsilon_core::parse_mentions(prompt, std::slice::from_ref(&target.name))
-        || post.entry != BoardEntry::from_message(msg.clone())
+        || post.entry != msg
     {
         return Err("Board fix response did not match the requested message".to_owned());
     }
@@ -1965,13 +1965,13 @@ fn validate_fix_post(
 fn confirm_fix_append(
     mut file: impl std::io::Read + std::io::Seek,
     offset: u64,
-    msg: &epsilon_proto::BoardMessage,
+    msg: &epsilon_proto::BoardEntry,
 ) -> Result<(), String> {
     use std::io::{BufRead, BufReader, SeekFrom};
 
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek Board after fix: {e}"))?;
-    let expected = epsilon_proto::BoardEntry::from_message(msg.clone());
+    let expected = msg.clone();
     for line in BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("read Board after fix: {e}"))?;
         if serde_json::from_str::<epsilon_proto::BoardEntry>(&line)
@@ -1988,7 +1988,7 @@ fn post_swarm_fix(
     swarm_id: &str,
     target: &SwarmWaitTarget,
     prompt: &str,
-) -> Result<epsilon_proto::BoardMessage, String> {
+) -> Result<epsilon_proto::BoardEntry, String> {
     // Bound the receipt to a new append, even if a previous post used identical text.
     let board = sb
         .home_dir
@@ -2019,7 +2019,7 @@ fn post_swarm_fix(
 fn completed_fix_turn(
     open: &Value,
     target: &SwarmWaitTarget,
-    msg: &epsilon_proto::BoardMessage,
+    msg: &epsilon_proto::BoardEntry,
 ) -> bool {
     let (Some(branch), Some(end_id)) = (open["active_branch"].as_array(), &target.end_entry_id)
     else {

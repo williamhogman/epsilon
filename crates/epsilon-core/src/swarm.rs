@@ -4,22 +4,30 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use epsilon_proto::{
-    AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardMessage, BoardPayload,
-    BoardResolution, BoardResolutionStatus, BoardThreadSummary, Card, CardChoice, CardKind,
-    CardLifecycleState, CardPayload, CardResponse, CardTriageOp, DaemonEvent, DirenvMode, EntryId,
-    EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug, PromptMode, ResolvedBoardEntry,
-    ReviewOutcome, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SkillNamespace, SkillRef,
-    SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode, SyncEnvelope, SyncOpKind, WorkspaceMode,
+    AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardPayload, BoardResolution,
+    BoardThreadSummary, Card, CardChoice, CardKind, CardLifecycleState, CardPayload, CardTriageOp,
+    DaemonEvent, DirenvMode, EntryId, EntryKind, MemberState, ModelConfig, PeerId, ProjectSlug,
+    PromptMode, ResolvedBoardEntry, ReviewOutcome, ScopeId, SessionEntry, SessionId, SessionMeta,
+    SignedJoinCert, SkillNamespace, SkillRef, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode,
+    WorkspaceMode,
 };
 use futures::channel::mpsc::UnboundedSender;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-pub use crate::bus::validate_delegated_by;
-use crate::bus::{JoinCertAuthorizer, OfflineSwarmSync, SignatureSigner, SignatureVerifier};
+use crate::board_events::ScopeBoardEventPayload;
+pub use crate::bus::{CardDeliveryConfirmOp, CardTriageState, validate_delegated_by};
+use crate::bus::{
+    JoinCertAuthorizer, ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind, SignatureSigner,
+    SignatureVerifier,
+};
 use crate::discovery::{join_posix_path, normalize_posix_path};
 use crate::error::{CoreError, CoreResult};
 use crate::scheduler::StallMonitorEntry;
+use crate::scope_stream::{
+    compute_thread_assignments, envelope_to_board_entry, project_scope_stream,
+    upcast_board_entry_to_op,
+};
 use crate::seams::{Clock, RngSource, WorkspaceBackend, WorkspaceFs, WorkspaceHandle};
 use crate::session_tree::SessionTree;
 
@@ -59,18 +67,6 @@ pub const CARD_TRIAGE_TYPE_TAG: &str = "epsilon.card_triage";
 /// (`Recorded` -> `Resumed` ONLY after actual wake enqueue succeeds; never mutates or re-signs
 /// the owner's `CardResponse` entry).
 pub const CARD_DELIVERY_CONFIRM_TYPE_TAG: &str = "epsilon.card_delivery_confirm";
-
-/// Lightweight daemon/system delivery-confirmation record folded onto an existing `CardResponse`
-/// during deterministic Board/Card/Inbox projection (`PR-02` additive, never re-signs owner entry).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardDeliveryConfirmOp {
-    pub card_id: String,
-    pub response_id: String,
-    pub delivery_status: epsilon_proto::CardAnswerDeliveryStatus,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub resumed_targets: Vec<String>,
-    pub confirmed_at_ms: u64,
-}
 
 /// Read-side upcast `CardKind::Custom::type_tag` for legacy `TaskCard` entries (`OPP-05`, `PR-02`).
 pub const LEGACY_TASK_CARD_TYPE_TAG: &str = "legacy.task_card";
@@ -136,25 +132,6 @@ pub struct BoardEventPayload {
     pub summary: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, String>,
-}
-
-/// Projected durable snooze/unsnooze triage state for a Board [`Card`] (`OPP-06`, `[D83]`, `[D85]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CardTriageState {
-    pub card_id: String,
-    pub actor: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub snoozed_until_ms: Option<u64>,
-    #[serde(default)]
-    pub wake_on_activity: bool,
-    pub updated_at_ms: u64,
-    /// `true` iff the card currently has an active unexpired snooze that has not been woken.
-    pub is_snoozed: bool,
-    /// `true` iff the latest snooze was cleared automatically by new causal activity on the card.
-    #[serde(default)]
-    pub woken_by_activity: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub woken_at_ms: Option<u64>,
 }
 
 /// Returns `true` iff `name` is a reserved system, owner, broadcast, Project CoS (`cos/*`), or
@@ -428,7 +405,11 @@ pub fn upcast_legacy_entry_to_card_payload(entry: &BoardEntry) -> Option<CardPay
                     "Decision".to_owned()
                 }),
                 parent_card_id: entry.reply_to.clone(),
-                to: dedup_recipients(&entry.mentions, None),
+                to: if entry.mentions.is_empty() {
+                    vec!["user".to_owned()]
+                } else {
+                    dedup_recipients(&entry.mentions, None)
+                },
                 expires_at_ms: None,
                 dedup_key: None,
                 reply_to_member: None,
@@ -804,7 +785,7 @@ pub struct WakeUpDelivery {
     pub previous_state: MemberState,
     pub new_state: MemberState,
     pub delivery_mode: WakeUpMode,
-    pub unread_messages: Vec<BoardMessage>,
+    pub unread_messages: Vec<BoardEntry>,
 }
 
 /// Alert emitted when all non-killed swarm members remain `Waiting` beyond `stall_timeout_ms`.
@@ -816,30 +797,19 @@ pub struct SwarmStallAlert {
     pub waiting_members: Vec<String>,
 }
 
-/// Deterministic outcome of applying one remote signed [`SyncEnvelope`] into [`SwarmManager`]
-/// (`[D40]`, `[D71]`, `PR-06`, `PR-08`, ADR 0016, ADR 0019).
+/// Deterministic outcome of applying one remote signed [`ScopeSyncEnvelope`] into [`SwarmManager`]
+/// (`[D40]`, `[D71]`, `PR-06`, `PR-08`, ADR 0016, ADR 0019, ADR 0021).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppliedSyncOutcome {
     /// `true` iff the envelope was newly applied; `false` iff an identical `op_id` was already seen.
     pub applied: bool,
     pub op_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub board_message: Option<BoardMessage>,
+    pub board_message: Option<BoardEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_entry: Option<BoardEntry>,
     #[serde(default)]
     pub wake_ups: Vec<WakeUpDelivery>,
-}
-
-#[derive(Default)]
-struct BoardEntryV2Fields {
-    delegated_by: Option<String>,
-    kind: BoardEntryKind,
-    thread_id: Option<String>,
-    reply_to: Option<String>,
-    payload: Option<BoardPayload>,
-    resolves_op_id: Option<String>,
-    resolution: Option<BoardResolution>,
 }
 
 /// Pure deterministic swarm coordinator managing durable board posts, roster metadata,
@@ -862,12 +832,15 @@ struct PersistedSwarmRoster {
 pub struct SwarmManager {
     deps: SwarmDeps,
     swarm_dir: String,
+    /// Path to the single canonical per-scope causal `ScopeSyncLog` (`scopes/<id>/sync.jsonl` or
+    /// `<swarm_dir>/sync.jsonl` in standalone tests).
+    sync_path: String,
     roster: SwarmRoster,
     shared_cached_content: Option<String>,
     direnv_mode: Option<DirenvMode>,
     board: Vec<BoardEntry>,
     last_seq: u64,
-    sync: OfflineSwarmSync,
+    sync: ScopeSyncLog,
     delivered_op_ids: BTreeMap<String, BTreeSet<String>>,
     peer_certs: BTreeMap<PeerId, SignedJoinCert>,
     workspace_handles: BTreeMap<String, WorkspaceHandle>,
@@ -982,11 +955,14 @@ impl SwarmManager {
             .write_bytes(&coord_session_path, coord_tree.to_jsonl()?.as_bytes())
             .await?;
 
-        let sync = OfflineSwarmSync::new(roster.swarm_id.clone());
+        let sync_path = join_posix_path(&swarm_dir, "sync.jsonl");
+        let scope_id = ScopeId::new(roster.swarm_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        let sync = ScopeSyncLog::new(scope_id);
         let stall_monitor = build_stall_monitor_for_roster(&roster);
         let manager = Self {
             deps,
             swarm_dir,
+            sync_path,
             roster,
             shared_cached_content,
             direnv_mode: None,
@@ -1004,6 +980,16 @@ impl SwarmManager {
         };
         manager.persist_roster().await?;
         Ok(manager)
+    }
+
+    /// Override the durable `ScopeSyncLog` path (e.g., `<home>/scopes/<swarm_id>/sync.jsonl`).
+    pub fn set_sync_path(&mut self, sync_path: impl Into<String>) {
+        self.sync_path = normalize_posix_path(&sync_path.into());
+    }
+
+    /// Durable `ScopeSyncLog` path (`scopes/<id>/sync.jsonl` or `<swarm_dir>/sync.jsonl`).
+    pub fn sync_path(&self) -> &str {
+        &self.sync_path
     }
 
     /// Promote an existing solo JSONL session losslessly into a brand-new swarm's `coordinator`
@@ -1082,8 +1068,8 @@ impl SwarmManager {
             .write_bytes(&coord_session_path, canonical_jsonl.as_bytes())
             .await?;
 
-        let board_path = join_posix_path(&swarm_dir, "board.jsonl");
-        deps.fs.write_bytes(&board_path, b"").await?;
+        let sync_path = join_posix_path(&swarm_dir, "sync.jsonl");
+        deps.fs.write_bytes(&sync_path, b"").await?;
 
         let now_ms = deps.clock.now_ms();
         let coord_session_id = root_meta.session_id;
@@ -1121,11 +1107,13 @@ impl SwarmManager {
             archived_at_ms: None,
         };
 
-        let sync = OfflineSwarmSync::new(roster.swarm_id.clone());
+        let scope_id = ScopeId::new(roster.swarm_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        let sync = ScopeSyncLog::new(scope_id);
         let stall_monitor = build_stall_monitor_for_roster(&roster);
         let manager = Self {
             deps,
             swarm_dir,
+            sync_path,
             roster,
             shared_cached_content,
             direnv_mode: None,
@@ -1145,11 +1133,24 @@ impl SwarmManager {
         Ok(manager)
     }
 
-    /// Reload a durable swarm (`roster.json` + `board.jsonl`) from `WorkspaceFs` (PR-06, PR-08).
-    ///
-    /// Fails closed on corrupt JSON or non-monotonic board sequence numbers.
+    /// Reload a durable swarm (`roster.json` + `sync.jsonl`, with `PR-02` lossless read-only
+    /// fallback onto legacy `board.jsonl`) from `WorkspaceFs` (PR-06, PR-08).
     pub async fn load(deps: SwarmDeps, swarm_dir: impl Into<String>) -> CoreResult<Self> {
         let swarm_dir = normalize_posix_path(&swarm_dir.into());
+        let default_sync_path = join_posix_path(&swarm_dir, "sync.jsonl");
+        Self::load_with_sync_path(deps, swarm_dir, default_sync_path).await
+    }
+
+    /// Reload a durable swarm using an explicit canonical `ScopeSyncLog` path
+    /// (e.g., `<home>/scopes/<swarm_id>/sync.jsonl`), falling back read-only to legacy
+    /// `<swarm_dir>/sync.jsonl` or `<swarm_dir>/board.jsonl` (`PR-02`, `PR-06`, `PR-08`).
+    pub async fn load_with_sync_path(
+        deps: SwarmDeps,
+        swarm_dir: impl Into<String>,
+        sync_path: impl Into<String>,
+    ) -> CoreResult<Self> {
+        let swarm_dir = normalize_posix_path(&swarm_dir.into());
+        let sync_path = normalize_posix_path(&sync_path.into());
         let roster_path = join_posix_path(&swarm_dir, "roster.json");
         let roster_raw = deps.fs.read_to_string(&roster_path).await?;
         let persisted: PersistedSwarmRoster = serde_json::from_str(&roster_raw).map_err(|err| {
@@ -1159,49 +1160,6 @@ impl SwarmManager {
         backfill_hierarchy(&mut roster.members);
         let shared_cached_content =
             normalize_optional_cached_content(persisted.shared_cached_content)?;
-
-        let board_path = join_posix_path(&swarm_dir, "board.jsonl");
-        let mut board = Vec::new();
-        let mut last_seq = 0u64;
-        if deps.fs.exists(&board_path).await? {
-            let board_raw = deps.fs.read_to_string(&board_path).await?;
-            for (idx, raw_line) in board_raw.lines().enumerate() {
-                let line_no = idx + 1;
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let entry: BoardEntry =
-                    serde_json::from_str(trimmed).map_err(|err| CoreError::CorruptSessionLog {
-                        line: line_no,
-                        message: format!("corrupt board.jsonl entry: {err}"),
-                    })?;
-                if entry.seq <= last_seq {
-                    return Err(CoreError::CorruptSessionLog {
-                        line: line_no,
-                        message: format!(
-                            "non-monotonic board seq {} after {}",
-                            entry.seq, last_seq
-                        ),
-                    });
-                }
-                if let Some(ref payload) = entry.payload
-                    && payload.kind() != entry.kind
-                {
-                    return Err(CoreError::CorruptSessionLog {
-                        line: line_no,
-                        message: format!(
-                            "board.jsonl entry seq {} payload kind '{}' does not match entry kind '{}'",
-                            entry.seq,
-                            payload.kind(),
-                            entry.kind
-                        ),
-                    });
-                }
-                last_seq = entry.seq;
-                board.push(entry);
-            }
-        }
 
         // Reconstruct workspace handles for active local isolated members.
         let mut workspace_handles = BTreeMap::new();
@@ -1235,29 +1193,60 @@ impl SwarmManager {
             }
         }
 
-        let mut sync = OfflineSwarmSync::new(roster.swarm_id.clone());
-        let sync_log_path = join_posix_path(&swarm_dir, "sync_log.jsonl");
-        if deps.fs.exists(&sync_log_path).await? {
-            let sync_raw = deps.fs.read_to_string(&sync_log_path).await?;
-            for (idx, raw_line) in sync_raw.lines().enumerate() {
-                let line_no = idx + 1;
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let env: SyncEnvelope =
-                    serde_json::from_str(trimmed).map_err(|err| CoreError::CorruptSessionLog {
-                        line: line_no,
-                        message: format!("corrupt sync_log.jsonl entry: {err}"),
-                    })?;
-                sync.reload_persisted_envelope(env).map_err(|err| {
-                    CoreError::CorruptSessionLog {
-                        line: line_no,
-                        message: format!("invalid sync_log.jsonl entry: {err}"),
+        let scope_id = ScopeId::new(roster.swarm_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        let legacy_board_path = join_posix_path(&swarm_dir, "board.jsonl");
+        let fallback_local_sync = join_posix_path(&swarm_dir, "sync.jsonl");
+
+        // Validate legacy board.jsonl monotonic seq fail-closed when loading from legacy board.jsonl.
+        let effective_sync_src = if deps.fs.exists(&sync_path).await? {
+            sync_path.as_str()
+        } else if fallback_local_sync != sync_path && deps.fs.exists(&fallback_local_sync).await? {
+            fallback_local_sync.as_str()
+        } else {
+            if deps.fs.exists(&legacy_board_path).await? {
+                let board_raw = deps.fs.read_to_string(&legacy_board_path).await?;
+                let mut prev_seq = 0u64;
+                for (idx, raw_line) in board_raw.lines().enumerate() {
+                    let line_no = idx + 1;
+                    let trimmed = raw_line.trim();
+                    if trimmed.is_empty() {
+                        continue;
                     }
-                })?;
+                    let entry: BoardEntry = serde_json::from_str(trimmed).map_err(|err| {
+                        CoreError::CorruptSessionLog {
+                            line: line_no,
+                            message: format!("corrupt board.jsonl entry: {err}"),
+                        }
+                    })?;
+                    if entry.seq <= prev_seq {
+                        return Err(CoreError::CorruptSessionLog {
+                            line: line_no,
+                            message: format!(
+                                "non-monotonic board seq {} after {}",
+                                entry.seq, prev_seq
+                            ),
+                        });
+                    }
+                    prev_seq = entry.seq;
+                }
             }
-        }
+            sync_path.as_str()
+        };
+
+        let sync = ScopeSyncLog::load_jsonl_with_legacy_board(
+            deps.fs.as_ref(),
+            effective_sync_src,
+            Some(&legacy_board_path),
+            scope_id,
+        )
+        .await
+        .map_err(|err| CoreError::CorruptSessionLog {
+            line: 0,
+            message: err.to_string(),
+        })?;
+        let proj = project_scope_stream(&sync, 0);
+        let board = proj.local_ordered_entries;
+        let last_seq = sync.last_board_seq();
 
         let delivered_ops_path = join_posix_path(&swarm_dir, "delivered_ops.json");
         let delivered_op_ids: BTreeMap<String, BTreeSet<String>> =
@@ -1287,6 +1276,7 @@ impl SwarmManager {
         let mut manager = Self {
             deps,
             swarm_dir,
+            sync_path,
             roster,
             shared_cached_content,
             direnv_mode: persisted.direnv_mode,
@@ -2844,8 +2834,8 @@ impl SwarmManager {
         Ok(())
     }
 
-    /// Read-only access to the integrated [`OfflineSwarmSync`] causal CRDT state.
-    pub fn sync_state(&self) -> &OfflineSwarmSync {
+    /// Read-only access to the integrated [`ScopeSyncLog`] causal CRDT state.
+    pub fn sync_state(&self) -> &ScopeSyncLog {
         &self.sync
     }
 
@@ -2859,23 +2849,30 @@ impl SwarmManager {
         self.peer_certs.insert(cert.claims.peer_id.clone(), cert);
     }
 
-    /// Return all local signed [`SyncEnvelope`]s missing from `remote_seen_op_ids` in deterministic
-    /// global order `(lamport_ts, author_peer, op_id)` (`[D40]`, `[D71]`).
-    pub fn sync_diff_missing(&self, remote_seen_op_ids: &BTreeSet<String>) -> Vec<SyncEnvelope> {
-        self.sync.diff_missing_ops(remote_seen_op_ids)
-    }
-
-    /// Return all board messages sorted in deterministic canonical global order
-    /// `(lamport_ts, origin_peer, op_id, seq)` (`[D40]`, `[D71]`, `PR-01`).
-    pub fn canonical_board_messages(&self) -> Vec<BoardMessage> {
-        self.canonical_board_entries()
+    /// Return all local signed [`ScopeSyncEnvelope`]s missing from `remote_seen_op_ids` in
+    /// deterministic global order `(lamport_ts, author_peer, op_id)` (`[D40]`, `[D71]`).
+    /// Return signed envelopes missing from `remote_seen_op_ids`, excluding strictly local
+    /// unsigned daemon notices (`local-unsigned`) and imported legacy `board.jsonl` records.
+    pub fn sync_diff_missing(
+        &self,
+        remote_seen_op_ids: &BTreeSet<String>,
+    ) -> Vec<ScopeSyncEnvelope> {
+        self.sync
+            .diff_missing_ops(remote_seen_op_ids)
             .into_iter()
-            .filter(|e| extract_card_delivery_confirm(e).is_none())
-            .map(|e| e.to_board_message())
+            .filter(|env| {
+                env.signature_hex != "local-unsigned" && env.signature_hex != "legacy-board-jsonl"
+            })
             .collect()
     }
 
-    /// Append a totally ordered message to `board.jsonl`, parse `@mention` / `@all` targets,
+    /// Return all board entries sorted in deterministic canonical global order
+    /// `(lamport_ts, origin_peer, op_id, seq)` (`[D40]`, `[D71]`, `PR-01`).
+    pub fn canonical_board_messages(&self) -> Vec<BoardEntry> {
+        self.canonical_board_entries()
+    }
+
+    /// Append a totally ordered message to `sync.jsonl`, parse `@mention` / `@all` targets,
     /// transition sleeping/stopped targets to `Working`, and return wake-up deliveries (`PR-06`).
     pub async fn post_board(
         &mut self,
@@ -2883,28 +2880,49 @@ impl SwarmManager {
         body: impl Into<String>,
         explicit_to: &[String],
         urgent: bool,
-    ) -> CoreResult<(BoardMessage, Vec<WakeUpDelivery>)> {
+    ) -> CoreResult<(BoardEntry, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
         let body = body.into();
         let mentions = parse_mentions(&body, explicit_to);
         let ts_ms = self.deps.clock.now_ms();
-        let (entry, wake_ups) = self
-            .append_board_entry_and_wakeups(
-                from,
+        let op_id = self.deps.rng.next_id("op");
+        let local_peer = PeerId::from("local");
+        let mut next_clock = self.sync.clock().clone();
+        next_clock.tick(&local_peer);
+        let env = ScopeSyncEnvelope {
+            op_id,
+            scope_id: self.sync.scope_id().clone(),
+            swarm_id: Some(self.roster.swarm_id.clone()),
+            author_peer: local_peer,
+            lamport_ts: self.sync.next_lamport_ts(),
+            clock: next_clock,
+            created_at_ms: ts_ms,
+            kind: ScopeSyncOpKind::Message {
+                from: from.to_owned(),
+                mentions: mentions.clone(),
                 body,
-                mentions,
-                ts_ms,
-                urgent,
-                None,
-                None,
-                None,
-                BoardEntryV2Fields::default(),
-            )
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
+            signature_hex: "local-unsigned".to_owned(),
+        };
+        self.sync.apply_verified_local_envelope(env.clone())?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &env).await?;
+        let seq = self
+            .sync
+            .append_seq(&env.op_id)
+            .unwrap_or_else(|| self.last_seq.saturating_add(1));
+        let entry = envelope_to_board_entry(&env, seq).ok_or_else(|| {
+            CoreError::InvalidState("message envelope produced no entry".to_owned())
+        })?;
+        let wake_ups = self
+            .commit_entry_and_deliver_wakeups(entry.clone(), urgent)
             .await?;
-        Ok((entry.to_board_message(), wake_ups))
+        Ok((entry, wake_ups))
     }
 
-    /// Append a local board post AND mint/persist a signed [`SyncEnvelope`] in `<swarm_dir>/sync_log.jsonl`,
+    /// Append a local board post AND mint/persist a signed [`ScopeSyncEnvelope`] in `sync.jsonl`,
     /// recording its `op_id` in durable `<swarm_dir>/delivered_ops.json` for all woken local members
     /// so anti-entropy or restart catch-up never double-wakes (`[D40]`, `[D71]`, `PR-06`, `PR-08`).
     #[allow(clippy::too_many_arguments)]
@@ -2917,32 +2935,26 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardMessage, SyncEnvelope, Vec<WakeUpDelivery>)> {
-        let (entry, envelope, wake_ups) = self
-            .post_board_v2_delegated_signed(
-                from,
-                body,
-                explicit_to,
-                urgent,
-                BoardEntryKind::Message,
-                None,
-                None,
-                None,
-                None,
-                author_peer,
-                signer,
-                verifier,
-            )
-            .await?;
-        Ok((entry.to_board_message(), envelope, wake_ups))
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, Vec<WakeUpDelivery>)> {
+        self.post_board_v2_delegated_signed(
+            from,
+            body,
+            explicit_to,
+            urgent,
+            BoardEntryKind::Message,
+            None,
+            None,
+            None,
+            None,
+            author_peer,
+            signer,
+            verifier,
+        )
+        .await
     }
 
-    /// Append a structured/threaded Board v2 entry AND mint/persist a signed [`SyncEnvelope`]
-    /// (`[D75]`, `PR-02`, `PR-06`, `PR-08`, ADR 0020).
-    ///
-    /// Emits `SyncOpKind::BoardPost` for plain default v1 messages (no v2 fields) and
-    /// `SyncOpKind::BoardPostV2` whenever `kind != Message`, `thread_id`, `reply_to`, or
-    /// `payload` is present. Fails closed when `payload.kind() != kind` (`PR-08`).
+    /// Append a structured/threaded Board entry AND mint/persist a signed [`ScopeSyncEnvelope`]
+    /// (`[D75]`, `PR-02`, `PR-06`, `PR-08`, ADR 0020, ADR 0021).
     #[allow(clippy::too_many_arguments)]
     pub async fn post_board_v2_signed(
         &mut self,
@@ -2957,7 +2969,7 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, Vec<WakeUpDelivery>)> {
         self.post_board_v2_delegated_signed(
             from,
             body,
@@ -2975,8 +2987,13 @@ impl SwarmManager {
         .await
     }
 
-    /// Append a structured/threaded Board v2 entry with optional non-impersonating `delegated_by`
-    /// provenance AND mint/persist a signed [`SyncEnvelope`] (`[D75]`, `[D83]`, `PR-02`, `PR-06`, `PR-08`).
+    /// Append a structured/threaded Board entry with optional non-impersonating `delegated_by`
+    /// provenance AND mint/persist a signed [`ScopeSyncEnvelope`] in `sync.jsonl` (`[D75]`,
+    /// `[D83]`, `PR-02`, `PR-06`, `PR-08`).
+    ///
+    /// Legacy 5-kind `BoardPayload` variants (`DecisionRequest`, `Handoff`, `TaskCard`,
+    /// `ReviewVerdict`, `SystemAlert`) are upcasted to canonical `ScopeSyncOpKind::Card` at write
+    /// time so `sync.jsonl` stores strictly the 5 canonical Board kinds (`OPP-05`).
     #[allow(clippy::too_many_arguments)]
     pub async fn post_board_v2_delegated_signed(
         &mut self,
@@ -2992,7 +3009,7 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
         let delegated_by = validate_delegated_by(from, delegated_by.as_deref())?;
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
@@ -3018,9 +3035,6 @@ impl SwarmManager {
         }
 
         let body = body.into();
-        // `BoardEntryKind::Card` and `BoardEntryKind::CardResponse` wake-ups are routed strictly
-        // by explicit recipients (`to`), never by scanning rendered prose for `@all` or `@member`
-        // substrings (`op-930ea2d023c75b4c`, Card #245).
         let mentions = if matches!(kind, BoardEntryKind::Card | BoardEntryKind::CardResponse) {
             parse_mentions("", explicit_to)
         } else {
@@ -3029,62 +3043,52 @@ impl SwarmManager {
         let ts_ms = self.deps.clock.now_ms();
         let op_id = self.deps.rng.next_id("op");
 
-        let is_plain_v1 = kind == BoardEntryKind::Message
-            && thread_id.is_none()
-            && reply_to.is_none()
-            && payload.is_none()
-            && delegated_by.is_none();
-        let sync_op = if is_plain_v1 {
-            SyncOpKind::BoardPost {
-                from: from.to_owned(),
-                mentions: mentions.clone(),
-                body: body.clone(),
-            }
-        } else {
-            SyncOpKind::BoardPostV2 {
-                from: from.to_owned(),
-                mentions: mentions.clone(),
-                body: body.clone(),
-                entry_kind: kind,
-                thread_id: thread_id.clone(),
-                reply_to: reply_to.clone(),
-                payload: payload.clone(),
-                delegated_by: delegated_by.clone(),
-            }
+        let synthetic = BoardEntry {
+            seq: 0,
+            swarm_id: self.roster.swarm_id.clone(),
+            from: from.to_owned(),
+            delegated_by,
+            mentions,
+            body,
+            ts_ms,
+            op_id: Some(op_id.clone()),
+            origin_peer: Some(author_peer.clone()),
+            lamport_ts: None,
+            kind,
+            thread_id,
+            reply_to,
+            payload,
+            resolves_op_id: None,
+            resolution: None,
         };
-
-        let envelope =
+        let sync_op = upcast_board_entry_to_op(&synthetic);
+        let mut envelope =
             self.sync
-                .create_signed_envelope(op_id, author_peer.clone(), ts_ms, sync_op, signer);
-        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
-        self.append_sync_log(&envelope).await?;
+                .create_signed_envelope(op_id, author_peer, ts_ms, sync_op, signer);
+        envelope.swarm_id = Some(self.roster.swarm_id.clone());
+        let re_payload = envelope.canonical_bytes();
+        envelope.signature_hex = signer.sign(&re_payload);
 
-        let (entry, wake_ups) = self
-            .append_board_entry_and_wakeups(
-                from,
-                body,
-                mentions,
-                ts_ms,
-                urgent,
-                Some(envelope.op_id.clone()),
-                Some(author_peer),
-                Some(envelope.lamport_ts),
-                BoardEntryV2Fields {
-                    delegated_by,
-                    kind,
-                    thread_id,
-                    reply_to,
-                    payload,
-                    resolves_op_id: None,
-                    resolution: None,
-                },
-            )
-            .await?;
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
+
+        let seq = self
+            .sync
+            .append_seq(&envelope.op_id)
+            .unwrap_or(self.last_seq);
+        let entry = envelope_to_board_entry(&envelope, seq).unwrap_or(synthetic);
+        let wake_ups = if envelope.kind.is_board_visible() {
+            self.commit_entry_and_deliver_wakeups(entry.clone(), urgent)
+                .await?
+        } else {
+            Vec::new()
+        };
         Ok((entry, envelope, wake_ups))
     }
 
-    /// Append a typed canonical Board `Event` (`BoardEventKind`) AND mint/persist a signed
-    /// [`SyncEnvelope`] (`OPP-05`, `OPP-13`, `PR-06`, ADR 0021).
+    /// Append a native typed canonical Board `Event` (`ScopeSyncOpKind::BoardEvent`, zero `Custom`
+    /// meta-card smuggling!) AND mint/persist a signed [`ScopeSyncEnvelope`] (`OPP-05`, `OPP-13`,
+    /// `PR-06`, ADR 0021).
     #[allow(clippy::too_many_arguments)]
     pub async fn post_board_event_signed(
         &mut self,
@@ -3097,52 +3101,52 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope)> {
+        self.validate_local_board_sender(from)?;
+        PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let thread_id = normalize_optional_board_id("thread_id", thread_id)?;
+        let reply_to = normalize_optional_board_id("reply_to", reply_to)?;
         let summary = summary.into();
-        let event_payload = BoardEventPayload {
-            event_kind,
-            summary: summary.clone(),
-            details,
-        };
-        let data_json = serde_json::to_value(&event_payload)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let card_payload = CardPayload {
-            title: Some(format!("event:{event_kind}")),
-            parent_card_id: reply_to.clone(),
-            to: Vec::new(),
-            expires_at_ms: None,
+        let ts_ms = self.deps.clock.now_ms();
+        let op_id = self.deps.rng.next_id("op");
+
+        let sync_op = ScopeSyncOpKind::BoardEvent {
             dedup_key: None,
-            reply_to_member: None,
-            kind: CardKind::Custom {
-                type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
-                schema_version: 1,
-                body_md: summary.clone(),
-                actions: Vec::new(),
-                data_json: Some(data_json),
-            },
-        };
-        let body = format!("[event:{event_kind}] {summary}");
-        let (entry, envelope, _) = self
-            .post_board_v2_delegated_signed(
-                from,
-                body,
-                &[],
-                false,
-                BoardEntryKind::Card,
+            event: ScopeBoardEventPayload {
+                from: Some(from.to_owned()),
+                mentions: Vec::new(),
                 thread_id,
                 reply_to,
-                Some(BoardPayload::Card(Box::new(card_payload))),
-                None,
-                author_peer,
-                signer,
-                verifier,
-            )
+                summary: Some(summary),
+                metadata: details,
+                ..ScopeBoardEventPayload::new(event_kind)
+            },
+        };
+        let mut envelope =
+            self.sync
+                .create_signed_envelope(op_id, author_peer, ts_ms, sync_op, signer);
+        envelope.swarm_id = Some(self.roster.swarm_id.clone());
+        let re_payload = envelope.canonical_bytes();
+        envelope.signature_hex = signer.sign(&re_payload);
+
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
+
+        let seq = self
+            .sync
+            .append_seq(&envelope.op_id)
+            .unwrap_or_else(|| self.last_seq.saturating_add(1));
+        let entry = envelope_to_board_entry(&envelope, seq)
+            .ok_or_else(|| CoreError::InvalidState("board event produced no entry".to_owned()))?;
+        let _ = self
+            .commit_entry_and_deliver_wakeups(entry.clone(), false)
             .await?;
         Ok((entry, envelope))
     }
 
-    /// Append a durable causal [`CardTriageOp`] (snooze / unsnooze with wake-on-activity) to the
-    /// Board log AND signed sync log (`OPP-06`, `[D83]`, `[D85]`, `PR-06`, ADR 0021).
+    /// Append a native durable causal [`ScopeSyncOpKind::CardTriage`] (snooze / unsnooze /
+    /// recommendation with causal ordered wake-on-activity, zero `Custom` meta-card smuggling!)
+    /// to `sync.jsonl` (`OPP-06`, `[D83]`, `[D85]`, `PR-06`, ADR 0021).
     #[allow(clippy::too_many_arguments)]
     pub async fn triage_card_signed(
         &mut self,
@@ -3151,8 +3155,11 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope, CardTriageState)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, CardTriageState)> {
         op.validate().map_err(CoreError::InvalidEntry)?;
+        self.validate_local_board_sender(&op.actor)?;
+        let _ = validate_delegated_by(&op.actor, delegated_by.as_deref())?;
+        PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         if op.snoozed_until_ms == Some(0) {
             return Err(CoreError::InvalidEntry(
                 "card triage 'snoozed_until_ms' must be > 0 when set".to_owned(),
@@ -3165,54 +3172,21 @@ impl SwarmManager {
                 op.card_id, self.roster.swarm_id
             ))
         })?;
-        let thread_id = target_card
-            .thread_id
-            .clone()
-            .or_else(|| Some(target_card.card_id.clone()));
-        let body_md = if let Some(ref rec) = op.recommendation {
-            format!("[card_triage:{}] recommend: {}", op.card_id, rec.trim())
-        } else {
-            match op.snoozed_until_ms {
-                Some(until) => format!(
-                    "[card_triage:{}] snoozed until {} (wake_on_activity={})",
-                    op.card_id, until, op.wake_on_activity
-                ),
-                None => format!("[card_triage:{}] unsnoozed", op.card_id),
-            }
-        };
-        let data_json =
-            serde_json::to_value(&op).map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let card_payload = CardPayload {
-            title: Some(format!("triage:{}", op.card_id)),
-            parent_card_id: Some(op.card_id.clone()),
-            to: Vec::new(),
-            expires_at_ms: None,
-            dedup_key: None,
-            reply_to_member: None,
-            kind: CardKind::Custom {
-                type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
-                schema_version: 1,
-                body_md: body_md.clone(),
-                actions: Vec::new(),
-                data_json: Some(data_json),
-            },
-        };
-        let (entry, envelope, _) = self
-            .post_board_v2_delegated_signed(
-                &op.actor,
-                body_md,
-                &[],
-                false,
-                BoardEntryKind::Card,
-                thread_id,
-                Some(op.card_id.clone()),
-                Some(BoardPayload::Card(Box::new(card_payload))),
-                delegated_by,
-                author_peer,
-                signer,
-                verifier,
-            )
-            .await?;
+        let op_id = self.deps.rng.next_id("op");
+        let mut envelope = self.sync.create_signed_envelope(
+            op_id,
+            author_peer.clone(),
+            now_ms,
+            ScopeSyncOpKind::CardTriage(op.clone()),
+            signer,
+        );
+        envelope.swarm_id = Some(self.roster.swarm_id.clone());
+        let re_payload = envelope.canonical_bytes();
+        envelope.signature_hex = signer.sign(&re_payload);
+
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
+
         let state = if op.is_recommend() {
             self.project_card_triage(&op.card_id, now_ms)
                 .unwrap_or_else(|| CardTriageState {
@@ -3224,6 +3198,7 @@ impl SwarmManager {
                     is_snoozed: false,
                     woken_by_activity: false,
                     woken_at_ms: None,
+                    woken_by_op_id: None,
                 })
         } else {
             self.project_card_triage(&op.card_id, now_ms)
@@ -3231,14 +3206,70 @@ impl SwarmManager {
                     CoreError::InvalidState("card triage state missing after append".to_owned())
                 })?
         };
-        Ok((entry, envelope, state))
+        let summary_entry = BoardEntry {
+            seq: self.last_seq,
+            swarm_id: self.roster.swarm_id.clone(),
+            from: op.actor.clone(),
+            delegated_by,
+            mentions: Vec::new(),
+            body: if let Some(ref rec) = op.recommendation {
+                format!("[card_triage:{}] recommend: {}", op.card_id, rec.trim())
+            } else if let Some(until) = op.snoozed_until_ms {
+                format!(
+                    "[card_triage:{}] snoozed until {} (wake_on_activity={})",
+                    op.card_id, until, op.wake_on_activity
+                )
+            } else {
+                format!("[card_triage:{}] unsnoozed", op.card_id)
+            },
+            ts_ms: now_ms,
+            op_id: Some(envelope.op_id.clone()),
+            origin_peer: Some(author_peer),
+            lamport_ts: Some(envelope.lamport_ts),
+            kind: BoardEntryKind::Card,
+            thread_id: target_card
+                .thread_id
+                .clone()
+                .or_else(|| Some(target_card.card_id.clone())),
+            reply_to: Some(op.card_id.clone()),
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
+        };
+        Ok((summary_entry, envelope, state))
     }
 
-    /// Append an append-only causal `Resolve` operation for a prior Board v2 entry (`[D75]`,
+    /// Append a native [`ScopeSyncOpKind::CardDeliveryConfirm`] (zero `Custom` meta-card smuggling!)
+    /// to `sync.jsonl` so post-delivery answer status folds onto the owner's `CardResponse` during
+    /// deterministic projection (`PR-02`).
+    pub async fn confirm_card_delivery_signed(
+        &mut self,
+        confirm: CardDeliveryConfirmOp,
+        author_peer: PeerId,
+        signer: &dyn SignatureSigner,
+        verifier: &dyn SignatureVerifier,
+    ) -> CoreResult<ScopeSyncEnvelope> {
+        PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
+        let ts_ms = confirm.confirmed_at_ms;
+        let op_id = self.deps.rng.next_id("op");
+        let mut envelope = self.sync.create_signed_envelope(
+            op_id,
+            author_peer,
+            ts_ms,
+            ScopeSyncOpKind::CardDeliveryConfirm(confirm),
+            signer,
+        );
+        envelope.swarm_id = Some(self.roster.swarm_id.clone());
+        let re_payload = envelope.canonical_bytes();
+        envelope.signature_hex = signer.sign(&re_payload);
+
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
+        Ok(envelope)
+    }
+
+    /// Append an append-only causal `Resolve` operation for a prior Board entry (`[D75]`,
     /// `PR-06`, `PR-08`, ADR 0020).
-    ///
-    /// Deterministically populates `resolved_by`, `resolved_at_ms`, and `resolver_op_id` before
-    /// signing so every syncing peer computes identical causal resolution state.
     #[allow(clippy::too_many_arguments)]
     pub async fn resolve_board_entry_signed(
         &mut self,
@@ -3249,7 +3280,7 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, Vec<WakeUpDelivery>)> {
         self.resolve_board_entry_delegated_signed(
             from,
             target_op_id,
@@ -3276,62 +3307,56 @@ impl SwarmManager {
         author_peer: PeerId,
         signer: &dyn SignatureSigner,
         verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<(BoardEntry, SyncEnvelope, Vec<WakeUpDelivery>)> {
+    ) -> CoreResult<(BoardEntry, ScopeSyncEnvelope, Vec<WakeUpDelivery>)> {
         self.validate_local_board_sender(from)?;
-        let delegated_by = validate_delegated_by(from, delegated_by.as_deref())?;
+        let _delegated_by = validate_delegated_by(from, delegated_by.as_deref())?;
         PeerId::parse(author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         let target_op_id = normalize_required_board_id("target_op_id", &target_op_id.into())?;
 
         let body = body.into();
-        let mentions = parse_mentions(&body, &[]);
         let ts_ms = self.deps.clock.now_ms();
         let op_id = self.deps.rng.next_id("op");
         let normalized_resolution = normalize_resolution_metadata(resolution, from, ts_ms, &op_id);
 
-        let envelope = self.sync.create_signed_envelope(
+        let mut envelope = self.sync.create_signed_envelope(
             op_id,
-            author_peer.clone(),
+            author_peer,
             ts_ms,
-            SyncOpKind::BoardResolve {
+            ScopeSyncOpKind::Resolve {
                 from: from.to_owned(),
-                target_op_id: target_op_id.clone(),
-                resolution: normalized_resolution.clone(),
-                body: body.clone(),
+                target_op_id,
+                resolution: normalized_resolution,
+                body,
+                delegated_by: delegated_by.clone(),
             },
             signer,
         );
-        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
-        self.append_sync_log(&envelope).await?;
+        envelope.swarm_id = Some(self.roster.swarm_id.clone());
+        let re_payload = envelope.canonical_bytes();
+        envelope.signature_hex = signer.sign(&re_payload);
 
-        let (entry, wake_ups) = self
-            .append_board_entry_and_wakeups(
-                from,
-                body,
-                mentions,
-                ts_ms,
-                false,
-                Some(envelope.op_id.clone()),
-                Some(author_peer),
-                Some(envelope.lamport_ts),
-                BoardEntryV2Fields {
-                    delegated_by,
-                    kind: BoardEntryKind::Message,
-                    thread_id: None,
-                    reply_to: None,
-                    payload: None,
-                    resolves_op_id: Some(target_op_id),
-                    resolution: Some(normalized_resolution),
-                },
-            )
+        self.sync.apply_peer_signed(envelope.clone(), verifier)?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
+
+        let seq = self
+            .sync
+            .append_seq(&envelope.op_id)
+            .unwrap_or_else(|| self.last_seq.saturating_add(1));
+        let mut entry = envelope_to_board_entry(&envelope, seq).ok_or_else(|| {
+            CoreError::InvalidState("resolve envelope produced no entry".to_owned())
+        })?;
+        entry.mentions = parse_mentions(&entry.body, &[]);
+        let wake_ups = self
+            .commit_entry_and_deliver_wakeups(entry.clone(), false)
             .await?;
         Ok((entry, envelope, wake_ups))
     }
 
-    /// Verify, deduplicate, and apply a remote signed [`SyncEnvelope`] using any registered join
-    /// certificate for `envelope.author_peer` when `authz` is `Some` (`[D40]`, `[D71]`, `PR-08`).
+    /// Verify, deduplicate, and apply a remote signed [`ScopeSyncEnvelope`] using any registered
+    /// join certificate for `envelope.author_peer` when `authz` is `Some` (`[D40]`, `[D71]`, `PR-08`).
     pub async fn apply_remote_sync_envelope(
         &mut self,
-        envelope: SyncEnvelope,
+        envelope: ScopeSyncEnvelope,
         now_ms: u64,
         authz: Option<&JoinCertAuthorizer>,
         verifier: &dyn SignatureVerifier,
@@ -3347,16 +3372,11 @@ impl SwarmManager {
         .await
     }
 
-    /// Verify, deduplicate, and apply a remote signed [`SyncEnvelope`] with an optional explicit
-    /// [`SignedJoinCert`] (`[D40]`, `[D71]`, `PR-06`, `PR-08`).
-    ///
-    /// Fails closed on tampered signature, wrong swarm, forged `op_id` digest, `author_seq`
-    /// equivocation, missing cert when `authz` is `Some`, or revoked cert. Guarantees zero
-    /// double-wakes across anti-entropy, rendezvous catch-up, and daemon restarts via durable
-    /// `<swarm_dir>/delivered_ops.json`.
+    /// Verify, deduplicate, and apply a remote signed [`ScopeSyncEnvelope`] with an optional
+    /// explicit [`SignedJoinCert`] (`[D40]`, `[D71]`, `PR-06`, `PR-08`).
     pub async fn apply_remote_sync_envelope_with_cert(
         &mut self,
-        envelope: SyncEnvelope,
+        envelope: ScopeSyncEnvelope,
         cert: Option<&SignedJoinCert>,
         now_ms: u64,
         authz: Option<&JoinCertAuthorizer>,
@@ -3366,29 +3386,25 @@ impl SwarmManager {
         // (`OPP-04`, `[D68]`, `[D70]`, `PR-08`): only the local receiving daemon's authorized
         // admission path may admit, respond to, or resolve a receiver-admitted Approval card.
         match &envelope.kind {
-            SyncOpKind::BoardPostV2 {
-                payload: Some(BoardPayload::Card(card_payload)),
-                ..
-            } if matches!(card_payload.kind, CardKind::Approval { .. }) => {
+            ScopeSyncOpKind::Card { payload, .. }
+                if matches!(payload.kind, CardKind::Approval { .. }) =>
+            {
                 return Err(CoreError::InvalidState(format!(
                     "remote peer '{}' cannot admit CardKind::Approval onto the local Board ([D68]/[D70])",
                     envelope.author_peer
                 )));
             }
-            SyncOpKind::BoardPostV2 {
-                payload: Some(BoardPayload::CardResponse(resp)),
-                ..
-            } => {
-                if let Some(card_entry) = self.find_approval_card_entry(&resp.card_id)
+            ScopeSyncOpKind::CardResponse { payload, .. } => {
+                if let Some(card_entry) = self.find_approval_card_entry(&payload.card_id)
                     && card_entry.origin_peer.as_ref() != Some(&envelope.author_peer)
                 {
                     return Err(CoreError::InvalidState(format!(
                         "remote peer '{}' cannot post CardResponse to receiver-admitted CardKind::Approval '{}' ([D68]/[D70])",
-                        envelope.author_peer, resp.card_id
+                        envelope.author_peer, payload.card_id
                     )));
                 }
             }
-            SyncOpKind::BoardResolve { target_op_id, .. } => {
+            ScopeSyncOpKind::Resolve { target_op_id, .. } => {
                 if let Some(card_entry) = self.find_approval_card_entry(target_op_id)
                     && card_entry.origin_peer.as_ref() != Some(&envelope.author_peer)
                 {
@@ -3460,135 +3476,38 @@ impl SwarmManager {
             });
         }
 
-        self.append_sync_log(&envelope).await?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &envelope).await?;
 
-        match &envelope.kind {
-            SyncOpKind::BoardPost {
-                from,
-                mentions,
-                body,
-            } => {
-                let normalized_mentions = parse_mentions(body, mentions);
-                let (entry, wake_ups) = self
-                    .append_board_entry_and_wakeups(
-                        from,
-                        body.clone(),
-                        normalized_mentions,
-                        envelope.created_at_ms,
-                        false,
-                        Some(envelope.op_id.clone()),
-                        Some(envelope.author_peer.clone()),
-                        Some(envelope.lamport_ts),
-                        BoardEntryV2Fields::default(),
-                    )
-                    .await?;
-                Ok(AppliedSyncOutcome {
-                    applied: true,
-                    op_id: envelope.op_id,
-                    board_message: Some(entry.to_board_message()),
-                    board_entry: Some(entry),
-                    wake_ups,
-                })
-            }
-            SyncOpKind::BoardPostV2 {
-                from,
-                mentions,
-                body,
-                entry_kind,
-                thread_id,
-                reply_to,
-                payload,
-                delegated_by,
-            } => {
-                let normalized_mentions = if matches!(
-                    *entry_kind,
-                    BoardEntryKind::Card | BoardEntryKind::CardResponse
-                ) {
-                    parse_mentions("", mentions)
-                } else {
-                    parse_mentions(body, mentions)
-                };
-                let (entry, wake_ups) = self
-                    .append_board_entry_and_wakeups(
-                        from,
-                        body.clone(),
-                        normalized_mentions,
-                        envelope.created_at_ms,
-                        false,
-                        Some(envelope.op_id.clone()),
-                        Some(envelope.author_peer.clone()),
-                        Some(envelope.lamport_ts),
-                        BoardEntryV2Fields {
-                            delegated_by: delegated_by.clone(),
-                            kind: *entry_kind,
-                            thread_id: thread_id.clone(),
-                            reply_to: reply_to.clone(),
-                            payload: payload.clone(),
-                            resolves_op_id: None,
-                            resolution: None,
-                        },
-                    )
-                    .await?;
-                Ok(AppliedSyncOutcome {
-                    applied: true,
-                    op_id: envelope.op_id,
-                    board_message: Some(entry.to_board_message()),
-                    board_entry: Some(entry),
-                    wake_ups,
-                })
-            }
-            SyncOpKind::BoardResolve {
-                from,
-                target_op_id,
-                resolution,
-                body,
-            } => {
-                let normalized_mentions = parse_mentions(body, &[]);
-                let normalized_resolution = normalize_resolution_metadata(
-                    resolution.clone(),
-                    from,
-                    envelope.created_at_ms,
-                    &envelope.op_id,
-                );
-                let (entry, wake_ups) = self
-                    .append_board_entry_and_wakeups(
-                        from,
-                        body.clone(),
-                        normalized_mentions,
-                        envelope.created_at_ms,
-                        false,
-                        Some(envelope.op_id.clone()),
-                        Some(envelope.author_peer.clone()),
-                        Some(envelope.lamport_ts),
-                        BoardEntryV2Fields {
-                            delegated_by: None,
-                            kind: BoardEntryKind::Message,
-                            thread_id: None,
-                            reply_to: None,
-                            payload: None,
-                            resolves_op_id: Some(target_op_id.clone()),
-                            resolution: Some(normalized_resolution),
-                        },
-                    )
-                    .await?;
-                Ok(AppliedSyncOutcome {
-                    applied: true,
-                    op_id: envelope.op_id,
-                    board_message: Some(entry.to_board_message()),
-                    board_entry: Some(entry),
-                    wake_ups,
-                })
-            }
-            SyncOpKind::MemberStateUpdate { .. } | SyncOpKind::RevokeCert { .. } => {
-                Ok(AppliedSyncOutcome {
-                    applied: true,
-                    op_id: envelope.op_id,
-                    board_message: None,
-                    board_entry: None,
-                    wake_ups: Vec::new(),
-                })
-            }
+        if let Some(seq) = self.sync.append_seq(&envelope.op_id)
+            && let Some(mut entry) = envelope_to_board_entry(&envelope, seq)
+        {
+            entry.mentions = if matches!(
+                entry.kind,
+                BoardEntryKind::Card | BoardEntryKind::CardResponse
+            ) {
+                parse_mentions("", &entry.mentions)
+            } else {
+                parse_mentions(&entry.body, &entry.mentions)
+            };
+            let wake_ups = self
+                .commit_entry_and_deliver_wakeups(entry.clone(), false)
+                .await?;
+            return Ok(AppliedSyncOutcome {
+                applied: true,
+                op_id: envelope.op_id,
+                board_message: Some(entry.clone()),
+                board_entry: Some(entry),
+                wake_ups,
+            });
         }
+
+        Ok(AppliedSyncOutcome {
+            applied: true,
+            op_id: envelope.op_id,
+            board_message: None,
+            board_entry: None,
+            wake_ups: Vec::new(),
+        })
     }
 
     fn validate_local_board_sender(&self, from: &str) -> CoreResult<()> {
@@ -3610,70 +3529,36 @@ impl SwarmManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn append_board_entry_and_wakeups(
+    async fn commit_entry_and_deliver_wakeups(
         &mut self,
-        from: &str,
-        body: String,
-        mentions: Vec<String>,
-        ts_ms: u64,
+        entry: BoardEntry,
         urgent: bool,
-        op_id: Option<String>,
-        origin_peer: Option<PeerId>,
-        lamport_ts: Option<u64>,
-        v2: BoardEntryV2Fields,
-    ) -> CoreResult<(BoardEntry, Vec<WakeUpDelivery>)> {
-        let seq = self.last_seq.saturating_add(1);
-        let entry = BoardEntry {
-            seq,
-            swarm_id: self.roster.swarm_id.clone(),
-            from: from.to_owned(),
-            delegated_by: v2.delegated_by,
-            mentions: mentions.clone(),
-            body,
-            ts_ms,
-            op_id: op_id.clone(),
-            origin_peer,
-            lamport_ts,
-            kind: v2.kind,
-            thread_id: v2.thread_id,
-            reply_to: v2.reply_to,
-            payload: v2.payload,
-            resolves_op_id: v2.resolves_op_id,
-            resolution: v2.resolution,
-        };
+    ) -> CoreResult<Vec<WakeUpDelivery>> {
+        let seq = entry.seq;
+        let from = entry.from.clone();
+        let mentions = entry.mentions.clone();
+        let op_id = entry.op_id.clone();
 
-        let line = serde_json::to_string(&entry)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let board_path = join_posix_path(&self.swarm_dir, "board.jsonl");
-        self.deps.fs.append_line(&board_path, &line).await?;
-
-        self.last_seq = seq;
+        self.last_seq = self.last_seq.max(seq);
         self.board.push(entry.clone());
         self.emit(DaemonEvent::BoardPosted {
-            message: entry.to_board_message(),
+            message: entry.clone(),
         });
 
-        // Do not advance the sender's `last_board_seq` on send: cursors advance strictly on
-        // wake-up delivery so posting never skips unread messages from other members (`PR-06`),
-        // while `entry.from != target` prevents self-echoes on subsequent wake-ups.
-
-        // Resolve local recipients in deterministic sorted order.
-        // Remote proxy members (`host_peer.is_some()`) run on their authoritative host peer, not
-        // locally on this daemon; skip them for local wake-up delivery so they never mutate local
-        // proxy state or block local recipients (`PR-06`).
         let mut recipients = BTreeSet::new();
         let broadcast = mentions.iter().any(|m| m == "all");
         if broadcast {
             for (name, member) in &self.roster.members {
-                if name != from && member.state != MemberState::Killed && member.host_peer.is_none()
+                if name != &from
+                    && member.state != MemberState::Killed
+                    && member.host_peer.is_none()
                 {
                     recipients.insert(name.clone());
                 }
             }
         } else {
             for target in &mentions {
-                if target != from
+                if target != &from
                     && let Some(member) = self.roster.members.get(target)
                     && member.state != MemberState::Killed
                     && member.host_peer.is_none()
@@ -3693,8 +3578,6 @@ impl SwarmManager {
                     .get(&target)
                     .is_some_and(|set| set.contains(oid))
             {
-                // Durable zero-double-wake guard (`[D71]`): this op_id was already delivered to
-                // `target` (e.g. before restart or via another sync path).
                 continue;
             }
 
@@ -3707,25 +3590,25 @@ impl SwarmManager {
                     .ok_or_else(|| CoreError::NotFound(format!("swarm member '{target}'")))?;
                 let prev = member.state;
                 let is_coordinator = target == COORDINATOR_NAME;
-                let unread: Vec<BoardMessage> = self
+                let unread: Vec<BoardEntry> = self
                     .board
                     .iter()
-                    .filter(|entry| {
-                        let not_redelivered = match &entry.op_id {
+                    .filter(|e| {
+                        let not_redelivered = match &e.op_id {
                             Some(entry_oid) => {
-                                entry.seq == seq
+                                e.seq == seq
                                     || !already_delivered.is_some_and(|set| set.contains(entry_oid))
                             }
                             None => true,
                         };
                         not_redelivered
-                            && entry.seq > member.last_board_seq
-                            && entry.from != target
-                            && (entry.seq == seq
-                                || entry.mentions.iter().any(|m| m == &target || m == "all")
-                                || (is_coordinator && entry.mentions.is_empty()))
+                            && e.seq > member.last_board_seq
+                            && e.from != target
+                            && (e.seq == seq
+                                || e.mentions.iter().any(|m| m == &target || m == "all")
+                                || (is_coordinator && e.mentions.is_empty()))
                     })
-                    .map(BoardEntry::to_board_message)
+                    .cloned()
                     .collect();
 
                 let (next_state, mode) = match prev {
@@ -3753,8 +3636,8 @@ impl SwarmManager {
                 if set.insert(oid.clone()) {
                     delivered_ops_dirty = true;
                 }
-                for entry in &unread_messages {
-                    if let Some(ref uoid) = entry.op_id
+                for e in &unread_messages {
+                    if let Some(ref uoid) = e.op_id
                         && set.insert(uoid.clone())
                     {
                         delivered_ops_dirty = true;
@@ -3784,9 +3667,6 @@ impl SwarmManager {
             self.persist_delivered_ops().await?;
         }
 
-        // Self-generated internal Board meta-cards (`BOARD_EVENT_TYPE_TAG`, `CARD_TRIAGE_TYPE_TAG`)
-        // and system stall escalation alert cards (`dedup_key` starting with `stall:`) are NOT
-        // worker/board progress and MUST NOT clear or re-arm the stall monitor (`OPP-06`, `OPP-13`).
         let is_non_progress_meta = match &entry.payload {
             Some(BoardPayload::Card(card)) => {
                 is_internal_board_meta_card(card)
@@ -3802,14 +3682,7 @@ impl SwarmManager {
         }
         self.refresh_stall_timer();
         self.persist_roster().await?;
-        Ok((entry, wake_ups))
-    }
-
-    async fn append_sync_log(&self, envelope: &SyncEnvelope) -> CoreResult<()> {
-        let line = serde_json::to_string(envelope)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let sync_log_path = join_posix_path(&self.swarm_dir, "sync_log.jsonl");
-        self.deps.fs.append_line(&sync_log_path, &line).await
+        Ok(wake_ups)
     }
 
     async fn persist_delivered_ops(&self) -> CoreResult<()> {
@@ -3819,16 +3692,16 @@ impl SwarmManager {
         self.deps.fs.write_bytes(&path, json.as_bytes()).await
     }
 
-    /// Return all board messages strictly after `since_seq` in exact monotonic `seq` order (`PR-06`).
-    pub fn board_tail(&self, since_seq: u64) -> Vec<BoardMessage> {
+    /// Return all board entries strictly after `since_seq` in exact monotonic `seq` order (`PR-06`).
+    pub fn board_tail(&self, since_seq: u64) -> Vec<BoardEntry> {
         self.board
             .iter()
             .filter(|m| m.seq > since_seq && extract_card_delivery_confirm(m).is_none())
-            .map(BoardEntry::to_board_message)
+            .cloned()
             .collect()
     }
 
-    /// Return all Board v2 entries strictly after `since_seq` in monotonic local `seq` order (`[D75]`).
+    /// Return all Board entries strictly after `since_seq` in monotonic local `seq` order (`[D75]`).
     pub fn board_entries(&self, since_seq: u64) -> Vec<BoardEntry> {
         self.board
             .iter()
@@ -3837,25 +3710,37 @@ impl SwarmManager {
             .collect()
     }
 
-    /// Return all Board v2 entries sorted in deterministic canonical global order
+    /// Return all Board entries sorted in deterministic canonical global order
     /// `(lamport_ts, origin_peer, op_id, seq)` (`[D75]`, `PR-01`, `PR-06`).
     pub fn canonical_board_entries(&self) -> Vec<BoardEntry> {
-        let mut out = self.board.clone();
-        out.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
-        out
+        project_scope_stream(&self.sync, 0).entries
     }
 
-    /// Look up a Board v2 entry by its global causal `op_id`.
+    /// Borrow this swarm's canonical [`ScopeSyncLog`].
+    pub fn sync_log(&self) -> &ScopeSyncLog {
+        &self.sync
+    }
+
+    /// Return all durable native [`CardTriageOp`]s stored on this swarm's [`ScopeSyncLog`]
+    /// in canonical causal `(lamport_ts, author_peer, op_id)` order.
+    pub fn card_triage_ops(&self) -> Vec<CardTriageOp> {
+        self.sync
+            .ops()
+            .values()
+            .filter_map(|env| match &env.kind {
+                ScopeSyncOpKind::CardTriage(op) => Some(op.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Look up a Board entry by its global causal `op_id`.
     pub fn board_entry_by_op_id(&self, op_id: &str) -> Option<&BoardEntry> {
         self.board
             .iter()
             .find(|e| e.op_id.as_deref() == Some(op_id))
     }
 
-    /// Compute deterministic effective causal resolutions keyed by target `op_id` (`PR-01`, `PR-06`).
-    ///
-    /// When multiple `Resolve` ops target the same `op_id`, the deterministically latest one by
-    /// `canonical_sort_key()` wins identically on every syncing peer.
     fn find_approval_card_entry(&self, target_id: &str) -> Option<&BoardEntry> {
         self.board.iter().find(|entry| {
             let matches_id = entry.op_id.as_deref() == Some(target_id)
@@ -3869,89 +3754,73 @@ impl SwarmManager {
         })
     }
 
-    fn effective_resolutions(&self) -> BTreeMap<String, BoardResolution> {
-        let mut sorted: Vec<&BoardEntry> = self.board.iter().collect();
-        sorted.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
-        let mut approval_origins: BTreeMap<String, Option<PeerId>> = BTreeMap::new();
-        for entry in &sorted {
-            if let Some(BoardPayload::Card(card)) = &entry.payload
-                && matches!(card.kind, CardKind::Approval { .. })
-            {
-                let entry_id = entry
-                    .op_id
-                    .clone()
-                    .unwrap_or_else(|| format!("seq-{}", entry.seq));
-                approval_origins.insert(entry_id, entry.origin_peer.clone());
-            }
-        }
-        let mut map = BTreeMap::new();
-        for entry in sorted {
-            if let (Some(target), Some(res)) = (&entry.resolves_op_id, &entry.resolution) {
-                if let Some(expected_origin) = approval_origins.get(target)
-                    && entry.origin_peer != *expected_origin
-                {
-                    continue;
-                }
-                map.insert(target.clone(), res.clone());
-            }
-        }
-        map
-    }
-
-    /// Return Board v2 entries enriched with deterministic causal resolution state (`[D75]`, `PR-01`).
+    /// Return Board entries enriched with deterministic causal resolution state (`[D75]`, `PR-01`).
     pub fn resolved_board_entries(&self, canonical: bool) -> Vec<ResolvedBoardEntry> {
-        let resolutions = self.effective_resolutions();
-        let entries = if canonical {
-            self.canonical_board_entries()
+        let proj = project_scope_stream(&self.sync, 0);
+        if canonical {
+            proj.resolved_entries
         } else {
-            self.board.clone()
-        };
-        entries
-            .into_iter()
-            .map(|entry| {
-                let effective_resolution = entry
-                    .op_id
-                    .as_deref()
-                    .and_then(|oid| resolutions.get(oid))
-                    .cloned();
-                let is_resolved = effective_resolution.is_some();
-                ResolvedBoardEntry {
-                    entry,
-                    is_resolved,
-                    effective_resolution,
-                }
-            })
-            .collect()
+            proj.local_resolved_entries
+        }
     }
 
-    /// Return unresolved Board v2 `DecisionRequest` entries in deterministic causal order (`[D75]`).
+    /// Return unresolved Question / legacy DecisionRequest entries in canonical causal order (`[D75]`).
     pub fn open_decisions(&self) -> Vec<BoardEntry> {
-        self.resolved_board_entries(true)
-            .into_iter()
+        let proj = project_scope_stream(&self.sync, 0);
+        let non_open_cards: BTreeSet<&str> = proj
+            .cards
+            .iter()
+            .filter(|c| c.state != CardLifecycleState::Open)
+            .map(|c| c.card_id.as_str())
+            .collect();
+        proj.resolved_entries
+            .iter()
             .filter(|r| {
                 !r.is_resolved
                     && !r.entry.is_resolution_op()
-                    && r.entry.kind == BoardEntryKind::DecisionRequest
+                    && r.entry
+                        .op_id
+                        .as_deref()
+                        .is_none_or(|id| !non_open_cards.contains(id))
+                    && (r.entry.kind == BoardEntryKind::DecisionRequest
+                        || matches!(
+                            &r.entry.payload,
+                            Some(BoardPayload::Card(c)) if matches!(c.kind, CardKind::Question { .. })
+                        ))
             })
-            .map(|r| r.entry)
+            .map(|r| r.entry.clone())
             .collect()
     }
 
-    /// Return unresolved Board v2 `SystemAlert` entries in deterministic causal order (`[D75]`).
+    /// Return unresolved Alert / legacy `SystemAlert` entries in canonical causal order (`[D75]`).
     pub fn open_system_alerts(&self) -> Vec<BoardEntry> {
-        self.resolved_board_entries(true)
-            .into_iter()
+        let proj = project_scope_stream(&self.sync, 0);
+        let non_open_cards: BTreeSet<&str> = proj
+            .cards
+            .iter()
+            .filter(|c| c.state != CardLifecycleState::Open)
+            .map(|c| c.card_id.as_str())
+            .collect();
+        proj.resolved_entries
+            .iter()
             .filter(|r| {
                 !r.is_resolved
                     && !r.entry.is_resolution_op()
-                    && r.entry.kind == BoardEntryKind::SystemAlert
+                    && r.entry
+                        .op_id
+                        .as_deref()
+                        .is_none_or(|id| !non_open_cards.contains(id))
+                    && (r.entry.kind == BoardEntryKind::SystemAlert
+                        || matches!(
+                            &r.entry.payload,
+                            Some(BoardPayload::Card(c)) if matches!(c.kind, CardKind::Alert { .. })
+                        ))
             })
-            .map(|r| r.entry)
+            .map(|r| r.entry.clone())
             .collect()
     }
 
-    /// Return all board entries read-side upcasted onto the canonical 5-kind schema
-    /// (`Message | Card | CardResponse | Event | Resolve`, `OPP-05`, `PR-02`, ADR 0021).
+    /// Return all board entries read-side upcasted onto the canonical 5-kind schema (`OPP-05`).
     pub fn upcast_board_entries(&self, canonical_order: bool) -> Vec<BoardEntry> {
         let entries = if canonical_order {
             self.canonical_board_entries()
@@ -3975,194 +3844,13 @@ impl SwarmManager {
     /// Return all typed canonical Board `Event` entries (`BoardEventKind`) in causal order
     /// (`OPP-05`, `OPP-13`, ADR 0021).
     pub fn board_events(&self) -> Vec<(BoardEntry, BoardEventPayload)> {
-        self.canonical_board_entries()
-            .into_iter()
-            .filter_map(|entry| {
-                let ev = extract_board_event(&entry)?;
-                Some((entry, ev))
-            })
-            .collect()
+        project_scope_stream(&self.sync, 0).events
     }
 
-    /// Project all first-class Board [`Card`] entries (including `PR-02` read-side upcasted legacy
-    /// `DecisionRequest`, `Handoff`, `TaskCard`, `ReviewVerdict`, and `SystemAlert` entries) with
-    /// their deterministic causal responses and lifecycle state
-    /// (`Open -> Responded -> Resolved | Expired | Cancelled`, `[D78]`, `OPP-05`, `PR-01`, `PR-06`).
+    /// Project all first-class Board [`Card`] entries via the single canonical
+    /// [`project_scope_stream`] engine (`[D78]`, `OPP-05`, `PR-01`, `PR-06`).
     pub fn project_cards(&self, now_ms: u64) -> Vec<Card> {
-        let canonical = self.canonical_board_entries();
-        let resolutions = self.effective_resolutions();
-
-        let mut cards_by_id: BTreeMap<String, Card> = BTreeMap::new();
-        let mut card_origin_peers: BTreeMap<String, Option<PeerId>> = BTreeMap::new();
-        let mut order: Vec<String> = Vec::new();
-        let mut pending_responses: BTreeMap<String, Vec<(Option<PeerId>, CardResponse)>> =
-            BTreeMap::new();
-        let mut delivery_confirms: BTreeMap<(String, String), CardDeliveryConfirmOp> =
-            BTreeMap::new();
-
-        for entry in &canonical {
-            let entry_id = entry
-                .op_id
-                .clone()
-                .unwrap_or_else(|| format!("seq-{}", entry.seq));
-            if let Some(confirm) = extract_card_delivery_confirm(entry) {
-                delivery_confirms.insert(
-                    (confirm.card_id.clone(), confirm.response_id.clone()),
-                    confirm,
-                );
-                continue;
-            }
-            match &entry.payload {
-                Some(BoardPayload::Card(payload)) => {
-                    if is_internal_board_meta_card(payload) {
-                        continue;
-                    }
-                    let effective_expires = match &payload.kind {
-                        CardKind::Approval { expires_at_ms, .. } => Some(
-                            payload
-                                .expires_at_ms
-                                .map_or(*expires_at_ms, |outer| outer.min(*expires_at_ms)),
-                        ),
-                        _ => payload.expires_at_ms,
-                    };
-                    let card = Card {
-                        card_id: entry_id.clone(),
-                        swarm_id: entry.swarm_id.clone(),
-                        scope_id: epsilon_proto::ScopeId::new(entry.swarm_id.as_str()).ok(),
-                        seq: entry.seq,
-                        from: entry.from.clone(),
-                        delegated_by: entry.delegated_by.clone(),
-                        to: payload.to.clone(),
-                        parent_card_id: payload.parent_card_id.clone(),
-                        thread_id: entry.thread_id.clone(),
-                        title: payload.title.clone(),
-                        kind: payload.kind.clone(),
-                        state: CardLifecycleState::Open,
-                        created_at_ms: entry.ts_ms,
-                        expires_at_ms: effective_expires,
-                        dedup_key: payload.dedup_key.clone(),
-                        reply_to_member: payload.reply_to_member.clone(),
-                        responses: Vec::new(),
-                    };
-                    if !cards_by_id.contains_key(&entry_id) {
-                        order.push(entry_id.clone());
-                    }
-                    card_origin_peers.insert(entry_id.clone(), entry.origin_peer.clone());
-                    cards_by_id.insert(entry_id, card);
-                }
-                Some(BoardPayload::CardResponse(resp)) => {
-                    pending_responses
-                        .entry(resp.card_id.clone())
-                        .or_default()
-                        .push((
-                            entry.origin_peer.clone(),
-                            CardResponse {
-                                response_id: entry_id,
-                                card_id: resp.card_id.clone(),
-                                from: entry.from.clone(),
-                                delegated_by: entry.delegated_by.clone(),
-                                selected_choices: resp.selected_choices.clone(),
-                                action: resp.action.clone(),
-                                text: resp.text.clone(),
-                                data_json: resp.data_json.clone(),
-                                next_state: resp.next_state,
-                                delivery_status: resp.delivery_status,
-                                resumed_targets: resp.resumed_targets.clone(),
-                                created_at_ms: entry.ts_ms,
-                            },
-                        ));
-                }
-                _ => {
-                    if let Some(payload) = upcast_legacy_entry_to_card_payload(entry) {
-                        let card = Card {
-                            card_id: entry_id.clone(),
-                            swarm_id: entry.swarm_id.clone(),
-                            scope_id: epsilon_proto::ScopeId::new(entry.swarm_id.as_str()).ok(),
-                            seq: entry.seq,
-                            from: entry.from.clone(),
-                            delegated_by: entry.delegated_by.clone(),
-                            to: payload.to,
-                            parent_card_id: payload.parent_card_id,
-                            thread_id: entry.thread_id.clone(),
-                            title: payload.title,
-                            kind: payload.kind,
-                            state: CardLifecycleState::Open,
-                            created_at_ms: entry.ts_ms,
-                            expires_at_ms: payload.expires_at_ms,
-                            dedup_key: payload.dedup_key,
-                            reply_to_member: payload.reply_to_member,
-                            responses: Vec::new(),
-                        };
-                        if !cards_by_id.contains_key(&entry_id) {
-                            order.push(entry_id.clone());
-                        }
-                        cards_by_id.insert(entry_id, card);
-                    }
-                }
-            }
-        }
-
-        let mut projected = Vec::with_capacity(order.len());
-        for card_id in order {
-            let Some(mut card) = cards_by_id.remove(&card_id) else {
-                continue;
-            };
-            let card_origin_peer = card_origin_peers.get(&card.card_id).cloned().flatten();
-            let is_approval_card = matches!(card.kind, CardKind::Approval { .. });
-            if let Some(resps) = pending_responses.remove(&card.card_id) {
-                for (resp_origin_peer, mut resp) in resps {
-                    // Defense-in-depth (`OPP-04`, `[D68]`/`[D70]`): ignore any response to a
-                    // receiver-admitted `CardKind::Approval` whose `origin_peer` does not match
-                    // the card's admitting peer.
-                    if is_approval_card && resp_origin_peer != card_origin_peer {
-                        continue;
-                    }
-                    if let Some(confirm) =
-                        delivery_confirms.get(&(card.card_id.clone(), resp.response_id.clone()))
-                    {
-                        resp.delivery_status = Some(confirm.delivery_status);
-                        resp.resumed_targets = confirm.resumed_targets.clone();
-                    }
-                    if !card.state.is_terminal() {
-                        match resp.next_state {
-                            Some(CardLifecycleState::Resolved) => {
-                                card.state = CardLifecycleState::Resolved;
-                            }
-                            Some(CardLifecycleState::Cancelled) => {
-                                card.state = CardLifecycleState::Cancelled;
-                            }
-                            Some(CardLifecycleState::Responded)
-                            | Some(CardLifecycleState::Open)
-                            | Some(CardLifecycleState::Expired)
-                            | None => {
-                                // Enforce strict monotonic progression: Open -> Responded, never
-                                // regressing Responded -> Open or faking Expired from a response.
-                                if card.state == CardLifecycleState::Open {
-                                    card.state = CardLifecycleState::Responded;
-                                }
-                            }
-                        }
-                    }
-                    card.responses.push(resp);
-                }
-            }
-            if let Some(res) = resolutions.get(&card.card_id) {
-                card.state = match res.status {
-                    BoardResolutionStatus::Dismissed => CardLifecycleState::Cancelled,
-                    BoardResolutionStatus::Resolved
-                    | BoardResolutionStatus::Approved
-                    | BoardResolutionStatus::Rejected
-                    | BoardResolutionStatus::Superseded => CardLifecycleState::Resolved,
-                };
-            }
-            if card.state == CardLifecycleState::Open
-                && card.expires_at_ms.is_some_and(|exp| now_ms >= exp)
-            {
-                card.state = CardLifecycleState::Expired;
-            }
-            projected.push(card);
-        }
-        projected
+        project_scope_stream(&self.sync, now_ms).cards
     }
 
     /// Project a single Board [`Card`] by `card_id` (`[D78]`).
@@ -4173,12 +3861,7 @@ impl SwarmManager {
     }
 
     /// Find the first currently `Open` projected [`Card`] matching `dedup_key` within the exact
-    /// scoped dedup isolation boundary (same author authority/actor, same `CardKind` discriminant
-    /// & alert `code`, and same normalized recipient audience `to`).
-    ///
-    /// Guarantees that an ordinary caller, a different `CardKind`, or a non-owner audience can
-    /// NEVER accidentally or adversarially suppress an internal daemon/system `Alert` or
-    /// owner-directed `Question`, while keeping legitimate duplicates strictly idempotent.
+    /// scoped dedup isolation boundary.
     pub fn find_open_card_by_dedup_key(
         &self,
         dedup_key: &str,
@@ -4200,138 +3883,10 @@ impl SwarmManager {
             .collect()
     }
 
-    /// Project durable [`CardTriageState`] (snooze / unsnooze + automatic wake-on-activity) for
-    /// every card that has a recorded [`CardTriageOp`] (`OPP-06`, `[D83]`, `[D85]`, `PR-01`).
-    ///
-    /// When `wake_on_activity` is `true`, any subsequent causal `CardResponse`, `Resolve`, child
-    /// `Card`, follow-up `Message`, or typed `Event` referencing `card_id` visited strictly after
-    /// the triage entry in deterministic `canonical_sort_key()` order immediately clears the
-    /// active snooze identically across all syncing peers.
+    /// Project durable [`CardTriageState`] (snooze / unsnooze + causal ordered wake-on-activity)
+    /// via the single canonical [`project_scope_stream`] engine (`OPP-06`, `[Q-INBOX-ORDERED-WAKES]`).
     pub fn project_card_triage_map(&self, now_ms: u64) -> BTreeMap<String, CardTriageState> {
-        let canonical = self.canonical_board_entries();
-        let cards_by_id: BTreeMap<String, Card> = self
-            .project_cards(now_ms)
-            .into_iter()
-            .map(|c| (c.card_id.clone(), c))
-            .collect();
-        let thread_to_cards: BTreeMap<String, Vec<String>> = {
-            let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for card in cards_by_id.values() {
-                if let Some(ref tid) = card.thread_id {
-                    map.entry(tid.clone())
-                        .or_default()
-                        .push(card.card_id.clone());
-                }
-            }
-            map
-        };
-
-        struct TrackedTriage {
-            op: CardTriageOp,
-            effective_snoozed_until_ms: Option<u64>,
-            woken_by_activity: bool,
-            woken_at_ms: Option<u64>,
-        }
-
-        let mut tracked: BTreeMap<String, TrackedTriage> = BTreeMap::new();
-
-        for entry in &canonical {
-            if let Some(op) = extract_card_triage(entry) {
-                if op.is_recommend() {
-                    // Advisory pre-triage recommendations never alter snooze state or wake cards.
-                    continue;
-                }
-                let snoozed_until = op.snoozed_until_ms;
-                tracked.insert(
-                    op.card_id.clone(),
-                    TrackedTriage {
-                        op,
-                        effective_snoozed_until_ms: snoozed_until,
-                        woken_by_activity: false,
-                        woken_at_ms: None,
-                    },
-                );
-                continue;
-            }
-
-            let entry_id = entry
-                .op_id
-                .clone()
-                .unwrap_or_else(|| format!("seq-{}", entry.seq));
-            let mut referenced_cards: BTreeSet<String> = BTreeSet::new();
-            match &entry.payload {
-                Some(BoardPayload::CardResponse(resp)) => {
-                    referenced_cards.insert(resp.card_id.clone());
-                }
-                Some(BoardPayload::Card(card_payload)) => {
-                    if let Some(ref parent) = card_payload.parent_card_id {
-                        referenced_cards.insert(parent.clone());
-                    }
-                    if let Some(ev) = extract_board_event(entry)
-                        && let Some(cid) = ev.details.get("card_id")
-                    {
-                        referenced_cards.insert(cid.clone());
-                    }
-                }
-                _ => {}
-            }
-            if let Some(ref reply) = entry.reply_to {
-                referenced_cards.insert(reply.clone());
-            }
-            if let Some(ref target) = entry.resolves_op_id {
-                referenced_cards.insert(target.clone());
-            }
-            if let Some(ref tid) = entry.thread_id {
-                if cards_by_id.contains_key(tid) {
-                    referenced_cards.insert(tid.clone());
-                }
-                if let Some(cids) = thread_to_cards.get(tid) {
-                    for cid in cids {
-                        referenced_cards.insert(cid.clone());
-                    }
-                }
-            }
-            referenced_cards.remove(&entry_id);
-
-            // Because `canonical` is sorted by deterministic `canonical_sort_key()`, every entry
-            // visited after `extract_card_triage(entry)` in this forward scan is canonically
-            // subsequent to the latest triage op regardless of local arrival `seq` or clock skew.
-            for cid in referenced_cards {
-                if let Some(state) = tracked.get_mut(&cid)
-                    && state.effective_snoozed_until_ms.is_some()
-                    && state.op.wake_on_activity
-                {
-                    state.effective_snoozed_until_ms = None;
-                    state.woken_by_activity = true;
-                    state.woken_at_ms = Some(entry.ts_ms);
-                }
-            }
-        }
-
-        let mut out = BTreeMap::new();
-        for (card_id, st) in tracked {
-            let is_terminal = cards_by_id
-                .get(&card_id)
-                .is_some_and(|c| c.state.is_terminal());
-            let is_snoozed = !is_terminal
-                && st
-                    .effective_snoozed_until_ms
-                    .is_some_and(|until| now_ms < until);
-            out.insert(
-                card_id.clone(),
-                CardTriageState {
-                    card_id,
-                    actor: st.op.actor,
-                    snoozed_until_ms: st.effective_snoozed_until_ms,
-                    wake_on_activity: st.op.wake_on_activity,
-                    updated_at_ms: st.op.updated_at_ms,
-                    is_snoozed,
-                    woken_by_activity: st.woken_by_activity,
-                    woken_at_ms: st.woken_at_ms,
-                },
-            );
-        }
-        out
+        project_scope_stream(&self.sync, now_ms).triage
     }
 
     /// Project durable [`CardTriageState`] for a single `card_id` (`OPP-06`).
@@ -4347,28 +3902,12 @@ impl SwarmManager {
 
     /// Return all `Open` Board [`Card`]s addressed to `recipient` (e.g. `"user"`) for Layer-5
     /// Attention Inbox projection (`[D78]`, ADR 0020).
-    ///
-    /// Legacy `DecisionRequest` and `SystemAlert` entries remain surfaced via `open_decisions()`
-    /// and `open_system_alerts()` for `PR-02` compatibility so callers invoking all three do not
-    /// double-count them.
     pub fn open_cards_for(&self, recipient: &str, now_ms: u64) -> Vec<Card> {
         let norm_target = recipient.trim().trim_start_matches('@');
-        let legacy_decision_or_alert_ids: BTreeSet<String> = self
-            .board
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    BoardEntryKind::DecisionRequest | BoardEntryKind::SystemAlert
-                )
-            })
-            .map(|e| e.op_id.clone().unwrap_or_else(|| format!("seq-{}", e.seq)))
-            .collect();
         self.project_cards(now_ms)
             .into_iter()
             .filter(|c| {
                 c.state == CardLifecycleState::Open
-                    && !legacy_decision_or_alert_ids.contains(&c.card_id)
                     && c.to.iter().any(|t| {
                         let norm = t.trim().trim_start_matches('@');
                         norm.eq_ignore_ascii_case(norm_target) || norm.eq_ignore_ascii_case("all")
@@ -4377,168 +3916,15 @@ impl SwarmManager {
             .collect()
     }
 
-    /// Compute deterministic `seq -> thread_id` assignments across all board entries (`PR-01`).
-    ///
-    /// Follows `reply_to` and `resolves_op_id` pointers cycle-safely up to any ancestor's explicit
-    /// `thread_id`, and includes unthreaded root entries whose `op_id` is referenced by a reply or
-    /// resolution.
-    fn compute_thread_assignments(&self) -> BTreeMap<u64, String> {
-        let op_to_entry: BTreeMap<&str, &BoardEntry> = self
-            .board
-            .iter()
-            .filter_map(|e| e.op_id.as_deref().map(|oid| (oid, e)))
-            .collect();
-
-        let mut assignments: BTreeMap<u64, String> = BTreeMap::new();
-        let mut referenced_root_ops: BTreeSet<String> = BTreeSet::new();
-
-        for entry in &self.board {
-            if let Some(ref tid) = entry.thread_id {
-                assignments.insert(entry.seq, tid.clone());
-            } else if let Some(parent_op) = entry
-                .reply_to
-                .as_deref()
-                .or(entry.resolves_op_id.as_deref())
-            {
-                let mut cur_op = parent_op;
-                let mut visited = BTreeSet::new();
-                if let Some(ref own_oid) = entry.op_id {
-                    visited.insert(own_oid.as_str());
-                }
-                let resolved_tid = loop {
-                    if !visited.insert(cur_op) {
-                        break cur_op.to_owned();
-                    }
-                    match op_to_entry.get(cur_op) {
-                        Some(ancestor) => {
-                            if let Some(ref tid) = ancestor.thread_id {
-                                break tid.clone();
-                            }
-                            if let Some(next_op) = ancestor
-                                .reply_to
-                                .as_deref()
-                                .or(ancestor.resolves_op_id.as_deref())
-                            {
-                                cur_op = next_op;
-                            } else {
-                                break cur_op.to_owned();
-                            }
-                        }
-                        None => break cur_op.to_owned(),
-                    }
-                };
-                referenced_root_ops.insert(resolved_tid.clone());
-                assignments.insert(entry.seq, resolved_tid);
-            }
-        }
-
-        for entry in &self.board {
-            if !assignments.contains_key(&entry.seq)
-                && let Some(ref oid) = entry.op_id
-                && referenced_root_ops.contains(oid)
-            {
-                assignments.insert(entry.seq, oid.clone());
-            }
-        }
-
-        assignments
-    }
-
     /// Return the resolved thread identifier for `entry`, if it participates in a thread (`[D75]`).
     pub fn entry_thread_id(&self, entry: &BoardEntry) -> Option<String> {
-        let assignments = self.compute_thread_assignments();
+        let assignments = compute_thread_assignments(&self.board);
         assignments.get(&entry.seq).cloned()
     }
 
-    /// Group threaded Board v2 conversations deterministically (`[D75]`, `PR-01`, `PR-06`).
+    /// Group threaded Board conversations deterministically via [`project_scope_stream`] (`[D75]`).
     pub fn list_threads(&self, open_only: bool) -> Vec<BoardThreadSummary> {
-        let assignments = self.compute_thread_assignments();
-        let resolutions = self.effective_resolutions();
-
-        let mut grouped: BTreeMap<String, Vec<&BoardEntry>> = BTreeMap::new();
-        for entry in &self.board {
-            if let Some(tid) = assignments.get(&entry.seq) {
-                grouped.entry(tid.clone()).or_default().push(entry);
-            }
-        }
-
-        let mut summaries_with_key: Vec<((u64, String, String, String), BoardThreadSummary)> =
-            Vec::with_capacity(grouped.len());
-
-        for (thread_id, mut entries) in grouped {
-            entries.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
-            let root = entries
-                .iter()
-                .copied()
-                .find(|e| !e.is_resolution_op())
-                .unwrap_or(entries[0]);
-
-            let mut participants_set = BTreeSet::new();
-            let mut latest_seq = 0u64;
-            let mut latest_ts_ms = 0u64;
-            let mut open_decision_count = 0u64;
-            let mut latest_thread_resolution: Option<BoardResolution> = None;
-
-            for e in &entries {
-                participants_set.insert(e.from.clone());
-                latest_seq = latest_seq.max(e.seq);
-                latest_ts_ms = latest_ts_ms.max(e.ts_ms);
-                if !e.is_resolution_op() && e.kind == BoardEntryKind::DecisionRequest {
-                    let is_res = e
-                        .op_id
-                        .as_deref()
-                        .is_some_and(|oid| resolutions.contains_key(oid));
-                    if !is_res {
-                        open_decision_count += 1;
-                    }
-                }
-                if let Some(ref res) = e.resolution {
-                    latest_thread_resolution = Some(res.clone());
-                }
-            }
-
-            let root_resolution = root
-                .op_id
-                .as_deref()
-                .and_then(|oid| resolutions.get(oid))
-                .cloned();
-            let effective_resolution = root_resolution.clone().or(latest_thread_resolution);
-            let resolved = open_decision_count == 0 && effective_resolution.is_some();
-
-            if open_only && resolved {
-                continue;
-            }
-
-            let sort_key = (
-                root.lamport_ts.unwrap_or(0),
-                root.origin_peer
-                    .as_ref()
-                    .map_or_else(String::new, |p| p.as_str().to_owned()),
-                root.op_id.clone().unwrap_or_default(),
-                thread_id.clone(),
-            );
-            summaries_with_key.push((
-                sort_key,
-                BoardThreadSummary {
-                    thread_id,
-                    root_seq: root.seq,
-                    root_op_id: root.op_id.clone(),
-                    root_kind: root.kind,
-                    root_from: root.from.clone(),
-                    root_body_preview: format_body_preview(&root.body, 120),
-                    entry_count: entries.len() as u64,
-                    latest_seq,
-                    latest_ts_ms,
-                    participants: participants_set.into_iter().collect(),
-                    open_decision_count,
-                    resolved,
-                    resolution: effective_resolution,
-                },
-            ));
-        }
-
-        summaries_with_key.sort_by(|a, b| a.0.cmp(&b.0));
-        summaries_with_key.into_iter().map(|(_, s)| s).collect()
+        project_scope_stream(&self.sync, 0).list_threads(open_only)
     }
 
     /// Check whether all non-killed members have remained `Waiting` for at least `stall_timeout_ms`
@@ -4630,49 +4016,39 @@ impl SwarmManager {
             "Swarm '{}' stalled: all active members waiting for {elapsed}ms",
             self.roster.swarm_id
         );
-        let event_payload = BoardEventPayload {
-            event_kind: BoardEventKind::StallDetected,
-            summary: summary.clone(),
-            details,
-        };
-        let data_json = serde_json::to_value(&event_payload)
-            .map_err(|err| CoreError::InvalidEntry(err.to_string()))?;
-        let card_payload = CardPayload {
-            title: Some(format!("event:{}", BoardEventKind::StallDetected)),
-            parent_card_id: None,
-            to: Vec::new(),
-            expires_at_ms: None,
-            dedup_key: None,
-            reply_to_member: None,
-            kind: CardKind::Custom {
-                type_tag: BOARD_EVENT_TYPE_TAG.to_owned(),
-                schema_version: 1,
-                body_md: summary.clone(),
-                actions: Vec::new(),
-                data_json: Some(data_json),
-            },
-        };
-        let _ = self
-            .append_board_entry_and_wakeups(
-                SYSTEM_ACTOR_NAME,
-                format!("[event:{}] {summary}", BoardEventKind::StallDetected),
-                Vec::new(),
-                now_ms,
-                false,
-                None,
-                None,
-                None,
-                BoardEntryV2Fields {
-                    delegated_by: None,
-                    kind: BoardEntryKind::Card,
+        let op_id = self.deps.rng.next_id("op");
+        let local_peer = PeerId::from("local");
+        let mut next_clock = self.sync.clock().clone();
+        next_clock.tick(&local_peer);
+        let env = ScopeSyncEnvelope {
+            op_id,
+            scope_id: self.sync.scope_id().clone(),
+            swarm_id: Some(self.roster.swarm_id.clone()),
+            author_peer: local_peer,
+            lamport_ts: self.sync.next_lamport_ts(),
+            clock: next_clock,
+            created_at_ms: now_ms,
+            kind: ScopeSyncOpKind::BoardEvent {
+                dedup_key: None,
+                event: ScopeBoardEventPayload {
+                    from: Some(SYSTEM_ACTOR_NAME.to_owned()),
+                    mentions: Vec::new(),
                     thread_id: None,
                     reply_to: None,
-                    payload: Some(BoardPayload::Card(Box::new(card_payload))),
-                    resolves_op_id: None,
-                    resolution: None,
+                    summary: Some(summary),
+                    metadata: details,
+                    ..ScopeBoardEventPayload::new(BoardEventKind::StallDetected)
                 },
-            )
-            .await?;
+            },
+            signature_hex: "local-unsigned".to_owned(),
+        };
+        self.sync.apply_verified_local_envelope(env.clone())?;
+        ScopeSyncLog::append_jsonl(self.deps.fs.as_ref(), &self.sync_path, &env).await?;
+        if let Some(seq) = self.sync.append_seq(&env.op_id)
+            && let Some(entry) = envelope_to_board_entry(&env, seq)
+        {
+            let _ = self.commit_entry_and_deliver_wakeups(entry, false).await?;
+        }
 
         Ok(Some(SwarmStallAlert {
             swarm_id: self.roster.swarm_id.clone(),
@@ -5254,26 +4630,10 @@ fn normalize_resolution_metadata(
     }
 }
 
-fn format_body_preview(body: &str, max_chars: usize) -> String {
-    let first_line = body
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_else(|| body.trim());
-    let count = first_line.chars().count();
-    if count <= max_chars {
-        first_line.to_owned()
-    } else {
-        let take_n = max_chars.saturating_sub(3);
-        let mut preview: String = first_line.chars().take(take_n).collect();
-        preview.push_str("...");
-        preview
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epsilon_proto::BoardResolutionStatus;
 
     #[test]
     fn parse_mentions_ignores_inline_code_and_fenced_blocks() {
@@ -5533,7 +4893,7 @@ mod tests {
                 )
                 .await
                 .expect("plain v1 post");
-            assert!(matches!(m_env.kind, SyncOpKind::BoardPost { .. }));
+            assert!(matches!(m_env.kind, ScopeSyncOpKind::Message { .. }));
 
             // Mismatched kind & payload fails closed (`PR-08`).
             let bad = sw
@@ -5579,7 +4939,7 @@ mod tests {
                 )
                 .await
                 .expect("post decision");
-            assert!(matches!(dec_env.kind, SyncOpKind::BoardPostV2 { .. }));
+            assert!(matches!(dec_env.kind, ScopeSyncOpKind::Card { .. }));
 
             let (alert, _, _) = sw
                 .post_board_v2_signed(
@@ -5654,15 +5014,15 @@ mod tests {
             assert!(reloaded.open_decisions().is_empty());
             assert!(reloaded.open_system_alerts().is_empty());
 
-            let board_path = "/sw-core-v2/board.jsonl";
-            let bad_line = r#"{"seq":6,"swarm_id":"sw-core-v2","from":"user","mentions":[],"body":"bad","ts_ms":1,"kind":"handoff","payload":{"type":"system_alert","severity":"error","code":"X"}}"#;
-            fs.append_line(board_path, bad_line)
+            let sync_path = "/sw-core-v2/sync.jsonl";
+            let bad_line = r#"{"op_id":"bad","scope_id":"sw-core-v2","author_peer":"a","lamport_ts":99,"clock":{},"created_at_ms":1,"kind":{"type":"not_a_valid_variant"},"signature_hex":"sig"}"#;
+            fs.append_line(sync_path, bad_line)
                 .await
                 .expect("append bad line");
             let corrupt = SwarmManager::load(deps, "/sw-core-v2").await;
             assert!(
                 corrupt.is_err(),
-                "corrupt payload/kind mismatch must fail closed on reload"
+                "corrupt sync.jsonl op must fail closed on reload"
             );
         });
     }
@@ -6616,11 +5976,8 @@ mod tests {
                     if code == "PR09_DIRTY" && details.get("branch").map(String::as_str) == Some("epsilon/w1")
             ));
 
-            // PR-02 inbox anti-duplication: open_cards_for("user") skips legacy DecisionRequest & SystemAlert.
-            assert!(
-                reloaded.open_cards_for("user", 10_100).is_empty(),
-                "legacy DecisionRequest/SystemAlert must stay on open_decisions/open_system_alerts"
-            );
+            // PR-02 upcast unifies legacy DecisionRequest & SystemAlert onto canonical Card!
+            assert_eq!(reloaded.open_cards_for("user", 10_100).len(), 2);
             assert_eq!(reloaded.open_decisions().len(), 1);
             assert_eq!(reloaded.open_system_alerts().len(), 1);
         });
@@ -6690,7 +6047,7 @@ mod tests {
 
             // Snooze until 50_000 with wake_on_activity = true.
             clock.0.store(11_000, std::sync::atomic::Ordering::SeqCst);
-            let (triage_entry, _, st) = sw
+            let (_triage_entry, triage_env, st) = sw
                 .triage_card_signed(
                     CardTriageOp {
                         card_id: card_id.clone(),
@@ -6708,10 +6065,7 @@ mod tests {
                 )
                 .await
                 .expect("triage snooze");
-            assert_eq!(
-                canonical_board_kind(&triage_entry),
-                CanonicalBoardKind::Event
-            );
+            assert!(matches!(triage_env.kind, ScopeSyncOpKind::CardTriage(_)));
             assert!(st.is_snoozed);
             assert!(!st.woken_by_activity);
             // Triage meta-card must never pollute project_cards().
@@ -6840,19 +6194,18 @@ mod tests {
 
             let remote_peer = PeerId::from("b".repeat(64));
             let remote_signer = TestStubSigner(remote_peer.as_str().to_owned());
-            let remote_sync = OfflineSwarmSync::new(SwarmId::from("sw-appr-anti-spoof"));
+            let remote_sync = ScopeSyncLog::new(ScopeId::new("sw-appr-anti-spoof").unwrap());
             let spoofed_env = remote_sync.create_signed_envelope(
                 "op-spoof-appr",
                 remote_peer,
                 20_001,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::Card {
                     from: "coordinator".to_owned(),
                     mentions: vec![],
                     body: "Spoofed approval".to_owned(),
-                    entry_kind: BoardEntryKind::Card,
                     thread_id: None,
                     reply_to: None,
-                    payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                    payload: CardPayload {
                         title: Some("Spoof".to_owned()),
                         parent_card_id: None,
                         to: vec!["user".to_owned()],
@@ -6867,8 +6220,9 @@ mod tests {
                             expires_at_ms: 90_000,
                             summary: "Spoofed".to_owned(),
                         },
-                    }))),
+                    },
                     delegated_by: None,
+                    local_approval_meta: None,
                 },
                 &remote_signer,
             );
@@ -6900,21 +6254,21 @@ mod tests {
             // Activity has a LATER wall-clock ts_ms than Triage (clock skew), and on Node 2 it
             // arrives AFTER Triage (local arrival `activity.seq > triage.seq`). In canonical
             // causal order, Activity (L=2) precedes Triage (L=3), so BOTH peers MUST stay snoozed!
-            let mut author_a = OfflineSwarmSync::new(swarm_id.clone());
-            let mut author_b = OfflineSwarmSync::new(swarm_id.clone());
+            let scope_id = ScopeId::new(swarm_id.as_str()).unwrap();
+            let mut author_a = ScopeSyncLog::new(scope_id.clone());
+            let mut author_b = ScopeSyncLog::new(scope_id);
 
             let card_env = author_a.create_signed_envelope(
                 "op-card-1",
                 peer_a.clone(),
                 10_000,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::Card {
                     from: COORDINATOR_NAME.to_owned(),
                     mentions: vec![],
                     body: "Approve release?".to_owned(),
-                    entry_kind: BoardEntryKind::Card,
                     thread_id: Some("thr-1".to_owned()),
                     reply_to: None,
-                    payload: Some(BoardPayload::Card(Box::new(CardPayload {
+                    payload: CardPayload {
                         title: Some("Release".to_owned()),
                         parent_card_id: None,
                         to: vec!["user".to_owned()],
@@ -6927,8 +6281,9 @@ mod tests {
                             multi_select: false,
                             allow_freeform: true,
                         },
-                    }))),
+                    },
                     delegated_by: None,
+                    local_approval_meta: None,
                 },
                 &signer_a,
             );
@@ -6944,14 +6299,12 @@ mod tests {
                 "op-act-early",
                 peer_b.clone(),
                 15_000,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::Message {
                     from: COORDINATOR_NAME.to_owned(),
                     mentions: vec![],
                     body: "Early comment before snooze".to_owned(),
-                    entry_kind: BoardEntryKind::Message,
                     thread_id: Some("thr-1".to_owned()),
                     reply_to: Some("op-card-1".to_owned()),
-                    payload: None,
                     delegated_by: None,
                 },
                 &signer_b,
@@ -6977,30 +6330,7 @@ mod tests {
                 "op-triage-1",
                 peer_a.clone(),
                 12_000,
-                SyncOpKind::BoardPostV2 {
-                    from: "user".to_owned(),
-                    mentions: vec![],
-                    body: "[card_triage:op-card-1] snoozed".to_owned(),
-                    entry_kind: BoardEntryKind::Card,
-                    thread_id: None,
-                    reply_to: Some("op-card-1".to_owned()),
-                    payload: Some(BoardPayload::Card(Box::new(CardPayload {
-                        title: Some("card_triage:op-card-1".to_owned()),
-                        parent_card_id: Some("op-card-1".to_owned()),
-                        to: vec![],
-                        expires_at_ms: None,
-                        dedup_key: None,
-                        reply_to_member: None,
-                        kind: CardKind::Custom {
-                            type_tag: CARD_TRIAGE_TYPE_TAG.to_owned(),
-                            schema_version: 1,
-                            body_md: "[card_triage:op-card-1] snoozed".to_owned(),
-                            data_json: Some(serde_json::to_value(&triage_op).unwrap()),
-                            actions: vec![],
-                        },
-                    }))),
-                    delegated_by: None,
-                },
+                ScopeSyncOpKind::CardTriage(triage_op),
                 &signer_a,
             );
             author_a
@@ -7077,14 +6407,12 @@ mod tests {
                 "op-act-late",
                 peer_b,
                 11_000,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::Message {
                     from: COORDINATOR_NAME.to_owned(),
                     mentions: vec![],
                     body: "Post-snooze wake activity".to_owned(),
-                    entry_kind: BoardEntryKind::Message,
                     thread_id: Some("thr-1".to_owned()),
                     reply_to: Some("op-card-1".to_owned()),
-                    payload: None,
                     delegated_by: None,
                 },
                 &signer_b,
@@ -7172,30 +6500,27 @@ mod tests {
             let appr_id = appr_entry.op_id.clone().expect("op_id");
 
             // Remote peer tries to terminate it with a CardResponse -> MUST fail closed.
-            let remote_sync = OfflineSwarmSync::new(SwarmId::from("sw-appr-term"));
+            let remote_sync = ScopeSyncLog::new(ScopeId::new("sw-appr-term").unwrap());
             let forged_resp = remote_sync.create_signed_envelope(
                 "op-forged-resp",
                 remote_peer.clone(),
                 30_001,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::CardResponse {
                     from: "user".to_owned(),
                     mentions: vec![],
                     body: "Forged approve".to_owned(),
-                    entry_kind: BoardEntryKind::CardResponse,
                     thread_id: None,
                     reply_to: Some(appr_id.clone()),
-                    payload: Some(BoardPayload::CardResponse(Box::new(
-                        epsilon_proto::CardResponsePayload {
-                            card_id: appr_id.clone(),
-                            selected_choices: vec![],
-                            action: Some("approve_once".to_owned()),
-                            text: None,
-                            data_json: None,
-                            next_state: Some(CardLifecycleState::Resolved),
-                            delivery_status: None,
-                            resumed_targets: Vec::new(),
-                        },
-                    ))),
+                    payload: epsilon_proto::CardResponsePayload {
+                        card_id: appr_id.clone(),
+                        selected_choices: vec![],
+                        action: Some("approve_once".to_owned()),
+                        text: None,
+                        data_json: None,
+                        next_state: Some(CardLifecycleState::Resolved),
+                        delivery_status: None,
+                        resumed_targets: Vec::new(),
+                    },
                     delegated_by: None,
                 },
                 &remote_signer,
@@ -7211,11 +6536,11 @@ mod tests {
                 "op-forged-resolve",
                 remote_peer.clone(),
                 30_003,
-                SyncOpKind::BoardResolve {
+                ScopeSyncOpKind::Resolve {
                     from: "user".to_owned(),
                     target_op_id: appr_id.clone(),
                     resolution: BoardResolution {
-                        status: BoardResolutionStatus::Approved,
+                        status: epsilon_proto::BoardResolutionStatus::Approved,
                         chosen_option: None,
                         rationale: Some("forged".to_owned()),
                         resolved_by: Some("user".to_owned()),
@@ -7223,6 +6548,7 @@ mod tests {
                         resolver_op_id: None,
                     },
                     body: "Forged resolve".to_owned(),
+                    delegated_by: None,
                 },
                 &remote_signer,
             );
@@ -7276,7 +6602,7 @@ mod tests {
                 body: "Injected foreign resolve".to_owned(),
                 ts_ms: 30_011,
                 op_id: Some("op-injected-resolve".to_owned()),
-                origin_peer: Some(remote_peer),
+                origin_peer: Some(remote_peer.clone()),
                 lamport_ts: Some(11),
                 kind: BoardEntryKind::Message,
                 thread_id: None,
@@ -7293,13 +6619,38 @@ mod tests {
                 }),
                 delegated_by: None,
             };
-            let board_path = "/sw-appr-term/board.jsonl";
-            let mut raw = fs.read_to_string(board_path).await.unwrap();
-            raw.push_str(&serde_json::to_string(&injected_resp).unwrap());
+            let sync_path = "/sw-appr-term/sync.jsonl";
+            let mut raw = fs.read_to_string(sync_path).await.unwrap();
+            let mut clk_r = epsilon_proto::CausalClock::new();
+            clk_r.tick(&remote_peer);
+            let env_resp = ScopeSyncEnvelope {
+                op_id: injected_resp.op_id.clone().unwrap(),
+                scope_id: ScopeId::new("sw-appr-term").unwrap(),
+                swarm_id: Some(SwarmId::from("sw-appr-term")),
+                author_peer: remote_peer.clone(),
+                lamport_ts: 10,
+                clock: clk_r.clone(),
+                created_at_ms: 30_010,
+                kind: upcast_board_entry_to_op(&injected_resp),
+                signature_hex: "injected-sig".to_owned(),
+            };
+            clk_r.tick(&remote_peer);
+            let env_res = ScopeSyncEnvelope {
+                op_id: injected_resolve.op_id.clone().unwrap(),
+                scope_id: ScopeId::new("sw-appr-term").unwrap(),
+                swarm_id: Some(SwarmId::from("sw-appr-term")),
+                author_peer: remote_peer.clone(),
+                lamport_ts: 11,
+                clock: clk_r,
+                created_at_ms: 30_011,
+                kind: upcast_board_entry_to_op(&injected_resolve),
+                signature_hex: "injected-sig".to_owned(),
+            };
+            raw.push_str(&serde_json::to_string(&env_resp).unwrap());
             raw.push('\n');
-            raw.push_str(&serde_json::to_string(&injected_resolve).unwrap());
+            raw.push_str(&serde_json::to_string(&env_res).unwrap());
             raw.push('\n');
-            fs.write_bytes(board_path, raw.as_bytes()).await.unwrap();
+            fs.write_bytes(sync_path, raw.as_bytes()).await.unwrap();
 
             let mut reloaded = SwarmManager::load(deps, "/sw-appr-term")
                 .await

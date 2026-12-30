@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_core::{
-    ApprovalQueueStore, CoreResult, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
+    CoreResult, LocalApprovalScope, META_COS_TRIAGE_BY, META_COS_TRIAGE_RECOMMENDATION,
     META_COS_TRIAGE_TS_MS, ModelClient, ModelEventStream, ModelRequest, ModelStreamEvent,
     USER_AGENT_SCOPE_ID,
 };
@@ -1027,7 +1027,7 @@ async fn owner_only_approval_hard_lock_and_advisory_pre_triage() {
         use std::os::unix::fs::PermissionsExt as _;
         let approvals_path = home.join("mesh/approvals.jsonl");
         std::fs::create_dir_all(approvals_path.parent().unwrap()).unwrap();
-        let mut store = ApprovalQueueStore::new(approvals_path.to_str().unwrap());
+        let mut store = LocalApprovalScope::new(approvals_path.to_str().unwrap());
         let os_fs = OsWorkspaceFs::new();
         store
             .enqueue_pending(
@@ -1037,6 +1037,8 @@ async fn owner_only_approval_hard_lock_and_advisory_pre_triage() {
                 approval_rec.requester_tier,
                 approval_rec.request.clone(),
                 approval_rec.created_at_ms,
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .expect("enqueue pending approval");
@@ -1590,7 +1592,7 @@ async fn reviewer_refutation_six_security_containment_regressions() {
         use std::os::unix::fs::PermissionsExt as _;
         let approvals_path = home.join("mesh/approvals.jsonl");
         std::fs::create_dir_all(approvals_path.parent().unwrap()).unwrap();
-        let mut store = ApprovalQueueStore::new(approvals_path.to_str().unwrap());
+        let mut store = LocalApprovalScope::new(approvals_path.to_str().unwrap());
         let os_fs = OsWorkspaceFs::new();
         store
             .enqueue_pending(
@@ -1600,6 +1602,8 @@ async fn reviewer_refutation_six_security_containment_regressions() {
                 NodeTrustTier::DevServer,
                 req,
                 now_ms,
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .expect("enqueue pending approval");
@@ -1899,4 +1903,14 @@ async fn reviewer_refutation_six_security_containment_regressions() {
     );
 
     let _ = daemon.shutdown().await;
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

@@ -13,7 +13,7 @@ use epsilon_core::{
     USER_AGENT_AGENT_ID, WorkspaceHandle, project_cos_agent_id,
 };
 use epsilon_proto::{
-    AgentDisposition, BlockReason, BoardMessage, DrainInterruptPhase, DrainPhase, DrainPolicy,
+    AgentDisposition, BlockReason, BoardEntry, DrainInterruptPhase, DrainPhase, DrainPolicy,
     DrainSnapshot, EntryId, EntryKind, ForensicBundle, LivenessTier, MemberState, PeerId,
     PromptMode, RpcError, ScopeId, SessionEntry, SessionId, SwarmId, SystemNoticeKind, TaskId,
     TaskInfo, TaskState, WorkspaceMode,
@@ -112,7 +112,7 @@ pub enum DrainReviveWork {
         from: String,
         board_seq: u64,
         #[serde(default)]
-        unread_messages: Vec<BoardMessage>,
+        unread_messages: Vec<BoardEntry>,
     },
     TaskCompleted {
         #[serde(default, skip_serializing_if = "String::is_empty")]

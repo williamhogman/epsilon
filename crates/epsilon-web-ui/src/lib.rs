@@ -84,7 +84,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use epsilon_proto::{
-        ApprovalRecord, ApprovalStatus, AssistantPart, BoardMessage, CoreTool,
+        ApprovalRecord, ApprovalStatus, AssistantPart, BoardEntry, CoreTool,
         CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope,
         GatewayNodeSnapshot, ImageAttachment, MemberState, MeshGatewaySnapshot, ModelConfig,
         NodeCapabilities, NodeCertClaims, NodeTrustTier, PeerId, PeerRecord, ProjectRecord,
@@ -705,7 +705,7 @@ mod tests {
         let mut state = WebUiState::new();
         state.hydrate_swarm(
             roster,
-            vec![BoardMessage {
+            vec![BoardEntry {
                 seq: 1,
                 swarm_id: SwarmId::from("sw-1"),
                 from: "coordinator".to_owned(),
@@ -716,6 +716,12 @@ mod tests {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             }],
             1,
         );
@@ -863,7 +869,7 @@ mod tests {
             0,
         );
         let scope = EventScope::Swarm(SwarmId::from("sw-live"));
-        let msg = BoardMessage {
+        let msg = BoardEntry {
             seq: 5,
             swarm_id: SwarmId::from("sw-live"),
             from: "worker-1".to_owned(),
@@ -874,6 +880,12 @@ mod tests {
             op_id: None,
             origin_peer: None,
             lamport_ts: None,
+            kind: epsilon_proto::BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
         };
         state.apply_server_frame(event_frame(
             1,
@@ -1544,8 +1556,8 @@ mod tests {
             archived: false,
             archived_at_ms: None,
         };
-        let board_a: Vec<BoardMessage> = (1..=50)
-            .map(|seq| BoardMessage {
+        let board_a: Vec<BoardEntry> = (1..=50)
+            .map(|seq| BoardEntry {
                 seq,
                 swarm_id: swarm_a.clone(),
                 from: "coord-a".to_owned(),
@@ -1556,6 +1568,12 @@ mod tests {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             })
             .collect();
         state.hydrate_swarm(roster_a, board_a, 50);
@@ -4325,7 +4343,7 @@ mod tests {
             1,
             EventScope::Swarm(SwarmId::from("self-host")),
             DaemonEvent::BoardPosted {
-                message: BoardMessage {
+                message: BoardEntry {
                     seq: 1,
                     ts_ms: 500,
                     swarm_id: SwarmId::from("self-host"),
@@ -4336,6 +4354,12 @@ mod tests {
                     op_id: None,
                     origin_peer: None,
                     lamport_ts: None,
+                    kind: epsilon_proto::BoardEntryKind::Message,
+                    thread_id: None,
+                    reply_to: None,
+                    payload: None,
+                    resolves_op_id: None,
+                    resolution: None,
                 },
             },
         ));

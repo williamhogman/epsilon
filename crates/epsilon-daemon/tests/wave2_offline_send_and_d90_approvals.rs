@@ -24,7 +24,8 @@ use epsilon_coord::{
     OpenModeConfig, StoredMailboxEnvelopeV2, derive_blinded_mailbox_id, seal_mailbox_envelope_v2,
 };
 use epsilon_core::{
-    ApprovalQueueStore, Clock, PeerStore, issue_root_node_cert, sign_mobile_approval_decision,
+    Clock, LocalApprovalScope, PeerStore, SignatureSigner, issue_root_node_cert,
+    sign_mobile_approval_decision,
 };
 use epsilon_daemon::{DaemonConfig, DaemonState, OsWorkspaceFs, RpcCallerContext};
 use epsilon_proto::{
@@ -395,14 +396,30 @@ impl Wave2Fixture {
             signature_hex: "1".repeat(128),
         };
 
-        let path = self.home_dir.join("mesh").join("approvals.jsonl");
+        let path = self
+            .home_dir
+            .join("scopes")
+            .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+            .join("sync.jsonl");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         let os_fs = OsWorkspaceFs::new();
         let path_str = path.to_str().unwrap();
         let mut store = if path.exists() {
-            ApprovalQueueStore::load(&os_fs, path_str).await.unwrap()
+            LocalApprovalScope::load(&os_fs, path_str).await.unwrap()
         } else {
-            ApprovalQueueStore::new(path_str)
+            LocalApprovalScope::new(path_str)
         };
+        struct LocalApprovalTestSigner;
+        impl SignatureSigner for LocalApprovalTestSigner {
+            fn public_key_hex(&self) -> String {
+                "local-approval-test-peer".to_owned()
+            }
+            fn sign(&self, _payload: &[u8]) -> String {
+                "sig-local-approval-test".to_owned()
+            }
+        }
         store
             .enqueue_pending(
                 &os_fs,
@@ -411,6 +428,8 @@ impl Wave2Fixture {
                 NodeTrustTier::DevServer,
                 request,
                 self.now_ms,
+                &PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .unwrap();
@@ -422,9 +441,13 @@ impl Wave2Fixture {
     }
 
     async fn approval_status(&self, approval_id: &str) -> ApprovalStatus {
-        let path = self.home_dir.join("mesh").join("approvals.jsonl");
+        let path = self
+            .home_dir
+            .join("scopes")
+            .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+            .join("sync.jsonl");
         let os_fs = OsWorkspaceFs::new();
-        let store = ApprovalQueueStore::load(&os_fs, path.to_str().unwrap())
+        let store = LocalApprovalScope::load(&os_fs, path.to_str().unwrap())
             .await
             .unwrap();
         store.get(approval_id).expect("approval exists").status

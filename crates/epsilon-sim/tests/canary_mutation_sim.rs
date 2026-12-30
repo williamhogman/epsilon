@@ -26,7 +26,7 @@ use epsilon_core::{
     issue_join_cert,
 };
 use epsilon_proto::{
-    AgentHealthSnapshot, BoardEntry, BoardEntryKind, BoardPayload, Card, CardChoice, CardKind,
+    AgentHealthSnapshot, BoardEntryKind, BoardPayload, Card, CardChoice, CardKind,
     CardLifecycleState, CardPayload, CardResponsePayload, CoreTool, EntryId, EntryKind, FaultClass,
     ForensicBundle, ForensicCaptureStatus, JoinCertClaims, LivenessConfidence, LivenessTier,
     MemberState, ModelConfig, PeerId, PeerRole, PromptMode, ScopeId, SessionEntry, SessionId,
@@ -2015,31 +2015,28 @@ impl WorkspaceBoardSut for RealWorkspaceBoardSut {
                 .post_board(COORDINATOR_NAME, "entry 2", &[], false)
                 .await?;
 
-            let board_path = format!("{}/board.jsonl", self.swarm_dir);
-            let original_board = self.fs.read_to_string(&board_path).await?;
-            let regressed_entry = BoardEntry {
-                seq: m1.seq, // Regression: seq 1 repeated after seq 2!
-                swarm_id: m1.swarm_id.clone(),
+            let sync_path = format!("{}/sync.jsonl", self.swarm_dir);
+            let original_board = self.fs.read_to_string(&sync_path).await?;
+            let first_line = original_board
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .ok_or_else(|| CoreError::InvalidState("empty sync.jsonl".to_owned()))?;
+            let mut equiv: epsilon_core::ScopeSyncEnvelope = serde_json::from_str(first_line)
+                .map_err(|e| CoreError::InvalidEntry(format!("parse sync envelope: {e}")))?;
+            equiv.op_id = format!("{}-equivocation", m1.op_id.as_deref().unwrap_or("op-1"));
+            equiv.kind = epsilon_core::ScopeSyncOpKind::Message {
                 from: COORDINATOR_NAME.to_owned(),
-                delegated_by: None,
                 mentions: Vec::new(),
-                body: "regressed seq entry".to_owned(),
-                ts_ms: self.clock.advance(10),
-                op_id: None,
-                origin_peer: None,
-                lamport_ts: None,
-                kind: BoardEntryKind::Message,
+                body: "equivocating conflicting payload".to_owned(),
                 thread_id: None,
                 reply_to: None,
-                payload: None,
-                resolves_op_id: None,
-                resolution: None,
+                delegated_by: None,
             };
-            let regressed_line = serde_json::to_string(&regressed_entry)
-                .map_err(|e| CoreError::InvalidEntry(format!("serialize board entry: {e}")))?;
+            let regressed_line = serde_json::to_string(&equiv)
+                .map_err(|e| CoreError::InvalidEntry(format!("serialize sync envelope: {e}")))?;
             let corrupted_board = format!("{original_board}{regressed_line}\n");
             self.fs
-                .write_bytes(&board_path, corrupted_board.as_bytes())
+                .write_bytes(&sync_path, corrupted_board.as_bytes())
                 .await?;
             Ok(original_board)
         })
@@ -2055,9 +2052,9 @@ impl WorkspaceBoardSut for RealWorkspaceBoardSut {
 
     fn restore_clean_board<'a>(&'a self, original_board: &'a str) -> BoxFuture<'a, CoreResult<()>> {
         Box::pin(async move {
-            let board_path = format!("{}/board.jsonl", self.swarm_dir);
+            let sync_path = format!("{}/sync.jsonl", self.swarm_dir);
             self.fs
-                .write_bytes(&board_path, original_board.as_bytes())
+                .write_bytes(&sync_path, original_board.as_bytes())
                 .await
         })
     }
@@ -2267,11 +2264,11 @@ impl WorkspaceBoardSut for AcceptBoardSequenceRegressionSut {
 
     fn reload_swarm<'a>(&'a self) -> BoxFuture<'a, CoreResult<()>> {
         Box::pin(async move {
-            // Bug: parses JSONL syntax without validating monotonic `seq` ordering!
-            let board_path = format!("{}/board.jsonl", self.inner.swarm_dir);
-            let raw = self.inner.fs.read_to_string(&board_path).await?;
+            // Bug: parses JSONL syntax without validating `ScopeSyncLog` equivocation invariants!
+            let sync_path = format!("{}/sync.jsonl", self.inner.swarm_dir);
+            let raw = self.inner.fs.read_to_string(&sync_path).await?;
             for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-                let _entry: BoardEntry =
+                let _env: epsilon_core::ScopeSyncEnvelope =
                     serde_json::from_str(line).map_err(|e| CoreError::CorruptSessionLog {
                         line: 1,
                         message: e.to_string(),

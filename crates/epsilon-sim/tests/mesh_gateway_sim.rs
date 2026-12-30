@@ -401,11 +401,7 @@ async fn promote_solo_session_preserves_multibranch_tree_verbatim_and_fails_clos
             .await
             .unwrap()
     );
-    assert!(
-        fs.exists(&format!("{swarm_dir}/board.jsonl"))
-            .await
-            .unwrap()
-    );
+    assert!(fs.exists(&format!("{swarm_dir}/sync.jsonl")).await.unwrap());
     let coord_jsonl = fs
         .read_to_string(&promoted.member_session_path(COORDINATOR_NAME))
         .await

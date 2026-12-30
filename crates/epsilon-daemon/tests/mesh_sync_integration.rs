@@ -20,15 +20,14 @@ use epsilon_bus::{
 };
 use epsilon_core::{
     BusTransport, Clock, CoreResult, JoinCertAuthorizer, ModelClient, ModelEventStream,
-    ModelRequest, ModelStreamEvent, OfflineSwarmSync, issue_join_cert, sign_backup_snapshot,
-    sign_epoch_fence,
+    ModelRequest, ModelStreamEvent, ScopeSyncLog, ScopeSyncOpKind, issue_join_cert,
+    sign_backup_snapshot, sign_epoch_fence,
 };
 use epsilon_daemon::{DaemonConfig, DaemonServer, MeshControlFrame, RpcClient};
 use epsilon_proto::{
-    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardMessage, DaemonEvent,
-    EpochFenceNotice, EventScope, JoinCertClaims, PeerId, PeerRole, ProjectSlugResolution,
-    RemoteProjectSummary, SignedNodeCert, StreamScope, SwarmId, SyncOpKind, TokenUsage,
-    UserAgentBackupSnapshot,
+    ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_SWARM_SYNC, BoardEntry, DaemonEvent, EpochFenceNotice,
+    EventScope, JoinCertClaims, PeerId, PeerRole, ProjectSlugResolution, RemoteProjectSummary,
+    ScopeId, SignedNodeCert, StreamScope, SwarmId, TokenUsage, UserAgentBackupSnapshot,
 };
 use futures::stream;
 use serde_json::{Value, json};
@@ -413,10 +412,9 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
         .call("swarm.sync.status", json!({ "swarm_id": swarm_id }))
         .await
         .expect("status B after restart");
-    // `sync_log_len` is 1 (the signed synced op from Node A; local `[daemon completion notice]`
-    // emitted by `driver.rs` via `post_board` is local-only and unsigned), while
-    // `canonical_board_count` is deterministically 2 (synced post + local completion notice).
-    assert_eq!(status_b_restart["sync_log_len"], 1);
+    // Under W1-3 unified ScopeSyncLog, both the synced op from Node A and the local
+    // `[daemon completion notice]` are recorded on `sync.jsonl` (`sync_log_len == 2`).
+    assert_eq!(status_b_restart["sync_log_len"], 2);
     assert_eq!(status_b_restart["last_poll_seq"], 1);
     assert_eq!(status_b_restart["canonical_board_count"], 2);
 
@@ -498,7 +496,7 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
 
     // Both nodes agree on canonical board order across all synced ops, while Node B also retains
     // worker-b's local unsigned `[daemon completion notice]`.
-    let tail_a: Vec<BoardMessage> = serde_json::from_value(
+    let tail_a: Vec<BoardEntry> = serde_json::from_value(
         rpc_a
             .call(
                 "board.tail",
@@ -509,7 +507,7 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
             .clone(),
     )
     .unwrap();
-    let tail_b: Vec<BoardMessage> = serde_json::from_value(
+    let tail_b: Vec<BoardEntry> = serde_json::from_value(
         rpc_b
             .call(
                 "board.tail",
@@ -524,7 +522,10 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
     assert_eq!(tail_b.len(), 3);
     let local_notices_b: Vec<_> = tail_b
         .iter()
-        .filter(|m| m.op_id.is_none() && m.body.contains("[daemon completion notice]"))
+        .filter(|m| {
+            m.origin_peer.as_ref().map(|p| p.as_str()) == Some("local")
+                && m.body.contains("[daemon completion notice]")
+        })
         .collect();
     assert_eq!(
         local_notices_b.len(),
@@ -534,7 +535,7 @@ async fn two_daemons_sync_board_via_loopback_rendezvous_zero_plaintext_and_zero_
     let keys_a: Vec<_> = tail_a.iter().map(|m| (&m.op_id, &m.body)).collect();
     let synced_keys_b: Vec<_> = tail_b
         .iter()
-        .filter(|m| m.op_id.is_some())
+        .filter(|m| m.origin_peer.as_ref().map(|p| p.as_str()) != Some("local"))
         .map(|m| (&m.op_id, &m.body))
         .collect();
     assert_eq!(keys_a, synced_keys_b);
@@ -1248,25 +1249,33 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
         .expect("reg swarm authz B");
     }
 
-    let env_sw_a = OfflineSwarmSync::new(SwarmId::from(swarm_a)).create_signed_envelope(
+    let env_sw_a = ScopeSyncLog::new(ScopeId::new(swarm_a).unwrap()).create_signed_envelope(
         "op-direct-a1",
         peer_a.clone(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "coordinator".to_owned(),
             mentions: vec![],
             body: "direct-frame-for-swarm-a".to_owned(),
+
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &kp_a,
     );
-    let env_sw_b = OfflineSwarmSync::new(SwarmId::from(swarm_b)).create_signed_envelope(
+    let env_sw_b = ScopeSyncLog::new(ScopeId::new(swarm_b).unwrap()).create_signed_envelope(
         "op-direct-b1",
         peer_a.clone(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "coordinator".to_owned(),
             mentions: vec![],
             body: "direct-frame-for-swarm-b".to_owned(),
+
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &kp_a,
     );
@@ -1370,17 +1379,22 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
     let partial_sw_id = SwarmId::from(swarm_partial);
 
     // Seq 1: valid signed envelope from active enrolled peer A mentioning `@worker-b`.
-    let valid_env = OfflineSwarmSync::new(partial_sw_id.clone()).create_signed_envelope(
-        "op-valid-1",
-        peer_a.clone(),
-        clock.now_ms(),
-        SyncOpKind::BoardPost {
-            from: "coordinator".to_owned(),
-            mentions: vec!["worker-b".to_owned()],
-            body: "@worker-b valid before bad".to_owned(),
-        },
-        &kp_a,
-    );
+    let valid_env = ScopeSyncLog::new(ScopeId::new(partial_sw_id.as_str()).unwrap())
+        .create_signed_envelope(
+            "op-valid-1",
+            peer_a.clone(),
+            clock.now_ms(),
+            ScopeSyncOpKind::Message {
+                from: "coordinator".to_owned(),
+                mentions: vec!["worker-b".to_owned()],
+                body: "@worker-b valid before bad".to_owned(),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
+            &kp_a,
+        );
     let n1 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
     rdv_client
         .post_encrypted(
@@ -1395,17 +1409,22 @@ async fn must3_and_must4_revoked_peer_rejected_multi_swarm_demux_and_partial_bat
         .expect("post valid seq 1");
 
     // Seq 2: tampered signature envelope (fails verification inside the same pull batch!).
-    let mut bad_env = OfflineSwarmSync::new(partial_sw_id.clone()).create_signed_envelope(
-        "op-bad-2",
-        peer_a.clone(),
-        clock.now_ms() + 1,
-        SyncOpKind::BoardPost {
-            from: "coordinator".to_owned(),
-            mentions: vec![],
-            body: "tampered".to_owned(),
-        },
-        &kp_a,
-    );
+    let mut bad_env = ScopeSyncLog::new(ScopeId::new(partial_sw_id.as_str()).unwrap())
+        .create_signed_envelope(
+            "op-bad-2",
+            peer_a.clone(),
+            clock.now_ms() + 1,
+            ScopeSyncOpKind::Message {
+                from: "coordinator".to_owned(),
+                mentions: vec![],
+                body: "tampered".to_owned(),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
+            &kp_a,
+        );
     bad_env.signature_hex = "00".repeat(64);
     let n2 = ChaCha20Poly1305Cipher::try_generate_nonce().unwrap();
     rdv_client
@@ -1727,14 +1746,18 @@ async fn background_iroh_supervisor_ingests_swarm_sync_and_budget_ctrl_without_m
     // `ALPN_SWARM_SYNC` — ZERO manual `swarm.sync.pull` calls on B!
     let key_a =
         Ed25519KeyPair::load_from_file(&node_a.home_dir.join("bus.key")).expect("load A bus key");
-    let env = OfflineSwarmSync::new(swarm_id.clone()).create_signed_envelope(
+    let env = ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap()).create_signed_envelope(
         "op-bg-sync-1",
         peer_a.clone(),
         clock.now_ms(),
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "coordinator".to_owned(),
             mentions: vec!["maker".to_owned()],
             body: "hello @maker over background ALPN_SWARM_SYNC".to_owned(),
+
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &key_a,
     );

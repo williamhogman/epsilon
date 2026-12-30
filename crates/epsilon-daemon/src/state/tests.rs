@@ -2715,7 +2715,7 @@ async fn enqueue_already_tailed_swarm_mention_handles_turn_exit_and_drain_races_
             .expect("set Working");
     }
     let wakeup_guard = state.begin_session_wakeup(&coord_sid);
-    let stale_msg = epsilon_proto::BoardMessage {
+    let stale_msg = epsilon_proto::BoardEntry {
         seq: 1,
         swarm_id: swarm_id.clone(),
         from: "worker-a".to_owned(),
@@ -2726,6 +2726,12 @@ async fn enqueue_already_tailed_swarm_mention_handles_turn_exit_and_drain_races_
         op_id: None,
         origin_peer: None,
         lamport_ts: None,
+        kind: epsilon_proto::BoardEntryKind::Message,
+        thread_id: None,
+        reply_to: None,
+        payload: None,
+        resolves_op_id: None,
+        resolution: None,
     };
     state.enqueue_session_work_with_wakeup(
         Arc::clone(&record),
@@ -2806,8 +2812,8 @@ fn make_test_board_message(
     from: &str,
     body: impl Into<String>,
     op_id: Option<&str>,
-) -> BoardMessage {
-    BoardMessage {
+) -> BoardEntry {
+    BoardEntry {
         seq,
         swarm_id: swarm_id.clone(),
         from: from.to_owned(),
@@ -2818,6 +2824,12 @@ fn make_test_board_message(
         op_id: op_id.map(str::to_owned),
         origin_peer: None,
         lamport_ts: None,
+        kind: epsilon_proto::BoardEntryKind::Message,
+        thread_id: None,
+        reply_to: None,
+        payload: None,
+        resolves_op_id: None,
+        resolution: None,
     }
 }
 
@@ -2964,7 +2976,7 @@ fn build_swarm_mention_notice_bounds_oversized_multi_message_batches() {
 
     // 1. Moderate oversized batch (6 messages x 2,000 bytes = 12 KiB > 8 KiB cap):
     // fair-share tightening preserves every message header, excerpt, omitted byte count, and pointer.
-    let moderate_msgs: Vec<BoardMessage> = (1..=6u64)
+    let moderate_msgs: Vec<BoardEntry> = (1..=6u64)
         .map(|seq| {
             make_test_board_message(
                 &swarm_id,
@@ -3010,7 +3022,7 @@ fn build_swarm_mention_notice_bounds_oversized_multi_message_batches() {
     // 2. Large unread flood (60 messages x 500 bytes = 30 KiB >> 8 KiB cap):
     // rolls earlier messages into an explicit aggregate omission header while preserving the
     // newest mentions in chronological order.
-    let flood_msgs: Vec<BoardMessage> = (1..=60u64)
+    let flood_msgs: Vec<BoardEntry> = (1..=60u64)
         .map(|seq| {
             make_test_board_message(
                 &swarm_id,

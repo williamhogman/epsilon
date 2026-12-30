@@ -977,6 +977,20 @@ pub async fn run_card_command(
     args: CardArgs,
     json_out: bool,
 ) -> CliResult<()> {
+    if !json_out {
+        eprintln!("note: `epsilon card` is deprecated; prefer `epsilon inbox` ([D88])");
+    }
+    run_card_command_inner(client, remote_label, args, json_out).await
+}
+
+/// Internal card command runner used when `epsilon inbox` delegates card operations
+/// without emitting the `epsilon card` deprecation notice.
+pub(crate) async fn run_card_command_inner(
+    client: &RpcClient,
+    remote_label: Option<&str>,
+    args: CardArgs,
+    json_out: bool,
+) -> CliResult<()> {
     match args.command {
         CardCommands::Ask {
             swarm,

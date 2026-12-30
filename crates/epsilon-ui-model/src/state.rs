@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use epsilon_proto::{
     AgentDisposition, AgentId, AgentKind, AgentNode, AgentRecord, ApprovalRecord, ApprovalStatus,
     ArtifactGetParams, ArtifactReadParams, ArtifactReadResponse, ArtifactReadSlice, AssistantPart,
-    BashArgs, BoardBinding, BoardEntry, BoardEntryKind, BoardMessage, CoreTool, CosBoundaryPolicy,
-    CosRecord, CosSummary, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri,
-    EventEnvelope, EventScope, FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef,
+    BashArgs, BoardBinding, BoardEntry, BoardEntryKind, CoreTool, CosBoundaryPolicy, CosRecord,
+    CosSummary, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri, EventEnvelope,
+    EventScope, FileAnchor, FileReadParams, FileReadResponse, FileRef, FileRootRef,
     GatewayNodeSnapshot, InboundPolicyConfig, InboxItemKind, InboxProjectionItem,
     InboxProjectionSnapshot, InboxTier, InboxTierCounts, LiveFileSnapshotHint, LiveFileStatus,
     MESH_COS_SCOPE_ID, MemberFaultCounters, MemberState, MeshGatewaySnapshot, MeshRelaySummary,
@@ -152,7 +152,7 @@ pub fn sanitize_error_message(msg: &str) -> String {
 }
 
 /// Enriched Board v2 message metadata view preserving `kind`, `thread_id`, `delegated_by`,
-/// and `ts_ms` alongside legacy `BoardMessage` fields (`WUI-P0-15`).
+/// and `ts_ms` alongside legacy `BoardEntry` fields (`WUI-P0-15`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardMessageView {
     pub seq: u64,
@@ -168,21 +168,9 @@ pub struct BoardMessageView {
     pub is_resolved: bool,
 }
 
-impl From<&BoardMessage> for BoardMessageView {
-    fn from(msg: &BoardMessage) -> Self {
-        Self {
-            seq: msg.seq,
-            swarm_id: msg.swarm_id.clone(),
-            from: msg.from.clone(),
-            delegated_by: msg.delegated_by.clone(),
-            mentions: msg.mentions.clone(),
-            body: msg.body.clone(),
-            ts_ms: msg.ts_ms,
-            kind: BoardEntryKind::Message,
-            thread_id: None,
-            reply_to: None,
-            is_resolved: false,
-        }
+impl From<&BoardEntry> for BoardMessageView {
+    fn from(msg: &BoardEntry) -> Self {
+        Self::from_entry(msg, false)
     }
 }
 
@@ -1800,7 +1788,7 @@ pub struct WebUiState {
     pub active_swarm_host_peer: Option<PeerId>,
     pub swarm_roster: Option<SwarmRoster>,
     pub selected_swarm_member: Option<String>,
-    pub board_messages: Vec<BoardMessage>,
+    pub board_messages: Vec<BoardEntry>,
     /// Enriched Board v2 message metadata indexed by `seq` (`WUI-P0-15`).
     pub board_message_views: BTreeMap<u64, BoardMessageView>,
     /// Number of latest board posts rendered before `"Load earlier"` (`WUI-P0-04`).
@@ -8238,12 +8226,7 @@ impl WebUiState {
     }
 
     /// Hydrate swarm roster + board directly (also convenient for tests).
-    pub fn hydrate_swarm(
-        &mut self,
-        roster: SwarmRoster,
-        board: Vec<BoardMessage>,
-        latest_seq: u64,
-    ) {
+    pub fn hydrate_swarm(&mut self, roster: SwarmRoster, board: Vec<BoardEntry>, latest_seq: u64) {
         let sw = roster.swarm_id.clone();
         let local_key = SwarmKey::local(sw.clone());
         if self.active_swarm_key().as_ref() != Some(&local_key) {
@@ -11618,7 +11601,7 @@ impl WebUiState {
         }
         if let Some(board) = val
             .get("board")
-            .and_then(|v| serde_json::from_value::<Vec<BoardMessage>>(v.clone()).ok())
+            .and_then(|v| serde_json::from_value::<Vec<BoardEntry>>(v.clone()).ok())
         {
             self.insert_board_messages_batch(board);
         }
@@ -11730,7 +11713,7 @@ impl WebUiState {
             return;
         }
         self.swarm_loading = false;
-        let mut batch: Vec<BoardMessage> = Vec::new();
+        let mut batch: Vec<BoardEntry> = Vec::new();
         let mut parsed_entries = false;
 
         let mut seen_in_batch: BTreeSet<u64> = BTreeSet::new();
@@ -11748,14 +11731,14 @@ impl WebUiState {
                     if seen_in_batch.insert(entry.seq) {
                         let view = BoardMessageView::from_entry(&entry, is_resolved);
                         self.board_message_views.insert(entry.seq, view);
-                        batch.push(entry.to_board_message());
+                        batch.push(entry);
                     }
                     parsed_entries = true;
                 }
             }
         }
 
-        // Fall back or merge `messages` (`Vec<BoardEntry>` or legacy `Vec<BoardMessage>`) or top-level array.
+        // Fall back or merge `messages` (`Vec<BoardEntry>`) or top-level array.
         if !parsed_entries
             && let Some(msgs_arr) = val
                 .get("messages")
@@ -11763,19 +11746,12 @@ impl WebUiState {
                 .or_else(|| val.as_array())
         {
             for item in msgs_arr {
-                if let Ok(entry) = serde_json::from_value::<BoardEntry>(item.clone()) {
-                    if seen_in_batch.insert(entry.seq) {
-                        let view = BoardMessageView::from_entry(&entry, false);
-                        self.board_message_views.insert(entry.seq, view);
-                        batch.push(entry.to_board_message());
-                    }
-                } else if let Ok(msg) = serde_json::from_value::<BoardMessage>(item.clone())
-                    && seen_in_batch.insert(msg.seq)
+                if let Ok(entry) = serde_json::from_value::<BoardEntry>(item.clone())
+                    && seen_in_batch.insert(entry.seq)
                 {
-                    self.board_message_views
-                        .entry(msg.seq)
-                        .or_insert_with(|| BoardMessageView::from(&msg));
-                    batch.push(msg);
+                    let view = BoardMessageView::from_entry(&entry, false);
+                    self.board_message_views.insert(entry.seq, view);
+                    batch.push(entry);
                 }
             }
         }
@@ -12323,7 +12299,7 @@ impl WebUiState {
     }
 
     /// Batch-insert board messages with deduplication by `seq` and a single `O(N log N)` sort (`WUI-P0-04`).
-    fn insert_board_messages_batch(&mut self, messages: impl IntoIterator<Item = BoardMessage>) {
+    fn insert_board_messages_batch(&mut self, messages: impl IntoIterator<Item = BoardEntry>) {
         let mut seen: BTreeSet<u64> = self.board_messages.iter().map(|m| m.seq).collect();
         let mut added = false;
         for msg in messages {
@@ -12340,7 +12316,7 @@ impl WebUiState {
         }
     }
 
-    fn insert_board_message(&mut self, message: BoardMessage) {
+    fn insert_board_message(&mut self, message: BoardEntry) {
         if let Some(last) = self.board_messages.last() {
             if message.seq > last.seq {
                 self.board_message_views
@@ -15882,7 +15858,7 @@ mod state_engine_tests {
             seq: 1,
             scope: EventScope::Global,
             event: DaemonEvent::BoardPosted {
-                message: BoardMessage {
+                message: BoardEntry {
                     seq: 5,
                     swarm_id: SwarmId::from("bg-swarm"),
                     from: "worker".to_owned(),
@@ -15893,6 +15869,12 @@ mod state_engine_tests {
                     op_id: None,
                     origin_peer: None,
                     lamport_ts: None,
+                    kind: epsilon_proto::BoardEntryKind::Message,
+                    thread_id: None,
+                    reply_to: None,
+                    payload: None,
+                    resolves_op_id: None,
+                    resolution: None,
                 },
             },
         })));
@@ -15908,7 +15890,7 @@ mod state_engine_tests {
             seq: 2,
             scope: EventScope::Global,
             event: DaemonEvent::BoardPosted {
-                message: BoardMessage {
+                message: BoardEntry {
                     seq: 6,
                     swarm_id: SwarmId::from("bg-swarm"),
                     from: "worker".to_owned(),
@@ -15919,6 +15901,12 @@ mod state_engine_tests {
                     op_id: None,
                     origin_peer: None,
                     lamport_ts: None,
+                    kind: epsilon_proto::BoardEntryKind::Message,
+                    thread_id: None,
+                    reply_to: None,
+                    payload: None,
+                    resolves_op_id: None,
+                    resolution: None,
                 },
             },
         })));
@@ -16191,7 +16179,7 @@ mod state_engine_tests {
             seq: 1,
             scope: EventScope::Swarm(SwarmId::from("sw-meta")),
             event: DaemonEvent::BoardPosted {
-                message: BoardMessage {
+                message: BoardEntry {
                     seq: 7,
                     swarm_id: SwarmId::from("sw-meta"),
                     from: "coord".to_owned(),
@@ -16202,6 +16190,12 @@ mod state_engine_tests {
                     op_id: None,
                     origin_peer: None,
                     lamport_ts: None,
+                    kind: epsilon_proto::BoardEntryKind::Message,
+                    thread_id: None,
+                    reply_to: None,
+                    payload: None,
+                    resolves_op_id: None,
+                    resolution: None,
                 },
             },
         })));

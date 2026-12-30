@@ -191,30 +191,27 @@ async fn cross_swarm_coordinator_post_routing_reply_and_same_swarm_self_echo_e2e
         "expected woke=[@coordinator] in stdout, got: {post_stdout}"
     );
 
-    // Inspect `board routing --swarm build --seq 1 --json` before reply.
-    let routing_before_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
-        .args([
-            "board", "routing", "--swarm", "build", "--seq", "1", "--json",
-        ])
+    // Inspect entry #1 via unified `epsilon inbox stream --swarm build --json` before reply.
+    let stream_before_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
+        .args(["inbox", "stream", "--swarm", "build", "--json"])
         .output()
         .await
-        .expect("run board routing before reply");
+        .expect("run inbox stream before reply");
     assert!(
-        routing_before_out.status.success(),
-        "board routing failed: {}",
-        String::from_utf8_lossy(&routing_before_out.stderr)
+        stream_before_out.status.success(),
+        "inbox stream failed: {}",
+        String::from_utf8_lossy(&stream_before_out.stderr)
     );
-    let routing_before: Value =
-        serde_json::from_slice(&routing_before_out.stdout).expect("parse routing json");
-    let entry1 = &routing_before["entries"][0];
+    let stream_before: Value =
+        serde_json::from_slice(&stream_before_out.stdout).expect("parse stream json");
+    assert!(
+        stream_before.get("messages").is_none(),
+        "unified board.read must return a single entries array without duplicated messages"
+    );
+    let entry1 = &stream_before["entries"][0];
     assert_eq!(entry1["seq"], 1);
     assert_eq!(entry1["from"], "swarm:quality/coordinator");
-    assert_eq!(entry1["delivery"]["self_mentioned"], false);
-    assert_eq!(
-        entry1["delivery"]["tracked_recipients"],
-        json!(["coordinator"])
-    );
-    assert_eq!(entry1["delivery"]["unconfirmed"], json!(["coordinator"]));
+    assert_eq!(entry1["mentions"], json!(["coordinator"]));
     let op_id = entry1["op_id"].as_str().expect("entry 1 op_id").to_owned();
 
     // 2. Local `build` coordinator replies via `--reply-to <op_id>`.
@@ -232,27 +229,19 @@ async fn cross_swarm_coordinator_post_routing_reply_and_same_swarm_self_echo_e2e
         String::from_utf8_lossy(&reply_out.stderr)
     );
 
-    // Verify `board routing --json` now records explicit response from `coordinator` and clears `unconfirmed`.
-    let routing_after_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
-        .args([
-            "board", "routing", "--swarm", "build", "--seq", "1", "--json",
-        ])
+    // Verify `inbox stream --json` records the causal `reply_to` from `coordinator`.
+    let stream_after_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
+        .args(["inbox", "stream", "--swarm", "build", "--json"])
         .output()
         .await
-        .expect("run board routing after reply");
-    assert!(routing_after_out.status.success());
-    let routing_after: Value =
-        serde_json::from_slice(&routing_after_out.stdout).expect("parse routing json");
-    let after1 = &routing_after["entries"][0];
-    assert_eq!(
-        after1["delivery"]["explicit_responses"],
-        json!([{
-            "member": "coordinator",
-            "seq": 2,
-            "kind": "reply_to",
-        }])
-    );
-    assert_eq!(after1["delivery"]["unconfirmed"], json!([]));
+        .expect("run inbox stream after reply");
+    assert!(stream_after_out.status.success());
+    let stream_after: Value =
+        serde_json::from_slice(&stream_after_out.stdout).expect("parse stream json");
+    let entry2 = &stream_after["entries"][1];
+    assert_eq!(entry2["seq"], 2);
+    assert_eq!(entry2["from"], "coordinator");
+    assert_eq!(entry2["reply_to"], json!(op_id));
 
     // 3. Same-swarm self-echo:
     //    EPSILON_SWARM=build EPSILON_AGENT=coordinator
@@ -286,21 +275,32 @@ async fn cross_swarm_coordinator_post_routing_reply_and_same_swarm_self_echo_e2e
         self_stdout.contains("woke=[none]"),
         "expected woke=[none] for self-echo, got: {self_stdout}"
     );
+    // [D88] Human-mode `epsilon board` emits bounded 1-line deprecation notice to stderr.
+    let self_stderr = String::from_utf8_lossy(&self_out.stderr);
+    assert!(
+        self_stderr.contains("`epsilon board` is deprecated; prefer `epsilon inbox`"),
+        "expected [D88] deprecation notice on human-mode stderr, got: {self_stderr}"
+    );
 
-    let self_routing_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
-        .args([
-            "board", "routing", "--swarm", "build", "--seq", "3", "--json",
-        ])
+    // [D88] `--json` strictly suppresses deprecation notice on stderr!
+    let board_json_out = epsilon_cmd(&daemon.socket_path, &daemon.home_dir)
+        .args(["board", "list", "--swarm", "build", "--json"])
         .output()
         .await
-        .expect("run board routing for seq 3");
-    assert!(self_routing_out.status.success());
-    let self_routing: Value =
-        serde_json::from_slice(&self_routing_out.stdout).expect("parse routing json");
-    let entry3 = &self_routing["entries"][0];
-    assert_eq!(entry3["delivery"]["self_mentioned"], true);
-    assert_eq!(entry3["delivery"]["tracked_recipients"], json!([]));
-    assert_eq!(entry3["delivery"]["unconfirmed"], json!([]));
+        .expect("run board list --json");
+    assert!(board_json_out.status.success());
+    let board_json_stderr = String::from_utf8_lossy(&board_json_out.stderr);
+    assert!(
+        !board_json_stderr.contains("deprecated"),
+        "deprecation notice MUST be suppressed under --json, got stderr: {board_json_stderr}"
+    );
+
+    // Unified `epsilon inbox stream` emits ZERO deprecation notice on stderr.
+    let inbox_stream_stderr = String::from_utf8_lossy(&stream_before_out.stderr);
+    assert!(
+        !inbox_stream_stderr.contains("deprecated"),
+        "epsilon inbox must not emit deprecation notice, got stderr: {inbox_stream_stderr}"
+    );
 
     daemon.shutdown().await;
 }

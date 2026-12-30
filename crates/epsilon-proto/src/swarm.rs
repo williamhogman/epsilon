@@ -219,47 +219,19 @@ pub struct SwarmTreeNode {
     pub children: Vec<SwarmTreeNode>,
 }
 
-/// Totally ordered message persisted to a swarm's durable JSONL board (ADR 0007, PR-06).
-///
-/// `seq` is strictly monotonic per local `board.jsonl` append log (`PR-05`/`PR-06`). Optional
-/// causal metadata (`op_id`, `origin_peer`, `lamport_ts`) provides a deterministic global order
-/// across offline multi-master sync (`[D40]` `[D71]`, ADR 0016, ADR 0019).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BoardMessage {
-    pub seq: u64,
-    pub swarm_id: SwarmId,
-    pub from: String,
-    /// Non-impersonating delegation principal (`--from <acting_agent> --delegated-by <principal>`,
-    /// `[D83]`, `PR-08`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delegated_by: Option<String>,
-    #[serde(default)]
-    pub mentions: Vec<String>,
-    pub body: String,
-    pub ts_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub op_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin_peer: Option<PeerId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lamport_ts: Option<u64>,
-}
+/// Hard response frame ceiling for `board.read` (`4 MiB`), enforced fail-closed BEFORE any cursor
+/// mutation (`[Q-BOARD-TAIL-CAUSAL-FRAME]` structurally superseded by O2 / PR W1-3).
+pub const MAX_BOARD_READ_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-impl BoardMessage {
-    /// Deterministic global causal sort key `(lamport_ts, origin_peer, op_id, seq)` (`[D40]`,
-    /// `[D71]`, `PR-01`).
-    ///
-    /// Synced messages (`lamport_ts >= 1`) sort strictly by `(lamport_ts, origin_peer, op_id)`
-    /// identically on every peer regardless of local `seq`; legacy local-only messages without
-    /// causal metadata sort before synced messages in monotonic local `seq` order.
-    pub fn canonical_sort_key(&self) -> (u64, &str, &str, u64) {
-        (
-            self.lamport_ts.unwrap_or(0),
-            self.origin_peer.as_ref().map_or("", PeerId::as_str),
-            self.op_id.as_deref().unwrap_or(""),
-            self.seq,
-        )
-    }
+/// View mode for unified `board.read` RPC (`entries` or `threads`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardReadView {
+    #[default]
+    Entries,
+    Threads,
 }
 
 /// Typed entry kind for structured Board v2 coordination (`[D75]`, ADR 0020).
@@ -695,11 +667,12 @@ impl BoardPayload {
     }
 }
 
-/// Lossless Board v2 superset of [`BoardMessage`] (`[D75]`, `PR-02`, `PR-06`, ADR 0020).
+/// One structured causal entry in a scope's unified `ScopeSyncLog` stream (`[D75]`, ADR 0020,
+/// ADR 0021).
 ///
-/// Shares the exact top-level JSON schema of [`BoardMessage`] with strictly additive
-/// `#[serde(default)]` Board v2 fields, so legacy v1 `board.jsonl` lines deserialize losslessly
-/// and v2 JSON lines remain readable by legacy [`BoardMessage`] clients.
+/// Carries all top-level stream fields plus additive `#[serde(default)]` causal fields
+/// (`kind`, `thread_id`, `reply_to`, `payload`, `resolves_op_id`, `resolution`), so legacy v1
+/// `board.jsonl` lines deserialize losslessly (`PR-02`) without stripping causal metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardEntry {
     pub seq: u64,
@@ -733,20 +706,19 @@ pub struct BoardEntry {
     pub resolution: Option<BoardResolution>,
 }
 
-impl BoardEntry {
-    /// Upgrade a legacy [`BoardMessage`] into a [`BoardEntry`] with default v2 fields (`PR-02`).
-    pub fn from_message(msg: BoardMessage) -> Self {
+impl Default for BoardEntry {
+    fn default() -> Self {
         Self {
-            seq: msg.seq,
-            swarm_id: msg.swarm_id,
-            from: msg.from,
-            delegated_by: msg.delegated_by,
-            mentions: msg.mentions,
-            body: msg.body,
-            ts_ms: msg.ts_ms,
-            op_id: msg.op_id,
-            origin_peer: msg.origin_peer,
-            lamport_ts: msg.lamport_ts,
+            seq: 0,
+            swarm_id: SwarmId::from(""),
+            from: String::new(),
+            delegated_by: None,
+            mentions: Vec::new(),
+            body: String::new(),
+            ts_ms: 0,
+            op_id: None,
+            origin_peer: None,
+            lamport_ts: None,
             kind: BoardEntryKind::Message,
             thread_id: None,
             reply_to: None,
@@ -755,23 +727,9 @@ impl BoardEntry {
             resolution: None,
         }
     }
+}
 
-    /// Project this v2 entry down to a backwards-compatible [`BoardMessage`] for legacy consumers.
-    pub fn to_board_message(&self) -> BoardMessage {
-        BoardMessage {
-            seq: self.seq,
-            swarm_id: self.swarm_id.clone(),
-            from: self.from.clone(),
-            delegated_by: self.delegated_by.clone(),
-            mentions: self.mentions.clone(),
-            body: self.body.clone(),
-            ts_ms: self.ts_ms,
-            op_id: self.op_id.clone(),
-            origin_peer: self.origin_peer.clone(),
-            lamport_ts: self.lamport_ts,
-        }
-    }
-
+impl BoardEntry {
     /// Deterministic global causal sort key `(lamport_ts, origin_peer, op_id, seq)` (`PR-01`).
     pub fn canonical_sort_key(&self) -> (u64, &str, &str, u64) {
         (
@@ -938,7 +896,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_board_message_deserializes_and_canonical_sort_orders_globally() {
+    fn legacy_board_entry_deserializes_and_canonical_sort_orders_globally() {
         let legacy = r#"{
             "seq": 1,
             "swarm_id": "sw-1",
@@ -947,40 +905,38 @@ mod tests {
             "body": "@worker hi",
             "ts_ms": 100
         }"#;
-        let legacy_msg: BoardMessage = serde_json::from_str(legacy).expect("legacy parses");
-        assert!(legacy_msg.op_id.is_none());
-        assert!(legacy_msg.origin_peer.is_none());
-        assert!(legacy_msg.lamport_ts.is_none());
-        let reserialized = serde_json::to_string(&legacy_msg).expect("reserialize");
+        let legacy_entry: BoardEntry = serde_json::from_str(legacy).expect("legacy parses");
+        assert!(legacy_entry.op_id.is_none());
+        assert!(legacy_entry.origin_peer.is_none());
+        assert!(legacy_entry.lamport_ts.is_none());
+        let reserialized = serde_json::to_string(&legacy_entry).expect("reserialize");
         assert!(!reserialized.contains("op_id"));
         assert!(!reserialized.contains("origin_peer"));
         assert!(!reserialized.contains("lamport_ts"));
 
-        let m_b = BoardMessage {
+        let m_b = BoardEntry {
             seq: 2,
             swarm_id: SwarmId::from("sw-1"),
             from: "worker-b".to_owned(),
-            delegated_by: None,
-            mentions: vec![],
             body: "from b".to_owned(),
             ts_ms: 200,
             op_id: Some("op-2".to_owned()),
             origin_peer: Some(PeerId::from("peer-b")),
             lamport_ts: Some(5),
+            ..BoardEntry::default()
         };
-        let m_a = BoardMessage {
+        let m_a = BoardEntry {
             seq: 9,
             swarm_id: SwarmId::from("sw-1"),
             from: "worker-a".to_owned(),
-            delegated_by: None,
-            mentions: vec![],
             body: "from a".to_owned(),
             ts_ms: 205,
             op_id: Some("op-1".to_owned()),
             origin_peer: Some(PeerId::from("peer-a")),
             lamport_ts: Some(5),
+            ..BoardEntry::default()
         };
-        let mut list = [m_b, m_a, legacy_msg];
+        let mut list = [m_b, m_a, legacy_entry];
         list.sort_by(|a, b| a.canonical_sort_key().cmp(&b.canonical_sort_key()));
         assert_eq!(list[0].seq, 1);
         assert_eq!(list[1].origin_peer.as_ref().unwrap().as_str(), "peer-a");
@@ -1012,7 +968,6 @@ mod tests {
         assert!(entry.delegated_by.is_none());
         assert!(!reserialized.contains("delegated_by"));
 
-        // Rich v2 entry deserializes cleanly into legacy BoardMessage.
         let v2 = BoardEntry {
             seq: 2,
             swarm_id: SwarmId::from("sw-1"),
@@ -1040,12 +995,6 @@ mod tests {
         assert!(v2_json.contains("\"delegated_by\":\"user\""));
         let back_v2: BoardEntry = serde_json::from_str(&v2_json).expect("deserialize v2");
         assert_eq!(back_v2, v2);
-        let back_legacy: BoardMessage =
-            serde_json::from_str(&v2_json).expect("v2 readable by legacy BoardMessage");
-        assert_eq!(back_legacy, v2.to_board_message());
-        assert_eq!(back_legacy.delegated_by.as_deref(), Some("user"));
-        let upgraded = BoardEntry::from_message(back_legacy);
-        assert_eq!(upgraded.delegated_by.as_deref(), Some("user"));
     }
 
     #[test]

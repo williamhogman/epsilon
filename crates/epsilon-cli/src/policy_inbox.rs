@@ -2,26 +2,25 @@
 //! ADR 0019):
 //! - `epsilon policy show [--json]`
 //! - `epsilon policy set [--dev-server <off|ask|auto>] [--ephemeral-vm <off|ask>] [--project <SLUG> <off|ask|auto>] [--peer <PEER_ID> <off|ask|auto>] [--max-ttl <DURATION>] [--max-workers <N>] [--json]`
-//! - `epsilon inbox list [--all] [--json]`
+//! - `epsilon inbox [list [--all]] [--json]`
+//! - `epsilon inbox show <CARD_ID> [--swarm <ID>] [--json]`
+//! - `epsilon inbox ask <PROMPT...> [--swarm <ID>] [--choice <SPEC>...] [--wait] [--json]`
+//! - `epsilon inbox reply|respond <CARD_ID> ...`
 //! - `epsilon inbox approve <APPROVAL_ID> [--for-swarm] [--json]`
 //! - `epsilon inbox deny <APPROVAL_ID> [--reason <TEXT>] [--json]`
+//! - `epsilon inbox resolve <CARD_ID> ...`
+//! - `epsilon inbox cancel <CARD_ID> ...`
+//! - `epsilon inbox snooze <CARD_ID> ...`
+//! - `epsilon inbox unsnooze <CARD_ID> [--node <PEER_ID|LABEL>]`
+//! - `epsilon inbox recommend <CARD_ID> --recommendation <TEXT> ...`
+//! - `epsilon inbox wait|await <CARD_ID> [--swarm <ID>] [--timeout <DUR>] [--json]`
+//! - `epsilon inbox stream [--swarm <ID>] [--since <SEQ>] [--limit <N>] [--open-only] [--json]`
 
-use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{Ordering, compiler_fence};
-
-use clap::{ArgGroup, Args, Subcommand, ValueEnum};
-use epsilon_bus::SwarmKey;
+use clap::{Args, Subcommand, ValueEnum};
 use epsilon_proto::{ApprovalRecord, InboundPolicyConfig, InboundPolicyMode, PeerId, ProjectSlug};
-use rand::TryRngCore;
-use rand::rngs::OsRng;
 use serde_json::{Map, Value, json};
 
-const MAX_PAIR_KEY_FILE_BYTES: u64 = 256;
-
-use crate::commands::{CliError, CliResult, parse_duration_ms, print_json};
+use crate::commands::{CliError, CliResult, parse_duration_ms, print_json, resolve_swarm_id};
 use crate::transport::DaemonTransport;
 
 // -----------------------------------------------------------------------------
@@ -103,7 +102,7 @@ pub struct PolicySetArgs {
 #[derive(Debug, Args)]
 pub struct InboxArgs {
     #[command(subcommand)]
-    pub command: InboxCommands,
+    pub command: Option<InboxCommands>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -113,6 +112,14 @@ pub enum InboxCommands {
         /// Include already-decided, resolved, and expired items in addition to open items.
         #[arg(long)]
         all: bool,
+    },
+    /// Show full details of a Card in the Attention Inbox (`card.read`).
+    Show {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
     },
     /// Approve a pending inbound dispatch request (`inbox.approve`).
     Approve {
@@ -130,52 +137,189 @@ pub enum InboxCommands {
         #[arg(long, value_name = "TEXT")]
         reason: Option<String>,
     },
-    /// Generate a `#fragment`-only zero-knowledge mobile pairing URI (`inbox.pairing_uri`).
-    PairMobile(PairMobileArgs),
-}
-
-#[derive(Args)]
-#[command(group(
-    ArgGroup::new("key_source")
-        .required(true)
-        .args(["key_hex", "key_file", "key_env", "generate_key"])
-))]
-pub struct PairMobileArgs {
-    /// Zero-knowledge rendezvous service base URL (`https://...` or loopback `http://...`).
-    #[arg(long, value_name = "URL")]
-    pub url: String,
-    /// Target swarm identifier for the mobile pairing bundle.
-    #[arg(long, value_name = "SWARM_ID")]
-    pub swarm: String,
-    /// 64-character lowercase hex symmetric SwarmKey (prefer `--key-file`, `--key-env`, or `--generate-key`).
-    #[arg(long, value_name = "HEX")]
-    pub key_hex: Option<String>,
-    /// Read 64-character lowercase hex SwarmKey from a regular file path or `-` for stdin.
-    #[arg(long, value_name = "PATH|-")]
-    pub key_file: Option<String>,
-    /// Read 64-character lowercase hex SwarmKey from an environment variable.
-    #[arg(long, value_name = "VAR")]
-    pub key_env: Option<String>,
-    /// Generate a fresh 32-byte OS CSPRNG SwarmKey for pairing.
-    #[arg(long)]
-    pub generate_key: bool,
-    /// Write the `#fragment`-only pairing URI atomically to a `0600` file (never echoes secret to stdout).
-    #[arg(long, value_name = "PATH")]
-    pub out: Option<PathBuf>,
-}
-
-impl fmt::Debug for PairMobileArgs {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PairMobileArgs")
-            .field("url", &self.url)
-            .field("swarm", &self.swarm)
-            .field("key_hex", &self.key_hex.as_ref().map(|_| "<redacted>"))
-            .field("key_file", &self.key_file)
-            .field("key_env", &self.key_env)
-            .field("generate_key", &self.generate_key)
-            .field("out", &self.out)
-            .finish()
-    }
+    /// Ask a structured question Card in the unified Inbox (`card.create`).
+    Ask {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Sender name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Honest non-impersonating delegator provenance.
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
+        /// Recipient(s) (defaults to `@user`); repeatable.
+        #[arg(long, value_name = "NAME")]
+        to: Vec<String>,
+        /// Selectable option (`label` or `id=label`); repeatable.
+        #[arg(long = "choice", value_name = "SPEC")]
+        choices: Vec<String>,
+        /// Allow selecting multiple choices.
+        #[arg(long)]
+        multi: bool,
+        /// Disallow freeform text replies (requires at least one `--choice`).
+        #[arg(long)]
+        no_freeform: bool,
+        /// Optional parent card ID for hierarchical nesting.
+        #[arg(long, value_name = "CARD_ID")]
+        parent: Option<String>,
+        /// Optional thread ID.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Optional short card title.
+        #[arg(long, value_name = "TEXT")]
+        title: Option<String>,
+        /// Optional expiry timestamp in epoch milliseconds.
+        #[arg(long, value_name = "MS")]
+        expires_ms: Option<u64>,
+        /// Wait for a response via `events.subscribe` (zero busy-polling).
+        #[arg(long)]
+        wait: bool,
+        /// Bounded timeout when `--wait` is set (e.g. `30s`, `5m`, `500ms`; default `5m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+        /// Question prompt text.
+        #[arg(required = true)]
+        prompt: Vec<String>,
+    },
+    /// Submit an append-only response to an Inbox Card (`card.respond` / `inbox.respond`).
+    #[command(visible_alias = "reply")]
+    Respond {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Responder name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Honest non-impersonating delegator provenance.
+        #[arg(long, value_name = "NAME")]
+        delegated_by: Option<String>,
+        /// Selected choice ID(s); repeatable.
+        #[arg(long = "choice", value_name = "ID")]
+        choices: Vec<String>,
+        /// Optional structured action.
+        #[arg(long, value_name = "ACTION")]
+        action: Option<String>,
+        /// Optional next lifecycle state (`responded`, `resolved`, `cancelled`).
+        #[arg(long, value_name = "STATE")]
+        state: Option<String>,
+        /// Optional structured JSON response data.
+        #[arg(long, value_name = "JSON")]
+        data_json: Option<String>,
+        /// Target remote Personal Mesh peer by `PeerId` or node label.
+        #[arg(long, value_name = "PEER_ID|LABEL")]
+        node: Option<String>,
+        /// Freeform response text.
+        text: Vec<String>,
+    },
+    /// Resolve an Inbox Card causally on its ScopeSyncLog (`card.resolve`).
+    Resolve {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Resolver name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Chosen option for decision/question Cards.
+        #[arg(long, value_name = "OPTION")]
+        choice: Option<String>,
+        /// Optional rationale text.
+        #[arg(long, value_name = "TEXT")]
+        rationale: Option<String>,
+    },
+    /// Cancel an open Inbox Card (`card.cancel`).
+    Cancel {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Actor name (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional cancellation rationale.
+        #[arg(long, value_name = "TEXT")]
+        rationale: Option<String>,
+    },
+    /// Durably snooze an Inbox item on its ScopeSyncLog (`inbox.triage`).
+    Snooze {
+        /// Target item/card ID.
+        card_id: String,
+        /// Relative duration (`30m`, `1h`, `4h`, `1d`, `2d`) or absolute epoch ms (default `1h`).
+        #[arg(long, value_name = "DURATION|MS", conflicts_with = "unsnooze")]
+        until: Option<String>,
+        /// Clear snooze immediately (`snoozed_until_ms = null`).
+        #[arg(long)]
+        unsnooze: bool,
+        /// Do not automatically wake this item early when new causal activity arrives.
+        #[arg(long)]
+        no_wake_on_activity: bool,
+        /// Target remote Personal Mesh peer by `PeerId` or node label.
+        #[arg(long, value_name = "PEER_ID|LABEL")]
+        node: Option<String>,
+    },
+    /// Clear snooze immediately on an Inbox item (`inbox.triage` with `snoozed_until_ms = null`).
+    Unsnooze {
+        /// Target item/card ID.
+        card_id: String,
+        /// Target remote Personal Mesh peer by `PeerId` or node label.
+        #[arg(long, value_name = "PEER_ID|LABEL")]
+        node: Option<String>,
+    },
+    /// Attach an advisory pre-triage recommendation to an Inbox item without mutating its state.
+    Recommend {
+        /// Target item/card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Concise recommendation text (`<= 280` chars).
+        #[arg(long, value_name = "TEXT")]
+        recommendation: String,
+        /// Optional target swarm ID.
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Optional target scope ID.
+        #[arg(long, value_name = "SCOPE")]
+        scope: Option<String>,
+        /// Actor identity (defaults to `$EPSILON_AGENT`, else `user`).
+        #[arg(long, value_name = "NAME")]
+        from: Option<String>,
+        /// Optional delegation provenance chain.
+        #[arg(long, value_name = "CHAIN")]
+        delegated_by: Option<String>,
+    },
+    /// Wait reactively for a response to an Inbox Card (`events.subscribe`, zero busy-polling).
+    #[command(visible_alias = "await")]
+    Wait {
+        /// Target card ID (bare or `<scope>:<card_id>`).
+        card_id: String,
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`, or discovered via `card.read`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Bounded timeout (e.g. `30s`, `5m`, `500ms`; default `5m`).
+        #[arg(long, value_name = "DUR")]
+        timeout: Option<String>,
+    },
+    /// Read the unified causal scope stream for a swarm (`board.read`).
+    Stream {
+        /// Target swarm ID (defaults to `$EPSILON_SWARM`).
+        #[arg(long, value_name = "ID")]
+        swarm: Option<String>,
+        /// Only return entries with `seq > since`.
+        #[arg(long, value_name = "SEQ")]
+        since: Option<u64>,
+        /// Return only the last `N` entries (must be >= 1).
+        #[arg(short = 'n', long, value_name = "N")]
+        limit: Option<usize>,
+        /// Filter by thread identifier.
+        #[arg(long, value_name = "THREAD_ID")]
+        thread: Option<String>,
+        /// Show only unresolved entries.
+        #[arg(long)]
+        open_only: bool,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -223,143 +367,376 @@ pub async fn run_inbox_command(
     let connected = transport.connect().await?;
     let client = connected.client();
     let remote_label = connected.remote_label();
-
-    match args.command {
-        InboxCommands::List { all } => {
-            let mut val = client
-                .call(
-                    "inbox.list",
-                    json!({
-                        "pending_only": !all,
-                        "include_snoozed": true,
-                        "include_resolved": all,
-                    }),
-                )
-                .await?;
-            // Fallback for older daemons that predate unified `projection` on `inbox.list`.
-            let fallback_cards: Vec<Value> = if val.get("projection").is_none() {
-                client
-                    .call("card.list", json!({ "open_only": !all }))
-                    .await
-                    .ok()
-                    .and_then(|v| v.get("cards").and_then(Value::as_array).cloned())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            if json_out {
-                if !fallback_cards.is_empty()
-                    && let Some(obj) = val.as_object_mut()
-                    && !obj.contains_key("open_cards")
-                {
-                    obj.insert("open_cards".to_owned(), Value::Array(fallback_cards));
-                }
-                print_json(&val)?;
-            } else {
-                let rendered = format_attention_inbox_human(&val, &fallback_cards, remote_label);
-                println!("{rendered}");
-            }
+    let command = args.command.unwrap_or(InboxCommands::List { all: false });
+    match command {
+        InboxCommands::Show { card_id, swarm } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Show { card_id, swarm },
+                },
+                json_out,
+            )
+            .await;
         }
-        InboxCommands::Approve {
-            approval_id,
-            for_swarm,
+        InboxCommands::Ask {
+            swarm,
+            from,
+            delegated_by,
+            to,
+            choices,
+            multi,
+            no_freeform,
+            parent,
+            thread,
+            title,
+            expires_ms,
+            wait,
+            timeout,
+            prompt,
         } => {
-            let mode = if for_swarm { "swarm" } else { "once" };
-            let val = client
-                .call(
-                    "inbox.approve",
-                    json!({
-                        "approval_id": approval_id,
-                        "mode": mode,
-                    }),
-                )
-                .await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                let status = val
-                    .get("approval")
-                    .and_then(|a| a.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("approved");
-                let ack_status = val
-                    .get("ack")
-                    .and_then(|a| a.get("status"))
-                    .and_then(|s| s.get("status"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
-                println!(
-                    "approved {} ({}) -> ack={}",
-                    approval_id, status, ack_status
-                );
-            }
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Ask {
+                        swarm,
+                        from,
+                        delegated_by,
+                        to,
+                        choices,
+                        multi,
+                        no_freeform,
+                        parent,
+                        thread,
+                        title,
+                        expires_ms,
+                        wait,
+                        timeout,
+                        prompt,
+                    },
+                },
+                json_out,
+            )
+            .await;
         }
-        InboxCommands::Deny {
-            approval_id,
-            reason,
+        InboxCommands::Respond {
+            card_id,
+            swarm,
+            from,
+            delegated_by,
+            choices,
+            action,
+            state,
+            data_json,
+            node,
+            text,
         } => {
-            let mut obj = Map::new();
-            obj.insert("approval_id".to_owned(), Value::String(approval_id.clone()));
-            if let Some(r) = reason {
-                obj.insert("reason".to_owned(), Value::String(r));
-            }
-            let val = client.call("inbox.deny", Value::Object(obj)).await?;
-            if json_out {
-                print_json(&val)?;
-            } else {
-                println!("denied {}", approval_id);
-            }
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Respond {
+                        card_id,
+                        swarm,
+                        from,
+                        delegated_by,
+                        choices,
+                        action,
+                        state,
+                        data_json,
+                        node,
+                        text,
+                    },
+                },
+                json_out,
+            )
+            .await;
         }
-        InboxCommands::PairMobile(mut pair_args) => {
-            let key_secret = resolve_pair_mobile_key(&mut pair_args)?;
-            let val = client
-                .call(
-                    "inbox.pairing_uri",
-                    json!({
-                        "url": pair_args.url,
-                        "swarm_id": pair_args.swarm,
-                        "key_hex": key_secret.0.as_str(),
-                    }),
-                )
-                .await?;
-            drop(key_secret);
-
-            let pairing_uri = ZeroizingString(
-                val.get("pairing_uri")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        CliError::Usage("daemon response missing pairing_uri".to_owned())
-                    })?
-                    .to_owned(),
-            );
-
-            if let Some(out_path) = pair_args.out.as_deref() {
-                let mut file_bytes = pairing_uri.0.as_bytes().to_vec();
-                file_bytes.push(b'\n');
-                let write_res = write_private_file_atomic(out_path, &file_bytes);
-                zeroize_bytes(&mut file_bytes);
-                write_res?;
-
-                // Strictly NEVER emit `pairing_uri` or `key` to stdout when `--out` is passed!
-                let redacted = json!({
-                    "written_to": out_path.display().to_string(),
-                    "rendezvous_url": val.get("rendezvous_url").cloned().unwrap_or(Value::Null),
-                    "swarm_id": val.get("swarm_id").cloned().unwrap_or(Value::Null),
-                    "swarm_id_hash": val.get("swarm_id_hash").cloned().unwrap_or(Value::Null),
-                    "target_peer_id": val.get("target_peer_id").cloned().unwrap_or(Value::Null),
-                });
-                if json_out {
-                    print_json(&redacted)?;
-                } else {
-                    println!(
-                        "wrote zero-knowledge mobile pairing URI (mode 0600) to {}",
-                        out_path.display()
-                    );
+        InboxCommands::Resolve {
+            card_id,
+            swarm,
+            from,
+            choice,
+            rationale,
+        } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Resolve {
+                        card_id,
+                        swarm,
+                        from,
+                        choice,
+                        rationale,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        InboxCommands::Cancel {
+            card_id,
+            swarm,
+            from,
+            rationale,
+        } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Cancel {
+                        card_id,
+                        swarm,
+                        from,
+                        rationale,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        InboxCommands::Snooze {
+            card_id,
+            until,
+            unsnooze,
+            no_wake_on_activity,
+            node,
+        } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Snooze {
+                        card_id,
+                        until,
+                        unsnooze,
+                        no_wake_on_activity,
+                        node,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        InboxCommands::Unsnooze { card_id, node } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Snooze {
+                        card_id,
+                        until: None,
+                        unsnooze: true,
+                        no_wake_on_activity: false,
+                        node,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        InboxCommands::Recommend {
+            card_id,
+            recommendation,
+            swarm,
+            scope,
+            from,
+            delegated_by,
+        } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Recommend {
+                        card_id,
+                        recommendation,
+                        swarm,
+                        scope,
+                        from,
+                        delegated_by,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        InboxCommands::Wait {
+            card_id,
+            swarm,
+            timeout,
+        } => {
+            return crate::card::run_card_command_inner(
+                client,
+                remote_label,
+                crate::card::CardArgs {
+                    command: crate::card::CardCommands::Await {
+                        card_id,
+                        swarm,
+                        timeout,
+                    },
+                },
+                json_out,
+            )
+            .await;
+        }
+        command => {
+            match command {
+                InboxCommands::List { all } => {
+                    let mut val = client
+                        .call(
+                            "inbox.list",
+                            json!({
+                                "pending_only": !all,
+                                "include_snoozed": true,
+                                "include_resolved": all,
+                            }),
+                        )
+                        .await?;
+                    // Fallback for older daemons that predate unified `projection` on `inbox.list`.
+                    let fallback_cards: Vec<Value> = if val.get("projection").is_none() {
+                        client
+                            .call("card.list", json!({ "open_only": !all }))
+                            .await
+                            .ok()
+                            .and_then(|v| v.get("cards").and_then(Value::as_array).cloned())
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    if json_out {
+                        if !fallback_cards.is_empty()
+                            && let Some(obj) = val.as_object_mut()
+                            && !obj.contains_key("open_cards")
+                        {
+                            obj.insert("open_cards".to_owned(), Value::Array(fallback_cards));
+                        }
+                        print_json(&val)?;
+                    } else {
+                        let rendered =
+                            format_attention_inbox_human(&val, &fallback_cards, remote_label);
+                        println!("{rendered}");
+                    }
                 }
-            } else if json_out {
-                print_json(&val)?;
-            } else {
-                println!("{}", pairing_uri.0);
+                InboxCommands::Approve {
+                    approval_id,
+                    for_swarm,
+                } => {
+                    let mode = if for_swarm { "swarm" } else { "once" };
+                    let val = client
+                        .call(
+                            "inbox.approve",
+                            json!({
+                                "approval_id": approval_id,
+                                "mode": mode,
+                            }),
+                        )
+                        .await?;
+                    if json_out {
+                        print_json(&val)?;
+                    } else {
+                        let status = val
+                            .get("approval")
+                            .and_then(|a| a.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("approved");
+                        let ack_status = val
+                            .get("ack")
+                            .and_then(|a| a.get("status"))
+                            .and_then(|s| s.get("status"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("-");
+                        println!(
+                            "approved {} ({}) -> ack={}",
+                            approval_id, status, ack_status
+                        );
+                    }
+                }
+                InboxCommands::Deny {
+                    approval_id,
+                    reason,
+                } => {
+                    let mut obj = Map::new();
+                    obj.insert("approval_id".to_owned(), Value::String(approval_id.clone()));
+                    if let Some(r) = reason {
+                        obj.insert("reason".to_owned(), Value::String(r));
+                    }
+                    let val = client.call("inbox.deny", Value::Object(obj)).await?;
+                    if json_out {
+                        print_json(&val)?;
+                    } else {
+                        println!("denied {}", approval_id);
+                    }
+                }
+                InboxCommands::Stream {
+                    swarm,
+                    since,
+                    limit,
+                    thread,
+                    open_only,
+                } => {
+                    if limit == Some(0) {
+                        return Err(CliError::Usage(
+                            "`--limit` / `-n` must be greater than 0".to_owned(),
+                        ));
+                    }
+                    let swarm_id = resolve_swarm_id(swarm)?;
+                    let mut params = json!({ "swarm_id": swarm_id });
+                    if let Some(obj) = params.as_object_mut() {
+                        if let Some(s) = since {
+                            obj.insert("since_seq".to_owned(), json!(s));
+                        }
+                        if let Some(lim) = limit {
+                            obj.insert("limit".to_owned(), json!(lim));
+                        }
+                        if let Some(tid) = thread {
+                            obj.insert("thread_id".to_owned(), json!(tid));
+                        }
+                        if open_only {
+                            obj.insert("open_only".to_owned(), json!(true));
+                        }
+                    }
+                    let val = client.call("board.read", params).await?;
+                    if json_out {
+                        print_json(&val)?;
+                    } else {
+                        let entries = val
+                            .get("entries")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if entries.is_empty() {
+                            println!("no stream entries");
+                        } else {
+                            for item in &entries {
+                                let entry = item.get("entry").unwrap_or(item);
+                                let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                                let from = entry
+                                    .get("from")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("unknown");
+                                let kind = entry
+                                    .get("kind")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("message");
+                                let body = entry.get("body").and_then(Value::as_str).unwrap_or("");
+                                let resolved_mark = if item
+                                    .get("is_resolved")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                {
+                                    " [resolved]"
+                                } else {
+                                    ""
+                                };
+                                println!("#{seq} [{kind}{resolved_mark}] @{from}: {body}");
+                            }
+                        }
+                    }
+                }
+                _ => unreachable!("card-routed inbox subcommands handled above"),
             }
         }
     }
@@ -666,194 +1043,56 @@ fn print_policy_human(val: &Value) {
     }
 }
 
-struct ZeroizingString(String);
-
-impl Drop for ZeroizingString {
-    fn drop(&mut self) {
-        zeroize_string(&mut self.0);
-    }
-}
-
-fn zeroize_bytes(buf: &mut [u8]) {
-    for b in buf.iter_mut() {
-        // SAFETY: `b` is a valid, aligned, writable byte inside `buf`.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
-fn zeroize_string(s: &mut String) {
-    // SAFETY: writing `0u8` to every initialized byte preserves valid UTF-8.
-    let bytes = unsafe { s.as_bytes_mut() };
-    zeroize_bytes(bytes);
-    s.clear();
-}
-
-fn strip_trailing_crlf(s: &mut String) {
-    if s.ends_with('\n') {
-        s.pop();
-    }
-    if s.ends_with('\r') {
-        s.pop();
-    }
-}
-
-use epsilon_proto::is_strict_64_lower_hex;
-
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
-
-fn read_bounded_reader(mut reader: impl Read, max_bytes: u64, label: &str) -> CliResult<Vec<u8>> {
-    let mut buf = Vec::new();
-    reader
-        .by_ref()
-        .take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        zeroize_bytes(&mut buf);
-        return Err(CliError::Usage(format!(
-            "{label} exceeds maximum allowed size ({max_bytes} bytes)"
-        )));
-    }
-    Ok(buf)
-}
-
-fn read_regular_key_file_bounded(path: &Path) -> CliResult<Vec<u8>> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(CliError::Usage(format!(
-            "swarm key file '{}' must be a regular non-symlink file",
-            path.display()
-        )));
-    }
-    let file = fs::File::open(path)?;
-    read_bounded_reader(file, MAX_PAIR_KEY_FILE_BYTES, "swarm key file")
-}
-
-fn resolve_pair_mobile_key(args: &mut PairMobileArgs) -> CliResult<ZeroizingString> {
-    let mut secret = if args.generate_key {
-        let key = SwarmKey::try_generate()
-            .map_err(|err| CliError::Usage(format!("failed to generate SwarmKey: {err}")))?;
-        ZeroizingString(encode_lower_hex(key.as_bytes()))
-    } else if let Some(raw) = args.key_hex.take() {
-        ZeroizingString(raw)
-    } else if let Some(path) = args.key_file.take() {
-        let mut bytes = if path == "-" {
-            read_bounded_reader(io::stdin(), MAX_PAIR_KEY_FILE_BYTES, "swarm key stdin")?
-        } else {
-            read_regular_key_file_bounded(Path::new(&path))?
-        };
-        let text = match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_owned(),
-            Err(_) => {
-                zeroize_bytes(&mut bytes);
-                return Err(CliError::Usage(
-                    "swarm key file contains non-UTF-8 bytes".to_owned(),
-                ));
-            }
-        };
-        zeroize_bytes(&mut bytes);
-        let mut s = ZeroizingString(text);
-        strip_trailing_crlf(&mut s.0);
-        s
-    } else if let Some(var) = args.key_env.take() {
-        if var.trim().is_empty() {
-            return Err(CliError::Usage(
-                "`--key-env` variable name must not be empty".to_owned(),
-            ));
-        }
-        let raw = std::env::var(&var).map_err(|_| {
-            CliError::Usage(format!(
-                "environment variable `{var}` referenced by `--key-env` is unset or not valid UTF-8"
-            ))
-        })?;
-        let mut s = ZeroizingString(raw);
-        strip_trailing_crlf(&mut s.0);
-        s
-    } else {
-        return Err(CliError::Usage(
-            "specify exactly one of `--key-hex`, `--key-file`, `--key-env`, or `--generate-key`"
-                .to_owned(),
-        ));
-    };
-
-    if !is_strict_64_lower_hex(&secret.0) {
-        zeroize_string(&mut secret.0);
-        return Err(CliError::Usage(
-            "invalid swarm key: expected exactly 64 lowercase hexadecimal characters (32-byte key)"
-                .to_owned(),
-        ));
-    }
-    Ok(secret)
-}
-
-pub(crate) fn write_private_file_atomic(target: &Path, content: &[u8]) -> CliResult<()> {
-    if let Ok(meta) = fs::symlink_metadata(target)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(CliError::Usage(format!(
-            "refusing to write pairing URI to non-regular or symlink path '{}'",
-            target.display()
-        )));
-    }
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let mut rand_bytes = [0u8; 8];
-    OsRng
-        .try_fill_bytes(&mut rand_bytes)
-        .map_err(|err| CliError::Io(io::Error::other(format!("OS CSPRNG failed: {err}"))))?;
-    let suffix = encode_lower_hex(&rand_bytes);
-    let base = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && !n.contains('/') && !n.contains('\\'))
-        .unwrap_or("pair-mobile");
-    let tmp_path = parent.join(format!(".{base}.tmp.{}.{suffix}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-    }
-    if let Err(err) = file.write_all(content).and_then(|()| file.sync_all()) {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Io(err));
-    }
-    drop(file);
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(CliError::Io(err));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use clap::Parser;
 
     use super::*;
     use crate::commands::{Cli, Commands, SwarmCommands};
+
+    #[test]
+    fn cli_parses_unified_o1_inbox_subcommands() {
+        let bare = Cli::try_parse_from(["epsilon", "inbox"]).expect("bare inbox");
+        assert!(matches!(
+            bare.command,
+            Some(Commands::Inbox(InboxArgs { command: None }))
+        ));
+
+        for argv in [
+            vec!["epsilon", "inbox", "show", "card-1"],
+            vec![
+                "epsilon", "inbox", "respond", "card-1", "--choice", "a", "ok",
+            ],
+            vec!["epsilon", "inbox", "resolve", "card-1", "--choice", "a"],
+            vec![
+                "epsilon",
+                "inbox",
+                "cancel",
+                "card-1",
+                "--rationale",
+                "done",
+            ],
+            vec!["epsilon", "inbox", "snooze", "card-1", "--until", "1h"],
+            vec!["epsilon", "inbox", "unsnooze", "card-1"],
+            vec![
+                "epsilon",
+                "inbox",
+                "recommend",
+                "card-1",
+                "--recommendation",
+                "approve",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(&argv).expect("parse unified inbox subcommand");
+            assert!(
+                matches!(
+                    parsed.command,
+                    Some(Commands::Inbox(InboxArgs { command: Some(_) }))
+                ),
+                "failed for {argv:?}"
+            );
+        }
+    }
 
     #[test]
     fn cli_parses_policy_inbox_and_remote_swarm_add_flags() {
@@ -918,10 +1157,10 @@ mod tests {
             Some(Commands::Inbox(i)) => {
                 assert!(matches!(
                     i.command,
-                    InboxCommands::Approve {
+                    Some(InboxCommands::Approve {
                         ref approval_id,
                         for_swarm: true,
-                    } if approval_id == "appr-123"
+                    }) if approval_id == "appr-123"
                 ));
             }
             other => panic!("unexpected: {other:?}"),
@@ -959,37 +1198,8 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_inbox_pair_mobile_and_writes_0600_atomic_file() {
-        let parsed = Cli::try_parse_from([
-            "epsilon",
-            "inbox",
-            "pair-mobile",
-            "--url",
-            "https://rendezvous.example.invalid",
-            "--swarm",
-            "sw-mobile",
-            "--generate-key",
-            "--out",
-            "/tmp/pair.uri",
-            "--json",
-        ])
-        .expect("inbox pair-mobile");
-        assert!(parsed.json);
-        match parsed.command {
-            Some(Commands::Inbox(InboxArgs {
-                command: InboxCommands::PairMobile(mut args),
-            })) => {
-                assert_eq!(args.url, "https://rendezvous.example.invalid");
-                assert_eq!(args.swarm, "sw-mobile");
-                assert!(args.generate_key);
-                assert_eq!(args.out, Some(PathBuf::from("/tmp/pair.uri")));
-                let key = resolve_pair_mobile_key(&mut args).expect("generate key");
-                assert!(is_strict_64_lower_hex(&key.0));
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // Multiple key sources rejected at CLI parse time.
+    fn cli_parses_unified_o1_inbox_ask_reply_wait_stream_and_rejects_retired_pair_mobile() {
+        // Retired `epsilon inbox pair-mobile` is rejected cleanly (superseded by `epsilon pair`).
         assert!(
             Cli::try_parse_from([
                 "epsilon",
@@ -1000,26 +1210,71 @@ mod tests {
                 "--swarm",
                 "sw-mobile",
                 "--generate-key",
-                "--key-hex",
-                &"ab".repeat(32),
             ])
             .is_err()
         );
 
-        // Atomic 0600 write test.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let out_path = dir.path().join("pairing.uri");
-        write_private_file_atomic(
-            &out_path,
-            b"epsilon-pair://v1#url=a&swarm=b&target=c&key=d\n",
-        )
-        .expect("write 0600");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&out_path).expect("meta").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
+        // Unified O1 `epsilon inbox ask`
+        let ask = Cli::try_parse_from([
+            "epsilon",
+            "inbox",
+            "ask",
+            "--swarm",
+            "sw-1",
+            "--choice",
+            "Yes",
+            "--choice",
+            "No",
+            "--wait",
+            "--timeout",
+            "10s",
+            "Ship",
+            "now?",
+        ])
+        .expect("inbox ask");
+        assert!(matches!(
+            ask.command,
+            Some(Commands::Inbox(InboxArgs {
+                command: Some(InboxCommands::Ask { wait: true, .. }),
+            }))
+        ));
+
+        // Unified O1 `epsilon inbox reply` (alias for `respond`)
+        let reply = Cli::try_parse_from(["epsilon", "inbox", "reply", "card-1", "LGTM"])
+            .expect("inbox reply");
+        assert!(matches!(
+            reply.command,
+            Some(Commands::Inbox(InboxArgs {
+                command: Some(InboxCommands::Respond { .. }),
+            }))
+        ));
+
+        // Unified O1 `epsilon inbox wait`
+        let wait = Cli::try_parse_from(["epsilon", "inbox", "wait", "card-1", "--timeout", "5s"])
+            .expect("inbox wait");
+        assert!(matches!(
+            wait.command,
+            Some(Commands::Inbox(InboxArgs {
+                command: Some(InboxCommands::Wait { .. }),
+            }))
+        ));
+
+        // Unified O1 `epsilon inbox stream`
+        let stream = Cli::try_parse_from([
+            "epsilon", "inbox", "stream", "--swarm", "sw-1", "--since", "2", "-n", "10", "--json",
+        ])
+        .expect("inbox stream");
+        assert!(stream.json);
+        assert!(matches!(
+            stream.command,
+            Some(Commands::Inbox(InboxArgs {
+                command: Some(InboxCommands::Stream {
+                    since: Some(2),
+                    limit: Some(10),
+                    ..
+                }),
+            }))
+        ));
     }
 
     #[test]
