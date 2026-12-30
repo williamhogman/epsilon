@@ -464,46 +464,72 @@ pub fn launchd_domain_target(scope: DaemonServiceScope, uid: u32) -> String {
 ///
 /// Secrets are never embedded in the plist; runtime credentials remain in the mode-`0600`
 /// `daemon.env` file loaded directly by `epsilon daemon` on startup.
-pub fn render_launchd_plist(spec: &LaunchdPlistSpec) -> CliResult<String> {
-    let bin = validate_binary_abs_path(&spec.binary)?;
-    let home = validate_runtime_abs_path(&spec.home_dir, "daemon home directory")?;
-    let sock = match spec.socket_path.as_deref() {
+/// Validate shared daemon runtime arguments and build the exact `epsilon ... daemon ...` argv
+/// shared by both `launchd` plists and `systemd` unit files.
+#[allow(clippy::too_many_arguments)]
+fn build_daemon_exec_args(
+    binary: &Path,
+    home_dir: &Path,
+    socket_path: Option<&Path>,
+    env_file: &Path,
+    model: Option<&str>,
+    iroh_relay: Option<&str>,
+    iroh_port: Option<u16>,
+    direnv_mode: Option<DirenvMode>,
+) -> CliResult<(String, Option<String>, String, Vec<String>)> {
+    let bin = validate_binary_abs_path(binary)?;
+    let home = validate_runtime_abs_path(home_dir, "daemon home directory")?;
+    let sock = match socket_path {
         Some(path) => Some(validate_runtime_abs_path(path, "daemon socket path")?),
         None => None,
     };
-    let _env_file = validate_runtime_abs_path(&spec.env_file, "managed daemon environment file")?;
-    let stdout_log = validate_runtime_abs_path(&spec.stdout_log, "launchd stdout log path")?;
-    let stderr_log = validate_runtime_abs_path(&spec.stderr_log, "launchd stderr log path")?;
+    let env = validate_runtime_abs_path(env_file, "managed daemon environment file")?;
 
-    let mut program_args = vec![bin, "--home".to_owned(), home.clone()];
+    let mut argv = vec![bin, "--home".to_owned(), home.clone()];
     if let Some(ref s) = sock {
-        program_args.push("--sock".to_owned());
-        program_args.push(s.clone());
+        argv.push("--sock".to_owned());
+        argv.push(s.clone());
     }
-    program_args.push("daemon".to_owned());
-    if let Some(ref model) = spec.model {
-        validate_unit_model(model)?;
-        program_args.push("--model".to_owned());
-        program_args.push(model.clone());
+    argv.push("daemon".to_owned());
+    if let Some(m) = model {
+        validate_unit_model(m)?;
+        argv.push("--model".to_owned());
+        argv.push(m.to_owned());
     }
-    if let Some(ref relay) = spec.iroh_relay {
+    if let Some(relay) = iroh_relay {
         parse_iroh_relay_arg(relay)?;
-        program_args.push("--iroh-relay".to_owned());
-        program_args.push(relay.clone());
+        argv.push("--iroh-relay".to_owned());
+        argv.push(relay.to_owned());
     }
-    if let Some(port) = spec.iroh_port {
+    if let Some(port) = iroh_port {
         if port == 0 {
             return Err(CliError::Usage(
-                "`--iroh-port` must be in 1..=65535 (0 is not allowed)".to_owned(),
+                "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
             ));
         }
-        program_args.push("--iroh-port".to_owned());
-        program_args.push(port.to_string());
+        argv.push("--iroh-port".to_owned());
+        argv.push(port.to_string());
     }
-    if let Some(direnv) = spec.direnv_mode {
-        program_args.push("--direnv".to_owned());
-        program_args.push(direnv.as_str().to_owned());
+    if let Some(mode) = direnv_mode {
+        argv.push("--direnv".to_owned());
+        argv.push(mode.as_str().to_owned());
     }
+    Ok((home, sock, env, argv))
+}
+
+pub fn render_launchd_plist(spec: &LaunchdPlistSpec) -> CliResult<String> {
+    let (home, sock, _env_file, program_args) = build_daemon_exec_args(
+        &spec.binary,
+        &spec.home_dir,
+        spec.socket_path.as_deref(),
+        &spec.env_file,
+        spec.model.as_deref(),
+        spec.iroh_relay.as_deref(),
+        spec.iroh_port,
+        spec.direnv_mode,
+    )?;
+    let stdout_log = validate_runtime_abs_path(&spec.stdout_log, "launchd stdout log path")?;
+    let stderr_log = validate_runtime_abs_path(&spec.stderr_log, "launchd stderr log path")?;
 
     if let Some(ref user) = spec.service_user {
         validate_posix_account_name(user, "--user")?;
@@ -614,52 +640,21 @@ fn query_launchd_service_pid(scope: DaemonServiceScope) -> Option<u32> {
 /// Pure deterministic systemd unit renderer (`epsilon.service`) for both `--service user` and
 /// `--service system`.
 pub fn render_systemd_unit(spec: &SystemdUnitSpec) -> CliResult<String> {
-    let binary = validate_binary_abs_path(&spec.binary)?;
-    let home_dir = validate_runtime_abs_path(&spec.home_dir, "daemon home directory")?;
-    let env_file = validate_runtime_abs_path(&spec.env_file, "managed daemon environment file")?;
-    let socket_path = match &spec.socket_path {
-        Some(sock) => Some(validate_runtime_abs_path(sock, "daemon socket path")?),
-        None => None,
-    };
-    if let Some(ref model) = spec.model {
-        validate_unit_model(model)?;
-    }
-    if let Some(ref relay) = spec.iroh_relay {
-        parse_iroh_relay_arg(relay)?;
-    }
-    if spec.iroh_port == Some(0) {
-        return Err(CliError::Usage(
-            "iroh port must be in 1..=65535 (0 is not allowed)".to_owned(),
-        ));
-    }
-
-    let mut exec_parts: Vec<String> = vec![
-        escape_systemd_exec_arg(&binary)?,
-        escape_systemd_exec_arg("--home")?,
-        escape_systemd_exec_arg(&home_dir)?,
-    ];
-    if let Some(ref sock) = socket_path {
-        exec_parts.push(escape_systemd_exec_arg("--sock")?);
-        exec_parts.push(escape_systemd_exec_arg(sock)?);
-    }
-    exec_parts.push(escape_systemd_exec_arg("daemon")?);
-    if let Some(ref model) = spec.model {
-        exec_parts.push(escape_systemd_exec_arg("--model")?);
-        exec_parts.push(escape_systemd_exec_arg(model)?);
-    }
-    if let Some(ref relay) = spec.iroh_relay {
-        exec_parts.push(escape_systemd_exec_arg("--iroh-relay")?);
-        exec_parts.push(escape_systemd_exec_arg(relay)?);
-    }
-    if let Some(port) = spec.iroh_port {
-        exec_parts.push(escape_systemd_exec_arg("--iroh-port")?);
-        exec_parts.push(escape_systemd_exec_arg(&port.to_string())?);
-    }
-    if let Some(mode) = spec.direnv_mode {
-        exec_parts.push(escape_systemd_exec_arg("--direnv")?);
-        exec_parts.push(escape_systemd_exec_arg(mode.as_str())?);
-    }
-    let exec_start = exec_parts.join(" ");
+    let (home_dir, _socket_path, env_file, raw_args) = build_daemon_exec_args(
+        &spec.binary,
+        &spec.home_dir,
+        spec.socket_path.as_deref(),
+        &spec.env_file,
+        spec.model.as_deref(),
+        spec.iroh_relay.as_deref(),
+        spec.iroh_port,
+        spec.direnv_mode,
+    )?;
+    let exec_start = raw_args
+        .iter()
+        .map(|arg| escape_systemd_exec_arg(arg))
+        .collect::<CliResult<Vec<_>>>()?
+        .join(" ");
 
     let env_home_line = {
         let assignment = format!("EPSILON_HOME={home_dir}");
@@ -1940,33 +1935,459 @@ async fn wait_for_service_health(
 
 /// Install, enable, start, and health-probe the host OS daemon service (`systemd` on Linux,
 /// `launchd` on macOS). Checks target OS BEFORE creating directories or writing any files.
-pub async fn install_daemon_service(
+struct ServiceDescriptor {
+    manager: &'static str,
+    unit_name: &'static str,
+    unit_path_label: &'static str,
+    unit_file_label: &'static str,
+}
+
+struct ServicePaths {
+    home_dir: PathBuf,
+    sock_opt: Option<PathBuf>,
+    effective_socket_path: PathBuf,
+    env_file: PathBuf,
+    unit_path: PathBuf,
+    user_home_dir: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy)]
+struct ServiceIdentity {
+    uid: libc::uid_t,
+    gid: Option<libc::gid_t>,
+}
+
+#[cfg(not(unix))]
+#[derive(Debug, Clone, Copy)]
+struct ServiceIdentity {
+    uid: u32,
+}
+
+/// Platform service manager backend unifying `launchd` (macOS) and `systemd` (Linux).
+trait ServiceBackend {
+    fn descriptor(&self) -> ServiceDescriptor;
+    fn validate_install_args(&self, _args: &DaemonInstallArgs) -> CliResult<()> {
+        Ok(())
+    }
+    fn linger_requested(&self, _args: &DaemonInstallArgs) -> bool {
+        false
+    }
+    fn ensure_platform_supported(&self, _action: &str) -> CliResult<()> {
+        Ok(())
+    }
+    fn resolve_unit_path(
+        &self,
+        scope: DaemonServiceScope,
+        user_home: Option<&Path>,
+    ) -> CliResult<PathBuf>;
+    fn render_unit(
+        &self,
+        args: &DaemonInstallArgs,
+        binary: &Path,
+        paths: &ServicePaths,
+    ) -> CliResult<String>;
+    fn resolve_service_identity(
+        &self,
+        scope: DaemonServiceScope,
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> CliResult<Option<ServiceIdentity>>;
+    fn post_env_chown(
+        &self,
+        _paths: &ServicePaths,
+        _identity: Option<ServiceIdentity>,
+    ) -> CliResult<()> {
+        Ok(())
+    }
+    fn query_main_pid(&self, scope: DaemonServiceScope) -> Option<u32>;
+    fn activate_service(&self, scope: DaemonServiceScope, unit_path: &Path) -> CliResult<()>;
+    fn verify_service_active(&self, scope: DaemonServiceScope) -> CliResult<bool>;
+    fn deactivate_before_remove(
+        &self,
+        scope: DaemonServiceScope,
+        unit_path: &Path,
+    ) -> CliResult<()>;
+    fn post_remove_reload(&self, _scope: DaemonServiceScope) -> CliResult<()> {
+        Ok(())
+    }
+}
+
+fn resolve_backend_paths(
+    backend: &dyn ServiceBackend,
+    scope: DaemonServiceScope,
     endpoints: &DaemonEndpoints,
     explicit_sock: Option<&Path>,
-    args: DaemonInstallArgs,
-) -> CliResult<DaemonInstallReport> {
-    match current_service_manager()? {
-        ServiceManagerKind::Systemd => {
-            install_systemd_service(endpoints, explicit_sock, args).await
+) -> CliResult<ServicePaths> {
+    if backend.descriptor().manager == "systemd" {
+        let ResolvedInstallPaths {
+            home_dir,
+            sock_opt,
+            env_file,
+            unit_path,
+            user_home_dir,
+        } = resolve_install_paths(scope, endpoints, explicit_sock)?;
+        let effective_socket_path = sock_opt
+            .clone()
+            .unwrap_or_else(|| home_dir.join("daemon.sock"));
+        return Ok(ServicePaths {
+            home_dir,
+            sock_opt,
+            effective_socket_path,
+            env_file,
+            unit_path,
+            user_home_dir,
+        });
+    }
+    let user_home_dir = dirs::home_dir();
+    let home_dir = match scope {
+        DaemonServiceScope::User => endpoints.home_dir.clone(),
+        DaemonServiceScope::System if endpoints.explicit_home => endpoints.home_dir.clone(),
+        DaemonServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_HOME_DIR),
+    };
+    let sock_opt = explicit_sock.map(Path::to_path_buf).or_else(|| {
+        (endpoints.socket_path != endpoints.home_dir.join("daemon.sock"))
+            .then(|| endpoints.socket_path.clone())
+    });
+    let effective_socket_path = sock_opt
+        .clone()
+        .unwrap_or_else(|| home_dir.join("daemon.sock"));
+    let env_file = match scope {
+        DaemonServiceScope::User => home_dir.join("daemon.env"),
+        DaemonServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_ENV_FILE),
+    };
+    let unit_path = backend.resolve_unit_path(scope, user_home_dir.as_deref())?;
+    Ok(ServicePaths {
+        home_dir,
+        sock_opt,
+        effective_socket_path,
+        env_file,
+        unit_path,
+        user_home_dir,
+    })
+}
+
+struct LaunchdBackend;
+struct SystemdBackend;
+
+impl ServiceBackend for LaunchdBackend {
+    fn descriptor(&self) -> ServiceDescriptor {
+        ServiceDescriptor {
+            manager: "launchd",
+            unit_name: LAUNCHD_LABEL,
+            unit_path_label: "launchd plist path",
+            unit_file_label: "launchd plist file",
         }
-        ServiceManagerKind::Launchd => {
-            install_launchd_service(endpoints, explicit_sock, args).await
+    }
+
+    fn ensure_platform_supported(&self, action: &str) -> CliResult<()> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(CliError::Usage(format!(
+                "launchd service {action} can only execute on macOS"
+            )))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = action;
+            Ok(())
+        }
+    }
+
+    fn resolve_unit_path(
+        &self,
+        scope: DaemonServiceScope,
+        user_home: Option<&Path>,
+    ) -> CliResult<PathBuf> {
+        resolve_launchd_plist_path(scope, user_home)
+    }
+
+    fn render_unit(
+        &self,
+        args: &DaemonInstallArgs,
+        binary: &Path,
+        paths: &ServicePaths,
+    ) -> CliResult<String> {
+        let logs_dir = paths.home_dir.join("logs");
+        render_launchd_plist(&LaunchdPlistSpec {
+            scope: args.service,
+            binary: binary.to_path_buf(),
+            home_dir: paths.home_dir.clone(),
+            socket_path: paths.sock_opt.clone(),
+            model: args.model.clone(),
+            iroh_relay: args.iroh_relay.clone(),
+            iroh_port: args.iroh_port,
+            direnv_mode: args.direnv,
+            env_file: paths.env_file.clone(),
+            stdout_log: logs_dir.join("daemon.stdout.log"),
+            stderr_log: logs_dir.join("daemon.stderr.log"),
+            service_user: args.user.clone(),
+        })
+    }
+
+    fn resolve_service_identity(
+        &self,
+        scope: DaemonServiceScope,
+        user: Option<&str>,
+        _group: Option<&str>,
+    ) -> CliResult<Option<ServiceIdentity>> {
+        // Resolve `--user` UID via `getpwnam_r`-only BEFORE mutating disk (`788dd86`).
+        #[cfg(target_os = "macos")]
+        if scope == DaemonServiceScope::System
+            && let Some(name) = user
+        {
+            return Ok(Some(ServiceIdentity {
+                uid: resolve_unix_user_uid(name)?,
+                gid: None,
+            }));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (scope, user);
+        Ok(None)
+    }
+
+    fn query_main_pid(&self, scope: DaemonServiceScope) -> Option<u32> {
+        #[cfg(target_os = "macos")]
+        {
+            query_launchd_service_pid(scope)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = scope;
+            None
+        }
+    }
+
+    fn activate_service(&self, scope: DaemonServiceScope, unit_path: &Path) -> CliResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `geteuid()` is a standard POSIX syscall.
+            let domain = launchd_domain_target(scope, unsafe { libc::geteuid() });
+            let service_target = format!("{domain}/{LAUNCHD_LABEL}");
+            let plist_str = unit_path.to_string_lossy().into_owned();
+            let _ = run_launchctl(&["bootout", &domain, &plist_str]);
+            let (boot_ok, _, boot_err) = run_launchctl(&["bootstrap", &domain, &plist_str])?;
+            if !boot_ok {
+                return Err(CliError::Usage(format!(
+                    "`launchctl bootstrap {domain} {plist_str}` failed: {boot_err}"
+                )));
+            }
+            let _ = run_launchctl(&["kickstart", "-k", &service_target]);
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (scope, unit_path);
+            self.ensure_platform_supported("installation")
+        }
+    }
+
+    fn verify_service_active(&self, scope: DaemonServiceScope) -> CliResult<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            query_launchd_service_active(scope)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = scope;
+            self.ensure_platform_supported("installation")?;
+            Ok(false)
+        }
+    }
+
+    fn deactivate_before_remove(
+        &self,
+        scope: DaemonServiceScope,
+        unit_path: &Path,
+    ) -> CliResult<()> {
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: `geteuid()` is a standard POSIX syscall.
+            let domain = launchd_domain_target(scope, unsafe { libc::geteuid() });
+            let plist_str = unit_path.to_string_lossy().into_owned();
+            let _ = run_launchctl(&["bootout", &domain, &plist_str]);
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (scope, unit_path);
+            self.ensure_platform_supported("uninstallation")
         }
     }
 }
 
-async fn install_launchd_service(
-    endpoints: &DaemonEndpoints,
-    explicit_sock: Option<&Path>,
-    args: DaemonInstallArgs,
-) -> CliResult<DaemonInstallReport> {
-    if args.scope_is_user_with_system_flags() {
-        return Err(CliError::Usage(
-            "`--user` and `--group` are only valid with `--service system`".to_owned(),
-        ));
+impl ServiceBackend for SystemdBackend {
+    fn descriptor(&self) -> ServiceDescriptor {
+        ServiceDescriptor {
+            manager: "systemd",
+            unit_name: SYSTEMD_UNIT_NAME,
+            unit_path_label: "systemd unit path",
+            unit_file_label: "systemd unit file",
+        }
     }
 
-    let binary = match args.binary {
+    fn validate_install_args(&self, args: &DaemonInstallArgs) -> CliResult<()> {
+        if args.service == DaemonServiceScope::System && (args.linger || args.strict_linger) {
+            return Err(CliError::Usage(
+                "`--linger` and `--strict-linger` are only valid with `--service user`".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn linger_requested(&self, args: &DaemonInstallArgs) -> bool {
+        args.service == DaemonServiceScope::User && !args.no_linger
+    }
+
+    fn resolve_unit_path(
+        &self,
+        _scope: DaemonServiceScope,
+        _user_home: Option<&Path>,
+    ) -> CliResult<PathBuf> {
+        unreachable!("systemd uses resolve_install_paths")
+    }
+
+    fn render_unit(
+        &self,
+        args: &DaemonInstallArgs,
+        binary: &Path,
+        paths: &ServicePaths,
+    ) -> CliResult<String> {
+        render_systemd_unit(&SystemdUnitSpec {
+            scope: args.service,
+            binary: binary.to_path_buf(),
+            home_dir: paths.home_dir.clone(),
+            socket_path: paths.sock_opt.clone(),
+            model: args.model.clone(),
+            iroh_relay: args.iroh_relay.clone(),
+            iroh_port: args.iroh_port,
+            direnv_mode: args.direnv,
+            env_file: paths.env_file.clone(),
+            service_user: args.user.clone(),
+            service_group: args.group.clone(),
+            user_home_dir: paths.user_home_dir.clone(),
+        })
+    }
+
+    fn resolve_service_identity(
+        &self,
+        scope: DaemonServiceScope,
+        user: Option<&str>,
+        group: Option<&str>,
+    ) -> CliResult<Option<ServiceIdentity>> {
+        #[cfg(unix)]
+        if scope == DaemonServiceScope::System {
+            let (uid, gid) = resolve_unix_user_group(
+                user.unwrap_or(DEFAULT_SYSTEM_USER),
+                group.unwrap_or(DEFAULT_SYSTEM_GROUP),
+            )?;
+            return Ok(Some(ServiceIdentity {
+                uid,
+                gid: Some(gid),
+            }));
+        }
+        #[cfg(not(unix))]
+        let _ = (scope, user, group);
+        Ok(None)
+    }
+
+    fn post_env_chown(
+        &self,
+        paths: &ServicePaths,
+        identity: Option<ServiceIdentity>,
+    ) -> CliResult<()> {
+        #[cfg(unix)]
+        if let Some(ServiceIdentity {
+            uid,
+            gid: Some(gid),
+        }) = identity
+        {
+            chown_no_follow(&paths.home_dir, uid, gid, "daemon home directory")?;
+            chown_no_follow(
+                &paths.home_dir.join("mesh"),
+                uid,
+                gid,
+                "daemon mesh directory",
+            )?;
+            chown_no_follow(
+                &paths.home_dir.join("logs"),
+                uid,
+                gid,
+                "daemon logs directory",
+            )?;
+            chown_no_follow(&paths.env_file, 0, gid, "managed daemon environment file")?;
+        }
+        #[cfg(not(unix))]
+        let _ = (paths, identity);
+        Ok(())
+    }
+
+    fn query_main_pid(&self, scope: DaemonServiceScope) -> Option<u32> {
+        query_systemd_main_pid(scope)
+    }
+
+    fn activate_service(&self, scope: DaemonServiceScope, _unit_path: &Path) -> CliResult<()> {
+        for step in SYSTEMCTL_INSTALL_STEPS {
+            let (ok, _, stderr) = run_systemctl(scope, step)?;
+            if !ok {
+                return Err(CliError::Usage(format_systemctl_error(
+                    scope,
+                    &step.join(" "),
+                    &stderr,
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_service_active(&self, scope: DaemonServiceScope) -> CliResult<bool> {
+        let (ok, out, err) = run_systemctl(scope, &["is-active", SYSTEMD_UNIT_NAME])?;
+        if !(ok && out == "active") {
+            return Err(CliError::Usage(format!(
+                "systemd unit `{SYSTEMD_UNIT_NAME}` is not active after restart (status='{out}', stderr='{err}')"
+            )));
+        }
+        Ok(true)
+    }
+
+    fn deactivate_before_remove(
+        &self,
+        scope: DaemonServiceScope,
+        _unit_path: &Path,
+    ) -> CliResult<()> {
+        let (ok, _, err) = run_systemctl(scope, &["disable", "--now", SYSTEMD_UNIT_NAME])?;
+        if !ok
+            && !err.contains("not loaded")
+            && !err.contains("does not exist")
+            && !err.contains("No such file")
+        {
+            return Err(CliError::Usage(format_systemctl_error(
+                scope,
+                "disable --now epsilon.service",
+                &err,
+            )));
+        }
+        Ok(())
+    }
+
+    fn post_remove_reload(&self, scope: DaemonServiceScope) -> CliResult<()> {
+        let (ok, _, err) = run_systemctl(scope, &["daemon-reload"])?;
+        if !ok {
+            return Err(CliError::Usage(format_systemctl_error(
+                scope,
+                "daemon-reload",
+                &err,
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn resolve_and_validate_daemon_binary(
+    explicit: Option<PathBuf>,
+    dry_run: bool,
+) -> CliResult<PathBuf> {
+    let binary = match explicit {
         Some(path) => path,
         None => std::env::current_exe().map_err(|err| {
             CliError::Usage(format!(
@@ -1975,7 +2396,7 @@ async fn install_launchd_service(
         })?,
     };
     validate_binary_abs_path(&binary)?;
-    if !args.dry_run {
+    if !dry_run {
         let bin_meta = fs::metadata(&binary).map_err(|err| {
             CliError::Usage(format!(
                 "daemon binary '{}' is not accessible: {err}",
@@ -1999,197 +2420,24 @@ async fn install_launchd_service(
             }
         }
     }
+    Ok(binary)
+}
 
-    let user_home = dirs::home_dir();
-    let home_dir = match args.service {
-        DaemonServiceScope::User => endpoints.home_dir.clone(),
-        DaemonServiceScope::System => {
-            if endpoints.explicit_home {
-                endpoints.home_dir.clone()
-            } else {
-                PathBuf::from(DEFAULT_SYSTEM_HOME_DIR)
+fn remove_verified_file(path: &Path, label: &str) -> CliResult<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::Usage(format!(
+                    "refusing to unlink symlink '{}' for {label}",
+                    path.display()
+                )));
             }
+            ensure_canonical_outside_nix_store(path, label)?;
+            fs::remove_file(path)?;
+            Ok(true)
         }
-    };
-    let sock_opt = explicit_sock.map(Path::to_path_buf).or_else(|| {
-        if endpoints.socket_path != endpoints.home_dir.join("daemon.sock") {
-            Some(endpoints.socket_path.clone())
-        } else {
-            None
-        }
-    });
-    let effective_socket_path = sock_opt
-        .clone()
-        .unwrap_or_else(|| home_dir.join("daemon.sock"));
-    let env_file = match args.service {
-        DaemonServiceScope::User => home_dir.join("daemon.env"),
-        DaemonServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_ENV_FILE),
-    };
-    let plist_path = resolve_launchd_plist_path(args.service, user_home.as_deref())?;
-    let logs_dir = home_dir.join("logs");
-    let stdout_log = logs_dir.join("daemon.stdout.log");
-    let stderr_log = logs_dir.join("daemon.stderr.log");
-
-    validate_runtime_abs_path(&home_dir, "daemon home directory")?;
-    validate_runtime_abs_path(&effective_socket_path, "daemon socket path")?;
-    validate_runtime_abs_path(&env_file, "managed daemon environment file")?;
-    validate_runtime_abs_path(&plist_path, "launchd plist path")?;
-
-    let incoming_env = if let Some(ref src) = args.env_file {
-        Some(read_validated_secret_env_file(src)?)
-    } else if args.env_stdin && !args.dry_run {
-        Some(read_env_from_stdin()?)
-    } else {
-        None
-    };
-
-    let spec = LaunchdPlistSpec {
-        scope: args.service,
-        binary: binary.clone(),
-        home_dir: home_dir.clone(),
-        socket_path: sock_opt,
-        model: args.model.clone(),
-        iroh_relay: args.iroh_relay.clone(),
-        iroh_port: args.iroh_port,
-        direnv_mode: args.direnv,
-        env_file: env_file.clone(),
-        stdout_log,
-        stderr_log,
-        service_user: args.user.clone(),
-    };
-    let rendered_plist = render_launchd_plist(&spec)?;
-
-    if args.dry_run {
-        return Ok(DaemonInstallReport {
-            dry_run: true,
-            service_scope: args.service.as_str().to_owned(),
-            unit_name: LAUNCHD_LABEL.to_owned(),
-            unit_path: plist_path.display().to_string(),
-            binary_path: binary.display().to_string(),
-            home_dir: home_dir.display().to_string(),
-            socket_path: effective_socket_path.display().to_string(),
-            env_file: env_file.display().to_string(),
-            env_action: EnvFileAction::Planned,
-            linger_requested: false,
-            linger_enabled: false,
-            service_active: false,
-            daemon_pid: None,
-            handoff_stopped_pid: None,
-            default_model: args.model,
-            iroh_relay_mode: args.iroh_relay,
-            iroh_listening: false,
-            peer_id: None,
-            relay_url: None,
-            bound_addrs: Vec::new(),
-            unit_content: Some(rendered_plist),
-        });
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = incoming_env;
-        Err(CliError::Usage(
-            "launchd service installation can only execute on macOS".to_owned(),
-        ))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // Resolve `--user` UID fail-closed BEFORE mutating disk so invalid accounts abort cleanly.
-        let allowed_service_uid = if args.service == DaemonServiceScope::System {
-            match args.user.as_deref() {
-                Some(user) => Some(resolve_unix_user_uid(user)?),
-                None => None,
-            }
-        } else {
-            None
-        };
-
-        ensure_private_dir(&home_dir, "daemon home directory")?;
-        ensure_private_dir(&home_dir.join("mesh"), "daemon mesh directory")?;
-        ensure_private_dir(&logs_dir, "daemon logs directory")?;
-        validate_existing_private_file(&home_dir.join("bus.key"), "bus.key")?;
-        validate_existing_private_file(
-            &home_dir.join("inbound-policy.json"),
-            "inbound-policy.json",
-        )?;
-
-        let env_action =
-            write_managed_env_file(&env_file, incoming_env.as_deref(), args.force_env)?;
-
-        write_file_atomic_mode(
-            &plist_path,
-            rendered_plist.as_bytes(),
-            0o644,
-            "launchd plist file",
-        )?;
-
-        // SAFETY: `geteuid()` is a standard POSIX syscall.
-        let uid = unsafe { libc::geteuid() };
-        let domain = launchd_domain_target(args.service, uid);
-        let service_target = format!("{domain}/{LAUNCHD_LABEL}");
-        let plist_str = plist_path.to_string_lossy().into_owned();
-
-        // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting launchd.
-        let pre_service_pid = query_launchd_service_pid(args.service);
-        let handoff = handoff_detached_daemon(
-            &home_dir,
-            &effective_socket_path,
-            pre_service_pid,
-            allowed_service_uid,
-            false,
-        )
-        .await?;
-
-        // Best-effort bootout if an older plist was already loaded.
-        let _ = run_launchctl(&["bootout", &domain, &plist_str]);
-
-        let (boot_ok, _, boot_err) = run_launchctl(&["bootstrap", &domain, &plist_str])?;
-        if !boot_ok {
-            return Err(CliError::Usage(format!(
-                "`launchctl bootstrap {domain} {plist_str}` failed: {boot_err}"
-            )));
-        }
-        let _ = run_launchctl(&["kickstart", "-k", &service_target]);
-
-        let (info, mesh_status) =
-            wait_for_service_health(&effective_socket_path, "launchd").await?;
-        let service_active = query_launchd_service_active(args.service)?;
-        let post_service_pid = query_launchd_service_pid(args.service);
-        verify_service_daemon_pid(info["pid"].as_u64(), post_service_pid, "launchd")?;
-        let bound_addrs = mesh_status["bound_addrs"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok(DaemonInstallReport {
-            dry_run: false,
-            service_scope: args.service.as_str().to_owned(),
-            unit_name: LAUNCHD_LABEL.to_owned(),
-            unit_path: plist_path.display().to_string(),
-            binary_path: binary.display().to_string(),
-            home_dir: home_dir.display().to_string(),
-            socket_path: effective_socket_path.display().to_string(),
-            env_file: env_file.display().to_string(),
-            env_action,
-            linger_requested: false,
-            linger_enabled: false,
-            service_active,
-            daemon_pid: info["pid"].as_u64(),
-            handoff_stopped_pid: handoff.stopped_pid(),
-            default_model: extract_info_default_model(&info),
-            iroh_relay_mode: info["iroh_relay_mode"].as_str().map(str::to_owned),
-            iroh_listening: mesh_status["iroh_listening"].as_bool().unwrap_or(false),
-            peer_id: mesh_status["peer_id"].as_str().map(str::to_owned),
-            relay_url: mesh_status["relay_url"].as_str().map(str::to_owned),
-            bound_addrs,
-            unit_content: None,
-        })
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(CliError::Io(err)),
     }
 }
 
@@ -2197,7 +2445,8 @@ fn extract_info_default_model(info: &Value) -> Option<String> {
     super::daemon::extract_daemon_default_model(info)
 }
 
-async fn install_systemd_service(
+async fn install_with_backend(
+    backend: &dyn ServiceBackend,
     endpoints: &DaemonEndpoints,
     explicit_sock: Option<&Path>,
     args: DaemonInstallArgs,
@@ -2207,62 +2456,17 @@ async fn install_systemd_service(
             "`--user` and `--group` are only valid with `--service system`".to_owned(),
         ));
     }
-    if args.service == DaemonServiceScope::System && (args.linger || args.strict_linger) {
-        return Err(CliError::Usage(
-            "`--linger` and `--strict-linger` are only valid with `--service user`".to_owned(),
-        ));
-    }
+    backend.validate_install_args(&args)?;
 
-    let binary = match args.binary {
-        Some(path) => path,
-        None => std::env::current_exe().map_err(|err| {
-            CliError::Usage(format!(
-                "failed to determine current epsilon binary path: {err}"
-            ))
-        })?,
-    };
-    validate_binary_abs_path(&binary)?;
-    if !args.dry_run {
-        let bin_meta = fs::metadata(&binary).map_err(|err| {
-            CliError::Usage(format!(
-                "daemon binary '{}' is not accessible: {err}",
-                binary.display()
-            ))
-        })?;
-        if !bin_meta.is_file() {
-            return Err(CliError::Usage(format!(
-                "daemon binary '{}' is not a regular executable file",
-                binary.display()
-            )));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if (bin_meta.permissions().mode() & 0o111) == 0 {
-                return Err(CliError::Usage(format!(
-                    "daemon binary '{}' is not executable",
-                    binary.display()
-                )));
-            }
-        }
-    }
+    let binary = resolve_and_validate_daemon_binary(args.binary.clone(), args.dry_run)?;
+    let desc = backend.descriptor();
+    let paths = resolve_backend_paths(backend, args.service, endpoints, explicit_sock)?;
 
-    let ResolvedInstallPaths {
-        home_dir,
-        sock_opt,
-        env_file,
-        unit_path,
-        user_home_dir,
-    } = resolve_install_paths(args.service, endpoints, explicit_sock)?;
-    let effective_socket_path = sock_opt
-        .clone()
-        .unwrap_or_else(|| home_dir.join("daemon.sock"));
-
-    // Validate all runtime paths & optional incoming env file BEFORE touching disk or systemctl.
-    validate_runtime_abs_path(&home_dir, "daemon home directory")?;
-    validate_runtime_abs_path(&effective_socket_path, "daemon socket path")?;
-    validate_runtime_abs_path(&env_file, "managed daemon environment file")?;
-    validate_runtime_abs_path(&unit_path, "systemd unit path")?;
+    // Validate all runtime paths & optional incoming env file BEFORE touching disk or service mgr.
+    validate_runtime_abs_path(&paths.home_dir, "daemon home directory")?;
+    validate_runtime_abs_path(&paths.effective_socket_path, "daemon socket path")?;
+    validate_runtime_abs_path(&paths.env_file, "managed daemon environment file")?;
+    validate_runtime_abs_path(&paths.unit_path, desc.unit_path_label)?;
 
     let incoming_env = if let Some(ref src) = args.env_file {
         Some(read_validated_secret_env_file(src)?)
@@ -2272,33 +2476,19 @@ async fn install_systemd_service(
         None
     };
 
-    let spec = SystemdUnitSpec {
-        scope: args.service,
-        binary: binary.clone(),
-        home_dir: home_dir.clone(),
-        socket_path: sock_opt,
-        model: args.model.clone(),
-        iroh_relay: args.iroh_relay.clone(),
-        iroh_port: args.iroh_port,
-        direnv_mode: args.direnv,
-        env_file: env_file.clone(),
-        service_user: args.user.clone(),
-        service_group: args.group.clone(),
-        user_home_dir,
-    };
-    let rendered_unit = render_systemd_unit(&spec)?;
-    let linger_requested = args.service == DaemonServiceScope::User && !args.no_linger;
+    let rendered_unit = backend.render_unit(&args, &binary, &paths)?;
+    let linger_requested = backend.linger_requested(&args);
 
     if args.dry_run {
         return Ok(DaemonInstallReport {
             dry_run: true,
             service_scope: args.service.as_str().to_owned(),
-            unit_name: SYSTEMD_UNIT_NAME.to_owned(),
-            unit_path: unit_path.display().to_string(),
+            unit_name: desc.unit_name.to_owned(),
+            unit_path: paths.unit_path.display().to_string(),
             binary_path: binary.display().to_string(),
-            home_dir: home_dir.display().to_string(),
-            socket_path: effective_socket_path.display().to_string(),
-            env_file: env_file.display().to_string(),
+            home_dir: paths.home_dir.display().to_string(),
+            socket_path: paths.effective_socket_path.display().to_string(),
+            env_file: paths.env_file.display().to_string(),
             env_action: EnvFileAction::Planned,
             linger_requested,
             linger_enabled: false,
@@ -2315,102 +2505,61 @@ async fn install_systemd_service(
         });
     }
 
-    // Resolve service user/group BEFORE mutating disk in `--service system` mode so missing
-    // accounts fail closed cleanly.
-    #[cfg(unix)]
-    let system_ids: Option<(libc::uid_t, libc::gid_t)> =
-        if args.service == DaemonServiceScope::System {
-            let user = args.user.as_deref().unwrap_or(DEFAULT_SYSTEM_USER);
-            let group = args.group.as_deref().unwrap_or(DEFAULT_SYSTEM_GROUP);
-            Some(resolve_unix_user_group(user, group)?)
-        } else {
-            None
-        };
+    backend.ensure_platform_supported("installation")?;
 
-    // Create private 0700 state directories (refusing symlinks and /nix/store).
-    ensure_private_dir(&home_dir, "daemon home directory")?;
-    ensure_private_dir(&home_dir.join("mesh"), "daemon mesh directory")?;
-    ensure_private_dir(&home_dir.join("logs"), "daemon logs directory")?;
-
-    // Fail closed if existing sensitive state files have permissive permissions or symlinks.
-    validate_existing_private_file(&home_dir.join("bus.key"), "bus.key")?;
-    validate_existing_private_file(&home_dir.join("inbound-policy.json"), "inbound-policy.json")?;
-
-    // Install or preserve managed 0600 env file.
-    let env_action = write_managed_env_file(&env_file, incoming_env.as_deref(), args.force_env)?;
-
-    // In `--service system` mode, chown runtime state directories to `User:Group` so the
-    // unprivileged service user can read/write `bus.key`, `daemon.sock`, and logs, while keeping
-    // `EnvironmentFile=` root-owned (`0:gid`, mode `0600`) for systemd to load before privilege drop.
-    #[cfg(unix)]
-    if let Some((uid, gid)) = system_ids {
-        chown_no_follow(&home_dir, uid, gid, "daemon home directory")?;
-        chown_no_follow(&home_dir.join("mesh"), uid, gid, "daemon mesh directory")?;
-        chown_no_follow(&home_dir.join("logs"), uid, gid, "daemon logs directory")?;
-        chown_no_follow(&env_file, 0, gid, "managed daemon environment file")?;
-    }
-
-    // Atomically write the systemd unit file.
-    write_file_atomic_mode(
-        &unit_path,
-        rendered_unit.as_bytes(),
-        0o644,
-        "systemd unit file",
+    // Resolve service user/group BEFORE mutating disk so missing accounts fail closed cleanly.
+    let identity = backend.resolve_service_identity(
+        args.service,
+        args.user.as_deref(),
+        args.group.as_deref(),
     )?;
 
-    // Enable systemd-logind lingering in user mode if requested.
+    ensure_private_dir(&paths.home_dir, "daemon home directory")?;
+    ensure_private_dir(&paths.home_dir.join("mesh"), "daemon mesh directory")?;
+    ensure_private_dir(&paths.home_dir.join("logs"), "daemon logs directory")?;
+    validate_existing_private_file(&paths.home_dir.join("bus.key"), "bus.key")?;
+    validate_existing_private_file(
+        &paths.home_dir.join("inbound-policy.json"),
+        "inbound-policy.json",
+    )?;
+
+    let env_action =
+        write_managed_env_file(&paths.env_file, incoming_env.as_deref(), args.force_env)?;
+    backend.post_env_chown(&paths, identity)?;
+
+    write_file_atomic_mode(
+        &paths.unit_path,
+        rendered_unit.as_bytes(),
+        0o644,
+        desc.unit_file_label,
+    )?;
+
     let linger_enabled = if linger_requested {
         ensure_user_linger(args.strict_linger)?
     } else {
         false
     };
 
-    // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting systemd so
-    // the service never collides on the lockfile and health checks never probe a stale process.
-    #[cfg(unix)]
-    let allowed_service_uid = system_ids.map(|(uid, _)| uid);
-    #[cfg(not(unix))]
-    let allowed_service_uid: Option<u32> = None;
-    let pre_main_pid = query_systemd_main_pid(args.service);
+    // Hand off any detached daemon holding `daemon.pid`/`daemon.sock` before starting the service.
+    let allowed_service_uid = identity.map(|id| id.uid);
+    let pre_main_pid = backend.query_main_pid(args.service);
     let handoff = handoff_detached_daemon(
-        &home_dir,
-        &effective_socket_path,
+        &paths.home_dir,
+        &paths.effective_socket_path,
         pre_main_pid,
         allowed_service_uid,
         false,
     )
     .await?;
 
-    // Reload systemd, enable unit at boot, and restart so upgrades / flag changes / `--force-env`
-    // rotations always reload any previously running daemon process.
-    for step in SYSTEMCTL_INSTALL_STEPS {
-        let (ok, _, stderr) = run_systemctl(args.service, step)?;
-        if !ok {
-            return Err(CliError::Usage(format_systemctl_error(
-                args.service,
-                &step.join(" "),
-                &stderr,
-            )));
-        }
-    }
+    backend.activate_service(args.service, &paths.unit_path)?;
 
-    // Probe daemon health + initialize iroh listener (`bus.key` 0600).
-    let (info, mesh_status) = wait_for_service_health(&effective_socket_path, "systemd").await?;
-
-    let (active_ok, active_out, active_err) =
-        run_systemctl(args.service, &["is-active", SYSTEMD_UNIT_NAME])?;
-    let service_active = active_ok && active_out == "active";
-    if !service_active {
-        return Err(CliError::Usage(format!(
-            "systemd unit `{SYSTEMD_UNIT_NAME}` is not active after restart (status='{active_out}', stderr='{active_err}')"
-        )));
-    }
-
-    let post_main_pid = query_systemd_main_pid(args.service);
-    verify_service_daemon_pid(info["pid"].as_u64(), post_main_pid, "systemd")?;
-
-    // Re-validate bus.key permissions if readable by current process.
-    let _ = validate_existing_private_file(&home_dir.join("bus.key"), "bus.key")?;
+    let (info, mesh_status) =
+        wait_for_service_health(&paths.effective_socket_path, desc.manager).await?;
+    let service_active = backend.verify_service_active(args.service)?;
+    let post_main_pid = backend.query_main_pid(args.service);
+    verify_service_daemon_pid(info["pid"].as_u64(), post_main_pid, desc.manager)?;
+    let _ = validate_existing_private_file(&paths.home_dir.join("bus.key"), "bus.key")?;
 
     let bound_addrs = mesh_status["bound_addrs"]
         .as_array()
@@ -2425,12 +2574,12 @@ async fn install_systemd_service(
     Ok(DaemonInstallReport {
         dry_run: false,
         service_scope: args.service.as_str().to_owned(),
-        unit_name: SYSTEMD_UNIT_NAME.to_owned(),
-        unit_path: unit_path.display().to_string(),
+        unit_name: desc.unit_name.to_owned(),
+        unit_path: paths.unit_path.display().to_string(),
         binary_path: binary.display().to_string(),
-        home_dir: home_dir.display().to_string(),
-        socket_path: effective_socket_path.display().to_string(),
-        env_file: env_file.display().to_string(),
+        home_dir: paths.home_dir.display().to_string(),
+        socket_path: paths.effective_socket_path.display().to_string(),
+        env_file: paths.env_file.display().to_string(),
         env_action,
         linger_requested,
         linger_enabled,
@@ -2445,6 +2594,65 @@ async fn install_systemd_service(
         bound_addrs,
         unit_content: None,
     })
+}
+
+async fn uninstall_with_backend(
+    backend: &dyn ServiceBackend,
+    endpoints: &DaemonEndpoints,
+    args: DaemonUninstallArgs,
+) -> CliResult<DaemonUninstallReport> {
+    let desc = backend.descriptor();
+    let paths = resolve_backend_paths(backend, args.service, endpoints, None)?;
+    validate_runtime_abs_path(&paths.unit_path, desc.unit_path_label)?;
+    validate_runtime_abs_path(&paths.env_file, "managed daemon environment file")?;
+
+    if args.dry_run {
+        return Ok(DaemonUninstallReport {
+            dry_run: true,
+            service_scope: args.service.as_str().to_owned(),
+            unit_name: desc.unit_name.to_owned(),
+            unit_path: paths.unit_path.display().to_string(),
+            unit_removed: paths.unit_path.exists(),
+            env_file: paths.env_file.display().to_string(),
+            env_removed: args.purge_env && paths.env_file.exists(),
+        });
+    }
+
+    backend.ensure_platform_supported("uninstallation")?;
+    backend.deactivate_before_remove(args.service, &paths.unit_path)?;
+    let unit_removed = remove_verified_file(&paths.unit_path, desc.unit_file_label)?;
+    backend.post_remove_reload(args.service)?;
+    let env_removed = if args.purge_env {
+        remove_verified_file(&paths.env_file, "managed daemon environment file")?
+    } else {
+        false
+    };
+
+    Ok(DaemonUninstallReport {
+        dry_run: false,
+        service_scope: args.service.as_str().to_owned(),
+        unit_name: desc.unit_name.to_owned(),
+        unit_path: paths.unit_path.display().to_string(),
+        unit_removed,
+        env_file: paths.env_file.display().to_string(),
+        env_removed,
+    })
+}
+
+fn current_backend() -> CliResult<Box<dyn ServiceBackend>> {
+    match current_service_manager()? {
+        ServiceManagerKind::Systemd => Ok(Box::new(SystemdBackend)),
+        ServiceManagerKind::Launchd => Ok(Box::new(LaunchdBackend)),
+    }
+}
+
+pub async fn install_daemon_service(
+    endpoints: &DaemonEndpoints,
+    explicit_sock: Option<&Path>,
+    args: DaemonInstallArgs,
+) -> CliResult<DaemonInstallReport> {
+    let backend = current_backend()?;
+    install_with_backend(backend.as_ref(), endpoints, explicit_sock, args).await
 }
 
 impl DaemonInstallArgs {
@@ -2510,205 +2718,8 @@ pub async fn uninstall_daemon_service(
     endpoints: &DaemonEndpoints,
     args: DaemonUninstallArgs,
 ) -> CliResult<DaemonUninstallReport> {
-    match current_service_manager()? {
-        ServiceManagerKind::Systemd => uninstall_systemd_service(endpoints, args).await,
-        ServiceManagerKind::Launchd => uninstall_launchd_service(endpoints, args).await,
-    }
-}
-
-async fn uninstall_launchd_service(
-    endpoints: &DaemonEndpoints,
-    args: DaemonUninstallArgs,
-) -> CliResult<DaemonUninstallReport> {
-    let user_home = dirs::home_dir();
-    let plist_path = resolve_launchd_plist_path(args.service, user_home.as_deref())?;
-    let home_dir = match args.service {
-        DaemonServiceScope::User => endpoints.home_dir.clone(),
-        DaemonServiceScope::System => {
-            if endpoints.explicit_home {
-                endpoints.home_dir.clone()
-            } else {
-                PathBuf::from(DEFAULT_SYSTEM_HOME_DIR)
-            }
-        }
-    };
-    let env_file = match args.service {
-        DaemonServiceScope::User => home_dir.join("daemon.env"),
-        DaemonServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_ENV_FILE),
-    };
-    validate_runtime_abs_path(&plist_path, "launchd plist path")?;
-    validate_runtime_abs_path(&env_file, "managed daemon environment file")?;
-
-    if args.dry_run {
-        return Ok(DaemonUninstallReport {
-            dry_run: true,
-            service_scope: args.service.as_str().to_owned(),
-            unit_name: LAUNCHD_LABEL.to_owned(),
-            unit_path: plist_path.display().to_string(),
-            unit_removed: plist_path.exists(),
-            env_file: env_file.display().to_string(),
-            env_removed: args.purge_env && env_file.exists(),
-        });
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        Err(CliError::Usage(
-            "launchd service uninstallation can only execute on macOS".to_owned(),
-        ))
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: `geteuid()` is a standard POSIX syscall.
-        let uid = unsafe { libc::geteuid() };
-        let domain = launchd_domain_target(args.service, uid);
-        let plist_str = plist_path.to_string_lossy().into_owned();
-        let _ = run_launchctl(&["bootout", &domain, &plist_str]);
-
-        let mut unit_removed = false;
-        match fs::symlink_metadata(&plist_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CliError::Usage(format!(
-                        "refusing to unlink symlink '{}' for launchd plist file",
-                        plist_path.display()
-                    )));
-                }
-                ensure_canonical_outside_nix_store(&plist_path, "launchd plist file")?;
-                fs::remove_file(&plist_path)?;
-                unit_removed = true;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(CliError::Io(err)),
-        }
-
-        let mut env_removed = false;
-        if args.purge_env {
-            match fs::symlink_metadata(&env_file) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() {
-                        return Err(CliError::Usage(format!(
-                            "refusing to unlink symlink '{}' for managed daemon environment file",
-                            env_file.display()
-                        )));
-                    }
-                    ensure_canonical_outside_nix_store(
-                        &env_file,
-                        "managed daemon environment file",
-                    )?;
-                    fs::remove_file(&env_file)?;
-                    env_removed = true;
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(CliError::Io(err)),
-            }
-        }
-
-        Ok(DaemonUninstallReport {
-            dry_run: false,
-            service_scope: args.service.as_str().to_owned(),
-            unit_name: LAUNCHD_LABEL.to_owned(),
-            unit_path: plist_path.display().to_string(),
-            unit_removed,
-            env_file: env_file.display().to_string(),
-            env_removed,
-        })
-    }
-}
-
-async fn uninstall_systemd_service(
-    endpoints: &DaemonEndpoints,
-    args: DaemonUninstallArgs,
-) -> CliResult<DaemonUninstallReport> {
-    let ResolvedInstallPaths {
-        env_file,
-        unit_path,
-        ..
-    } = resolve_install_paths(args.service, endpoints, None)?;
-    validate_runtime_abs_path(&unit_path, "systemd unit path")?;
-    validate_runtime_abs_path(&env_file, "managed daemon environment file")?;
-
-    if args.dry_run {
-        return Ok(DaemonUninstallReport {
-            dry_run: true,
-            service_scope: args.service.as_str().to_owned(),
-            unit_name: SYSTEMD_UNIT_NAME.to_owned(),
-            unit_path: unit_path.display().to_string(),
-            unit_removed: unit_path.exists(),
-            env_file: env_file.display().to_string(),
-            env_removed: args.purge_env && env_file.exists(),
-        });
-    }
-
-    let (disable_ok, _, disable_err) =
-        run_systemctl(args.service, &["disable", "--now", SYSTEMD_UNIT_NAME])?;
-    if !disable_ok
-        && !disable_err.contains("not loaded")
-        && !disable_err.contains("does not exist")
-        && !disable_err.contains("No such file")
-    {
-        return Err(CliError::Usage(format_systemctl_error(
-            args.service,
-            "disable --now epsilon.service",
-            &disable_err,
-        )));
-    }
-
-    let mut unit_removed = false;
-    match fs::symlink_metadata(&unit_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(CliError::Usage(format!(
-                    "refusing to unlink symlink '{}' for systemd unit file",
-                    unit_path.display()
-                )));
-            }
-            ensure_canonical_outside_nix_store(&unit_path, "systemd unit file")?;
-            fs::remove_file(&unit_path)?;
-            unit_removed = true;
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(CliError::Io(err)),
-    }
-
-    let (reload_ok, _, reload_err) = run_systemctl(args.service, &["daemon-reload"])?;
-    if !reload_ok {
-        return Err(CliError::Usage(format_systemctl_error(
-            args.service,
-            "daemon-reload",
-            &reload_err,
-        )));
-    }
-
-    let mut env_removed = false;
-    if args.purge_env {
-        match fs::symlink_metadata(&env_file) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(CliError::Usage(format!(
-                        "refusing to unlink symlink '{}' for managed daemon environment file",
-                        env_file.display()
-                    )));
-                }
-                ensure_canonical_outside_nix_store(&env_file, "managed daemon environment file")?;
-                fs::remove_file(&env_file)?;
-                env_removed = true;
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(err) => return Err(CliError::Io(err)),
-        }
-    }
-
-    Ok(DaemonUninstallReport {
-        dry_run: false,
-        service_scope: args.service.as_str().to_owned(),
-        unit_name: SYSTEMD_UNIT_NAME.to_owned(),
-        unit_path: unit_path.display().to_string(),
-        unit_removed,
-        env_file: env_file.display().to_string(),
-        env_removed,
-    })
+    let backend = current_backend()?;
+    uninstall_with_backend(backend.as_ref(), endpoints, args).await
 }
 
 /// CLI entrypoint for `epsilon daemon uninstall`.
@@ -2736,7 +2747,7 @@ pub(super) async fn run_daemon_uninstall(
     }
 
     println!(
-        "Uninstalled epsilon systemd {} service\n  unit_path: {} (removed={})\n  env_file: {} (removed={})",
+        "Uninstalled epsilon {manager} {} service\n  unit_path: {} (removed={})\n  env_file: {} (removed={})",
         report.service_scope,
         report.unit_path,
         report.unit_removed,

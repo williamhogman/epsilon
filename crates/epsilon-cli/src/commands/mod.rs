@@ -180,58 +180,88 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             transport.require_local("init")?;
             run_init_command(&endpoints, autostart, args, json_out).await
         }
+        Some(Commands::Status(args)) if args.doctor => {
+            transport.require_local("status --doctor")?;
+            run_doctor_command(&endpoints, DoctorArgs {}, json_out).await
+        }
+        Some(Commands::Status(args)) if args.digest => {
+            let conn = transport.connect().await?;
+            crate::agent::run_digest_command(
+                conn.client(),
+                crate::agent::DigestArgs::default(),
+                json_out,
+            )
+            .await
+        }
         Some(Commands::Status(args)) => {
             let conn = transport.connect().await?;
             crate::status::run_status_command(&conn, args, json_out).await
         }
-        Some(Commands::Tui(args)) => run_tui_command(transport, args, false).await,
+        Some(Commands::Tui(args)) => {
+            let res = run_tui_command(transport, args, false).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("tui", "epsilon", json_out);
+            }
+            res
+        }
         Some(Commands::Web(args)) => run_web_command(&transport, args, json_out).await,
-        Some(Commands::Daemon(args)) => {
-            if let Some(DaemonAction::Status(_)) = &args.action
-                && transport.is_remote_target()
-            {
-                if args.model.is_some() {
-                    return Err(CliError::Usage(
-                        "`--model` cannot be combined with `epsilon daemon status`".to_owned(),
-                    ));
+        Some(Commands::Daemon(mut args)) => {
+            match args.action.take() {
+                Some(DaemonAction::Models(models_args)) => {
+                    daemon::reject_daemon_serve_flags(&args, "epsilon daemon models")?;
+                    let conn = transport.connect().await?;
+                    return run_models_command(conn.client(), models_args, json_out).await;
                 }
-                if args.iroh_relay.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
-                    ));
+                Some(DaemonAction::Gc(gc_args)) => {
+                    daemon::reject_daemon_serve_flags(&args, "epsilon daemon gc")?;
+                    let conn = transport
+                        .connect()
+                        .await
+                        .map_err(|err| show::show_exit_4(err.to_string()))?;
+                    return run_artifact_command(
+                        conn.client(),
+                        show::ArtifactArgs {
+                            command: show::ArtifactCommands::Gc {
+                                dry_run: gc_args.dry_run,
+                            },
+                        },
+                        json_out,
+                    )
+                    .await;
                 }
-                if args.iroh_port.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
-                    ));
+                Some(DaemonAction::Attach(attach_args)) => {
+                    daemon::reject_daemon_serve_flags(&args, "epsilon daemon _attach")?;
+                    transport.require_local("daemon _attach")?;
+                    return run_attach_command(&endpoints, attach_args).await;
                 }
-                if args.direnv.is_some() {
-                    return Err(CliError::Usage(
-                        "`--direnv` cannot be combined with `epsilon daemon status`".to_owned(),
-                    ));
+                Some(DaemonAction::Status(_)) if transport.is_remote_target() => {
+                    daemon::reject_daemon_serve_flags(&args, "epsilon daemon status")?;
+                    let conn = transport.connect().await?;
+                    let info = conn.client().call("daemon.info", json!({})).await?;
+                    if json_out {
+                        print_json(&info)?;
+                    } else {
+                        let summary = crate::status::DaemonInfoSummary::from_value(&info);
+                        let target_tag = conn
+                            .remote_label()
+                            .map(|l| format!(" [node={l}]"))
+                            .unwrap_or_default();
+                        println!(
+                            "daemon{target_tag} pid={} model={} relay={} turns={} tasks={} sessions={} swarms={}",
+                            summary.pid,
+                            summary.default_model,
+                            summary.iroh_relay_mode,
+                            summary.active_turns,
+                            summary.running_tasks,
+                            summary.sessions_count,
+                            summary.swarms_count,
+                        );
+                    }
+                    return Ok(());
                 }
-                let conn = transport.connect().await?;
-                let info = conn.client().call("daemon.info", json!({})).await?;
-                if json_out {
-                    print_json(&info)?;
-                } else {
-                    let summary = crate::status::DaemonInfoSummary::from_value(&info);
-                    let target_tag = conn
-                        .remote_label()
-                        .map(|l| format!(" [node={l}]"))
-                        .unwrap_or_default();
-                    println!(
-                        "daemon{target_tag} pid={} model={} relay={} turns={} tasks={} sessions={} swarms={}",
-                        summary.pid,
-                        summary.default_model,
-                        summary.iroh_relay_mode,
-                        summary.active_turns,
-                        summary.running_tasks,
-                        summary.sessions_count,
-                        summary.swarms_count,
-                    );
+                other => {
+                    args.action = other;
                 }
-                return Ok(());
             }
             if !matches!(args.action, Some(DaemonAction::Status(_))) {
                 transport.require_local("daemon")?;
@@ -246,7 +276,24 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             transport.require_local("ssh")?;
             run_ssh_tui_command(args, ssh_key.as_deref()).await
         }
-        Some(Commands::Run(args)) => run_prompt_command(&transport, args, json_out).await,
+        Some(Commands::Run(args)) => {
+            let res = run_prompt_command(&transport, args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("run", "epsilon send", json_out);
+            }
+            res
+        }
+        Some(Commands::Node(node_args)) => {
+            run_node_command(
+                &transport,
+                &endpoints,
+                autostart,
+                ssh_key.as_deref(),
+                node_args,
+                json_out,
+            )
+            .await
+        }
         Some(Commands::Send(args)) => {
             let conn = transport.connect().await?;
             crate::agent::run_send_command(conn.client(), args, json_out).await
@@ -345,19 +392,20 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = transport.connect().await?;
             run_mcp_command(conn.client(), conn.is_remote(), args, json_out).await
         }
-        Some(Commands::Compute(args)) => match args.command {
-            ComputeCommands::Init { path, force } => {
-                transport.require_local("compute init")?;
-                compute::run_compute_init_command(&endpoints, path, force, json_out)
+        Some(Commands::Compute(args)) => {
+            let res = run_compute_dispatch(&transport, &endpoints, args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("compute", "epsilon node compute", json_out);
             }
-            _ => {
-                let conn = transport.connect().await?;
-                run_compute_command(conn.client(), &endpoints, args, json_out).await
-            }
-        },
+            res
+        }
         Some(Commands::Models(args)) => {
             let conn = transport.connect().await?;
-            run_models_command(conn.client(), args, json_out).await
+            let res = run_models_command(conn.client(), args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("models", "epsilon daemon models", json_out);
+            }
+            res
         }
         Some(Commands::Show(args)) => {
             let conn = transport
@@ -367,11 +415,20 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             run_show_command(conn.client(), args, json_out).await
         }
         Some(Commands::Artifact(args)) => {
+            let replacement = if matches!(args.command, show::ArtifactCommands::Gc { .. }) {
+                "epsilon daemon gc"
+            } else {
+                "epsilon show"
+            };
             let conn = transport
                 .connect()
                 .await
                 .map_err(|err| show::show_exit_4(err.to_string()))?;
-            run_artifact_command(conn.client(), args, json_out).await
+            let res = run_artifact_command(conn.client(), args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("artifact", replacement, json_out);
+            }
+            res
         }
         Some(Commands::Patch(args)) => {
             transport.require_local("patch")?;
@@ -382,8 +439,20 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             crate::read::run_read_command(args, json_out)?;
             Ok(())
         }
-        Some(Commands::Cp(args)) => run_cp_command(&transport, args, json_out).await,
-        Some(Commands::GitSync(args)) => run_git_sync_command(&transport, args, json_out).await,
+        Some(Commands::Cp(args)) => {
+            let res = run_cp_command(&transport, args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("cp", "epsilon node cp", json_out);
+            }
+            res
+        }
+        Some(Commands::GitSync(args)) => {
+            let res = run_git_sync_command(&transport, args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("git-sync", "epsilon node sync", json_out);
+            }
+            res
+        }
         Some(Commands::Bootstrap(args)) => {
             crate::mesh::run_bootstrap(
                 &transport,
@@ -399,9 +468,15 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             transport.require_local("pair")?;
             run_pair_command(&endpoints, autostart, ssh_key.as_deref(), args, json_out).await
         }
-        Some(Commands::Coord(args)) => run_coord_command(args).await,
+        Some(Commands::Coord(args)) => {
+            let res = run_coord_command(args).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("coord", "epsilon node coord", json_out);
+            }
+            res
+        }
         Some(Commands::Mesh(args)) => {
-            crate::mesh::run_mesh(
+            let res = crate::mesh::run_mesh(
                 &transport,
                 &endpoints,
                 autostart,
@@ -409,10 +484,22 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 args,
                 json_out,
             )
-            .await
+            .await;
+            if res.is_ok() {
+                emit_deprecated_alias_note(
+                    "mesh",
+                    "epsilon node {list,status,init,invite,join,revoke,relay,bootstrap}",
+                    json_out,
+                );
+            }
+            res
         }
         Some(Commands::Policy(args)) => {
-            crate::policy_inbox::run_policy_command(&transport, args, json_out).await
+            let res = crate::policy_inbox::run_policy_command(&transport, args, json_out).await;
+            if res.is_ok() {
+                emit_deprecated_alias_note("policy", "epsilon node policy", json_out);
+            }
+            res
         }
         Some(Commands::Inbox(args)) => {
             crate::policy_inbox::run_inbox_command(&transport, args, json_out).await
@@ -426,6 +513,69 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             run_release_command(args, json_out)
         }
     }
+}
+
+async fn run_compute_dispatch(
+    transport: &DaemonTransport,
+    endpoints: &DaemonEndpoints,
+    args: ComputeArgs,
+    json_out: bool,
+) -> CliResult<()> {
+    match args.command {
+        ComputeCommands::Init { path, force } => {
+            transport.require_local("compute init")?;
+            compute::run_compute_init_command(endpoints, path, force, json_out)
+        }
+        _ => {
+            let conn = transport.connect().await?;
+            run_compute_command(conn.client(), endpoints, args, json_out).await
+        }
+    }
+}
+
+async fn run_node_command(
+    transport: &DaemonTransport,
+    endpoints: &DaemonEndpoints,
+    autostart: bool,
+    ssh_key: Option<&Path>,
+    args: NodeArgs,
+    json_out: bool,
+) -> CliResult<()> {
+    use crate::mesh::{MeshArgs, MeshCommands};
+    let command = match args.command {
+        NodeCommands::List(cmd) => MeshCommands::List(cmd),
+        NodeCommands::Status(cmd) => MeshCommands::Status(cmd),
+        NodeCommands::Init(cmd) => MeshCommands::Init(cmd),
+        NodeCommands::Invite(cmd) => MeshCommands::Invite(cmd),
+        NodeCommands::Join(cmd) => MeshCommands::Join(cmd),
+        NodeCommands::Pair(cmd) => MeshCommands::Pair(cmd),
+        NodeCommands::Revoke(cmd) => MeshCommands::Revoke(cmd),
+        NodeCommands::Relay(cmd) => MeshCommands::Relay(cmd),
+        NodeCommands::Bootstrap(cmd) => {
+            return crate::mesh::run_bootstrap(
+                transport, endpoints, autostart, ssh_key, cmd, json_out,
+            )
+            .await;
+        }
+        NodeCommands::Policy(cmd) => {
+            return crate::policy_inbox::run_policy_command(transport, cmd, json_out).await;
+        }
+        NodeCommands::Cp(cmd) => return run_cp_command(transport, cmd, json_out).await,
+        NodeCommands::Sync(cmd) => return run_git_sync_command(transport, cmd, json_out).await,
+        NodeCommands::Compute(cmd) => {
+            return run_compute_dispatch(transport, endpoints, cmd, json_out).await;
+        }
+        NodeCommands::Coord(cmd) => return run_coord_command(cmd).await,
+    };
+    crate::mesh::run_mesh(
+        transport,
+        endpoints,
+        autostart,
+        ssh_key,
+        MeshArgs { command },
+        json_out,
+    )
+    .await
 }
 
 /// Parse a positive duration in integer milliseconds (`"5000"`) or humantime (`"500ms"`, `"10s"`,

@@ -27,6 +27,34 @@ pub fn parse_nonzero_port_arg(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
+/// Parse a positive duration in milliseconds or humantime (`5000`, `500ms`, `30s`, `5m`, `1h`).
+pub fn parse_duration_ms_arg(raw: &str) -> Result<u64, String> {
+    super::parse_duration_ms(raw).map_err(|err| err.to_string())
+}
+
+/// Parse a positive duration in whole seconds (bare integer seconds like `300`, or humantime like
+/// `5m`, `30s`, `2h`), rejecting zero or sub-second durations fail-closed.
+pub fn parse_duration_secs_arg(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("duration must not be empty".to_owned());
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        let secs: u64 = trimmed
+            .parse()
+            .map_err(|_| format!("duration '{raw}' overflows u64 seconds"))?;
+        if secs == 0 {
+            return Err("duration must be at least 1s".to_owned());
+        }
+        return Ok(secs);
+    }
+    let ms = super::parse_duration_ms(trimmed).map_err(|err| err.to_string())?;
+    if ms < 1_000 {
+        return Err(format!("duration '{raw}' must be at least 1s"));
+    }
+    Ok(ms.div_ceil(1_000))
+}
+
 /// Native Rust coding-agent harness (`epsilon`).
 #[derive(Debug)]
 pub struct Cli {
@@ -69,11 +97,12 @@ pub struct Cli {
     about = "epsilon: deterministic coding-agent harness",
     after_help = "\
 Command Groups:
-  Core:               send, tree, spawn, digest, agent, status, tui, web, run, setup, doctor, init, attach, ssh, cos (alias: user-agent)
-  Projects & Swarms:  project, board, card, inbox, task, schedule, swarm, session
-  Mesh & Pairing:     bootstrap, pair, mesh, coord, policy, cp, git-sync
-  Daemon & Models:    daemon, models, mcp, compute
-  Agent Plumbing:     patch, read, show, artifact, telemetry, release"
+  Everyday:                send, spawn, tree, agent, inbox, status
+  Launch & Onboarding:     web, setup, pair
+  Projects, Mesh & Daemon: project, node, daemon
+
+Agent helpers (1-word CLI): read, patch, show, task, schedule, mcp (run `epsilon <cmd> --help`)
+Convenience aliases:        digest, doctor, init, bootstrap, ssh"
 )]
 struct RawCli {
     /// Target a Personal Mesh node over iroh QUIC by label or `PeerId` (also reads `EPSILON_NODE`).
@@ -172,108 +201,40 @@ where
     T: Into<OsString> + Clone,
 {
     let mut normalized = normalize_board_post_args(args);
-    rewrite_swarm_add_subcommand_node_flag(&mut normalized);
     rewrite_mcp_call_legacy_json_flag(&mut normalized);
     let (saw_global_node, saw_subcommand_node) = classify_subcommand_node_flags(&normalized);
     let mut cli = RawCli::try_parse_from(normalized).map(Cli::from)?;
-    let subcommand_node = match cli.command {
+    match cli.command {
         Some(Commands::Card(crate::card::CardArgs {
             command:
                 crate::card::CardCommands::Respond { ref mut node, .. }
                 | crate::card::CardCommands::Snooze { ref mut node, .. },
             ..
-        })) => Some(node),
-        _ => None,
-    };
-    if let Some(node) = subcommand_node {
-        if saw_subcommand_node && !saw_global_node {
-            cli.node = None;
-        } else if saw_global_node && !saw_subcommand_node {
-            *node = None;
+        })) => {
+            if saw_subcommand_node && !saw_global_node {
+                cli.node = None;
+            } else if saw_global_node && !saw_subcommand_node {
+                *node = None;
+            }
         }
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Add { ref mut node, .. },
+            ..
+        })) if saw_global_node && saw_subcommand_node => {
+            return Err(RawCli::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "ambiguous duplicate `--node`; use global `--node <DAEMON>` to target a daemon and `--on <HOST>` for worker placement",
+            ));
+        }
+        Some(Commands::Swarm(SwarmArgs {
+            command: SwarmCommands::Add { ref mut node, .. },
+            ..
+        })) if saw_subcommand_node && !saw_global_node && node.is_none() => {
+            *node = cli.node.take();
+        }
+        _ => {}
     }
     Ok(cli)
-}
-
-/// Rewrite legacy subcommand-position `--node` / `--node=<val>` after `swarm add|spawn` into
-/// `--on` / `--on=<val>` so `epsilon --node <daemon> swarm add <w> --node <worker-host>` and
-/// `epsilon --node <daemon> swarm add <w> --on <worker-host>` both parse cleanly without
-/// clobbering global `--node` (ADR 0024).
-fn rewrite_swarm_add_subcommand_node_flag(tokens: &mut [OsString]) {
-    let mut i = 1;
-    let swarm_idx = loop {
-        let Some(tok) = tokens.get(i) else {
-            return;
-        };
-        if os_str_eq_ascii(tok, "--") {
-            return;
-        }
-        if is_cli_global_value_flag(tok) {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if is_cli_global_inline_flag(tok) {
-            i += 1;
-            continue;
-        }
-        if os_str_starts_with_ascii(tok, "-") {
-            return;
-        }
-        if os_str_eq_ascii(tok, "swarm") {
-            break i;
-        }
-        return;
-    };
-
-    i = swarm_idx + 1;
-    let add_idx = loop {
-        let Some(tok) = tokens.get(i) else {
-            return;
-        };
-        if os_str_eq_ascii(tok, "--") {
-            return;
-        }
-        if is_cli_global_value_flag(tok) {
-            i = i.saturating_add(2);
-            continue;
-        }
-        if is_cli_global_inline_flag(tok) || os_str_eq_ascii(tok, "--json") {
-            i += 1;
-            continue;
-        }
-        if os_str_starts_with_ascii(tok, "-") {
-            return;
-        }
-        if os_str_eq_ascii(tok, "add") || os_str_eq_ascii(tok, "spawn") {
-            break i;
-        }
-        return;
-    };
-
-    let mut j = add_idx + 1;
-    while j < tokens.len() {
-        let tok = &tokens[j];
-        if os_str_eq_ascii(tok, "--") {
-            break;
-        }
-        if os_str_eq_ascii(tok, "--node") {
-            tokens[j] = OsString::from("--on");
-            j = j.saturating_add(2);
-            continue;
-        }
-        if os_str_starts_with_ascii(tok, "--node=") {
-            let suffix = &tok.as_encoded_bytes()["--node=".len()..];
-            let mut rewritten = Vec::with_capacity("--on=".len() + suffix.len());
-            rewritten.extend_from_slice(b"--on=");
-            rewritten.extend_from_slice(suffix);
-            // SAFETY: `suffix` came from a valid `OsStr` slice immediately following ASCII `"--node="`,
-            // so prepending ASCII `"--on="` preserves the exact platform OsStr encoding invariant.
-            tokens[j] = unsafe { OsString::from_encoded_bytes_unchecked(rewritten) };
-            j += 1;
-            continue;
-        }
-        j += 1;
-    }
 }
 
 /// Rewrite legacy `epsilon mcp call <server> <tool> --json <JSON|->` into `--args <JSON|->`
@@ -408,6 +369,9 @@ fn classify_subcommand_node_flags(tokens: &[OsString]) -> (bool, bool) {
         }
         if os_str_eq_ascii(tok, "card") {
             break (i, &["respond", "snooze"]);
+        }
+        if os_str_eq_ascii(tok, "swarm") {
+            break (i, &["add", "spawn"]);
         }
         return (false, false);
     };
@@ -742,103 +706,170 @@ where
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    // --- Core ---
+    // --- Everyday (6 visible commands) ---
     /// Send a message to any agent in the tree (`/`, `/<project>`, `..`, `@<sibling>`, or ID).
-    #[command(next_help_heading = "Core")]
     Send(crate::agent::SendArgs),
-    /// Render the unified agent tree (optionally rooted at a target path, project, or swarm).
-    Tree(crate::agent::TreeArgs),
     /// Spawn a new agent under a parent node, swarm, or standalone workspace.
     Spawn(crate::agent::AgentSpawnArgs),
-    /// Summarize status, attention items, and memory across the agent tree or a subtree.
-    Digest(crate::agent::DigestArgs),
+    /// Render the unified agent tree (optionally rooted at a target path, project, or swarm).
+    Tree(crate::agent::TreeArgs),
     /// Manage agents across the unified tree (list, get, tree, spawn, send, digest, kill, archive, migrate, model, branches, compact).
     Agent(crate::agent::AgentArgs),
-    /// Bird's-eye overview of local daemon, mesh nodes, agents, swarms, attention inbox, and reflection health.
-    Status(crate::status::StatusArgs),
-    /// Launch the interactive TUI attached to the local (or `--ssh`) daemon.
-    Tui(TuiArgs),
-    /// Serve the local Rust/WASM WebUI thin RPC client on `127.0.0.1`.
-    Web(WebArgs),
-    /// Run a headless prompt against a session, streaming output to stdout.
-    #[command(alias = "prompt")]
-    Run(RunArgs),
-    /// Configure model credentials, hot-reload the daemon, and verify connectivity.
-    Setup(SetupArgs),
-    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI.
-    Doctor(DoctorArgs),
-    /// Create a canonical checked-in `epsilon.toml` in the target repository.
-    Init(InitArgs),
-    /// Bridge stdio JSON-RPC frames to the local per-user daemon (`epsilon attach --stdio`).
-    Attach(AttachArgs),
-    /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
-    Ssh(SshArgs),
-    /// Compatibility alias for Chief of Staff commands (prefer `epsilon send /`, `epsilon digest`, `epsilon agent`; alias: `user-agent`).
-    #[command(name = "cos", alias = "user-agent")]
-    UserAgent(UserAgentArgs),
-
-    // --- Projects & Swarms ---
-    /// Create, register, inspect, and manage project boundaries.
-    #[command(next_help_heading = "Projects & Swarms")]
-    Project(ProjectArgs),
-    /// Post to or inspect a durable message board.
-    Board(BoardArgs),
-    /// Submit, respond to, list, show, or await causal Board Cards.
-    Card(crate::card::CardArgs),
     /// Inspect, approve, or deny items in the unified 5-tier Attention Inbox.
     Inbox(crate::policy_inbox::InboxArgs),
-    /// Compatibility alias for multi-agent swarms (prefer `epsilon tree`, `epsilon spawn --parent`, `epsilon send`).
-    Swarm(SwarmArgs),
-    /// Compatibility alias for session commands (prefer `epsilon agent list|get|branches|compact`).
-    Session(SessionArgs),
-    /// Inspect or control daemon-supervised background bash tasks.
-    Task(TaskArgs),
-    /// Manage reactive one-shot and cron schedules.
-    Schedule(ScheduleArgs),
+    /// Bird's-eye overview of local daemon, mesh nodes, agents, swarms, and inbox (`--digest`, `--doctor`).
+    Status(crate::status::StatusArgs),
 
-    // --- Mesh & Pairing ---
-    /// Bootstrap a remote host over SSH (or `--local`) with epsilon daemon and Personal Mesh pairing.
-    #[command(next_help_heading = "Mesh & Pairing")]
-    Bootstrap(crate::mesh::MeshBootstrapArgs),
+    // --- Launch & Onboarding (3 visible commands) ---
+    /// Serve the local Rust/WASM WebUI thin RPC client on `127.0.0.1`.
+    Web(WebArgs),
+    /// Configure model credentials, hot-reload the daemon, and verify connectivity.
+    Setup(SetupArgs),
     /// Pair browsers, SSH servers, and devices into your Personal Mesh (`web`, `ssh`, `device`, `join`).
     Pair(super::pair::PairArgs),
-    /// Manage Personal Mesh Root CA, delegated enrollment, peer pairing, and cascading revocation.
-    Mesh(crate::mesh::MeshArgs),
 
-    /// Run or interact with trustless global `epsilon-coord` coordinators.
+    // --- Projects, Mesh & Daemon (3 visible commands) ---
+    /// Create, register, inspect, and manage project boundaries.
+    Project(ProjectArgs),
+    /// Manage Personal Mesh nodes, bootstrap, policy, file/git sync, compute sandboxes, and coordinators.
+    Node(NodeArgs),
+    /// Run, inspect, upgrade, install, or maintain the per-user persistent `epsilon` daemon.
+    Daemon(DaemonArgs),
+
+    // --- Hidden zero-warning convenience aliases ---
+    /// Summarize status, attention items, and memory across the agent tree or a subtree (alias for `status --digest`).
+    #[command(hide = true)]
+    Digest(crate::agent::DigestArgs),
+    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI (alias for `status --doctor`).
+    #[command(hide = true)]
+    Doctor(DoctorArgs),
+    /// Create a canonical checked-in `epsilon.toml` in the target repository (alias for `project init`).
+    #[command(hide = true)]
+    Init(InitArgs),
+    /// Bootstrap a remote host over SSH (or `--local`) with epsilon daemon and Personal Mesh pairing (alias for `node bootstrap`).
+    #[command(hide = true)]
+    Bootstrap(crate::mesh::MeshBootstrapArgs),
+    /// Attach the interactive TUI to a remote VM over SSH with auto-reconnect.
+    #[command(hide = true)]
+    Ssh(SshArgs),
+    /// Bridge stdio JSON-RPC frames to the local per-user daemon (mixed-version SSH compatibility; canonical: `daemon _attach`).
+    #[command(hide = true)]
+    Attach(AttachArgs),
+
+    // --- Hidden 1-word agent helpers & plumbing ---
+    /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
+    #[command(hide = true)]
+    Read(crate::read::ReadArgs),
+    /// Apply deterministic atomic search/replace edits cleanly from `bash`.
+    #[command(hide = true)]
+    Patch(PatchArgs),
+    /// Present deliverables (reports, images, code ranges, stdin streams) as CAS-backed artifact cards.
+    #[command(hide = true)]
+    Show(crate::commands::show::ShowArgs),
+    /// Inspect or control daemon-supervised background bash tasks.
+    #[command(hide = true)]
+    Task(TaskArgs),
+    /// Manage reactive one-shot and cron schedules.
+    #[command(hide = true)]
+    Schedule(ScheduleArgs),
+    /// Inspect or invoke daemon-managed MCP servers and tools.
+    #[command(hide = true)]
+    Mcp(McpArgs),
+    /// Post to or inspect a durable message board.
+    #[command(hide = true)]
+    Board(BoardArgs),
+    /// Submit, respond to, list, show, or await causal Board Cards.
+    #[command(hide = true)]
+    Card(crate::card::CardArgs),
+    /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis.
+    #[command(hide = true)]
+    Telemetry(crate::telemetry::TelemetryArgs),
+    /// Sign and verify Ed25519 PWA release manifests (`sign-pwa`, `verify-pwa`).
+    #[command(hide = true)]
+    Release(ReleaseArgs),
+
+    // --- Hidden bounded deprecation-warning aliases ---
+    /// Compatibility alias for Chief of Staff commands (prefer `epsilon send /`, `epsilon status --digest`, `epsilon agent`; alias: `user-agent`).
+    #[command(name = "cos", alias = "user-agent", hide = true)]
+    UserAgent(UserAgentArgs),
+    /// Compatibility alias for multi-agent swarms (prefer `epsilon tree`, `epsilon spawn --parent`, `epsilon send`).
+    #[command(hide = true)]
+    Swarm(SwarmArgs),
+    /// Compatibility alias for session commands (prefer `epsilon agent list|get|branches|compact`).
+    #[command(hide = true)]
+    Session(SessionArgs),
+    /// Compatibility alias for `epsilon node` mesh subcommands.
+    #[command(hide = true)]
+    Mesh(crate::mesh::MeshArgs),
+    /// Compatibility alias for `epsilon node policy`.
+    #[command(hide = true)]
+    Policy(crate::policy_inbox::PolicyArgs),
+    /// Compatibility alias for `epsilon node cp`.
+    #[command(hide = true)]
+    Cp(CpArgs),
+    /// Compatibility alias for `epsilon node sync`.
+    #[command(hide = true)]
+    GitSync(GitSyncArgs),
+    /// Compatibility alias for `epsilon node compute`.
+    #[command(hide = true)]
+    Compute(ComputeArgs),
+    /// Compatibility alias for `epsilon node coord`.
+    #[command(hide = true)]
     Coord(super::coord::CoordArgs),
+    /// Compatibility alias for `epsilon daemon models`.
+    #[command(hide = true)]
+    Models(ModelsArgs),
+    /// Compatibility alias for `epsilon send` headless prompts.
+    #[command(alias = "prompt", hide = true)]
+    Run(RunArgs),
+    /// Compatibility alias for bare `epsilon` interactive TUI launch.
+    #[command(hide = true)]
+    Tui(TuiArgs),
+    /// Compatibility alias for `epsilon daemon gc` / `epsilon show`.
+    #[command(hide = true)]
+    Artifact(crate::commands::show::ArtifactArgs),
+}
+
+/// Top-level `epsilon node` arguments unifying mesh, bootstrap, policy, file/git sync, compute, and coordinator commands.
+#[derive(Debug, Args)]
+pub struct NodeArgs {
+    #[command(subcommand)]
+    pub command: NodeCommands,
+}
+
+/// Subcommands under `epsilon node`.
+#[derive(Debug, Subcommand)]
+pub enum NodeCommands {
+    /// List paired Personal Mesh peers and active revocations (`mesh.list`).
+    List(crate::mesh::MeshListArgs),
+    /// Show this node's Personal Mesh identity, Root CA status, and live iroh listener (`mesh.status`).
+    Status(crate::mesh::MeshStatusArgs),
+    /// Initialize a Personal Mesh Root CA on this OwnerDevice node (`mesh.init`).
+    Init(crate::mesh::MeshInitArgs),
+    /// Mint a Personal Mesh invite token (Root CA or delegated DevServer) (`mesh.invite`).
+    Invite(crate::mesh::MeshInviteArgs),
+    /// Join a Personal Mesh using an out-of-band invite token (`mesh.join`).
+    Join(crate::mesh::MeshJoinArgs),
+    /// Pair and register a verified mesh peer certificate (`mesh.pair`).
+    #[command(hide = true)]
+    Pair(crate::mesh::MeshPairArgs),
+    /// Revoke a peer or certificate ID with cascading delegated revocation (`mesh.revoke`).
+    Revoke(crate::mesh::MeshRevokeArgs),
+    /// Discover, configure, inspect, or clear blind-relay coordinators (`mesh.relay.{get,set,clear}`).
+    Relay(crate::mesh::MeshRelayArgs),
+    /// Bootstrap a remote host over SSH (or `--local`) with epsilon daemon and Personal Mesh pairing.
+    Bootstrap(crate::mesh::MeshBootstrapArgs),
     /// Inspect or configure local-only receiver-side inbound execution policy.
     Policy(crate::policy_inbox::PolicyArgs),
     /// Copy files to or from a daemon workspace via verified chunked transfer.
     Cp(CpArgs),
     /// Sync git commits to or from a daemon workspace via verified git bundles.
-    GitSync(GitSyncArgs),
-
-    // --- Daemon & Models ---
-    /// Run, inspect, upgrade, or install the per-user persistent `epsilon` daemon.
-    #[command(next_help_heading = "Daemon & Models")]
-    Daemon(DaemonArgs),
-    /// Discover available models from the configured provider endpoint.
-    Models(ModelsArgs),
-    /// Inspect or invoke daemon-managed MCP servers and tools.
-    Mcp(McpArgs),
+    #[command(alias = "git-sync")]
+    Sync(GitSyncArgs),
     /// Provision, inspect, and destroy vendor-neutral remote/local compute sandboxes (`epsilon-compute-v1`).
     Compute(ComputeArgs),
-
-    // --- Agent Plumbing ---
-    /// Apply deterministic atomic search/replace edits cleanly from `bash`.
-    #[command(next_help_heading = "Agent Plumbing")]
-    Patch(PatchArgs),
-    /// Inspect code and text files with line ranges, hashlines, structural outlines, and enclosing blocks.
-    Read(crate::read::ReadArgs),
-    /// Present deliverables (reports, images, code ranges, stdin streams) as CAS-backed artifact cards.
-    Show(crate::commands::show::ShowArgs),
-    /// Manage SHA-256 Content-Addressed Storage artifacts (`publish`, `stat`, `get`, `list`, `pin`, `unpin`, `gc`).
-    Artifact(crate::commands::show::ArtifactArgs),
-    /// Inspect zero-token session telemetry, record post-session reflections, and run synthesis.
-    Telemetry(crate::telemetry::TelemetryArgs),
-    /// Sign and verify Ed25519 PWA release manifests (`sign-pwa`, `verify-pwa`).
-    Release(ReleaseArgs),
+    /// Run or inspect trustless global `epsilon-coord` coordinators (`serve`, `info`).
+    Coord(super::coord::CoordArgs),
 }
 
 /// Provider choice for `epsilon setup --provider`.
@@ -1106,6 +1137,20 @@ pub enum DaemonAction {
     Install(DaemonInstallArgs),
     /// Stop, disable, and remove the persistent background service (`systemd` on Linux, `launchd` on macOS).
     Uninstall(DaemonUninstallArgs),
+    /// Discover available models from the configured provider endpoint.
+    Models(ModelsArgs),
+    /// Run fail-closed mark-and-sweep garbage collection on `<home>/blobs/` (`OwnerAdmin`).
+    Gc(DaemonGcArgs),
+    /// Internal stdio JSON-RPC bridge for SSH transport (`epsilon daemon _attach --stdio`).
+    #[command(name = "_attach", hide = true)]
+    Attach(AttachArgs),
+}
+
+#[derive(Debug, Args, Default)]
+pub struct DaemonGcArgs {
+    /// Report what would be reclaimed without deleting any blobs.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Systemd service scope for `epsilon daemon install|uninstall` and `epsilon mesh bootstrap`.
@@ -1505,8 +1550,13 @@ pub enum SwarmCommands {
         /// Enable persistent mode on the swarm coordinator session.
         #[arg(long)]
         persistent: bool,
-        /// Optional stall monitor timeout in milliseconds.
-        #[arg(long, value_name = "MS")]
+        /// Optional stall monitor timeout (humantime like `30s`, `5m`, or integer milliseconds).
+        #[arg(
+            long = "stall-timeout",
+            alias = "stall-timeout-ms",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms_arg
+        )]
         stall_timeout_ms: Option<u64>,
         /// Automatic `direnv` environment loading mode for swarm sessions (`auto`, `on`, or `off`).
         #[arg(long = "direnv", value_name = "auto|on|off", value_parser = parse_direnv_mode_arg)]
@@ -1675,8 +1725,13 @@ pub enum SwarmCommands {
         /// Member name(s) to watch (comma-separated or repeatable; defaults to all non-coordinator non-killed members).
         #[arg(long, value_name = "NAMES", value_delimiter = ',')]
         members: Vec<String>,
-        /// Bounded timeout in milliseconds (default: 300000; must be >= 1).
-        #[arg(long, value_name = "MS")]
+        /// Bounded timeout (default: `5m`; accepts humantime like `30s`, `5m`, or integer milliseconds).
+        #[arg(
+            long = "timeout",
+            alias = "timeout-ms",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms_arg
+        )]
         timeout_ms: Option<u64>,
         /// Return as soon as ANY watched member reaches a settled state (`waiting`, `stopped`, or `killed`).
         #[arg(long)]
@@ -1945,8 +2000,13 @@ pub enum UserAgentCommands {
         /// Queue the prompt and return immediately (`status = "queued"`).
         #[arg(long)]
         no_wait: bool,
-        /// Synchronous wait timeout in milliseconds (`1000..=600000`, default `120000`).
-        #[arg(long, value_name = "MS")]
+        /// Synchronous wait timeout (`1s..=10m`, default `2m`; accepts humantime or integer milliseconds).
+        #[arg(
+            long = "timeout",
+            alias = "timeout-ms",
+            value_name = "DURATION",
+            value_parser = parse_duration_ms_arg
+        )]
         timeout_ms: Option<u64>,
         /// Read prompt body from a file path or `-` for stdin.
         #[arg(long, value_name = "PATH|-")]
@@ -2236,11 +2296,21 @@ pub enum ComputeCommands {
         /// Execution attachment mode (`auto`, `remote-exec`, or `mesh-peer`).
         #[arg(long, value_enum)]
         attachment: Option<CliAttachmentMode>,
-        /// Advisory max lifetime in seconds.
-        #[arg(long, value_name = "SECS")]
+        /// Advisory max lifetime (humantime like `30m`, `2h`, or integer seconds).
+        #[arg(
+            long = "ttl",
+            alias = "ttl-secs",
+            value_name = "DURATION",
+            value_parser = parse_duration_secs_arg
+        )]
         ttl_secs: Option<u64>,
-        /// Advisory idle pause/stop threshold in seconds.
-        #[arg(long, value_name = "SECS")]
+        /// Advisory idle pause/stop threshold (humantime like `5m`, `300s`, or integer seconds).
+        #[arg(
+            long = "idle-timeout",
+            alias = "idle-timeout-secs",
+            value_name = "DURATION",
+            value_parser = parse_duration_secs_arg
+        )]
         idle_timeout_secs: Option<u64>,
         /// Estimated cost in cents charged against the fail-closed `[D8]` compute budget.
         #[arg(long, value_name = "CENTS", default_value_t = 0)]

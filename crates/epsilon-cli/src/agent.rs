@@ -63,12 +63,13 @@ pub struct SendArgs {
     /// Queue the message asynchronously and return immediately without waiting for a reply.
     #[arg(long)]
     pub no_wait: bool,
-    /// Timeout in milliseconds when waiting synchronously for a reply (1000..=600000).
+    /// Timeout when waiting synchronously for a reply (`1s..=10m`; accepts humantime or ms).
     #[arg(
-        long,
-        value_name = "MS",
+        long = "timeout",
+        alias = "timeout-ms",
+        value_name = "DURATION",
         default_value_t = DEFAULT_SEND_TIMEOUT_MS,
-        value_parser = clap::value_parser!(u64).range(MIN_SEND_TIMEOUT_MS..=MAX_SEND_TIMEOUT_MS)
+        value_parser = parse_send_timeout_ms_arg
     )]
     pub timeout_ms: u64,
     /// Deliver as a mid-turn steering message.
@@ -103,6 +104,16 @@ pub struct TreeArgs {
     /// Optional filter by swarm ID.
     #[arg(long, value_name = "ID")]
     pub swarm: Option<String>,
+}
+
+fn parse_send_timeout_ms_arg(raw: &str) -> Result<u64, String> {
+    let ms = crate::commands::parse_duration_ms_arg(raw)?;
+    if !(MIN_SEND_TIMEOUT_MS..=MAX_SEND_TIMEOUT_MS).contains(&ms) {
+        return Err(format!(
+            "`--timeout` ({ms}ms) must be in {MIN_SEND_TIMEOUT_MS}..={MAX_SEND_TIMEOUT_MS}"
+        ));
+    }
+    Ok(ms)
 }
 
 /// Arguments for `epsilon digest [TARGET]` and `epsilon agent digest`.
@@ -183,7 +194,7 @@ pub enum AgentCommands {
         #[arg(value_name = "TARGET")]
         target: String,
         /// Destination mesh node label or `PeerId`.
-        #[arg(long, value_name = "NODE")]
+        #[arg(long, alias = "on", value_name = "NODE")]
         pin: String,
         /// Enforce a monotonic lease epoch fence during migration.
         #[arg(long, value_name = "N")]
@@ -266,7 +277,7 @@ pub struct AgentSpawnArgs {
     pub workspace: Option<CliWorkspaceMode>,
     /// Placement affinity node label or `PeerId`. Required for `--kind user_agent`.
     /// This does not select a remote daemon.
-    #[arg(long, value_name = "NODE")]
+    #[arg(long, alias = "on", value_name = "NODE")]
     pub pin: Option<String>,
     /// Override model identifier for the spawned agent.
     #[arg(long, value_name = "MODEL")]
