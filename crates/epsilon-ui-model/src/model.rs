@@ -58,7 +58,7 @@ use crate::state::{
 use crate::transport::{
     ActiveModal, AgentTab, ConnectionStatus, InboxFilter, InspectorTab, PlaintextJsonCodec,
     QueueTransport, SidebarFilterMode, SpawnAgentModalState, SwarmTab, ThemeMode, TransportKind,
-    UiEvent, WebAction, WebTransport, WebView,
+    UiEvent, WebTransport, WebView,
 };
 use crate::voice::{VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceTarget};
 
@@ -1735,20 +1735,13 @@ impl UiModel {
                 if let Some(ua) = self.state.user_agent.clone() {
                     let sid = ua.session_id.clone();
                     self.state.active_session_id = Some(sid.clone());
-                    let _ = self.state.dispatch_action(
-                        WebAction::OpenSession {
-                            session_id: sid.clone(),
-                        },
-                        &mut transport,
-                    );
+                    let _ = self.state.enqueue_open_session(&mut transport, sid.clone());
                     if let Some(prompt) = prompt_opt {
-                        let _ = self.state.dispatch_action(
-                            WebAction::SendPrompt {
-                                session_id: sid,
-                                text: prompt,
-                                mode: PromptMode::Normal,
-                            },
+                        let _ = self.state.enqueue_send_prompt(
                             &mut transport,
+                            sid,
+                            prompt,
+                            PromptMode::Normal,
                         );
                     }
                 } else {
@@ -1763,11 +1756,10 @@ impl UiModel {
                             .as_ref()
                             .map(|p| p.as_str().to_owned())
                             .unwrap_or_else(|| "local".to_owned());
-                        let _ = self.state.dispatch_action(
-                            WebAction::UserAgentInit {
-                                server_id,
-                                model: None,
-                            },
+                        let _ = self.state.request_user_agent_init(
+                            server_id,
+                            None,
+                            crate::state::CosInitPurpose::Launch,
                             &mut transport,
                         );
                     }
@@ -4173,9 +4165,12 @@ impl UiModel {
                     if self.state.active_modal == ActiveModal::RegisterProject {
                         self.state.active_modal = ActiveModal::None;
                     }
-                    let _ = self
-                        .state
-                        .dispatch_action(WebAction::ListProjects, &mut transport);
+                    let _ = self.state.enqueue_rpc(
+                        &mut transport,
+                        "project.list",
+                        serde_json::json!({}),
+                        crate::state::PendingRequest::ProjectList,
+                    );
                     self.state.enqueue_daemon_info(&mut transport);
                     dirty = dirty
                         .union(DirtySections::SIDEBAR_TREE)
@@ -4248,9 +4243,7 @@ impl UiModel {
                         self.onboarding.pairing.qr_utf8 = None;
                     }
                     if state_str.as_deref() == Some("completed") {
-                        let _ = self
-                            .state
-                            .dispatch_action(WebAction::ListMeshPeers, &mut transport);
+                        let _ = self.state.enqueue_list_mesh_peers(&mut transport);
                         self.state.enqueue_daemon_info(&mut transport);
                     }
                 }
@@ -4263,9 +4256,7 @@ impl UiModel {
             }
             PendingModelRpc::RespondToCard { .. } => match outcome {
                 RpcOutcome::Ok(_) => {
-                    let _ = self
-                        .state
-                        .dispatch_action(WebAction::RefreshInbox, &mut transport);
+                    let _ = self.state.enqueue_refresh_inbox(&mut transport);
                     dirty = DirtySections::INBOX.union(DirtySections::IUI);
                 }
                 RpcOutcome::Err(err) => {

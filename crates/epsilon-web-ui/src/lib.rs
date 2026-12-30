@@ -15,7 +15,6 @@ pub mod icons;
 pub mod iui_render;
 pub mod markdown;
 pub mod noise_client;
-pub mod org;
 pub mod rendezvous_crypto;
 pub mod state;
 pub mod wasm_abi;
@@ -54,7 +53,6 @@ pub use noise_client::{
     PeerRouteKind, PromotionScopeWatermark, Spake2BeginWebPairRequest, Spake2BeginWebPairResponse,
     Spake2FinishWebPairRequest, Spake2FinishWebPairResponse, WebPairIssuedBundle,
 };
-pub use org::{MAX_ORG_LINES, render_org};
 pub use rendezvous_crypto::{
     AEAD_NONCE_LEN, AEAD_TAG_LEN, AeadRendezvousCodec, ED25519_KEY_LEN, ED25519_SIGNATURE_LEN,
     MAX_NONCE_QUEUE_LEN, NonceProvider, QueuedNonceProvider, RendezvousWebTransport, SWARM_KEY_LEN,
@@ -73,8 +71,8 @@ pub use state::{
 };
 pub use transport::{
     ActiveModal, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab, PlaintextJsonCodec,
-    QueueTransport, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction,
-    WebTransport, WebView,
+    QueueTransport, SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebTransport,
+    WebView,
 };
 pub use wasm_abi::{
     ABI_ERR_CRYPTO, ABI_ERR_JSON, ABI_ERR_UNINITIALIZED, ABI_ERR_UTF8, ABI_OK, RoutedOutgoingRpc,
@@ -1041,7 +1039,7 @@ mod tests {
         assert_eq!(transport.kind(), TransportKind::EncryptedRendezvous);
         let mut state = WebUiState::new();
         state
-            .dispatch_action(WebAction::ListSessions, &mut transport)
+            .enqueue_list_sessions(&mut transport)
             .expect("enqueue");
         let wire_frames = transport.drain_outgoing_wire().expect("encode");
         assert_eq!(wire_frames.len(), 1);
@@ -3669,7 +3667,7 @@ mod tests {
 
         // 4. Subsequent `mesh.list` on the SAME connection must NOT duplicate the auto-refresh.
         paired_state
-            .dispatch_action(WebAction::ListMeshPeers, &mut paired_tx)
+            .enqueue_list_mesh_peers(&mut paired_tx)
             .expect("list mesh peers");
         let second_list = paired_tx.drain_outgoing_requests();
         paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
@@ -3699,7 +3697,7 @@ mod tests {
         );
         let _ = paired_tx.drain_outgoing_requests();
         paired_state
-            .dispatch_action(WebAction::ListMeshPeers, &mut paired_tx)
+            .enqueue_list_mesh_peers(&mut paired_tx)
             .expect("list mesh peers after reconnect");
         let after_reconnect = paired_tx.drain_outgoing_requests();
         paired_state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(
@@ -6405,16 +6403,11 @@ mod tests {
 
         // 2. Subsequent background refresh `Ok` responses (`SwarmList`, `SessionList`, `TaskList`,
         //    `InboxList`, `GatewaySnapshot`) MUST NOT wipe the error banner or inline card error.
-        let _ = state.dispatch_action(WebAction::ListSwarms, &mut transport);
-        let _ = state.dispatch_action(WebAction::ListSessions, &mut transport);
-        let _ = state.dispatch_action(WebAction::ListTasks { session_id: None }, &mut transport);
-        let _ = state.dispatch_action(WebAction::RefreshInbox, &mut transport);
-        let _ = state.dispatch_action(
-            WebAction::RefreshGateway {
-                refresh_remote: false,
-            },
-            &mut transport,
-        );
+        let _ = state.enqueue_list_swarms(&mut transport);
+        let _ = state.enqueue_list_sessions(&mut transport);
+        let _ = state.enqueue_list_tasks(&mut transport, None);
+        let _ = state.enqueue_refresh_inbox(&mut transport);
+        let _ = state.enqueue_refresh_gateway(&mut transport, false);
         let current_projection =
             serde_json::to_value(&state.inbox_projection).expect("serialize projection");
         let bg_reqs = transport.drain_outgoing_requests();
@@ -6488,8 +6481,8 @@ mod tests {
         assert!(!state.status_banner_is_error);
         assert!(state.inbox_card_errors.contains_key("card-local-q2"));
 
-        let _ = state.dispatch_action(WebAction::ListSwarms, &mut transport);
-        let _ = state.dispatch_action(WebAction::ListSessions, &mut transport);
+        let _ = state.enqueue_list_swarms(&mut transport);
+        let _ = state.enqueue_list_sessions(&mut transport);
         for req in transport.drain_outgoing_requests() {
             state.apply_server_frame(ServerFrame::Response(RpcResponse::ok(req.id, json!({}))));
         }

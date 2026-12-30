@@ -9,7 +9,6 @@ use crate::markdown::{
     allowlisted_raster_mime, build_safe_image_data_uri, highlight_code, push_escaped,
     push_escaped_attr, render_markdown, strip_ansi,
 };
-use crate::org::render_org;
 
 /// Maximum number of lines rendered in Code / PlainText / Diff previews before truncating.
 const MAX_PREVIEW_LINES: usize = 4096;
@@ -36,10 +35,25 @@ pub fn render_artifact_preview_html(
         }
         ArtifactFormatKind::Org => {
             let clean = strip_ansi(content);
-            format!(
-                r#"<div class="eps-artifact-org">{}</div>"#,
-                render_org(&clean)
-            )
+            let mut out =
+                String::from(r#"<div class="eps-artifact-org"><pre class="eps-org-pre">"#);
+            let mut lines = clean.lines();
+            for (shown, line) in lines.by_ref().take(MAX_PREVIEW_LINES).enumerate() {
+                if shown > 0 {
+                    out.push('\n');
+                }
+                push_escaped(&mut out, line);
+            }
+            out.push_str("</pre>");
+            let remaining = lines.count();
+            if remaining > 0 {
+                let _ = write!(
+                    out,
+                    r#"<div class="eps-preview-truncated">... ({remaining} more lines truncated)</div>"#
+                );
+            }
+            out.push_str("</div>");
+            out
         }
         ArtifactFormatKind::Csv => {
             let clean = strip_ansi(content);
@@ -264,7 +278,8 @@ mod tests {
             None,
         );
         assert!(org_html.contains(r#"<div class="eps-artifact-org">"#));
-        assert!(org_html.contains(r#"<span class="eps-org-todo">TODO</span>"#));
+        assert!(org_html.contains(r#"<pre class="eps-org-pre">"#));
+        assert!(org_html.contains("* TODO Review"));
         assert!(!org_html.contains("<script>"));
         assert!(!org_html.contains('\x1b'));
     }

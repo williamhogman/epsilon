@@ -17,7 +17,7 @@ use epsilon_proto::{
 use epsilon_tui::state::{DEFAULT_MODEL_LABEL, thinking_level_label};
 use epsilon_tui::{
     ActiveView, AppState, ChannelTransport, ConnectionStatus, ConnectionTarget, InputThreadGuard,
-    PromptTemplate, SessionSnapshot, SessionSummary, SwarmSnapshot, TranscriptItem, TuiAction,
+    PromptTemplate, SessionSnapshot, SessionSummary, SwarmSnapshot, TuiAction, WebTranscriptItem,
     dispatch_action, parse_thinking_level, render, run_tui_loop,
 };
 use ratatui::Terminal;
@@ -412,9 +412,9 @@ fn streaming_turn_bash_chunks_thoughts_toggle_and_no_double_count() {
     }
 
     // Exactly one AssistantTurn, one UserMessage, one BashBlock, one ImageAttachment.
-    assert_eq!(state.transcript.len(), 4);
-    assert_eq!(state.token_usage.total_tokens, 180);
-    assert_eq!(state.token_usage.cached_tokens, 40);
+    assert_eq!(state.transcript().len(), 4);
+    assert_eq!(state.token_usage().total_tokens, 180);
+    assert_eq!(state.token_usage().cached_tokens, 40);
 
     // Collapsed by default: bash stdout is hidden, thought text is hidden.
     let collapsed_render = render_to_string(&state, 100, 24);
@@ -509,8 +509,8 @@ fn reconnect_replay_deduplicates_seq_and_shows_reconnecting_banner() {
     assert!(state.apply_event(ev3));
     assert_eq!(state.active_session_last_seq(), 3);
 
-    match &state.transcript[0] {
-        TranscriptItem::AssistantTurn(turn) => assert_eq!(turn.text, "Hello world!"),
+    match &state.transcript()[0] {
+        WebTranscriptItem::AssistantTurn(turn) => assert_eq!(turn.text, "Hello world!"),
         other => panic!("expected AssistantTurn, got {other:?}"),
     }
 
@@ -546,17 +546,17 @@ fn reconnect_replay_deduplicates_seq_and_shows_reconnecting_banner() {
         },
     }));
     assert_eq!(state.active_session_last_seq(), 42);
-    assert_eq!(state.transcript.len(), 1);
+    assert_eq!(state.transcript().len(), 1);
     assert!(matches!(
-        &state.transcript[0],
-        TranscriptItem::UserMessage { text, .. } if text == "caught up after long sleep"
+        &state.transcript()[0],
+        WebTranscriptItem::UserMessage { text, .. } if text == "caught up after long sleep"
     ));
 }
 
 #[test]
 fn dual_steering_followup_and_multiline_composer_pr10() {
     let mut state = AppState::new(ConnectionTarget::Local);
-    state.active_session_id = Some(SessionId::from("sess-steer"));
+    state.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-steer"));
 
     // Multi-line editing + cursor navigation.
     type_text(&mut state, "line one");
@@ -580,7 +580,7 @@ fn dual_steering_followup_and_multiline_composer_pr10() {
     );
 
     // While busy: Enter -> FollowUp; Alt+Enter and Ctrl+S -> Steer (PR-10).
-    state.session_state = SessionState::RunningTool;
+    state.ui_model.state_mut().session_state = SessionState::RunningTool;
     type_text(&mut state, "check docs after");
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
@@ -618,14 +618,14 @@ fn dual_steering_followup_and_multiline_composer_pr10() {
             session_id: Some(SessionId::from("sess-steer")),
         }]
     );
-    state.session_state = SessionState::Idle;
+    state.ui_model.state_mut().session_state = SessionState::Idle;
     assert_eq!(state.handle_key(ctrl('c')), vec![TuiAction::Quit]);
 }
 
 #[test]
 fn slash_commands_and_prompt_templates() {
     let mut state = AppState::new(ConnectionTarget::Local);
-    state.active_session_id = Some(SessionId::from("sess-cmd"));
+    state.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-cmd"));
     state.apply_swarm_snapshot(sample_swarm_snapshot());
     state.set_prompt_templates(vec![
         PromptTemplate {
@@ -796,7 +796,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
     });
 
     // Active branch projection has e0 -> e1 -> e2b -> e3b (not e2a).
-    assert_eq!(state.transcript.len(), 4);
+    assert_eq!(state.transcript().len(), 4);
 
     // Open intra-session JSONL branches overlay via canonical `/branches` (ADR 0028).
     type_text(&mut state, "/branches");
@@ -845,7 +845,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
             new_head_id: EntryId::from("e2a"),
         },
     }));
-    assert_eq!(state.transcript.len(), 3);
+    assert_eq!(state.transcript().len(), 3);
 }
 
 #[test]
@@ -953,7 +953,7 @@ fn swarm_view_roster_board_worker_jump_and_return() {
 #[test]
 fn sessions_overlay_switching_and_render() {
     let mut state = AppState::new(ConnectionTarget::Ssh("vm-box".to_owned()));
-    state.active_session_id = Some(SessionId::from("sess-1"));
+    state.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-1"));
     state.apply_sessions_list(vec![
         SessionSummary {
             meta: sample_meta("sess-1", None, None),
@@ -1083,8 +1083,8 @@ async fn runner_loop_dispatches_rpc_streams_events_and_resubscribes_on_reconnect
         ChannelTransport::pair(ConnectionStatus::connected(target.clone()));
 
     let mut initial = AppState::new(target.clone());
-    initial.active_session_id = Some(SessionId::from("sess-run"));
-    initial.session_meta = Some(sample_meta("sess-run", None, None));
+    initial.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-run"));
+    initial.ui_model.state_mut().session_meta = Some(sample_meta("sess-run", None, None));
 
     let (input_tx, input_rx) = mpsc::unbounded_channel();
     let backend = TestBackend::new(80, 20);
@@ -1185,8 +1185,8 @@ async fn runner_loop_dispatches_rpc_streams_events_and_resubscribes_on_reconnect
     assert_eq!(final_state.active_session_last_seq(), 1);
     assert!(final_state.connection_status.is_connected());
     assert!(matches!(
-        final_state.transcript.first(),
-        Some(TranscriptItem::AssistantTurn(turn)) if turn.text == "pong from daemon"
+        final_state.transcript().first(),
+        Some(WebTranscriptItem::AssistantTurn(turn)) if turn.text == "pong from daemon"
     ));
 }
 
@@ -1362,8 +1362,8 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
         },
     }));
     assert_eq!(state.last_seq(&scope_b), 0);
-    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
-    assert_eq!(state.transcript.len(), 1);
+    assert_eq!(state.active_session_id(), Some(&sid_a));
+    assert_eq!(state.transcript().len(), 1);
     assert_eq!(state.running_task_count(), 0);
 
     // Background events for an inactive swarm must NOT advance that swarm's cursor.
@@ -1407,9 +1407,9 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
             snapshot: serde_json::to_value(&snap_b).expect("serialize snap_b"),
         },
     }));
-    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
+    assert_eq!(state.active_session_id(), Some(&sid_a));
     assert_eq!(state.last_seq(&scope_b), 0);
-    assert_eq!(state.transcript.len(), 1);
+    assert_eq!(state.transcript().len(), 1);
 
     // Malformed SnapshotCatchUp for active session A must fail closed: surface status notice and NOT advance seq.
     assert!(!state.apply_event(EventEnvelope {
@@ -1440,7 +1440,7 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
             snapshot: serde_json::to_value(&snap_b).expect("serialize mismatched snap"),
         },
     }));
-    assert_eq!(state.active_session_id.as_ref(), Some(&sid_a));
+    assert_eq!(state.active_session_id(), Some(&sid_a));
     assert_eq!(state.last_seq(&scope_a), 5);
     assert!(state.status_message.is_some());
 
@@ -1464,8 +1464,8 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
     }));
     assert_eq!(state.last_seq(&scope_b), 1);
     assert!(matches!(
-        state.transcript.first(),
-        Some(TranscriptItem::AssistantTurn(turn)) if turn.text == "now active B"
+        state.transcript().first(),
+        Some(WebTranscriptItem::AssistantTurn(turn)) if turn.text == "now active B"
     ));
 }
 
@@ -1518,11 +1518,14 @@ async fn switch_session_fails_closed_on_malformed_session_open_payload() {
 
     assert!(!should_quit);
     // Must stay on sess-a with transcript intact and visible error notice.
-    assert_eq!(state.active_session_id, Some(SessionId::from("sess-a")));
-    assert_eq!(state.transcript.len(), 1);
+    assert_eq!(
+        state.active_session_id().cloned(),
+        Some(SessionId::from("sess-a"))
+    );
+    assert_eq!(state.transcript().len(), 1);
     assert!(matches!(
-        &state.transcript[0],
-        TranscriptItem::UserMessage { text, .. } if text == "keep session A intact"
+        &state.transcript()[0],
+        WebTranscriptItem::UserMessage { text, .. } if text == "keep session A intact"
     ));
     assert!(
         state
@@ -1695,9 +1698,9 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
     }
 
     // Must have strictly 1 AssistantTurn + 1 BashBlock (no duplicate AssistantTurn!).
-    assert_eq!(state.transcript.len(), 2);
-    match &state.transcript[0] {
-        TranscriptItem::AssistantTurn(turn) => {
+    assert_eq!(state.transcript().len(), 2);
+    match &state.transcript()[0] {
+        WebTranscriptItem::AssistantTurn(turn) => {
             assert_eq!(turn.id, Some(EntryId::from("e-turn-1")));
             assert!(!turn.streaming);
             assert_eq!(turn.text, "Running tool one.");
@@ -1706,7 +1709,7 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
         }
         other => panic!("expected reconciled AssistantTurn, got {other:?}"),
     }
-    assert_eq!(state.token_usage.total_tokens, 100);
+    assert_eq!(state.token_usage().total_tokens, 100);
 
     // Order 2: TurnStarted(None) -> delta -> ToolStarted -> ToolCompleted -> TurnCompleted -> SessionEntryAppended.
     let usage2 = TokenUsage {
@@ -1799,9 +1802,9 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
         assert!(state.apply_event(ev));
     }
 
-    assert_eq!(state.transcript.len(), 4);
-    match &state.transcript[2] {
-        TranscriptItem::AssistantTurn(turn) => {
+    assert_eq!(state.transcript().len(), 4);
+    match &state.transcript()[2] {
+        WebTranscriptItem::AssistantTurn(turn) => {
             assert_eq!(turn.id, Some(EntryId::from("e-turn-2")));
             assert!(!turn.streaming);
             assert_eq!(turn.text, "Running tool two.");
@@ -1810,7 +1813,7 @@ fn reconcile_unidentified_streaming_turn_after_tool_calls_without_duplication() 
         }
         other => panic!("expected reconciled second AssistantTurn, got {other:?}"),
     }
-    assert_eq!(state.token_usage.total_tokens, 200);
+    assert_eq!(state.token_usage().total_tokens, 200);
 }
 
 #[test]
@@ -1868,8 +1871,8 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
         last_seq: 1,
         prompt_templates: vec![],
     });
-    assert_eq!(state.transcript.len(), 2);
-    let before = state.transcript.clone();
+    assert_eq!(state.transcript().len(), 2);
+    let before = state.transcript().to_vec();
 
     // BranchSwitched to an unknown head_id must record head_id without merging all branches into transcript.
     assert!(state.apply_event(EventEnvelope {
@@ -1882,10 +1885,10 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
         },
     }));
     assert_eq!(
-        state.session_meta.as_ref().and_then(|m| m.head_id.as_ref()),
+        state.session_meta().and_then(|m| m.head_id.as_ref()),
         Some(&EntryId::from("e-unknown-head"))
     );
-    assert_eq!(state.transcript, before);
+    assert_eq!(state.transcript(), before.as_slice());
 
     // Switching to a known head_id rebuilds transcript to that branch cleanly.
     assert!(state.apply_event(EventEnvelope {
@@ -1897,10 +1900,10 @@ fn branch_switched_with_unknown_head_id_preserves_transcript_without_merging_bra
             new_head_id: EntryId::from("e1a"),
         },
     }));
-    assert_eq!(state.transcript.len(), 2);
+    assert_eq!(state.transcript().len(), 2);
     assert!(matches!(
-        &state.transcript[1],
-        TranscriptItem::UserMessage { text, .. } if text == "Branch A"
+        &state.transcript()[1],
+        WebTranscriptItem::UserMessage { text, .. } if text == "Branch A"
     ));
 }
 
@@ -1911,14 +1914,14 @@ fn tui_defaults_to_gemini_4_neon_high_and_renders_xhigh_thinking() {
     assert_eq!(thinking_level_label(ThinkingLevel::XHigh), "xhigh");
 
     let mut state = AppState::new(ConnectionTarget::Local);
-    assert_eq!(state.model_config.model, "gemini-4-neon");
-    assert_eq!(state.model_config.thinking_level, ThinkingLevel::High);
+    assert_eq!(state.model_config().model, "gemini-4-neon");
+    assert_eq!(state.model_config().thinking_level, ThinkingLevel::High);
 
     let default_render = render_to_string(&state, 100, 20);
     assert!(default_render.contains("gemini-4-neon"));
     assert!(default_render.contains("think:high"));
 
-    state.model_config.thinking_level = ThinkingLevel::XHigh;
+    state.ui_model.state_mut().model_config.thinking_level = ThinkingLevel::XHigh;
     let xhigh_render = render_to_string(&state, 100, 20);
     assert!(xhigh_render.contains("think:xhigh"));
 }
@@ -1958,7 +1961,7 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
             delta: "partial reply".to_owned(),
         },
     }));
-    assert_eq!(state.session_state, SessionState::Streaming);
+    assert_eq!(state.session_state(), SessionState::Streaming);
 
     // Ignore TurnError for a different session.
     assert!(!state.apply_event(EventEnvelope {
@@ -1969,7 +1972,7 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
             message: "wrong session error".to_owned(),
         },
     }));
-    assert_eq!(state.session_state, SessionState::Streaming);
+    assert_eq!(state.session_state(), SessionState::Streaming);
 
     // Apply TurnError for active session.
     let err_msg = "Gemini model client is not configured: set GEMINI_API_KEY";
@@ -1982,22 +1985,22 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
         },
     }));
 
-    assert_eq!(state.session_state, SessionState::Idle);
+    assert_eq!(state.session_state(), SessionState::Idle);
     assert!(!state.is_busy());
     assert_eq!(
         state.status_message.as_deref(),
         Some("turn error: Gemini model client is not configured: set GEMINI_API_KEY")
     );
 
-    // Active streaming turn must be finalized (`streaming: false`), followed by `TranscriptItem::Error`.
-    assert_eq!(state.transcript.len(), 2);
+    // Active streaming turn must be finalized (`streaming: false`), followed by `WebTranscriptItem::TurnError`.
+    assert_eq!(state.transcript().len(), 2);
     assert!(matches!(
-        &state.transcript[0],
-        TranscriptItem::AssistantTurn(turn) if !turn.streaming && turn.text == "partial reply"
+        &state.transcript()[0],
+        WebTranscriptItem::AssistantTurn(turn) if !turn.streaming && turn.text == "partial reply"
     ));
     assert!(matches!(
-        &state.transcript[1],
-        TranscriptItem::Error { message } if message == err_msg
+        &state.transcript()[1],
+        WebTranscriptItem::TurnError { message } if message == err_msg
     ));
 
     // Verify rendered output contains exact error in transcript (red + bold) and status notice bar.
@@ -2042,7 +2045,7 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
             message: err_msg.to_owned(),
         },
     }));
-    assert_eq!(state.transcript.len(), 2);
+    assert_eq!(state.transcript().len(), 2);
 
     // Subsequent TurnCompleted for a later turn must NOT reconcile into the failed partial turn
     // (pending_unreconciled_turn_index was cleared by TurnError).
@@ -2056,8 +2059,8 @@ fn turn_error_finishes_streaming_sets_idle_and_renders_red_bold_transcript_and_s
         },
     }));
     assert!(matches!(
-        &state.transcript[0],
-        TranscriptItem::AssistantTurn(turn) if turn.id.is_none() && turn.text == "partial reply"
+        &state.transcript()[0],
+        WebTranscriptItem::AssistantTurn(turn) if turn.id.is_none() && turn.text == "partial reply"
     ));
 }
 
@@ -2100,7 +2103,7 @@ fn slash_server_side_tools_toggle_preserve_model_config_and_render_status_badges
         updated.cached_content.as_deref(),
         Some("cachedContents/repo-1")
     );
-    state.model_config = updated;
+    state.ui_model.state_mut().model_config = updated;
 
     // `/url-context on` enables url_context while preserving google_search.
     type_text(&mut state, "/url-context on");
@@ -2112,7 +2115,7 @@ fn slash_server_side_tools_toggle_preserve_model_config_and_render_status_badges
     assert!(updated.google_search);
     assert!(updated.url_context);
     assert!(!updated.code_execution);
-    state.model_config = updated;
+    state.ui_model.state_mut().model_config = updated;
 
     // `/code-exec on` enables code_execution.
     type_text(&mut state, "/code-exec on");
@@ -2124,7 +2127,7 @@ fn slash_server_side_tools_toggle_preserve_model_config_and_render_status_badges
     assert!(updated.google_search);
     assert!(updated.url_context);
     assert!(updated.code_execution);
-    state.model_config = updated;
+    state.ui_model.state_mut().model_config = updated;
 
     // Status bar now renders all active badges cleanly.
     let all_badges_render = render_to_string(&state, 140, 20);
@@ -2275,7 +2278,7 @@ async fn slash_models_and_bare_model_fetch_non_blocking_in_event_loop() {
         final_state.discovered_models[1].short_id(),
         "gemini-2.5-flash"
     );
-    assert!(final_state.model_config.google_search);
+    assert!(final_state.model_config().google_search);
     let status = final_state
         .status_message
         .as_deref()
@@ -2320,7 +2323,7 @@ fn slash_thinking_max_parses_emits_set_model_and_renders_status_bar() {
     assert_eq!(updated.model, "gpt-6.3-astra");
     assert_eq!(updated.thinking_level, ThinkingLevel::Max);
     assert!(updated.persistent_mode);
-    state.model_config = updated;
+    state.ui_model.state_mut().model_config = updated;
 
     let rendered = render_to_string(&state, 140, 20);
     assert!(rendered.contains("gpt-6.3-astra"), "rendered=\n{rendered}");
@@ -2384,7 +2387,7 @@ fn slash_persistent_toggles_preserves_model_fields_and_renders_badge() {
         Some("cachedContents/repo-2")
     );
     assert_eq!(state.status_message.as_deref(), Some("Persistent mode: on"));
-    state.model_config = updated.clone();
+    state.ui_model.state_mut().model_config = updated.clone();
 
     // Status bar renders `[persistent]` alongside existing tool badges.
     let active_render = render_to_string(&state, 160, 20);
@@ -2436,7 +2439,7 @@ fn slash_persistent_toggles_preserves_model_fields_and_renders_badge() {
         state.status_message.as_deref(),
         Some("Persistent mode: off")
     );
-    state.model_config = disabled;
+    state.ui_model.state_mut().model_config = disabled;
 
     // `/persistent on` explicitly re-enables persistent_mode.
     type_text(&mut state, "/persistent on");
@@ -2651,7 +2654,7 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
 
     // `lead-a` is at index 0; collapse it via Space.
     assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
-    assert!(state.collapsed_tree_nodes.contains("lead-a"));
+    assert!(state.collapsed_tree_nodes().contains("lead-a"));
 
     let collapsed_rows = state.swarm_tree_rows();
     let collapsed_names: Vec<&str> = collapsed_rows.iter().map(|r| r.name.as_str()).collect();
@@ -2670,7 +2673,7 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     state.handle_key(key(KeyCode::Down));
     // Pressing Space on a leaf node (`worker-z`) is a clean no-op.
     assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
-    assert!(!state.collapsed_tree_nodes.contains("worker-z"));
+    assert!(!state.collapsed_tree_nodes().contains("worker-z"));
 
     // Enter jumps directly to `worker-z`, and Esc returns to Swarm overlay cleanly.
     assert_eq!(
@@ -2693,15 +2696,15 @@ fn swarm_hierarchical_tree_ordering_collapse_expand_and_visible_row_jump() {
     // Move Up back to `lead-a` and expand via Right arrow (and Space re-collapses/expands).
     state.handle_key(key(KeyCode::Up));
     state.handle_key(key(KeyCode::Right));
-    assert!(!state.collapsed_tree_nodes.contains("lead-a"));
+    assert!(!state.collapsed_tree_nodes().contains("lead-a"));
     assert_eq!(state.swarm_tree_rows().len(), 5);
 
     // Left arrow collapses `lead-a` again, Space expands it back.
     state.handle_key(key(KeyCode::Left));
-    assert!(state.collapsed_tree_nodes.contains("lead-a"));
+    assert!(state.collapsed_tree_nodes().contains("lead-a"));
     assert_eq!(state.swarm_tree_rows().len(), 2);
     state.handle_key(key(KeyCode::Char(' ')));
-    assert!(!state.collapsed_tree_nodes.contains("lead-a"));
+    assert!(!state.collapsed_tree_nodes().contains("lead-a"));
     assert_eq!(state.swarm_tree_rows().len(), 5);
 }
 
@@ -2849,10 +2852,24 @@ fn project_status_bar_budget_badge_and_narrow_terminal_zero_panic_render() {
         let _ = render_to_string(&state, w, h);
 
         state.active_view = ActiveView::SwarmOverlay;
-        state.collapsed_tree_nodes.clear();
+        if let Some(key) = state.ui_model.state().active_swarm_key() {
+            state
+                .ui_model
+                .state_mut()
+                .collapsed_swarm_nodes
+                .remove(&key);
+        }
         let _ = render_to_string(&state, w, h);
 
-        state.collapsed_tree_nodes.insert("coordinator".to_owned());
+        if let Some(key) = state.ui_model.state().active_swarm_key() {
+            state
+                .ui_model
+                .state_mut()
+                .collapsed_swarm_nodes
+                .entry(key)
+                .or_default()
+                .insert("coordinator".to_owned());
+        }
         let _ = render_to_string(&state, w, h);
     }
 
@@ -3000,7 +3017,7 @@ async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() 
         .expect("run_tui_loop ok");
 
     assert!(!final_state.projects_loading);
-    assert_eq!(final_state.projects.len(), 2);
+    assert_eq!(final_state.projects().len(), 2);
     let active_proj = final_state
         .active_project
         .as_ref()
@@ -3015,7 +3032,7 @@ async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() 
     );
     assert!(!final_state.user_agent_loading);
     assert_eq!(
-        final_state.active_session_id,
+        final_state.active_session_id().cloned(),
         Some(SessionId::from("sess-ua-1"))
     );
     let status = final_state
@@ -3340,8 +3357,8 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
     for act in actions {
         assert!(!dispatch_action(&transport, &mut state, act).await);
     }
-    assert_eq!(state.pending_approvals_count, 1);
-    assert_eq!(state.inbox_approvals.len(), 1);
+    assert_eq!(state.pending_approvals_count(), 1);
+    assert_eq!(state.inbox_approvals().len(), 1);
     assert!(
         state
             .status_message
@@ -3363,7 +3380,7 @@ async fn tui_slash_inbox_approve_deny_and_promote_dispatch_exact_rpcs() {
     for act in actions {
         assert!(!dispatch_action(&transport, &mut state, act).await);
     }
-    assert_eq!(state.pending_approvals_count, 0);
+    assert_eq!(state.pending_approvals_count(), 0);
 
     type_text(&mut state, "/approve appr-1 swarm");
     let actions = state.handle_key(key(KeyCode::Enter));
@@ -4487,11 +4504,11 @@ async fn busy_reconnect_session_open_reload_clears_stuck_spinner_issue_242_bug_1
 
     input_tx.send(Event::Key(ctrl('q'))).expect("quit");
     let final_state = loop_task.await.expect("join").expect("loop ok");
-    assert_eq!(final_state.session_state, SessionState::Idle);
+    assert_eq!(final_state.session_state(), SessionState::Idle);
     assert!(!final_state.is_busy());
-    assert!(final_state.transcript.iter().any(|item| matches!(
+    assert!(final_state.transcript().iter().any(|item| matches!(
         item,
-        TranscriptItem::AssistantTurn(turn) if turn.text.contains("Build finished while disconnected!")
+        WebTranscriptItem::AssistantTurn(turn) if turn.text.contains("Build finished while disconnected!")
     )));
 }
 
@@ -4718,7 +4735,7 @@ fn tui_word_wrapped_transcript_scrolls_to_final_answer_at_80x24() {
 #[test]
 fn tui_composer_horizontally_scrolls_long_input_so_tail_and_cursor_stay_visible() {
     let mut state = AppState::new(ConnectionTarget::Local);
-    state.active_session_id = Some(SessionId::from("sess-composer"));
+    state.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-composer"));
     let long_input = format!("{}TAIL", "a".repeat(78));
     for c in long_input.chars() {
         let actions = state.handle_key(key(KeyCode::Char(c)));
@@ -4831,12 +4848,7 @@ fn slice_b_tui_slash_cos_status_badges_inbox_scope_triage_and_sealed_discuss_gua
         "updated_at_ms": 1
     }))
     .expect("sealed proj");
-    state
-        .ui_model
-        .state_mut()
-        .projects
-        .push(sealed_proj.clone());
-    state.projects.push(sealed_proj);
+    state.ui_model.state_mut().projects.push(sealed_proj);
     state.ui_model.state_mut().cos_instances.insert(
         epsilon_proto::ScopeId::from("cos.finances"),
         epsilon_proto::CosSummary {
@@ -4956,7 +4968,6 @@ fn tui_project_scoped_inbox_overlay_actions_target_filtered_card_not_unfiltered_
         }
     ]))
     .expect("projects");
-    state.projects = projects.clone();
     state.ui_model.state_mut().projects = projects;
     let snap: epsilon_proto::InboxProjectionSnapshot = serde_json::from_value(serde_json::json!({
         "items": [
@@ -5054,7 +5065,6 @@ fn tui_disabled_sealed_cos_and_offline_pinned_cos_fail_closed_on_submit_composer
         }
     ]))
     .expect("projects");
-    state.projects = projects.clone();
     state.ui_model.state_mut().projects = projects;
     state.ui_model.state_mut().cos_instances.insert(
         epsilon_proto::ScopeId::from("cos.lab"),
@@ -5081,11 +5091,12 @@ fn tui_disabled_sealed_cos_and_offline_pinned_cos_fail_closed_on_submit_composer
     .expect("mesh nodes");
 
     // 1. Start with a stale Global CoS session, then run `/cos vault` (disabled Sealed project).
-    state.active_session_id = Some(SessionId::from("sess-global-cos"));
+    state.ui_model.state_mut().active_session_id = Some(SessionId::from("sess-global-cos"));
     state.composer.set_text("/cos vault");
     let _ = state.handle_key(key(KeyCode::Enter));
     assert_eq!(
-        state.active_session_id, None,
+        state.active_session_id().cloned(),
+        None,
         "/cos <disabled> must clear stale active_session_id"
     );
 

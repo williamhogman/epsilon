@@ -99,7 +99,7 @@ pub use state::{
 pub use transport::{
     ActiveModal, AgentTab, ConnectionStatus, EnvelopeCodec, InboxFilter, InspectorTab,
     PlaintextJsonCodec, ProjectTab, QueueTransport, SidebarFilterMode, SpawnAgentModalState,
-    SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebAction, WebTransport, WebView,
+    SwarmTab, ThemeMode, TransportError, TransportKind, UiEvent, WebTransport, WebView,
 };
 pub use voice::{
     VoiceBarState, VoiceBarView, VoiceEffect, VoiceHostEvent, VoiceSessionPhase, VoiceTarget,

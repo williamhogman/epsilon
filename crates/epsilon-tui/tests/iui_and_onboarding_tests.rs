@@ -8,8 +8,8 @@ use epsilon_proto::{
     UserAgentPlacement, UserAgentRecord,
 };
 use epsilon_tui::{
-    ActiveView, AppState, AssistantTurnItem, ChannelTransport, ConnectionStatus, ConnectionTarget,
-    OnboardingFocusField, OnboardingSection, SessionSnapshot, TranscriptItem, TuiAction,
+    ActiveView, AppState, AssistantTurnView, ChannelTransport, ConnectionStatus, ConnectionTarget,
+    OnboardingFocusField, OnboardingSection, SessionSnapshot, TuiAction, WebTranscriptItem,
     dispatch_action, render,
 };
 use ratatui::Terminal;
@@ -286,7 +286,7 @@ function bump() { setCount(count + 1); }
     assert_eq!(state.iui_focus_progress(), Some((4, 5)));
 
     // 6. CRITICAL: Esc exits IUI focus WITHOUT canceling an active turn!
-    state.session_state = SessionState::Streaming;
+    state.ui_model.state_mut().session_state = SessionState::Streaming;
     let esc_actions = state.handle_key(key(KeyCode::Esc));
     assert!(
         esc_actions.is_empty(),
@@ -302,7 +302,7 @@ function bump() { setCount(count + 1); }
             session_id: Some(SessionId::from("sess-react")),
         }]
     );
-    state.session_state = SessionState::Idle;
+    state.ui_model.state_mut().session_state = SessionState::Idle;
 
     // 7. Activating FileChip opens ArtifactsOverlay cleanly!
     assert!(state.handle_key(key(KeyCode::F(6))).is_empty());
@@ -563,7 +563,7 @@ async fn onboarding_stage2_register_project_and_day1_cos_composer_auto_init() {
     ));
 
     // 2. Day-1 composer with active_session_id == None auto-initializes Chief of Staff!
-    assert!(state.active_session_id.is_none());
+    assert!(state.active_session_id().is_none());
     type_text(&mut state, "Plan my Day 1 roadmap");
     let cos_actions = state.handle_key(key(KeyCode::Enter));
     assert!(
@@ -647,7 +647,10 @@ async fn onboarding_stage2_register_project_and_day1_cos_composer_auto_init() {
     }
     drop(transport);
     server.await.expect("cos auto-init server ok");
-    assert_eq!(state.active_session_id, Some(SessionId::from("sess-cos-1")));
+    assert_eq!(
+        state.active_session_id().cloned(),
+        Some(SessionId::from("sess-cos-1"))
+    );
 }
 
 #[tokio::test]
@@ -965,8 +968,10 @@ fn iui_turn_matching_never_inherits_another_turns_block() {
 </Card>
 :::"#;
     state
+        .ui_model
+        .state_mut()
         .transcript
-        .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+        .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
             id: Some(EntryId::from("e2")),
             thought: None,
             text: turn2_msg.to_owned(),
@@ -980,8 +985,10 @@ fn iui_turn_matching_never_inherits_another_turns_block() {
 <Card title="Streaming Not Ready">
 :::"#;
     state
+        .ui_model
+        .state_mut()
         .transcript
-        .push(TranscriptItem::AssistantTurn(AssistantTurnItem {
+        .push(WebTranscriptItem::AssistantTurn(AssistantTurnView {
             id: None,
             thought: None,
             text: turn3_msg.to_owned(),
