@@ -283,20 +283,6 @@ char *epsilon_mobile_build_inbox_triage_request(const char *request_json);
  */
 char *epsilon_mobile_parse_swarm_pulse_snapshot(const char *raw_json);
 
-/**
- * Project raw Chief-of-Staff conversation entries `{messages: [...], active_status?: "..."}`.
- *
- * When `include_trace` is `false`, hides raw tool calls/stdout/stderr,
- * thinking blocks, and internal system wake-ups, collapsing them into a subtle
- * `activity_pill`. When `include_trace` is `true`, attaches bounded trace
- * entries per turn for opt-in inspection.
- *
- * Free return value with `epsilon_mobile_string_free`.
- */
-char *epsilon_mobile_parse_cos_messages(
-    const char *raw_json,
-    bool include_trace
-);
 
 /**
  * Build a crisp, bounded `user_agent.prompt` `RpcRequest` and
@@ -680,7 +666,10 @@ char *epsilon_ui_bootstrap(EpsilonUiModel *handle);
 
 /**
  * Dispatch a serialized `UiIntent` JSON object into `handle`, returning a
- * `UiUpdate` JSON envelope. Free return value with `epsilon_mobile_string_free`.
+ * `UiUpdate` JSON envelope. Includes canonical ADR 0028 `AgentTree` intents
+ * (`SelectAgentNode`, `ToggleAgentNodeCollapsed`, `SendToAgent`,
+ * `SpawnAgentNode`, `RequestAgentDigest`, `UpdateSpawnAgentModal`).
+ * Free return value with `epsilon_mobile_string_free`.
  */
 char *epsilon_ui_dispatch_intent(EpsilonUiModel *handle, const char *intent_json);
 
@@ -714,8 +703,10 @@ char *epsilon_ui_set_capabilities(
 
 /**
  * Serialize one sectional view identified by a single `DirtySections` bit
- * (`1 << 0` .. `1 << 18`, including `DIRTY_IUI = 1 << 17` and
- * `DIRTY_ONBOARDING = 1 << 18`) into `{"ok":true,"data":<SectionView>}`.
+ * (`1 << 0` .. `1 << 18`, including `DIRTY_SIDEBAR = 1 << 6` with recursive
+ * ADR 0028 `agent_tree`, `DIRTY_MODAL = 1 << 7` with `spawn_agent`,
+ * `DIRTY_SHELL = 1 << 9` with canonical `UiRoute::Agent`, `DIRTY_IUI = 1 << 17`,
+ * and `DIRTY_ONBOARDING = 1 << 18`) into `{"ok":true,"data":<SectionView>}`.
  * Free return value with `epsilon_mobile_string_free`.
  */
 char *epsilon_ui_read_section(const EpsilonUiModel *handle, uint32_t section_bit);

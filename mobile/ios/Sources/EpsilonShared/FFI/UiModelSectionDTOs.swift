@@ -413,17 +413,58 @@ public struct UiUpdateDTO: Sendable, Codable, Equatable {
 
 // MARK: - 1. ShellChromeView (shell_chrome.json)
 
+public enum AgentTabDTO: String, Sendable, Codable, Hashable, CaseIterable {
+    case chat
+    case board
+}
+
 public struct UiRouteDTO: Sendable, Codable, Equatable, Hashable {
     public let route: String
     public let peerId: String?
+    public let nodeId: String?
     public let slug: String?
     public let key: SwarmKeyDTO?
     public let tab: String?
     public let sessionId: String?
 
+    public var isAgentRoute: Bool { route == "agent" }
+    public var agentTab: AgentTabDTO? { tab.flatMap(AgentTabDTO.init(rawValue:)) }
+
+    public init(
+        route: String,
+        peerId: String? = nil,
+        nodeId: String? = nil,
+        slug: String? = nil,
+        key: SwarmKeyDTO? = nil,
+        tab: String? = nil,
+        sessionId: String? = nil
+    ) {
+        self.route = route
+        self.peerId = peerId
+        self.nodeId = nodeId
+        self.slug = slug
+        self.key = key
+        self.tab = tab
+        self.sessionId = sessionId
+    }
+
+    public static func agent(
+        nodeId: String,
+        tab: AgentTabDTO = .chat,
+        peerId: String? = nil
+    ) -> UiRouteDTO {
+        UiRouteDTO(
+            route: "agent",
+            peerId: peerId,
+            nodeId: nodeId,
+            tab: tab.rawValue
+        )
+    }
+
     enum CodingKeys: String, CodingKey {
         case route, slug, key, tab
         case peerId = "peer_id"
+        case nodeId = "node_id"
         case sessionId = "session_id"
     }
 }
@@ -664,6 +705,180 @@ public struct WebSessionSummaryDTO: Sendable, Codable, Equatable, Identifiable {
     }
 }
 
+public enum PrivacyBoundaryDTO: String, Sendable, Codable, Hashable, CaseIterable {
+    case standard
+    case ownerPrivate = "owner_private"
+    case sealed
+}
+
+public enum WorkspaceModeDTO: String, Sendable, Codable, Hashable, CaseIterable {
+    case none
+    case isolated
+    case inherit
+    case worktree
+    case fork
+}
+
+public struct AgentDispositionDTO: Sendable, Codable, Equatable, Hashable {
+    public let disposition: String
+    public let reason: JSONValue?
+    public let implicit: Bool?
+    public let summary: String?
+    public let faultClass: JSONValue?
+    public let sideEffectSafety: String?
+    public let recoverable: Bool?
+    public let faultEpoch: UInt64?
+
+    public init(
+        disposition: String,
+        reason: JSONValue? = nil,
+        implicit: Bool? = nil,
+        summary: String? = nil,
+        faultClass: JSONValue? = nil,
+        sideEffectSafety: String? = nil,
+        recoverable: Bool? = nil,
+        faultEpoch: UInt64? = nil
+    ) {
+        self.disposition = disposition
+        self.reason = reason
+        self.implicit = implicit
+        self.summary = summary
+        self.faultClass = faultClass
+        self.sideEffectSafety = sideEffectSafety
+        self.recoverable = recoverable
+        self.faultEpoch = faultEpoch
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case disposition, reason, implicit, summary, recoverable
+        case faultClass = "class"
+        case sideEffectSafety = "side_effect_safety"
+        case faultEpoch = "fault_epoch"
+    }
+}
+
+public struct AgentTreeNodeViewDTO: Sendable, Codable, Equatable, Hashable, Identifiable {
+    public let id: String
+    public let path: String
+    public let slug: String
+    public let label: String
+    public let sessionId: String
+    public let parentId: String?
+    public let project: String?
+    public let privacy: PrivacyBoundaryDTO
+    public let disposition: AgentDispositionDTO
+    public let modelId: String
+    public let workspaceMode: WorkspaceModeDTO
+    public let hasMemory: Bool
+    public let boardScopeId: String?
+    public let boardHandle: String?
+    public let pinnedNode: String?
+    public let unreadMentions: Int
+    public let depth: Int
+    public let collapsed: Bool
+    public let isActive: Bool
+    public let isRoot: Bool
+    public let isPersistent: Bool
+    public let archived: Bool
+    public let children: [AgentTreeNodeViewDTO]
+
+    public init(
+        id: String,
+        path: String,
+        slug: String,
+        label: String,
+        sessionId: String,
+        parentId: String? = nil,
+        project: String? = nil,
+        privacy: PrivacyBoundaryDTO = .standard,
+        disposition: AgentDispositionDTO,
+        modelId: String,
+        workspaceMode: WorkspaceModeDTO = .inherit,
+        hasMemory: Bool = false,
+        boardScopeId: String? = nil,
+        boardHandle: String? = nil,
+        pinnedNode: String? = nil,
+        unreadMentions: Int = 0,
+        depth: Int = 0,
+        collapsed: Bool = false,
+        isActive: Bool = false,
+        isRoot: Bool = false,
+        isPersistent: Bool = false,
+        archived: Bool = false,
+        children: [AgentTreeNodeViewDTO] = []
+    ) {
+        self.id = id
+        self.path = path
+        self.slug = slug
+        self.label = label
+        self.sessionId = sessionId
+        self.parentId = parentId
+        self.project = project
+        self.privacy = privacy
+        self.disposition = disposition
+        self.modelId = modelId
+        self.workspaceMode = workspaceMode
+        self.hasMemory = hasMemory
+        self.boardScopeId = boardScopeId
+        self.boardHandle = boardHandle
+        self.pinnedNode = pinnedNode
+        self.unreadMentions = unreadMentions
+        self.depth = depth
+        self.collapsed = collapsed
+        self.isActive = isActive
+        self.isRoot = isRoot
+        self.isPersistent = isPersistent
+        self.archived = archived
+        self.children = children
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, path, slug, label, project, privacy, disposition, depth, collapsed, archived, children
+        case sessionId = "session_id"
+        case parentId = "parent_id"
+        case modelId = "model_id"
+        case workspaceMode = "workspace_mode"
+        case hasMemory = "has_memory"
+        case boardScopeId = "board_scope_id"
+        case boardHandle = "board_handle"
+        case pinnedNode = "pinned_node"
+        case unreadMentions = "unread_mentions"
+        case isActive = "is_active"
+        case isRoot = "is_root"
+        case isPersistent = "is_persistent"
+    }
+}
+
+public struct AgentTreeSidebarViewDTO: Sendable, Codable, Equatable, Hashable {
+    public let roots: [AgentTreeNodeViewDTO]
+    public let totalNodes: Int
+    public let activeNodes: Int
+    public let unreadInboxCount: Int
+    public let selectedNodeId: String?
+
+    public init(
+        roots: [AgentTreeNodeViewDTO] = [],
+        totalNodes: Int = 0,
+        activeNodes: Int = 0,
+        unreadInboxCount: Int = 0,
+        selectedNodeId: String? = nil
+    ) {
+        self.roots = roots
+        self.totalNodes = totalNodes
+        self.activeNodes = activeNodes
+        self.unreadInboxCount = unreadInboxCount
+        self.selectedNodeId = selectedNodeId
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case roots
+        case totalNodes = "total_nodes"
+        case activeNodes = "active_nodes"
+        case unreadInboxCount = "unread_inbox_count"
+        case selectedNodeId = "selected_node_id"
+    }
+}
+
 public struct SidebarTreeViewDTO: Sendable, Codable, Equatable {
     public let userAgent: UserAgentRecord?
     public let projects: [SidebarProjectGroupDTO]
@@ -684,6 +899,51 @@ public struct SidebarTreeViewDTO: Sendable, Codable, Equatable {
     public let chiefOfStaffActive: Bool
     public let standaloneActiveSwarms: [SidebarSwarmNodeDTO]
     public let standaloneIdleSwarms: [SidebarSwarmNodeDTO]
+    public let agentTree: AgentTreeSidebarViewDTO?
+
+    public init(
+        userAgent: UserAgentRecord?,
+        projects: [SidebarProjectGroupDTO],
+        standaloneSwarms: [SidebarSwarmNodeDTO],
+        soloSessions: [WebSessionSummaryDTO],
+        reflectionSessions: [WebSessionSummaryDTO],
+        showReflections: Bool,
+        activeAgentsCount: Int,
+        inboxBadgeCount: Int,
+        meshNodesOnline: Int,
+        meshNodesTotal: Int,
+        activeProjects: [SidebarProjectGroupDTO],
+        idleProjects: [SidebarProjectGroupDTO],
+        idleProjectsCount: Int,
+        showIdleProjects: Bool,
+        filterMode: SidebarFilterModeDTO,
+        sidebarQuery: String,
+        chiefOfStaffActive: Bool,
+        standaloneActiveSwarms: [SidebarSwarmNodeDTO],
+        standaloneIdleSwarms: [SidebarSwarmNodeDTO],
+        agentTree: AgentTreeSidebarViewDTO? = nil
+    ) {
+        self.userAgent = userAgent
+        self.projects = projects
+        self.standaloneSwarms = standaloneSwarms
+        self.soloSessions = soloSessions
+        self.reflectionSessions = reflectionSessions
+        self.showReflections = showReflections
+        self.activeAgentsCount = activeAgentsCount
+        self.inboxBadgeCount = inboxBadgeCount
+        self.meshNodesOnline = meshNodesOnline
+        self.meshNodesTotal = meshNodesTotal
+        self.activeProjects = activeProjects
+        self.idleProjects = idleProjects
+        self.idleProjectsCount = idleProjectsCount
+        self.showIdleProjects = showIdleProjects
+        self.filterMode = filterMode
+        self.sidebarQuery = sidebarQuery
+        self.chiefOfStaffActive = chiefOfStaffActive
+        self.standaloneActiveSwarms = standaloneActiveSwarms
+        self.standaloneIdleSwarms = standaloneIdleSwarms
+        self.agentTree = agentTree
+    }
 
     enum CodingKeys: String, CodingKey {
         case projects
@@ -705,6 +965,7 @@ public struct SidebarTreeViewDTO: Sendable, Codable, Equatable {
         case chiefOfStaffActive = "chief_of_staff_active"
         case standaloneActiveSwarms = "standalone_active_swarms"
         case standaloneIdleSwarms = "standalone_idle_swarms"
+        case agentTree = "agent_tree"
     }
 }
 
@@ -1400,18 +1661,84 @@ public struct PaletteViewDTO: Sendable, Codable, Equatable {
 
 // MARK: - 14. ModalView (modal.json)
 
+public struct SpawnAgentModalStateDTO: Sendable, Codable, Equatable, Hashable {
+    public let parentId: String?
+    public let name: String
+    public let project: String?
+    public let workspaceMode: WorkspaceModeDTO
+    public let skills: [String]
+    public let hasMemory: Bool
+    public let privacy: PrivacyBoundaryDTO
+    public let model: String?
+    public let brief: String?
+    public let persistent: Bool
+    public let newBoard: Bool
+
+    public init(
+        parentId: String? = nil,
+        name: String = "",
+        project: String? = nil,
+        workspaceMode: WorkspaceModeDTO = .inherit,
+        skills: [String] = [],
+        hasMemory: Bool = false,
+        privacy: PrivacyBoundaryDTO = .standard,
+        model: String? = nil,
+        brief: String? = nil,
+        persistent: Bool = false,
+        newBoard: Bool = false
+    ) {
+        self.parentId = parentId
+        self.name = name
+        self.project = project
+        self.workspaceMode = workspaceMode
+        self.skills = skills
+        self.hasMemory = hasMemory
+        self.privacy = privacy
+        self.model = model
+        self.brief = brief
+        self.persistent = persistent
+        self.newBoard = newBoard
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case name, project, skills, privacy, model, brief, persistent
+        case parentId = "parent_id"
+        case workspaceMode = "workspace_mode"
+        case hasMemory = "has_memory"
+        case newBoard = "new_board"
+    }
+}
+
 public struct ModalViewDTO: Sendable, Codable, Equatable {
     public let activeModal: String
     public let slug: String
     public let tasks: [TaskInfoDTO]
     public let tasksFilter: String
     public let treeRows: [TreeNodeRowViewDTO]
+    public let spawnAgent: SpawnAgentModalStateDTO?
+
+    public init(
+        activeModal: String,
+        slug: String,
+        tasks: [TaskInfoDTO],
+        tasksFilter: String,
+        treeRows: [TreeNodeRowViewDTO],
+        spawnAgent: SpawnAgentModalStateDTO? = nil
+    ) {
+        self.activeModal = activeModal
+        self.slug = slug
+        self.tasks = tasks
+        self.tasksFilter = tasksFilter
+        self.treeRows = treeRows
+        self.spawnAgent = spawnAgent
+    }
 
     enum CodingKeys: String, CodingKey {
         case slug, tasks
         case activeModal = "active_modal"
         case tasksFilter = "tasks_filter"
         case treeRows = "tree_rows"
+        case spawnAgent = "spawn_agent"
     }
 }
 

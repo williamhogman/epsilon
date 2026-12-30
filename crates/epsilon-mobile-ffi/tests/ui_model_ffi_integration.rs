@@ -1229,3 +1229,517 @@ fn ffi_sidebar_project_first_and_org_tree_intents_roundtrip_deterministically() 
     // SAFETY: created above, freed once.
     unsafe { epsilon_ui_free(handle) };
 }
+
+#[test]
+fn agent_tree_c_abi_roundtrip_hydration_collapse_routing_and_canonical_rpcs() {
+    use epsilon_proto::{
+        AgentDisposition, AgentId, AgentNode, BoardBinding, MESH_COS_SCOPE_ID, MemberFaultCounters,
+        ModelConfig, PrivacyBoundary, ReplicationScope, ScopeId, ScopePolicy, WorkspaceMode,
+    };
+    use epsilon_ui_model::{ActiveModal, AgentTab, SpawnAgentModalState};
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_node(
+        id: &str,
+        slug: &str,
+        parent_id: Option<&str>,
+        session_id: &str,
+        label: &str,
+        project: Option<&str>,
+        privacy: PrivacyBoundary,
+        disposition: AgentDisposition,
+    ) -> AgentNode {
+        AgentNode {
+            id: AgentId::new(id).expect("valid agent id"),
+            slug: slug.to_owned(),
+            parent_id: parent_id.map(|p| AgentId::new(p).expect("valid parent id")),
+            session_id: SessionId::from(session_id),
+            label: label.to_owned(),
+            project: project.map(ProjectSlug::from),
+            privacy,
+            replication: if privacy == PrivacyBoundary::Sealed {
+                ReplicationScope::OwnerDevicesOnly
+            } else {
+                ReplicationScope::MeshWide
+            },
+            single_voice: false,
+            policy: ScopePolicy::default(),
+            model: ModelConfig::new("gemini-4-neon"),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: format!("/srv/{slug}"),
+            branch: None,
+            direnv_mode: None,
+            shared_cached_content: None,
+            has_memory: false,
+            boot_skills: Vec::new(),
+            board: None,
+            disposition,
+            dispatch_epoch: 0,
+            fault_counters: MemberFaultCounters::default(),
+            ephemeral: false,
+            enabled: true,
+            archived: false,
+            archived_at_ms: None,
+            provenance: None,
+            pinned_node: None,
+            lease_epoch: 0,
+            remote_dispatched: false,
+            created_at_ms: 100,
+            updated_at_ms: 200,
+        }
+    }
+
+    let handle = create_model(SurfaceCapabilities::ios(), 1_700_000_000_000);
+
+    // 1. Trigger RefreshAgents and correlate the emitted `agent.tree` RPC request.
+    let refresh = dispatch_intent(handle, &UiIntent::Ui(UiEvent::RefreshAgents));
+    let tree_rpc_id = refresh["effects"]
+        .as_array()
+        .expect("effects array")
+        .iter()
+        .find(|e| e["effect"] == "rpc_call" && e["method"] == "agent.tree")
+        .and_then(|e| e["id"].as_u64())
+        .expect("RefreshAgents must emit agent.tree RPC call");
+
+    // 2. Feed PR 2 `agent.tree` "nodes" response across C-ABI (`/` -> `/epsilon` -> `/epsilon/worker-1`
+    //    plus a `Sealed` `/finances` subtree).
+    let mut root = make_node(
+        MESH_COS_SCOPE_ID,
+        "root",
+        None,
+        "sess-root",
+        "Chief of Staff",
+        None,
+        PrivacyBoundary::Standard,
+        AgentDisposition::Idle {
+            implicit: false,
+            summary: None,
+        },
+    );
+    root.has_memory = true;
+    root.policy.persistent = Some(true);
+
+    let mut eps_cos = make_node(
+        "cos.epsilon",
+        "epsilon",
+        Some(MESH_COS_SCOPE_ID),
+        "sess-cos-epsilon",
+        "Epsilon CoS",
+        Some("epsilon"),
+        PrivacyBoundary::Standard,
+        AgentDisposition::Working,
+    );
+    eps_cos.has_memory = true;
+    eps_cos.policy.persistent = Some(true);
+
+    let mut worker = make_node(
+        "eps.worker-1",
+        "worker-1",
+        Some("cos.epsilon"),
+        "sess-worker-1",
+        "Worker 1",
+        Some("epsilon"),
+        PrivacyBoundary::Standard,
+        AgentDisposition::Working,
+    );
+    worker.board = Some(BoardBinding {
+        board_scope_id: ScopeId::new("sw-eps").unwrap(),
+        handle: "worker-1".to_owned(),
+        last_board_seq: 7,
+    });
+
+    let mut sealed_fin = make_node(
+        "cos.finances",
+        "finances",
+        Some(MESH_COS_SCOPE_ID),
+        "sess-cos-finances",
+        "Finances CoS",
+        Some("finances"),
+        PrivacyBoundary::Sealed,
+        AgentDisposition::Idle {
+            implicit: false,
+            summary: Some("Private ledger".to_owned()),
+        },
+    );
+    sealed_fin.has_memory = true;
+
+    let hydrate_update = apply_wire(
+        handle,
+        &UiWireInput::ServerFrame {
+            peer_id: None,
+            frame: ServerFrame::Response(RpcResponse::ok(
+                RpcId::from(tree_rpc_id),
+                json!({
+                    "roots": [],
+                    "total": 4,
+                    "nodes": [
+                        { "path": "/", "node": root },
+                        { "path": "/epsilon", "node": eps_cos },
+                        { "path": "/epsilon/worker-1", "node": worker },
+                        { "path": "/finances", "node": sealed_fin },
+                    ],
+                }),
+            )),
+        },
+    );
+    assert_ne!(
+        hydrate_update["dirty"].as_u64().unwrap() as u32 & DIRTY_SIDEBAR,
+        0,
+        "agent.tree hydration must dirty DIRTY_SIDEBAR"
+    );
+
+    // 3. Read `sidebar_tree` section JSON and verify recursive `agent_tree.roots` + Sealed badge.
+    let sb = read_section(handle, DIRTY_SIDEBAR);
+    let tree = &sb["agent_tree"];
+    assert_eq!(tree["total_nodes"], json!(4));
+    assert_eq!(tree["active_nodes"], json!(2));
+    let roots = tree["roots"].as_array().expect("agent_tree.roots array");
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["id"], json!(MESH_COS_SCOPE_ID));
+    assert_eq!(roots[0]["path"], json!("/"));
+    assert_eq!(roots[0]["is_root"], json!(true));
+    assert_eq!(roots[0]["depth"], json!(0));
+
+    let root_children = roots[0]["children"].as_array().expect("root children");
+    assert_eq!(root_children.len(), 2);
+    // Active `/epsilon` sorts before idle `/finances`.
+    let eps_view = &root_children[0];
+    assert_eq!(eps_view["id"], json!("cos.epsilon"));
+    assert_eq!(eps_view["path"], json!("/epsilon"));
+    assert_eq!(eps_view["depth"], json!(1));
+    assert_eq!(eps_view["is_active"], json!(true));
+    assert_eq!(eps_view["collapsed"], json!(false));
+    assert_eq!(eps_view["privacy"], json!("standard"));
+
+    let eps_children = eps_view["children"].as_array().expect("epsilon children");
+    assert_eq!(eps_children.len(), 1);
+    assert_eq!(eps_children[0]["id"], json!("eps.worker-1"));
+    assert_eq!(eps_children[0]["path"], json!("/epsilon/worker-1"));
+    assert_eq!(eps_children[0]["depth"], json!(2));
+    assert_eq!(eps_children[0]["board_scope_id"], json!("sw-eps"));
+    assert_eq!(eps_children[0]["board_handle"], json!("worker-1"));
+
+    let fin_view = &root_children[1];
+    assert_eq!(fin_view["id"], json!("cos.finances"));
+    assert_eq!(fin_view["path"], json!("/finances"));
+    assert_eq!(fin_view["privacy"], json!("sealed"));
+    assert_eq!(fin_view["disposition"]["disposition"], json!("idle"));
+
+    // 4. Toggle collapse on `/epsilon` via `ToggleAgentNodeCollapsed` and verify round-trip.
+    let collapse_u = dispatch_intent(
+        handle,
+        &UiIntent::ToggleAgentNodeCollapsed {
+            node_id: AgentId::new("cos.epsilon").unwrap(),
+        },
+    );
+    assert_ne!(
+        collapse_u["dirty"].as_u64().unwrap() as u32 & DIRTY_SIDEBAR,
+        0
+    );
+    let sb_collapsed = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(
+        sb_collapsed["agent_tree"]["roots"][0]["children"][0]["collapsed"],
+        json!(true)
+    );
+
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::ToggleAgentNodeCollapsed {
+            node_id: AgentId::new("cos.epsilon").unwrap(),
+        },
+    );
+    let sb_expanded = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(
+        sb_expanded["agent_tree"]["roots"][0]["children"][0]["collapsed"],
+        json!(false)
+    );
+
+    // 5. Select `/epsilon/worker-1` on Board tab -> verify canonical `UiRoute::Agent` + `selected_node_id`.
+    let sel_u = dispatch_intent(
+        handle,
+        &UiIntent::SelectAgentNode {
+            node_id: AgentId::new("eps.worker-1").unwrap(),
+            tab: Some(AgentTab::Board),
+        },
+    );
+    assert_ne!(sel_u["dirty"].as_u64().unwrap() as u32 & DIRTY_SHELL, 0);
+    let shell = read_section(handle, DIRTY_SHELL);
+    assert_eq!(shell["route"]["route"], json!("agent"));
+    assert_eq!(shell["route"]["node_id"], json!("eps.worker-1"));
+    assert_eq!(shell["route"]["tab"], json!("board"));
+    let sb_selected = read_section(handle, DIRTY_SIDEBAR);
+    assert_eq!(
+        sb_selected["agent_tree"]["selected_node_id"],
+        json!("eps.worker-1")
+    );
+
+    // 6. Open & update `SpawnAgent` modal -> verify `DIRTY_MODAL` exposes `spawn_agent`.
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::Ui(UiEvent::OpenModal {
+            modal: ActiveModal::SpawnAgent,
+            project: Some("epsilon".to_owned()),
+        }),
+    );
+    let _ = dispatch_intent(
+        handle,
+        &UiIntent::UpdateSpawnAgentModal {
+            form: SpawnAgentModalState {
+                parent_id: Some("/epsilon".to_owned()),
+                name: "worker-2".to_owned(),
+                project: Some(ProjectSlug::from("epsilon")),
+                workspace_mode: WorkspaceMode::Worktree,
+                skills: vec!["rust".to_owned()],
+                has_memory: true,
+                privacy: PrivacyBoundary::OwnerPrivate,
+                model: Some("gemini-4-neon".to_owned()),
+                brief: Some("Verify PR 6".to_owned()),
+                persistent: false,
+                new_board: true,
+            },
+        },
+    );
+    let modal = read_section(handle, DIRTY_MODAL);
+    assert_eq!(modal["active_modal"], json!("spawn_agent"));
+    assert_eq!(modal["spawn_agent"]["parent_id"], json!("/epsilon"));
+    assert_eq!(modal["spawn_agent"]["name"], json!("worker-2"));
+    assert_eq!(modal["spawn_agent"]["project"], json!("epsilon"));
+    assert_eq!(modal["spawn_agent"]["workspace_mode"], json!("worktree"));
+    assert_eq!(modal["spawn_agent"]["skills"], json!(["rust"]));
+    assert_eq!(modal["spawn_agent"]["has_memory"], json!(true));
+    assert_eq!(modal["spawn_agent"]["privacy"], json!("owner_private"));
+    assert_eq!(modal["spawn_agent"]["new_board"], json!(true));
+
+    // 7. Dispatch `SendToAgent` -> emits canonical `agent.send` RPC effect.
+    let send_u = dispatch_intent(
+        handle,
+        &UiIntent::SendToAgent {
+            target: "/epsilon/worker-1".to_owned(),
+            prompt: "Run cargo nextest".to_owned(),
+            mode: Some("steer".to_owned()),
+            wait: false,
+        },
+    );
+    let send_rpc = send_u["effects"]
+        .as_array()
+        .expect("send effects")
+        .iter()
+        .find(|e| e["effect"] == "rpc_call" && e["method"] == "agent.send")
+        .expect("SendToAgent must emit canonical agent.send RPC effect");
+    assert_eq!(send_rpc["params"]["target"], json!("/epsilon/worker-1"));
+    assert_eq!(send_rpc["params"]["prompt"], json!("Run cargo nextest"));
+    assert_eq!(send_rpc["params"]["mode"], json!("steer"));
+    assert_eq!(send_rpc["params"]["wait"], json!(false));
+
+    // 8. Dispatch `SpawnAgentNode` -> emits canonical `agent.spawn` RPC effect with `parent`.
+    let spawn_u = dispatch_intent(
+        handle,
+        &UiIntent::SpawnAgentNode {
+            parent: Some("/epsilon".to_owned()),
+            name: "worker-2".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            workspace_mode: WorkspaceMode::Worktree,
+            skills: vec!["rust".to_owned()],
+            has_memory: true,
+            privacy: PrivacyBoundary::OwnerPrivate,
+            model: Some("gemini-4-neon".to_owned()),
+            brief: Some("Verify PR 6".to_owned()),
+            persistent: false,
+            new_board: true,
+        },
+    );
+    let spawn_rpc = spawn_u["effects"]
+        .as_array()
+        .expect("spawn effects")
+        .iter()
+        .find(|e| e["effect"] == "rpc_call" && e["method"] == "agent.spawn")
+        .expect("SpawnAgentNode must emit canonical agent.spawn RPC effect");
+    assert_eq!(spawn_rpc["params"]["parent"], json!("/epsilon"));
+    assert_eq!(spawn_rpc["params"]["name"], json!("worker-2"));
+    assert_eq!(spawn_rpc["params"]["project"], json!("epsilon"));
+    assert_eq!(spawn_rpc["params"]["workspace_mode"], json!("worktree"));
+    assert_eq!(spawn_rpc["params"]["privacy"], json!("owner_private"));
+    assert_eq!(spawn_rpc["params"]["has_memory"], json!(true));
+    assert_eq!(spawn_rpc["params"]["new_board"], json!(true));
+
+    // 9. Dispatch `RequestAgentDigest` -> emits canonical `agent.digest` RPC effect.
+    let digest_u = dispatch_intent(
+        handle,
+        &UiIntent::RequestAgentDigest {
+            target: Some("/epsilon".to_owned()),
+            project: Some(ProjectSlug::from("epsilon")),
+        },
+    );
+    let digest_rpc = digest_u["effects"]
+        .as_array()
+        .expect("digest effects")
+        .iter()
+        .find(|e| e["effect"] == "rpc_call" && e["method"] == "agent.digest")
+        .expect("RequestAgentDigest must emit canonical agent.digest RPC effect");
+    assert_eq!(digest_rpc["params"]["target"], json!("/epsilon"));
+    assert_eq!(digest_rpc["params"]["project"], json!("epsilon"));
+
+    // 10. NULL-pointer & malformed JSON fail-closed checks on ADR 0028 intent dispatch paths.
+    let null_intent = take_json(unsafe { epsilon_ui_dispatch_intent(handle, ptr::null()) });
+    assert_eq!(null_intent["ok"], false);
+    assert_eq!(null_intent["error"]["code"], "null_pointer");
+
+    let valid_send_json =
+        cstr(r#"{"intent":"send_to_agent","target":"/epsilon","prompt":"hi","wait":false}"#);
+    let null_handle =
+        take_json(unsafe { epsilon_ui_dispatch_intent(ptr::null_mut(), valid_send_json.as_ptr()) });
+    assert_eq!(null_handle["ok"], false);
+    assert_eq!(null_handle["error"]["code"], "null_pointer");
+
+    for bad_payload in [
+        r#"{"intent":"send_to_agent","target":"/epsilon"}"#, // missing required `prompt`
+        r#"{"intent":"select_agent_node"}"#,                 // missing required `node_id`
+        r#"{"intent":"spawn_agent_node","name":"w","privacy":"bogus_privacy"}"#, // invalid enum
+        r#"{"intent":"toggle_agent_node_collapsed","node_id":123}"#, // wrong type
+        "{truncated",
+    ] {
+        let c_bad = cstr(bad_payload);
+        // SAFETY: live handle & valid C string.
+        let res = take_json(unsafe { epsilon_ui_dispatch_intent(handle, c_bad.as_ptr()) });
+        assert_eq!(res["ok"], false, "expected fail-closed for {bad_payload}");
+        assert_eq!(
+            res["error"]["code"], "invalid_json",
+            "expected invalid_json for {bad_payload}: {res}"
+        );
+    }
+
+    // SAFETY: created above, freed once.
+    unsafe { epsilon_ui_free(handle) };
+}
+
+#[test]
+fn agent_tree_swift_dto_coding_keys_match_rust_wire_format() {
+    use epsilon_proto::{
+        AgentDisposition, AgentId, MESH_COS_SCOPE_ID, PrivacyBoundary, ScopeId, WorkspaceMode,
+    };
+    use epsilon_ui_model::{
+        AgentTab, AgentTreeNodeView, AgentTreeSidebarView, SpawnAgentModalState, UiRoute,
+    };
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
+    let swift_dtos = std::fs::read_to_string(
+        repo_root.join("mobile/ios/Sources/EpsilonShared/FFI/UiModelSectionDTOs.swift"),
+    )
+    .expect("read UiModelSectionDTOs.swift");
+    let swift_bridge = std::fs::read_to_string(
+        repo_root.join("mobile/ios/Sources/EpsilonShared/FFI/UiModelFFIBridge.swift"),
+    )
+    .expect("read UiModelFFIBridge.swift");
+
+    // Verify all expected Swift DTO symbols exist.
+    for symbol in [
+        "public enum AgentTabDTO",
+        "public enum PrivacyBoundaryDTO",
+        "public enum WorkspaceModeDTO",
+        "public struct AgentDispositionDTO",
+        "public struct AgentTreeNodeViewDTO",
+        "public struct AgentTreeSidebarViewDTO",
+        "public struct SpawnAgentModalStateDTO",
+        "case agentTree = \"agent_tree\"",
+        "case spawnAgent = \"spawn_agent\"",
+        "case nodeId = \"node_id\"",
+    ] {
+        assert!(
+            swift_dtos.contains(symbol),
+            "UiModelSectionDTOs.swift must declare `{symbol}`"
+        );
+    }
+    assert!(
+        swift_bridge.contains("func readAgentTree()"),
+        "UiModelFFIBridge.swift must expose `readAgentTree()` helper"
+    );
+
+    // Mechanically verify every serialized JSON key of Rust's PR 4 wire structs is represented in
+    // Swift's `UiModelSectionDTOs.swift` CodingKeys (either as `"snake_case"` or `case ident`).
+    let node_sample = AgentTreeNodeView {
+        id: AgentId::new("cos.epsilon").unwrap(),
+        path: "/epsilon".to_owned(),
+        slug: "epsilon".to_owned(),
+        label: "Epsilon".to_owned(),
+        session_id: SessionId::from("sess-1"),
+        parent_id: Some(AgentId::new(MESH_COS_SCOPE_ID).unwrap()),
+        project: Some(ProjectSlug::from("epsilon")),
+        privacy: PrivacyBoundary::Sealed,
+        disposition: AgentDisposition::Idle {
+            implicit: false,
+            summary: Some("ok".to_owned()),
+        },
+        model_id: "gemini-4-neon".to_owned(),
+        workspace_mode: WorkspaceMode::Worktree,
+        has_memory: true,
+        board_scope_id: Some(ScopeId::new("sw-1").unwrap()),
+        board_handle: Some("coordinator".to_owned()),
+        pinned_node: Some(epsilon_proto::PeerId::from("a".repeat(64))),
+        unread_mentions: 2,
+        depth: 1,
+        collapsed: false,
+        is_active: true,
+        is_root: false,
+        is_persistent: true,
+        archived: false,
+        children: Vec::new(),
+    };
+    let sidebar_sample = AgentTreeSidebarView {
+        roots: vec![node_sample.clone()],
+        total_nodes: 1,
+        active_nodes: 1,
+        unread_inbox_count: 0,
+        selected_node_id: Some(AgentId::new("cos.epsilon").unwrap()),
+    };
+    let modal_sample = SpawnAgentModalState {
+        parent_id: Some("/epsilon".to_owned()),
+        name: "worker-1".to_owned(),
+        project: Some(ProjectSlug::from("epsilon")),
+        workspace_mode: WorkspaceMode::Worktree,
+        skills: vec!["rust".to_owned()],
+        has_memory: true,
+        privacy: PrivacyBoundary::OwnerPrivate,
+        model: Some("gemini-4-neon".to_owned()),
+        brief: Some("brief".to_owned()),
+        persistent: true,
+        new_board: true,
+    };
+    let route_sample = UiRoute::Agent {
+        peer_id: Some(epsilon_proto::PeerId::from("b".repeat(64))),
+        node_id: AgentId::new("cos.epsilon").unwrap(),
+        tab: AgentTab::Board,
+    };
+
+    for (label, val) in [
+        (
+            "AgentTreeNodeView",
+            serde_json::to_value(&node_sample).unwrap(),
+        ),
+        (
+            "AgentTreeSidebarView",
+            serde_json::to_value(&sidebar_sample).unwrap(),
+        ),
+        (
+            "SpawnAgentModalState",
+            serde_json::to_value(&modal_sample).unwrap(),
+        ),
+        (
+            "UiRoute::Agent",
+            serde_json::to_value(&route_sample).unwrap(),
+        ),
+    ] {
+        let obj = val.as_object().expect("JSON object");
+        for key in obj.keys() {
+            let quoted = format!("\"{key}\"");
+            let bare_case = format!(" {key}");
+            assert!(
+                swift_dtos.contains(&quoted) || swift_dtos.contains(&bare_case),
+                "Swift UiModelSectionDTOs.swift is missing wire key `{key}` from Rust `{label}`"
+            );
+        }
+    }
+}
