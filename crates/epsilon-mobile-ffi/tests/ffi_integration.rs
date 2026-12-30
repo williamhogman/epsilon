@@ -23,21 +23,19 @@ use epsilon_mobile_ffi::{
     epsilon_mobile_client_export_seed_hex, epsilon_mobile_client_open_envelope,
     epsilon_mobile_client_owner_identity, epsilon_mobile_client_pairing_info,
     epsilon_mobile_client_seal_envelope, epsilon_mobile_client_sign_approval,
-    epsilon_mobile_handle_free, epsilon_mobile_parse_cos_messages,
-    epsilon_mobile_parse_inbox_snapshot, epsilon_mobile_parse_pairing_uri,
-    epsilon_mobile_parse_swarm_pulse_snapshot, epsilon_mobile_secret_string_free,
-    epsilon_mobile_string_free, epsilon_mobile_verify_approval,
+    epsilon_mobile_handle_free, epsilon_mobile_parse_inbox_snapshot,
+    epsilon_mobile_parse_pairing_uri, epsilon_mobile_parse_swarm_pulse_snapshot,
+    epsilon_mobile_secret_string_free, epsilon_mobile_string_free, epsilon_mobile_verify_approval,
 };
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, AssistantPart, Card, CardChoice, CardKind, CardLifecycleState,
-    CardResponse, CardTriageOp, CoreTool, CrossNodeBudgetSummary, EntryId, EntryKind,
-    GatewayNodeSnapshot, InboxItem, InboxItemKind, InboxProjectionItem, InboxProjectionSnapshot,
-    InboxTier, MAX_CARD_BODY_BYTES, MAX_MOBILE_APPROVAL_TTL_MS, MOBILE_PAIRING_BUNDLE_VERSION,
-    MemberState, MeshGatewaySnapshot, MobilePairingBundle, MobileRendezvousMessage, ModelConfig,
-    NodeCapabilities, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, PromptMode,
-    ReflectionPolicy, RemoteDispatchOp, RemoteDispatchRequest, RendezvousEnvelope, RpcRequest,
-    SessionEntry, SessionId, SignedMobileApprovalDecision, SwarmId, SwarmMember, SwarmRoster,
-    SystemNoticeKind, ToolCall, ToolResult, WorkspaceMode,
+    ApprovalRecord, ApprovalStatus, Card, CardChoice, CardKind, CardLifecycleState, CardResponse,
+    CardTriageOp, CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxItem, InboxItemKind,
+    InboxProjectionItem, InboxProjectionSnapshot, InboxTier, MAX_CARD_BODY_BYTES,
+    MAX_MOBILE_APPROVAL_TTL_MS, MOBILE_PAIRING_BUNDLE_VERSION, MemberState, MeshGatewaySnapshot,
+    MobilePairingBundle, MobileRendezvousMessage, ModelConfig, NodeCapabilities, NodeTrustTier,
+    PeerId, ProjectRecord, ProjectSlug, ReflectionPolicy, RemoteDispatchOp, RemoteDispatchRequest,
+    RendezvousEnvelope, RpcRequest, SessionId, SignedMobileApprovalDecision, SwarmId, SwarmMember,
+    SwarmRoster, WorkspaceMode,
 };
 use serde_json::{Value, json};
 
@@ -186,7 +184,6 @@ fn null_pointers_invalid_utf8_and_oversized_inputs_fail_closed_without_panics() 
         unsafe { epsilon_mobile_build_card_response_payload(ptr::null()) },
         unsafe { epsilon_mobile_build_inbox_triage_request(ptr::null()) },
         unsafe { epsilon_mobile_parse_swarm_pulse_snapshot(ptr::null()) },
-        unsafe { epsilon_mobile_parse_cos_messages(ptr::null(), false) },
         unsafe { epsilon_mobile_build_cos_card_handoff_request(ptr::null()) },
     ];
     for ptr in null_cases {
@@ -1135,153 +1132,6 @@ fn swarm_pulse_strips_raw_hex_peer_ids_from_all_display_fields() {
 }
 
 #[test]
-fn cos_messages_hides_trace_by_default_and_exposes_bounded_trace_when_enabled() {
-    let entries = vec![
-        serde_json::to_value(SessionEntry {
-            id: EntryId::from("e1"),
-            parent_id: None,
-            ts_ms: 1000,
-            kind: EntryKind::UserMessage {
-                text: "Check the workspace status".to_owned(),
-                mode: PromptMode::Normal,
-
-                from: None,
-                delegated_by: None,
-            },
-            idempotency_key: None,
-        })
-        .expect("e1"),
-        serde_json::to_value(SessionEntry {
-            id: EntryId::from("e2"),
-            parent_id: Some(EntryId::from("e1")),
-            ts_ms: 1010,
-            kind: EntryKind::AssistantTurn {
-                parts: vec![
-                    AssistantPart::Thought {
-                        text: "Secret verbose chain of thought".to_owned(),
-                        thought_signature: None,
-                    },
-                    AssistantPart::ToolCall(ToolCall {
-                        id: "tc-1".to_owned(),
-                        tool: CoreTool::Bash,
-                        arguments: json!({"command": "git status -sb"}),
-                        thought_signature: None,
-                    }),
-                ],
-                usage: None,
-                finish_reason: None,
-            },
-            idempotency_key: None,
-        })
-        .expect("e2"),
-        serde_json::to_value(SessionEntry {
-            id: EntryId::from("e3"),
-            parent_id: Some(EntryId::from("e2")),
-            ts_ms: 1020,
-            kind: EntryKind::ToolResult(ToolResult {
-                call_id: "tc-1".to_owned(),
-                tool: CoreTool::Bash,
-                output: "raw stdout noise: ## main".to_owned(),
-                is_error: false,
-                skipped: false,
-                exit_code: Some(0),
-                spilled_log_path: None,
-                task_id: None,
-                image: None,
-            }),
-            idempotency_key: None,
-        })
-        .expect("e3"),
-        serde_json::to_value(SessionEntry {
-            id: EntryId::from("e4"),
-            parent_id: Some(EntryId::from("e3")),
-            ts_ms: 1025,
-            kind: EntryKind::SystemNotice {
-                kind: SystemNoticeKind::SwarmMention,
-                source: "swarm-wake".to_owned(),
-                body: "internal wake-up payload".to_owned(),
-                metadata: BTreeMap::new(),
-            },
-            idempotency_key: None,
-        })
-        .expect("e4"),
-        serde_json::to_value(SessionEntry {
-            id: EntryId::from("e5"),
-            parent_id: Some(EntryId::from("e4")),
-            ts_ms: 1030,
-            kind: EntryKind::AssistantTurn {
-                parts: vec![AssistantPart::Text {
-                    text: "Everything is clean on main.".to_owned(),
-                    thought_signature: None,
-                }],
-                usage: None,
-                finish_reason: Some("STOP".to_owned()),
-            },
-            idempotency_key: None,
-        })
-        .expect("e5"),
-    ];
-
-    let raw = json!({ "messages": entries }).to_string();
-    let c_raw = cstr(&raw);
-
-    // Default `[D77]` (`include_trace = false`): hides thought/tool/stdout/system noise!
-    // SAFETY: valid C string.
-    let calm = take_json(unsafe { epsilon_mobile_parse_cos_messages(c_raw.as_ptr(), false) });
-    assert_eq!(calm["ok"], true);
-    assert_eq!(calm["data"]["include_trace"], false);
-    assert_eq!(calm["data"]["activity_pill"], "Completed in 4 steps");
-    assert_eq!(calm["data"]["hidden_step_count"], 4);
-
-    let calm_str = calm.to_string();
-    assert!(!calm_str.contains("Secret verbose chain of thought"));
-    assert!(!calm_str.contains("raw stdout noise"));
-    assert!(!calm_str.contains("internal wake-up payload"));
-
-    let msgs = calm["data"]["messages"].as_array().expect("messages");
-    assert_eq!(msgs.len(), 2);
-    assert_eq!(msgs[0]["role"], "user");
-    assert_eq!(msgs[0]["text"], "Check the workspace status");
-    assert_eq!(msgs[1]["role"], "assistant");
-    assert_eq!(msgs[1]["text"], "Everything is clean on main.");
-    assert_eq!(msgs[1]["step_count"], 4);
-    assert_eq!(msgs[1]["trace"].as_array().expect("trace").len(), 0);
-
-    // Opt-in (`include_trace = true`): exposes bounded trace entries on the assistant turn.
-    // SAFETY: valid C string.
-    let detailed = take_json(unsafe { epsilon_mobile_parse_cos_messages(c_raw.as_ptr(), true) });
-    assert_eq!(detailed["ok"], true);
-    assert_eq!(detailed["data"]["include_trace"], true);
-    let trace = detailed["data"]["messages"][1]["trace"]
-        .as_array()
-        .expect("trace entries");
-    assert_eq!(trace.len(), 4);
-    assert_eq!(trace[0]["kind"], "thought");
-    assert_eq!(trace[1]["kind"], "tool_call");
-    assert_eq!(trace[2]["kind"], "tool_result");
-    assert_eq!(trace[3]["kind"], "system_notice");
-
-    // Active trailing work without final text produces `"Working..."` pill.
-    let working_raw = json!({
-        "messages": [
-            {"role": "user", "text": "Run tests", "ts_ms": 10},
-            {"role": "tool_call", "tool_name": "bash", "text": "cargo nextest", "ts_ms": 11}
-        ]
-    })
-    .to_string();
-    let c_working = cstr(&working_raw);
-    // SAFETY: valid C string.
-    let working =
-        take_json(unsafe { epsilon_mobile_parse_cos_messages(c_working.as_ptr(), false) });
-    assert_eq!(working["ok"], true);
-    assert_eq!(working["data"]["activity_pill"], "Working...");
-    assert_eq!(
-        working["data"]["messages"].as_array().expect("msgs").len(),
-        1
-    );
-}
-
-#[test]
 fn cos_card_handoff_builder_emits_bounded_user_agent_prompt_rpc() {
     let req = json!({
         "request_id": "handoff-1",
@@ -1367,48 +1217,7 @@ fn sample_approval_record(
 }
 
 #[test]
-fn cos_trace_and_swarm_pulse_enforce_strict_bounds_and_utf8_safe_truncation() {
-    // 40 tool steps before an assistant message: trace is capped at 32 entries and multibyte UTF-8
-    // summaries are truncated cleanly without panicking.
-    let mut msgs = Vec::new();
-    let long_utf8 = "€".repeat(300); // 900 bytes, 3-byte UTF-8 chars
-    for i in 0..40u64 {
-        msgs.push(json!({
-            "role": "tool_result",
-            "tool_name": "bash",
-            "text": long_utf8,
-            "ts_ms": 100 + i
-        }));
-    }
-    msgs.push(json!({
-        "role": "assistant",
-        "text": "Done.",
-        "ts_ms": 200
-    }));
-    let c_raw = cstr(&json!({"messages": msgs}).to_string());
-    // SAFETY: valid C string.
-    let res = take_json(unsafe { epsilon_mobile_parse_cos_messages(c_raw.as_ptr(), true) });
-    assert_eq!(res["ok"], true);
-    assert_eq!(res["data"]["hidden_step_count"], 40);
-    let trace = res["data"]["messages"][0]["trace"]
-        .as_array()
-        .expect("trace");
-    assert_eq!(trace.len(), 32);
-    let first_summary = trace[0]["summary"].as_str().expect("summary");
-    assert!(first_summary.len() <= 512);
-    assert!(first_summary.ends_with("..."));
-
-    // >512 raw CoS messages fails closed.
-    let too_many_msgs: Vec<Value> = (0..513)
-        .map(|i| json!({"role": "user", "text": format!("m-{i}"), "ts_ms": i}))
-        .collect();
-    let c_over_cos = cstr(&json!({"messages": too_many_msgs}).to_string());
-    // SAFETY: valid C string.
-    let over_cos =
-        take_json(unsafe { epsilon_mobile_parse_cos_messages(c_over_cos.as_ptr(), false) });
-    assert_eq!(over_cos["ok"], false);
-    assert_eq!(over_cos["error"]["code"], "input_too_large");
-
+fn swarm_pulse_enforces_strict_bounds() {
     // >256 Swarm Pulse nodes fails closed.
     let too_many_nodes: Vec<Value> = (0..257)
         .map(|i| json!({"peer_id": format!("{i:064x}"), "online": true}))
@@ -2428,8 +2237,8 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
 
     assert_eq!(
         header_syms.len(),
-        41,
-        "expected 41 C-ABI epsilon_mobile_* symbols (21 legacy + 20 mesh) in header"
+        40,
+        "expected 40 C-ABI epsilon_mobile_* symbols (20 legacy + 20 mesh) in header"
     );
     assert_eq!(
         header_syms, rust_syms,
@@ -2508,31 +2317,27 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
         .collect();
     assert_eq!(
         legacy_header_syms.len(),
-        21,
-        "all 21 legacy C-ABI symbols must remain preserved"
+        20,
+        "all 20 active legacy C-ABI symbols must remain preserved"
+    );
+    assert!(
+        !header_syms.contains("epsilon_mobile_parse_cos_messages"),
+        "purged symbol epsilon_mobile_parse_cos_messages must not exist in C header"
+    );
+    assert!(
+        !swift_syms.contains("epsilon_mobile_parse_cos_messages"),
+        "purged symbol epsilon_mobile_parse_cos_messages must not exist in EpsilonFFI.swift"
     );
     assert!(
         swift_syms.is_subset(&header_syms),
         "every Swift EpsilonFFI.swift C-ABI symbol must exist in the C header"
     );
-    // Bug #16 retired the dead `epsilon_mobile_parse_cos_messages` Swift wrapper in favor of
-    // unified `epsilon_ui_*` TranscriptSnapshot projections; verify all other legacy symbols
-    // remain bound in EpsilonFFI.swift and `parse_cos_messages` stays retired from Swift.
-    let active_legacy_syms: BTreeSet<String> = legacy_header_syms
-        .iter()
-        .filter(|s| s.as_str() != "epsilon_mobile_parse_cos_messages")
-        .cloned()
-        .collect();
     assert!(
-        active_legacy_syms.is_subset(&swift_syms),
-        "all active legacy C-ABI symbols must remain bound in Swift EpsilonFFI.swift; missing: {:?}",
-        active_legacy_syms
+        legacy_header_syms.is_subset(&swift_syms),
+        "all legacy C-ABI symbols must have 100% exact parity with Swift EpsilonFFI.swift; missing: {:?}",
+        legacy_header_syms
             .difference(&swift_syms)
             .collect::<Vec<_>>()
-    );
-    assert!(
-        !swift_syms.contains("epsilon_mobile_parse_cos_messages"),
-        "retired Bug #16 symbol epsilon_mobile_parse_cos_messages must not be rebound in EpsilonFFI.swift"
     );
     assert!(
         swift_syms.contains("epsilon_mobile_mesh_attach_ui_model"),

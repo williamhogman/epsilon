@@ -333,6 +333,10 @@ public extension UiModelFFIBridge {
         try readSection(SidebarTreeViewDTO.self, bit: .sidebarTree)
     }
 
+    func readAgentTree() throws -> AgentTreeSidebarViewDTO? {
+        try readSidebarTree().agentTree
+    }
+
     func readInbox() throws -> InboxViewDTO {
         try readSection(InboxViewDTO.self, bit: .inbox)
     }

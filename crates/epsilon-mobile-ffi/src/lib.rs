@@ -469,23 +469,6 @@ pub unsafe extern "C" fn epsilon_mobile_parse_swarm_pulse_snapshot(
     })
 }
 
-/// Project raw Chief-of-Staff conversation entries honoring `[D77]` trace filtering by default.
-///
-/// # Safety
-/// If `raw_json` is non-NULL, it must point to readable NUL-terminated bytes (scanned at most
-/// `MAX_JSON_INPUT_BYTES + 1` bytes).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn epsilon_mobile_parse_cos_messages(
-    raw_json: *const c_char,
-    include_trace: bool,
-) -> *mut c_char {
-    catch_ffi(|| {
-        // SAFETY: `read_c_str_bounded` checks NULL and scans at most `MAX_JSON_INPUT_BYTES + 1` bytes.
-        let raw_str = unsafe { read_c_str_bounded(raw_json, MAX_JSON_INPUT_BYTES, "raw_json") }?;
-        projections::parse_cos_messages(raw_str, include_trace)
-    })
-}
-
 /// Build a crisp, bounded `user_agent.prompt` `RpcRequest` and `MobileRendezvousMessage::RpcRequest`
 /// for 1-tap "Discuss Card with CoS".
 ///
