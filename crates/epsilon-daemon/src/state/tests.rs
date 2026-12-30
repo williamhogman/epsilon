@@ -1721,10 +1721,13 @@ async fn daemon_configure_provider_is_local_only_atomic_0600_redacted_and_fails_
         .await;
     assert_eq!(info1.result().expect("info1")["projects_count"], json!(1));
 
-    // 2. Remote mesh callers CANNOT invoke daemon.configure_provider (never in DaemonRpcMethod).
-    assert!(
-        epsilon_proto::DaemonRpcMethod::from_method_name("daemon.configure_provider").is_none(),
-        "daemon.configure_provider must never be registered in DaemonRpcMethod"
+    // 2. Remote mesh callers CANNOT invoke daemon.configure_provider (strictly LocalOnly in DaemonRpcMethod).
+    assert_eq!(
+        epsilon_proto::DaemonRpcMethod::from_method_name("daemon.configure_provider")
+            .expect("daemon.configure_provider catalogued in DaemonRpcMethod")
+            .access_class(),
+        epsilon_proto::RpcAccessClass::LocalOnly,
+        "daemon.configure_provider must be strictly LocalOnly"
     );
     let remote_caller =
         crate::mesh_authz::RpcCallerContext::MeshPeer(crate::mesh_authz::VerifiedMeshPeer {

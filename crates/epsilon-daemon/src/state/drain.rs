@@ -1320,8 +1320,8 @@ impl DaemonState {
     /// `O_NOFOLLOW`, fail-closed on symlinks or bad permissions) and hot-reload provider runtime.
     ///
     /// Security invariants (`PR-08`):
-    /// - Reachable ONLY via `try_dispatch_local_s2b_rpc` (`RpcCallerContext::LocalUnix`).
-    /// - Never registered in `DaemonRpcMethod` or remote `/epsilon/rpc/1`.
+    /// - Registered in `DaemonRpcMethod` strictly as `RpcAccessClass::LocalOnly` (`SEC-01`/`SEC-03`).
+    /// - Hard-denied to all remote `/epsilon/rpc/1` mesh peers.
     /// - Zero secret values are ever echoed in responses, errors, or logs.
     pub(super) async fn rpc_daemon_configure_provider(
         &self,

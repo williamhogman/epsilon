@@ -118,1050 +118,434 @@ impl fmt::Display for RpcAccessClass {
     }
 }
 
-/// Exhaustive compile-time catalog of every daemon JSON-RPC method with zero catch-alls
-/// (`SEC-01`, `SEC-03`, `[D68]`, ADR 0019, ADR 0024).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub enum DaemonRpcMethod {
-    // --- LocalOnly (28) ---
-    #[serde(rename = "mesh.init")]
-    MeshInit,
-    #[serde(rename = "mesh.join")]
-    MeshJoin,
-    #[serde(rename = "mesh.pair")]
-    MeshPair,
-    #[serde(rename = "mesh.pair.start")]
-    MeshPairStart,
-    #[serde(rename = "mesh.pair.status")]
-    MeshPairStatus,
-    #[serde(rename = "mesh.pair.confirm")]
-    MeshPairConfirm,
-    #[serde(rename = "mesh.pair.cancel")]
-    MeshPairCancel,
-    #[serde(rename = "mesh.pair.join")]
-    MeshPairJoin,
-    #[serde(rename = "mesh.relay.set")]
-    MeshRelaySet,
-    #[serde(rename = "mesh.relay.clear")]
-    MeshRelayClear,
-    #[serde(rename = "mesh.invite")]
-    MeshInvite,
-    #[serde(rename = "mesh.revoke")]
-    MeshRevoke,
-    #[serde(rename = "mesh.ca.export")]
-    MeshCaExport,
-    #[serde(rename = "inbox.pairing_uri")]
-    InboxPairingUri,
-    #[serde(rename = "mesh.rendezvous.configure")]
-    MeshRendezvousConfigure,
-    #[serde(rename = "mesh.rendezvous.status")]
-    MeshRendezvousStatus,
-    #[serde(rename = "mesh.rendezvous.resolve_contact")]
-    MeshRendezvousResolveContact,
-    #[serde(rename = "mesh.rendezvous.drain_notes")]
-    MeshRendezvousDrainNotes,
-    #[serde(rename = "policy.set")]
-    PolicySet,
-    #[serde(rename = "mesh.gateway.proxy")]
-    MeshGatewayProxy,
-    #[serde(rename = "mesh.tunnel.open")]
-    MeshTunnelOpen,
-    #[serde(rename = "swarm.sync.configure")]
-    SwarmSyncConfigure,
-    #[serde(rename = "swarm.sync.push")]
-    SwarmSyncPush,
-    #[serde(rename = "swarm.sync.pull")]
-    SwarmSyncPull,
-
-    // --- OwnerAdmin ---
-    #[serde(rename = "daemon.drain")]
-    DaemonDrain,
-    #[serde(rename = "mesh.webauthn.enroll")]
-    MeshWebauthnEnroll,
-    #[serde(rename = "project.create")]
-    ProjectCreate,
-    #[serde(rename = "project.update")]
-    ProjectUpdate,
-    #[serde(rename = "project.delete")]
-    ProjectDelete,
-    #[serde(rename = "project.resolve_slug")]
-    ProjectResolveSlug,
-    #[serde(rename = "user_agent.init")]
-    UserAgentInit,
-    #[serde(rename = "user_agent.status")]
-    UserAgentStatus,
-    #[serde(rename = "user_agent.migrate")]
-    UserAgentMigrate,
-    #[serde(rename = "user_agent.prompt")]
-    UserAgentPrompt,
-    #[serde(rename = "user_agent.fence")]
-    UserAgentFence,
-    #[serde(rename = "user_agent.backup.export")]
-    UserAgentBackupExport,
-    #[serde(rename = "user_agent.backup.apply")]
-    UserAgentBackupApply,
-    #[serde(rename = "cos.list")]
-    CosList,
-    #[serde(rename = "cos.enable")]
-    CosEnable,
-    #[serde(rename = "cos.disable")]
-    CosDisable,
-    #[serde(rename = "cos.status")]
-    CosStatus,
-    #[serde(rename = "cos.digest")]
-    CosDigest,
-    #[serde(rename = "cos.prompt")]
-    CosPrompt,
-    #[serde(rename = "cos.migrate")]
-    CosMigrate,
-    #[serde(rename = "cos.fence")]
-    CosFence,
-    #[serde(rename = "cos.backup.export")]
-    CosBackupExport,
-    #[serde(rename = "cos.backup.apply")]
-    CosBackupApply,
-    #[serde(rename = "inbox.approve")]
-    InboxApprove,
-    #[serde(rename = "inbox.approve_signed")]
-    InboxApproveSigned,
-    #[serde(rename = "inbox.deny")]
-    InboxDeny,
-    #[serde(rename = "inbox.respond")]
-    InboxRespond,
-    #[serde(rename = "inbox.triage")]
-    InboxTriage,
-    #[serde(rename = "mesh.gateway.snapshot")]
-    MeshGatewaySnapshot,
-    #[serde(rename = "agent.nudge")]
-    AgentNudge,
-    #[serde(rename = "agent.unstick")]
-    AgentUnstick,
-    #[serde(rename = "agent.salvage")]
-    AgentSalvage,
-    #[serde(rename = "agent.migrate")]
-    AgentMigrate,
-    #[serde(rename = "artifact.gc")]
-    ArtifactGc,
-    #[serde(rename = "compute.providers")]
-    ComputeProviders,
-    #[serde(rename = "compute.provision")]
-    ComputeProvision,
-    #[serde(rename = "compute.list")]
-    ComputeList,
-    #[serde(rename = "compute.status")]
-    ComputeStatus,
-    #[serde(rename = "compute.destroy")]
-    ComputeDestroy,
-
-    // --- ProjectMutate (44) ---
-    #[serde(rename = "swarm.create")]
-    SwarmCreate,
-    #[serde(rename = "swarm.add")]
-    SwarmAdd,
-    #[serde(rename = "swarm.kill")]
-    SwarmKill,
-    #[serde(rename = "swarm.archive")]
-    SwarmArchive,
-    #[serde(rename = "swarm.model")]
-    SwarmModel,
-    #[serde(rename = "swarm.set_model")]
-    SwarmSetModel,
-    #[serde(rename = "board.post")]
-    BoardPost,
-    #[serde(rename = "board.resolve")]
-    BoardResolve,
-    #[serde(rename = "card.ask")]
-    CardAsk,
-    #[serde(rename = "card.post")]
-    CardPost,
-    #[serde(rename = "card.respond")]
-    CardRespond,
-    #[serde(rename = "card.resolve")]
-    CardResolve,
-    #[serde(rename = "card.cancel")]
-    CardCancel,
-    #[serde(rename = "card.triage")]
-    CardTriage,
-    #[serde(rename = "session.create")]
-    SessionCreate,
-    #[serde(rename = "session.prompt")]
-    SessionPrompt,
-    #[serde(rename = "session.cancel")]
-    SessionCancel,
-    #[serde(rename = "session.switch_branch")]
-    SessionSwitchBranch,
-    #[serde(rename = "session.compact")]
-    SessionCompact,
-    #[serde(rename = "session.promote")]
-    SessionPromote,
-    #[serde(rename = "session.set_model")]
-    SessionSetModel,
-    #[serde(rename = "session.set_tools")]
-    SessionSetTools,
-    #[serde(rename = "agent.spawn")]
-    AgentSpawn,
-    #[serde(rename = "agent.send")]
-    AgentSend,
-    #[serde(rename = "agent.kill")]
-    AgentKill,
-    #[serde(rename = "agent.archive")]
-    AgentArchive,
-    #[serde(rename = "agent.model")]
-    AgentModel,
-    #[serde(rename = "agent.switch_branch")]
-    AgentSwitchBranch,
-    #[serde(rename = "agent.compact")]
-    AgentCompact,
-    #[serde(rename = "task.input")]
-    TaskInput,
-    #[serde(rename = "task.kill")]
-    TaskKill,
-    #[serde(rename = "schedule.create")]
-    ScheduleCreate,
-    #[serde(rename = "schedule.cancel")]
-    ScheduleCancel,
-    #[serde(rename = "mcp.call")]
-    McpCall,
-    #[serde(rename = "mcp.restart")]
-    McpRestart,
-    #[serde(rename = "transfer.begin")]
-    TransferBegin,
-    #[serde(rename = "transfer.chunk")]
-    TransferChunk,
-    #[serde(rename = "transfer.get")]
-    TransferGet,
-    #[serde(rename = "transfer.abort")]
-    TransferAbort,
-    #[serde(rename = "git.bundle_apply")]
-    GitBundleApply,
-    #[serde(rename = "git.bundle_create")]
-    GitBundleCreate,
-    #[serde(rename = "git.bundle_cleanup")]
-    GitBundleCleanup,
-    #[serde(rename = "agent.snooze_grace")]
-    AgentSnoozeGrace,
-    #[serde(rename = "artifact.publish")]
-    ArtifactPublish,
-    #[serde(rename = "artifact.put_begin")]
-    ArtifactPutBegin,
-    #[serde(rename = "artifact.put_chunk")]
-    ArtifactPutChunk,
-    #[serde(rename = "artifact.pin")]
-    ArtifactPin,
-    #[serde(rename = "artifact.unpin")]
-    ArtifactUnpin,
-    #[serde(rename = "card.promote")]
-    CardPromote,
-    #[serde(rename = "card.cite")]
-    CardCite,
-
-    // --- ScopedRead (34) ---
-    #[serde(rename = "project.list")]
-    ProjectList,
-    #[serde(rename = "project.get")]
-    ProjectGet,
-    #[serde(rename = "swarm.list")]
-    SwarmList,
-    #[serde(rename = "swarm.status")]
-    SwarmStatus,
-    #[serde(rename = "swarm.tree")]
-    SwarmTree,
-    #[serde(rename = "swarm.sync.status")]
-    SwarmSyncStatus,
-    #[serde(rename = "agent.list")]
-    AgentList,
-    #[serde(rename = "agent.get")]
-    AgentGet,
-    #[serde(rename = "agent.tree")]
-    AgentTree,
-    #[serde(rename = "agent.digest")]
-    AgentDigest,
-    #[serde(rename = "agent.branches")]
-    AgentBranches,
-    #[serde(rename = "board.tail")]
-    BoardTail,
-    #[serde(rename = "board.list")]
-    BoardList,
-    #[serde(rename = "board.threads")]
-    BoardThreads,
-    #[serde(rename = "card.list")]
-    CardList,
-    #[serde(rename = "card.show")]
-    CardShow,
-    #[serde(rename = "card.get")]
-    CardGet,
-    #[serde(rename = "session.open")]
-    SessionOpen,
-    #[serde(rename = "session.tree")]
-    SessionTree,
-    #[serde(rename = "task.status")]
-    TaskStatus,
-    #[serde(rename = "inbox.list")]
-    InboxList,
-    #[serde(rename = "telemetry.status")]
-    TelemetryStatus,
-    #[serde(rename = "telemetry.sessions")]
-    TelemetrySessions,
-    #[serde(rename = "mesh.budget.summary")]
-    MeshBudgetSummary,
-    #[serde(rename = "mcp.servers")]
-    McpServers,
-    #[serde(rename = "mcp.tools")]
-    McpTools,
-    #[serde(rename = "agent.health")]
-    AgentHealth,
-    #[serde(rename = "agent.forensics")]
-    AgentForensics,
-    #[serde(rename = "artifact.stat")]
-    ArtifactStat,
-    #[serde(rename = "artifact.get")]
-    ArtifactGet,
-    #[serde(rename = "artifact.read")]
-    ArtifactRead,
-    #[serde(rename = "artifact.list")]
-    ArtifactList,
-    #[serde(rename = "file.stat")]
-    FileStat,
-    #[serde(rename = "file.read")]
-    FileRead,
-    #[serde(rename = "file.diff")]
-    FileDiff,
-
-    // --- NodeRead (13) ---
-    #[serde(rename = "daemon.ping")]
-    DaemonPing,
-    #[serde(rename = "daemon.info")]
-    DaemonInfo,
-    #[serde(rename = "layers.info")]
-    LayersInfo,
-    #[serde(rename = "models.list")]
-    ModelsList,
-    #[serde(rename = "session.list")]
-    SessionList,
-    #[serde(rename = "task.list")]
-    TaskList,
-    #[serde(rename = "schedule.list")]
-    ScheduleList,
-    #[serde(rename = "mesh.status")]
-    MeshStatus,
-    #[serde(rename = "mesh.relay.get")]
-    MeshRelayGet,
-    #[serde(rename = "mesh.list")]
-    MeshList,
-    #[serde(rename = "mesh.bus.id")]
-    MeshBusId,
-    #[serde(rename = "mesh.node.summary")]
-    MeshNodeSummary,
-    #[serde(rename = "policy.get")]
-    PolicyGet,
-
-    // --- EventStream (1) ---
-    #[serde(rename = "events.subscribe")]
-    EventsSubscribe,
+/// Remote Chief of Staff (CoS) authorization policy (`[D58]`, `PR-08`, `SEC-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcCosPolicy {
+    /// Default policy for the method's [`RpcAccessClass`]:
+    /// - `OwnerAdmin`: denied to all remote CoS callers.
+    /// - `NodeRead`: allowed for Global CoS, denied to Project CoS.
+    /// - `ProjectMutate` / `ScopedRead`: subject to normal scope & Sealed guards.
+    Default,
+    /// Explicitly permitted to verified remote CoS callers on `OwnerAdmin`, or explicitly
+    /// permitted to scoped/project CoS on `NodeRead` (`daemon.ping`).
+    AllowCos,
+    /// Permitted to verified remote Global CoS (`user-agent`) only on `OwnerAdmin`
+    /// (`user_agent.status`).
+    AllowGlobalCosOnly,
+    /// Hard-denied to remote Global CoS (`user-agent`) on `NodeRead` (`PR-08` Sealed isolation).
+    DenyGlobalCos,
 }
 
-impl DaemonRpcMethod {
-    /// All 145 catalogued daemon RPC methods in canonical tier order.
-    pub const ALL: &'static [Self] = &[
-        // LocalOnly (28)
-        Self::MeshInit,
-        Self::MeshJoin,
-        Self::MeshPair,
-        Self::MeshPairStart,
-        Self::MeshPairStatus,
-        Self::MeshPairConfirm,
-        Self::MeshPairCancel,
-        Self::MeshPairJoin,
-        Self::MeshRelaySet,
-        Self::MeshRelayClear,
-        Self::MeshInvite,
-        Self::MeshRevoke,
-        Self::MeshCaExport,
-        Self::InboxPairingUri,
-        Self::MeshRendezvousConfigure,
-        Self::MeshRendezvousStatus,
-        Self::MeshRendezvousResolveContact,
-        Self::MeshRendezvousDrainNotes,
-        Self::PolicySet,
-        Self::MeshGatewayProxy,
-        Self::MeshTunnelOpen,
-        Self::SwarmSyncConfigure,
-        Self::SwarmSyncPush,
-        Self::SwarmSyncPull,
-        // OwnerAdmin
-        Self::DaemonDrain,
-        Self::MeshWebauthnEnroll,
-        Self::ProjectCreate,
-        Self::ProjectUpdate,
-        Self::ProjectDelete,
-        Self::ProjectResolveSlug,
-        Self::UserAgentInit,
-        Self::UserAgentStatus,
-        Self::UserAgentMigrate,
-        Self::UserAgentPrompt,
-        Self::UserAgentFence,
-        Self::UserAgentBackupExport,
-        Self::UserAgentBackupApply,
-        Self::CosList,
-        Self::CosEnable,
-        Self::CosDisable,
-        Self::CosStatus,
-        Self::CosDigest,
-        Self::CosPrompt,
-        Self::CosMigrate,
-        Self::CosFence,
-        Self::CosBackupExport,
-        Self::CosBackupApply,
-        Self::InboxApprove,
-        Self::InboxApproveSigned,
-        Self::InboxDeny,
-        Self::InboxRespond,
-        Self::InboxTriage,
-        Self::MeshGatewaySnapshot,
-        Self::AgentNudge,
-        Self::AgentUnstick,
-        Self::AgentSalvage,
-        Self::AgentMigrate,
-        Self::ArtifactGc,
-        Self::ComputeProviders,
-        Self::ComputeProvision,
-        Self::ComputeList,
-        Self::ComputeStatus,
-        Self::ComputeDestroy,
-        // ProjectMutate (37)
-        Self::SwarmCreate,
-        Self::SwarmAdd,
-        Self::SwarmKill,
-        Self::SwarmArchive,
-        Self::SwarmModel,
-        Self::SwarmSetModel,
-        Self::BoardPost,
-        Self::BoardResolve,
-        Self::CardAsk,
-        Self::CardPost,
-        Self::CardRespond,
-        Self::CardResolve,
-        Self::CardCancel,
-        Self::CardTriage,
-        Self::SessionCreate,
-        Self::SessionPrompt,
-        Self::SessionCancel,
-        Self::SessionSwitchBranch,
-        Self::SessionCompact,
-        Self::SessionPromote,
-        Self::SessionSetModel,
-        Self::SessionSetTools,
-        Self::AgentSpawn,
-        Self::AgentSend,
-        Self::AgentKill,
-        Self::AgentArchive,
-        Self::AgentModel,
-        Self::AgentSwitchBranch,
-        Self::AgentCompact,
-        Self::TaskInput,
-        Self::TaskKill,
-        Self::ScheduleCreate,
-        Self::ScheduleCancel,
-        Self::McpCall,
-        Self::McpRestart,
-        Self::TransferBegin,
-        Self::TransferChunk,
-        Self::TransferGet,
-        Self::TransferAbort,
-        Self::GitBundleApply,
-        Self::GitBundleCreate,
-        Self::GitBundleCleanup,
-        Self::AgentSnoozeGrace,
-        Self::ArtifactPublish,
-        Self::ArtifactPutBegin,
-        Self::ArtifactPutChunk,
-        Self::ArtifactPin,
-        Self::ArtifactUnpin,
-        Self::CardPromote,
-        Self::CardCite,
-        // ScopedRead (27)
-        Self::ProjectList,
-        Self::ProjectGet,
-        Self::SwarmList,
-        Self::SwarmStatus,
-        Self::SwarmTree,
-        Self::SwarmSyncStatus,
-        Self::AgentList,
-        Self::AgentGet,
-        Self::AgentTree,
-        Self::AgentDigest,
-        Self::AgentBranches,
-        Self::BoardTail,
-        Self::BoardList,
-        Self::BoardThreads,
-        Self::CardList,
-        Self::CardShow,
-        Self::CardGet,
-        Self::SessionOpen,
-        Self::SessionTree,
-        Self::TaskStatus,
-        Self::InboxList,
-        Self::TelemetryStatus,
-        Self::TelemetrySessions,
-        Self::MeshBudgetSummary,
-        Self::McpServers,
-        Self::McpTools,
-        Self::AgentHealth,
-        Self::AgentForensics,
-        Self::ArtifactStat,
-        Self::ArtifactGet,
-        Self::ArtifactRead,
-        Self::ArtifactList,
-        Self::FileStat,
-        Self::FileRead,
-        Self::FileDiff,
-        // NodeRead (13)
-        Self::DaemonPing,
-        Self::DaemonInfo,
-        Self::LayersInfo,
-        Self::ModelsList,
-        Self::SessionList,
-        Self::TaskList,
-        Self::ScheduleList,
-        Self::MeshStatus,
-        Self::MeshRelayGet,
-        Self::MeshList,
-        Self::MeshBusId,
-        Self::MeshNodeSummary,
-        Self::PolicyGet,
-        // EventStream (1)
-        Self::EventsSubscribe,
-    ];
+/// Cross-CA shared-swarm multiplayer scope requirement (`crates/epsilon-coord/src/multiplayer.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcMultiplayerScope {
+    /// Denied to cross-CA multiplayer members (fail-closed default).
+    Denied,
+    /// Read-only board / swarm status (`SwarmBoardRead`).
+    BoardRead,
+    /// Collaborator board write (`SwarmBoardPost`).
+    BoardPost,
+    /// Read-only card inspection (`SwarmCardRead`).
+    CardRead,
+    /// Collaborator card mutation / triage (`SwarmCardRespond`).
+    CardRespond,
+    /// Collaborator prompt execution (`SwarmPrompt`).
+    Prompt,
+}
 
-    /// Return the exact JSON-RPC wire method name.
-    pub const fn as_method_name(&self) -> &'static str {
-        match self {
-            // LocalOnly
-            Self::MeshInit => "mesh.init",
-            Self::MeshJoin => "mesh.join",
-            Self::MeshPair => "mesh.pair",
-            Self::MeshPairStart => "mesh.pair.start",
-            Self::MeshPairStatus => "mesh.pair.status",
-            Self::MeshPairConfirm => "mesh.pair.confirm",
-            Self::MeshPairCancel => "mesh.pair.cancel",
-            Self::MeshPairJoin => "mesh.pair.join",
-            Self::MeshRelaySet => "mesh.relay.set",
-            Self::MeshRelayClear => "mesh.relay.clear",
-            Self::MeshInvite => "mesh.invite",
-            Self::MeshRevoke => "mesh.revoke",
-            Self::MeshCaExport => "mesh.ca.export",
-            Self::InboxPairingUri => "inbox.pairing_uri",
-            Self::MeshRendezvousConfigure => "mesh.rendezvous.configure",
-            Self::MeshRendezvousStatus => "mesh.rendezvous.status",
-            Self::MeshRendezvousResolveContact => "mesh.rendezvous.resolve_contact",
-            Self::MeshRendezvousDrainNotes => "mesh.rendezvous.drain_notes",
-            Self::PolicySet => "policy.set",
-            Self::MeshGatewayProxy => "mesh.gateway.proxy",
-            Self::MeshTunnelOpen => "mesh.tunnel.open",
-            Self::SwarmSyncConfigure => "swarm.sync.configure",
-            Self::SwarmSyncPush => "swarm.sync.push",
-            Self::SwarmSyncPull => "swarm.sync.pull",
-            // OwnerAdmin
-            Self::DaemonDrain => "daemon.drain",
-            Self::MeshWebauthnEnroll => "mesh.webauthn.enroll",
-            Self::ProjectCreate => "project.create",
-            Self::ProjectUpdate => "project.update",
-            Self::ProjectDelete => "project.delete",
-            Self::ProjectResolveSlug => "project.resolve_slug",
-            Self::UserAgentInit => "user_agent.init",
-            Self::UserAgentStatus => "user_agent.status",
-            Self::UserAgentMigrate => "user_agent.migrate",
-            Self::UserAgentPrompt => "user_agent.prompt",
-            Self::UserAgentFence => "user_agent.fence",
-            Self::UserAgentBackupExport => "user_agent.backup.export",
-            Self::UserAgentBackupApply => "user_agent.backup.apply",
-            Self::CosList => "cos.list",
-            Self::CosEnable => "cos.enable",
-            Self::CosDisable => "cos.disable",
-            Self::CosStatus => "cos.status",
-            Self::CosDigest => "cos.digest",
-            Self::CosPrompt => "cos.prompt",
-            Self::CosMigrate => "cos.migrate",
-            Self::CosFence => "cos.fence",
-            Self::CosBackupExport => "cos.backup.export",
-            Self::CosBackupApply => "cos.backup.apply",
-            Self::InboxApprove => "inbox.approve",
-            Self::InboxApproveSigned => "inbox.approve_signed",
-            Self::InboxDeny => "inbox.deny",
-            Self::InboxRespond => "inbox.respond",
-            Self::InboxTriage => "inbox.triage",
-            Self::MeshGatewaySnapshot => "mesh.gateway.snapshot",
-            Self::AgentNudge => "agent.nudge",
-            Self::AgentUnstick => "agent.unstick",
-            Self::AgentSalvage => "agent.salvage",
-            Self::AgentMigrate => "agent.migrate",
-            Self::ArtifactGc => "artifact.gc",
-            Self::ComputeProviders => "compute.providers",
-            Self::ComputeProvision => "compute.provision",
-            Self::ComputeList => "compute.list",
-            Self::ComputeStatus => "compute.status",
-            Self::ComputeDestroy => "compute.destroy",
-            // ProjectMutate
-            Self::SwarmCreate => "swarm.create",
-            Self::SwarmAdd => "swarm.add",
-            Self::SwarmKill => "swarm.kill",
-            Self::SwarmArchive => "swarm.archive",
-            Self::SwarmModel => "swarm.model",
-            Self::SwarmSetModel => "swarm.set_model",
-            Self::BoardPost => "board.post",
-            Self::BoardResolve => "board.resolve",
-            Self::CardAsk => "card.ask",
-            Self::CardPost => "card.post",
-            Self::CardRespond => "card.respond",
-            Self::CardResolve => "card.resolve",
-            Self::CardCancel => "card.cancel",
-            Self::CardTriage => "card.triage",
-            Self::SessionCreate => "session.create",
-            Self::SessionPrompt => "session.prompt",
-            Self::SessionCancel => "session.cancel",
-            Self::SessionSwitchBranch => "session.switch_branch",
-            Self::SessionCompact => "session.compact",
-            Self::SessionPromote => "session.promote",
-            Self::SessionSetModel => "session.set_model",
-            Self::SessionSetTools => "session.set_tools",
-            Self::AgentSpawn => "agent.spawn",
-            Self::AgentSend => "agent.send",
-            Self::AgentKill => "agent.kill",
-            Self::AgentArchive => "agent.archive",
-            Self::AgentModel => "agent.model",
-            Self::AgentSwitchBranch => "agent.switch_branch",
-            Self::AgentCompact => "agent.compact",
-            Self::TaskInput => "task.input",
-            Self::TaskKill => "task.kill",
-            Self::ScheduleCreate => "schedule.create",
-            Self::ScheduleCancel => "schedule.cancel",
-            Self::McpCall => "mcp.call",
-            Self::McpRestart => "mcp.restart",
-            Self::TransferBegin => "transfer.begin",
-            Self::TransferChunk => "transfer.chunk",
-            Self::TransferGet => "transfer.get",
-            Self::TransferAbort => "transfer.abort",
-            Self::GitBundleApply => "git.bundle_apply",
-            Self::GitBundleCreate => "git.bundle_create",
-            Self::GitBundleCleanup => "git.bundle_cleanup",
-            Self::AgentSnoozeGrace => "agent.snooze_grace",
-            Self::ArtifactPublish => "artifact.publish",
-            Self::ArtifactPutBegin => "artifact.put_begin",
-            Self::ArtifactPutChunk => "artifact.put_chunk",
-            Self::ArtifactPin => "artifact.pin",
-            Self::ArtifactUnpin => "artifact.unpin",
-            Self::CardPromote => "card.promote",
-            Self::CardCite => "card.cite",
-            // ScopedRead
-            Self::ProjectList => "project.list",
-            Self::ProjectGet => "project.get",
-            Self::SwarmList => "swarm.list",
-            Self::SwarmStatus => "swarm.status",
-            Self::SwarmTree => "swarm.tree",
-            Self::SwarmSyncStatus => "swarm.sync.status",
-            Self::AgentList => "agent.list",
-            Self::AgentGet => "agent.get",
-            Self::AgentTree => "agent.tree",
-            Self::AgentDigest => "agent.digest",
-            Self::AgentBranches => "agent.branches",
-            Self::BoardTail => "board.tail",
-            Self::BoardList => "board.list",
-            Self::BoardThreads => "board.threads",
-            Self::CardList => "card.list",
-            Self::CardShow => "card.show",
-            Self::CardGet => "card.get",
-            Self::SessionOpen => "session.open",
-            Self::SessionTree => "session.tree",
-            Self::TaskStatus => "task.status",
-            Self::InboxList => "inbox.list",
-            Self::TelemetryStatus => "telemetry.status",
-            Self::TelemetrySessions => "telemetry.sessions",
-            Self::MeshBudgetSummary => "mesh.budget.summary",
-            Self::McpServers => "mcp.servers",
-            Self::McpTools => "mcp.tools",
-            Self::AgentHealth => "agent.health",
-            Self::AgentForensics => "agent.forensics",
-            Self::ArtifactStat => "artifact.stat",
-            Self::ArtifactGet => "artifact.get",
-            Self::ArtifactRead => "artifact.read",
-            Self::ArtifactList => "artifact.list",
-            Self::FileStat => "file.stat",
-            Self::FileRead => "file.read",
-            Self::FileDiff => "file.diff",
-            // NodeRead
-            Self::DaemonPing => "daemon.ping",
-            Self::DaemonInfo => "daemon.info",
-            Self::LayersInfo => "layers.info",
-            Self::ModelsList => "models.list",
-            Self::SessionList => "session.list",
-            Self::TaskList => "task.list",
-            Self::ScheduleList => "schedule.list",
-            Self::MeshStatus => "mesh.status",
-            Self::MeshRelayGet => "mesh.relay.get",
-            Self::MeshList => "mesh.list",
-            Self::MeshBusId => "mesh.bus.id",
-            Self::MeshNodeSummary => "mesh.node.summary",
-            Self::PolicyGet => "policy.get",
-            // EventStream
-            Self::EventsSubscribe => "events.subscribe",
+/// `SEC-10` anti-hop / anti-fan-out policy enforced on remote `MeshPeer` invocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcHopPolicy {
+    /// No special forwarding-param rewriting or anti-hop rejection.
+    None,
+    /// Reject non-null `peer_id` / `node` / `ssh_host` forwarding params (`SEC-10` anti-hop).
+    RejectForwardingParams,
+    /// Reject non-null `origin_peer` param (`SEC-10 hop_count == 0`, artifact reads).
+    RejectOriginPeer,
+    /// Force `refresh_remote = false` (`mesh.gateway.snapshot`).
+    ForceLocalSnapshot,
+    /// Force `include_remote = false` and dispatch local inbox projection (`inbox.list`).
+    ForceLocalInbox,
+    /// Forbid `A -> B -> A` loop back to `caller_peer` (`swarm.add`, `agent.spawn`).
+    AntiLoop,
+}
+
+/// Declarative target-scope extractor describing how a method identifies its target project/scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcScopeExtractor {
+    /// Unscoped / global method (or `LocalOnly` / `NodeRead` / `EventStream`).
+    None,
+    /// Explicit `slug` / `project` parameter (`project.{get,update,resolve_slug}`, `cos.{status,digest,prompt}`).
+    ProjectParam,
+    /// Optional `project` / `swarm_id` filter parameter (`swarm.list`, `agent.list`, `agent.tree`, `inbox.list`, `telemetry.*`, `mesh.budget.summary`).
+    OptionalProjectFilter,
+    /// Target `swarm_id` parameter (`swarm.{status,tree,sync.status,kill,archive,model,set_model}`, `board.*`).
+    SwarmId,
+    /// Target `session_id` parameter (`session.{open,tree,prompt,cancel,switch_branch,compact,set_model,set_tools,promote}`, `schedule.create`, `agent.{forensics,health,snooze_grace}`).
+    SessionId,
+    /// Target `agent_id` parameter (`agent.{get,branches,digest,send,kill,archive,model,switch_branch,compact,migrate,nudge,unstick,salvage}`).
+    AgentId,
+    /// Target `task_id` / `id` parameter (`task.{status,input,kill}`).
+    TaskId,
+    /// Target `schedule_id` / `id` parameter (`schedule.cancel`).
+    ScheduleId,
+    /// Card target (`card_id` / `swarm_id` / `scope_id`: `card.*`).
+    CardScope,
+    /// Artifact target (`artifact_id` / `upload_id` / provenance: `artifact.*`).
+    ArtifactScope,
+    /// Live workspace root/file path (`file.{stat,read,diff}`, `mcp.*`, `transfer.*`, `git.bundle_*`).
+    WorkspacePath,
+    /// Approval / inbox target (`approval_id` / `card_id` / `item_id`: `inbox.{approve,deny,respond,triage,approve_signed}`).
+    InboxTarget,
+    /// Creation / spawn target (`swarm.create`, `swarm.add`, `session.create`, `agent.spawn`).
+    CreateTarget,
+}
+
+/// Declarative UserAgent / CoS isolation guard (`SEC-06`, `SEC-11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcUaGuard {
+    /// No special UserAgent/CoS read guard.
+    None,
+    /// Target `session_id` must not be a pinned CoS / UserAgent session.
+    DenyCosSessionParam,
+    /// Target `task_id` must not belong to a pinned CoS / UserAgent session.
+    DenyCosTaskParam,
+    /// Target `agent_id` must not resolve to a pinned CoS / UserAgent node.
+    DenyCosAgentParam,
+    /// Target card/artifact scope must not belong to a pinned CoS / UserAgent scope.
+    DenyCosCardOrArtifact,
+    /// Target file path must not point into CoS / UserAgent private state.
+    DenyCosFilePath,
+}
+
+/// Declarative post-dispatch response redaction / scope-filtering shape (`SEC-06`, `SEC-11`, `[D58]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RpcResponseFilter {
+    /// No post-dispatch response filtering/redaction.
+    None,
+    /// Filter `sessions` array (`session.list`, `agent.health`).
+    SessionsArray,
+    /// Filter `tasks` array (`task.list`).
+    TasksArray,
+    /// Filter `schedules` array (`schedule.list`).
+    SchedulesArray,
+    /// Filter `sessions`, `projects`, `swarms`, and clear `cos_agents` (`mesh.node.summary`).
+    NodeSummary,
+    /// Filter `projects` array by `slug` (`project.list`).
+    ProjectsArray,
+    /// Filter `swarms` array by `project`/`swarm_id` (`swarm.list`).
+    SwarmsArray,
+    /// Filter `agents` array + `nodes` array + update `count` (`agent.list`).
+    AgentsArray,
+    /// Filter `roots` tree + `nodes` array + update `total` (`agent.tree`).
+    AgentTree,
+    /// Filter `nodes` array (`agent.digest`).
+    AgentDigestNodes,
+    /// Filter `cards` array + update `count` & `open_count` (`card.list`).
+    CardsArray,
+    /// Filter `projection.items` / `items` + recompute inbox counts (`inbox.list`).
+    InboxProjection,
+    /// Filter per-project `projects` / `policies` / `sessions` summaries (`telemetry.status`).
+    TelemetryStatus,
+    /// Filter telemetry `sessions` array (`telemetry.sessions`).
+    TelemetrySessions,
+    /// Filter per-project `projects` array + recompute budget totals (`mesh.budget.summary`).
+    BudgetSummary,
+}
+
+/// Compile-time declarative policy specification for one [`DaemonRpcMethod`] (`SEC-01..SEC-12`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RpcMethodSpec {
+    pub method: DaemonRpcMethod,
+    pub name: &'static str,
+    pub access: RpcAccessClass,
+    pub cos_policy: RpcCosPolicy,
+    pub multiplayer_scope: RpcMultiplayerScope,
+    pub hop_policy: RpcHopPolicy,
+    pub scope_extractor: RpcScopeExtractor,
+    pub ua_guard: RpcUaGuard,
+    pub response_filter: RpcResponseFilter,
+}
+
+macro_rules! define_rpc_methods {
+    (
+        $(
+            $variant:ident => $name:literal {
+                access: $access:ident,
+                cos: $cos:ident,
+                mp: $mp:ident,
+                hop: $hop:ident,
+                scope: $scope:ident,
+                ua: $ua:ident,
+                filter: $filter:ident $(,)?
+            }
+        ),* $(,)?
+    ) => {
+        /// Exhaustive compile-time catalog of every daemon JSON-RPC method, generated alongside
+        /// its [`RpcMethodSpec`] from ONE declarative table (`SEC-01..SEC-12`, `[D68]`, ADR 0024).
+        ///
+        /// Unknown methods are rejected fail-closed (`METHOD_NOT_FOUND` / `AuthDenied`) and
+        /// never fall through to an implicit default tier.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum DaemonRpcMethod {
+            $(
+                #[serde(rename = $name)]
+                $variant,
+            )*
         }
-    }
 
-    /// Strict, fail-closed parse from an exact wire method name (`SEC-01`).
-    pub fn from_method_name(method: &str) -> Option<Self> {
-        match method {
-            // LocalOnly
-            "mesh.init" => Some(Self::MeshInit),
-            "mesh.join" => Some(Self::MeshJoin),
-            "mesh.pair" => Some(Self::MeshPair),
-            "mesh.pair.start" => Some(Self::MeshPairStart),
-            "mesh.pair.status" => Some(Self::MeshPairStatus),
-            "mesh.pair.confirm" => Some(Self::MeshPairConfirm),
-            "mesh.pair.cancel" => Some(Self::MeshPairCancel),
-            "mesh.pair.join" => Some(Self::MeshPairJoin),
-            "mesh.relay.set" => Some(Self::MeshRelaySet),
-            "mesh.relay.clear" => Some(Self::MeshRelayClear),
-            "mesh.invite" => Some(Self::MeshInvite),
-            "mesh.revoke" => Some(Self::MeshRevoke),
-            "mesh.ca.export" => Some(Self::MeshCaExport),
-            "inbox.pairing_uri" => Some(Self::InboxPairingUri),
-            "mesh.rendezvous.configure" => Some(Self::MeshRendezvousConfigure),
-            "mesh.rendezvous.status" => Some(Self::MeshRendezvousStatus),
-            "mesh.rendezvous.resolve_contact" => Some(Self::MeshRendezvousResolveContact),
-            "mesh.rendezvous.drain_notes" => Some(Self::MeshRendezvousDrainNotes),
-            "policy.set" => Some(Self::PolicySet),
-            "mesh.gateway.proxy" => Some(Self::MeshGatewayProxy),
-            "mesh.tunnel.open" => Some(Self::MeshTunnelOpen),
-            "swarm.sync.configure" => Some(Self::SwarmSyncConfigure),
-            "swarm.sync.push" => Some(Self::SwarmSyncPush),
-            "swarm.sync.pull" => Some(Self::SwarmSyncPull),
-            // OwnerAdmin
-            "daemon.drain" => Some(Self::DaemonDrain),
-            "mesh.webauthn.enroll" => Some(Self::MeshWebauthnEnroll),
-            "project.create" => Some(Self::ProjectCreate),
-            "project.update" => Some(Self::ProjectUpdate),
-            "project.delete" => Some(Self::ProjectDelete),
-            "project.resolve_slug" => Some(Self::ProjectResolveSlug),
-            "user_agent.init" => Some(Self::UserAgentInit),
-            "user_agent.status" => Some(Self::UserAgentStatus),
-            "user_agent.migrate" => Some(Self::UserAgentMigrate),
-            "user_agent.prompt" => Some(Self::UserAgentPrompt),
-            "user_agent.fence" => Some(Self::UserAgentFence),
-            "user_agent.backup.export" => Some(Self::UserAgentBackupExport),
-            "user_agent.backup.apply" => Some(Self::UserAgentBackupApply),
-            "cos.list" => Some(Self::CosList),
-            "cos.enable" => Some(Self::CosEnable),
-            "cos.disable" => Some(Self::CosDisable),
-            "cos.status" => Some(Self::CosStatus),
-            "cos.digest" => Some(Self::CosDigest),
-            "cos.prompt" => Some(Self::CosPrompt),
-            "cos.migrate" => Some(Self::CosMigrate),
-            "cos.fence" => Some(Self::CosFence),
-            "cos.backup.export" => Some(Self::CosBackupExport),
-            "cos.backup.apply" => Some(Self::CosBackupApply),
-            "inbox.approve" => Some(Self::InboxApprove),
-            "inbox.approve_signed" => Some(Self::InboxApproveSigned),
-            "inbox.deny" => Some(Self::InboxDeny),
-            "inbox.respond" => Some(Self::InboxRespond),
-            "inbox.triage" => Some(Self::InboxTriage),
-            "mesh.gateway.snapshot" => Some(Self::MeshGatewaySnapshot),
-            "agent.nudge" => Some(Self::AgentNudge),
-            "agent.unstick" => Some(Self::AgentUnstick),
-            "agent.salvage" => Some(Self::AgentSalvage),
-            "agent.migrate" => Some(Self::AgentMigrate),
-            "artifact.gc" => Some(Self::ArtifactGc),
-            "compute.providers" => Some(Self::ComputeProviders),
-            "compute.provision" => Some(Self::ComputeProvision),
-            "compute.list" => Some(Self::ComputeList),
-            "compute.status" => Some(Self::ComputeStatus),
-            "compute.destroy" => Some(Self::ComputeDestroy),
-            // ProjectMutate
-            "swarm.create" => Some(Self::SwarmCreate),
-            "swarm.add" => Some(Self::SwarmAdd),
-            "swarm.kill" => Some(Self::SwarmKill),
-            "swarm.archive" => Some(Self::SwarmArchive),
-            "swarm.model" => Some(Self::SwarmModel),
-            "swarm.set_model" => Some(Self::SwarmSetModel),
-            "board.post" => Some(Self::BoardPost),
-            "board.resolve" => Some(Self::BoardResolve),
-            "card.ask" => Some(Self::CardAsk),
-            "card.post" => Some(Self::CardPost),
-            "card.respond" => Some(Self::CardRespond),
-            "card.resolve" => Some(Self::CardResolve),
-            "card.cancel" => Some(Self::CardCancel),
-            "card.triage" => Some(Self::CardTriage),
-            "session.create" => Some(Self::SessionCreate),
-            "session.prompt" => Some(Self::SessionPrompt),
-            "session.cancel" => Some(Self::SessionCancel),
-            "session.switch_branch" => Some(Self::SessionSwitchBranch),
-            "session.compact" => Some(Self::SessionCompact),
-            "session.promote" => Some(Self::SessionPromote),
-            "session.set_model" => Some(Self::SessionSetModel),
-            "session.set_tools" => Some(Self::SessionSetTools),
-            "agent.spawn" => Some(Self::AgentSpawn),
-            "agent.send" => Some(Self::AgentSend),
-            "agent.kill" => Some(Self::AgentKill),
-            "agent.archive" => Some(Self::AgentArchive),
-            "agent.model" => Some(Self::AgentModel),
-            "agent.switch_branch" => Some(Self::AgentSwitchBranch),
-            "agent.compact" => Some(Self::AgentCompact),
-            "task.input" => Some(Self::TaskInput),
-            "task.kill" => Some(Self::TaskKill),
-            "schedule.create" => Some(Self::ScheduleCreate),
-            "schedule.cancel" => Some(Self::ScheduleCancel),
-            "mcp.call" => Some(Self::McpCall),
-            "mcp.restart" => Some(Self::McpRestart),
-            "transfer.begin" => Some(Self::TransferBegin),
-            "transfer.chunk" => Some(Self::TransferChunk),
-            "transfer.get" => Some(Self::TransferGet),
-            "transfer.abort" => Some(Self::TransferAbort),
-            "git.bundle_apply" => Some(Self::GitBundleApply),
-            "git.bundle_create" => Some(Self::GitBundleCreate),
-            "git.bundle_cleanup" => Some(Self::GitBundleCleanup),
-            "agent.snooze_grace" => Some(Self::AgentSnoozeGrace),
-            "artifact.publish" => Some(Self::ArtifactPublish),
-            "artifact.put_begin" => Some(Self::ArtifactPutBegin),
-            "artifact.put_chunk" => Some(Self::ArtifactPutChunk),
-            "artifact.pin" => Some(Self::ArtifactPin),
-            "artifact.unpin" => Some(Self::ArtifactUnpin),
-            "card.promote" => Some(Self::CardPromote),
-            "card.cite" => Some(Self::CardCite),
-            // ScopedRead
-            "project.list" => Some(Self::ProjectList),
-            "project.get" => Some(Self::ProjectGet),
-            "swarm.list" => Some(Self::SwarmList),
-            "swarm.status" => Some(Self::SwarmStatus),
-            "swarm.tree" => Some(Self::SwarmTree),
-            "swarm.sync.status" => Some(Self::SwarmSyncStatus),
-            "agent.list" => Some(Self::AgentList),
-            "agent.get" => Some(Self::AgentGet),
-            "agent.tree" => Some(Self::AgentTree),
-            "agent.digest" => Some(Self::AgentDigest),
-            "agent.branches" => Some(Self::AgentBranches),
-            "board.tail" => Some(Self::BoardTail),
-            "board.list" => Some(Self::BoardList),
-            "board.threads" => Some(Self::BoardThreads),
-            "card.list" => Some(Self::CardList),
-            "card.show" => Some(Self::CardShow),
-            "card.get" => Some(Self::CardGet),
-            "session.open" => Some(Self::SessionOpen),
-            "session.tree" => Some(Self::SessionTree),
-            "task.status" => Some(Self::TaskStatus),
-            "inbox.list" => Some(Self::InboxList),
-            "telemetry.status" => Some(Self::TelemetryStatus),
-            "telemetry.sessions" => Some(Self::TelemetrySessions),
-            "mesh.budget.summary" => Some(Self::MeshBudgetSummary),
-            "mcp.servers" => Some(Self::McpServers),
-            "mcp.tools" => Some(Self::McpTools),
-            "agent.health" => Some(Self::AgentHealth),
-            "agent.forensics" => Some(Self::AgentForensics),
-            "artifact.stat" => Some(Self::ArtifactStat),
-            "artifact.get" => Some(Self::ArtifactGet),
-            "artifact.read" => Some(Self::ArtifactRead),
-            "artifact.list" => Some(Self::ArtifactList),
-            "file.stat" => Some(Self::FileStat),
-            "file.read" => Some(Self::FileRead),
-            "file.diff" => Some(Self::FileDiff),
-            // NodeRead
-            "daemon.ping" => Some(Self::DaemonPing),
-            "daemon.info" => Some(Self::DaemonInfo),
-            "layers.info" => Some(Self::LayersInfo),
-            "models.list" => Some(Self::ModelsList),
-            "session.list" => Some(Self::SessionList),
-            "task.list" => Some(Self::TaskList),
-            "schedule.list" => Some(Self::ScheduleList),
-            "mesh.status" => Some(Self::MeshStatus),
-            "mesh.relay.get" => Some(Self::MeshRelayGet),
-            "mesh.list" => Some(Self::MeshList),
-            "mesh.bus.id" => Some(Self::MeshBusId),
-            "mesh.node.summary" => Some(Self::MeshNodeSummary),
-            "policy.get" => Some(Self::PolicyGet),
-            // EventStream
-            "events.subscribe" => Some(Self::EventsSubscribe),
-            _ => None,
+        impl DaemonRpcMethod {
+            /// All catalogued daemon RPC methods in canonical tier order.
+            pub const ALL: &'static [Self] = &[
+                $(Self::$variant,)*
+            ];
+
+            /// Return the exact JSON-RPC wire method name.
+            pub const fn as_method_name(&self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+
+            /// Parse a JSON-RPC wire method name fail-closed (`None` for any unknown method).
+            pub fn from_method_name(method: &str) -> Option<Self> {
+                match method {
+                    $($name => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+
+            /// Return the compile-time declarative [`RpcMethodSpec`] for this method.
+            pub const fn spec(self) -> RpcMethodSpec {
+                match self {
+                    $(
+                        Self::$variant => RpcMethodSpec {
+                            method: Self::$variant,
+                            name: $name,
+                            access: RpcAccessClass::$access,
+                            cos_policy: RpcCosPolicy::$cos,
+                            multiplayer_scope: RpcMultiplayerScope::$mp,
+                            hop_policy: RpcHopPolicy::$hop,
+                            scope_extractor: RpcScopeExtractor::$scope,
+                            ua_guard: RpcUaGuard::$ua,
+                            response_filter: RpcResponseFilter::$filter,
+                        },
+                    )*
+                }
+            }
+
+            /// Return the mandatory authorization tier for this method (`SEC-01`).
+            pub const fn access_class(&self) -> RpcAccessClass {
+                self.spec().access
+            }
+
+            /// Return `true` iff this method mutates state or performs privileged administrative
+            /// side effects requiring anti-replay enforcement on unary RPC proxy frames (`SEC-09`).
+            pub const fn is_mutating(&self) -> bool {
+                matches!(
+                    self.access_class(),
+                    RpcAccessClass::LocalOnly
+                        | RpcAccessClass::OwnerAdmin
+                        | RpcAccessClass::ProjectMutate
+                )
+            }
         }
-    }
+    };
+}
 
-    /// Return the zero-trust [`RpcAccessClass`] for this daemon RPC method (`SEC-01..SEC-06`).
-    pub const fn access_class(&self) -> RpcAccessClass {
-        match self {
-            Self::MeshInit
-            | Self::MeshJoin
-            | Self::MeshPair
-            | Self::MeshPairStart
-            | Self::MeshPairStatus
-            | Self::MeshPairConfirm
-            | Self::MeshPairCancel
-            | Self::MeshPairJoin
-            | Self::MeshRelaySet
-            | Self::MeshRelayClear
-            | Self::MeshInvite
-            | Self::MeshRevoke
-            | Self::MeshCaExport
-            | Self::InboxPairingUri
-            | Self::MeshRendezvousConfigure
-            | Self::MeshRendezvousStatus
-            | Self::MeshRendezvousResolveContact
-            | Self::MeshRendezvousDrainNotes
-            | Self::PolicySet
-            | Self::MeshGatewayProxy
-            | Self::MeshTunnelOpen
-            | Self::SwarmSyncConfigure
-            | Self::SwarmSyncPush
-            | Self::SwarmSyncPull => RpcAccessClass::LocalOnly,
+define_rpc_methods! {
+    // -------------------------------------------------------------------------
+    // LocalOnly (31: 24 original + 7 former shadow local RPCs closed per SEC-01)
+    // -------------------------------------------------------------------------
+    MeshInit                     => "mesh.init"                       { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshJoin                     => "mesh.join"                       { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPair                     => "mesh.pair"                       { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPairStart                => "mesh.pair.start"                 { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPairStatus               => "mesh.pair.status"                { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPairConfirm              => "mesh.pair.confirm"               { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPairCancel               => "mesh.pair.cancel"                { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshPairJoin                 => "mesh.pair.join"                  { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRelaySet                 => "mesh.relay.set"                  { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRelayClear               => "mesh.relay.clear"                { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshInvite                   => "mesh.invite"                     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRevoke                   => "mesh.revoke"                     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshCaExport                 => "mesh.ca.export"                  { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    InboxPairingUri              => "inbox.pairing_uri"               { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRendezvousConfigure      => "mesh.rendezvous.configure"       { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRendezvousStatus         => "mesh.rendezvous.status"          { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRendezvousResolveContact => "mesh.rendezvous.resolve_contact" { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRendezvousDrainNotes     => "mesh.rendezvous.drain_notes"     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    PolicySet                    => "policy.set"                      { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshGatewayProxy             => "mesh.gateway.proxy"              { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshTunnelOpen               => "mesh.tunnel.open"                { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    SwarmSyncConfigure           => "swarm.sync.configure"            { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    SwarmSyncPush                => "swarm.sync.push"                 { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    SwarmSyncPull                => "swarm.sync.pull"                 { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    DaemonReloadConfig           => "daemon.reload_config"            { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    DaemonConfigureProvider      => "daemon.configure_provider"       { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    WaitArm                      => "wait.arm"                        { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    WaitResume                   => "wait.resume"                     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    WaitCancel                   => "wait.cancel"                     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    AgentSetDisposition          => "agent.set_disposition"           { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    SwarmSpawn                   => "swarm.spawn"                     { access: LocalOnly, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
 
-            Self::DaemonDrain
-            | Self::MeshWebauthnEnroll
-            | Self::ProjectCreate
-            | Self::ProjectUpdate
-            | Self::ProjectDelete
-            | Self::ProjectResolveSlug
-            | Self::UserAgentInit
-            | Self::UserAgentStatus
-            | Self::UserAgentMigrate
-            | Self::UserAgentPrompt
-            | Self::UserAgentFence
-            | Self::UserAgentBackupExport
-            | Self::UserAgentBackupApply
-            | Self::CosList
-            | Self::CosEnable
-            | Self::CosDisable
-            | Self::CosStatus
-            | Self::CosDigest
-            | Self::CosPrompt
-            | Self::CosMigrate
-            | Self::CosFence
-            | Self::CosBackupExport
-            | Self::CosBackupApply
-            | Self::InboxApprove
-            | Self::InboxApproveSigned
-            | Self::InboxDeny
-            | Self::InboxRespond
-            | Self::InboxTriage
-            | Self::MeshGatewaySnapshot
-            | Self::AgentNudge
-            | Self::AgentUnstick
-            | Self::AgentSalvage
-            | Self::AgentMigrate
-            | Self::ArtifactGc
-            | Self::ComputeProviders
-            | Self::ComputeProvision
-            | Self::ComputeList
-            | Self::ComputeStatus
-            | Self::ComputeDestroy => RpcAccessClass::OwnerAdmin,
+    // -------------------------------------------------------------------------
+    // OwnerAdmin (39)
+    // -------------------------------------------------------------------------
+    DaemonDrain                  => "daemon.drain"                    { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    MeshWebauthnEnroll           => "mesh.webauthn.enroll"            { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ProjectCreate                => "project.create"                  { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    ProjectUpdate                => "project.update"                  { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    ProjectDelete                => "project.delete"                  { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    ProjectResolveSlug           => "project.resolve_slug"            { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    UserAgentInit                => "user_agent.init"                 { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentStatus              => "user_agent.status"               { access: OwnerAdmin, cos: AllowGlobalCosOnly, mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentMigrate             => "user_agent.migrate"              { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentPrompt              => "user_agent.prompt"               { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentFence               => "user_agent.fence"                { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentBackupExport        => "user_agent.backup.export"        { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    UserAgentBackupApply         => "user_agent.backup.apply"         { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosList                      => "cos.list"                        { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosEnable                    => "cos.enable"                      { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosDisable                   => "cos.disable"                     { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosStatus                    => "cos.status"                      { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    CosDigest                    => "cos.digest"                      { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    CosPrompt                    => "cos.prompt"                      { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: None,                   scope: ProjectParam, ua: None, filter: None },
+    CosMigrate                   => "cos.migrate"                     { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosFence                     => "cos.fence"                       { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosBackupExport              => "cos.backup.export"               { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    CosBackupApply               => "cos.backup.apply"                { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    InboxApprove                 => "inbox.approve"                   { access: OwnerAdmin, cos: Default,            mp: Denied, hop: RejectForwardingParams, scope: InboxTarget,  ua: None, filter: None },
+    InboxApproveSigned           => "inbox.approve_signed"            { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: InboxTarget,  ua: None, filter: None },
+    InboxDeny                    => "inbox.deny"                      { access: OwnerAdmin, cos: Default,            mp: Denied, hop: RejectForwardingParams, scope: InboxTarget,  ua: None, filter: None },
+    InboxRespond                 => "inbox.respond"                   { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: RejectForwardingParams, scope: InboxTarget,  ua: None, filter: None },
+    InboxTriage                  => "inbox.triage"                    { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: RejectForwardingParams, scope: InboxTarget,  ua: None, filter: None },
+    MeshGatewaySnapshot          => "mesh.gateway.snapshot"           { access: OwnerAdmin, cos: Default,            mp: Denied, hop: ForceLocalSnapshot,     scope: None,         ua: None, filter: None },
+    AgentNudge                   => "agent.nudge"                     { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: RejectForwardingParams, scope: SessionId,    ua: None, filter: None },
+    AgentUnstick                 => "agent.unstick"                   { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: RejectForwardingParams, scope: SessionId,    ua: None, filter: None },
+    AgentSalvage                 => "agent.salvage"                   { access: OwnerAdmin, cos: AllowCos,           mp: Denied, hop: RejectForwardingParams, scope: SessionId,    ua: None, filter: None },
+    AgentMigrate                 => "agent.migrate"                   { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: AgentId,      ua: None, filter: None },
+    ArtifactGc                   => "artifact.gc"                     { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ComputeProviders             => "compute.providers"               { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ComputeProvision             => "compute.provision"               { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ComputeList                  => "compute.list"                    { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ComputeStatus                => "compute.status"                  { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
+    ComputeDestroy               => "compute.destroy"                 { access: OwnerAdmin, cos: Default,            mp: Denied, hop: None,                   scope: None,         ua: None, filter: None },
 
-            Self::SwarmCreate
-            | Self::SwarmAdd
-            | Self::SwarmKill
-            | Self::SwarmArchive
-            | Self::SwarmModel
-            | Self::SwarmSetModel
-            | Self::BoardPost
-            | Self::BoardResolve
-            | Self::CardAsk
-            | Self::CardPost
-            | Self::CardRespond
-            | Self::CardResolve
-            | Self::CardCancel
-            | Self::CardTriage
-            | Self::SessionCreate
-            | Self::SessionPrompt
-            | Self::SessionCancel
-            | Self::SessionSwitchBranch
-            | Self::SessionCompact
-            | Self::SessionPromote
-            | Self::SessionSetModel
-            | Self::SessionSetTools
-            | Self::AgentSpawn
-            | Self::AgentSend
-            | Self::AgentKill
-            | Self::AgentArchive
-            | Self::AgentModel
-            | Self::AgentSwitchBranch
-            | Self::AgentCompact
-            | Self::TaskInput
-            | Self::TaskKill
-            | Self::ScheduleCreate
-            | Self::ScheduleCancel
-            | Self::McpCall
-            | Self::McpRestart
-            | Self::TransferBegin
-            | Self::TransferChunk
-            | Self::TransferGet
-            | Self::TransferAbort
-            | Self::GitBundleApply
-            | Self::GitBundleCreate
-            | Self::GitBundleCleanup
-            | Self::AgentSnoozeGrace
-            | Self::ArtifactPublish
-            | Self::ArtifactPutBegin
-            | Self::ArtifactPutChunk
-            | Self::ArtifactPin
-            | Self::ArtifactUnpin
-            | Self::CardPromote
-            | Self::CardCite => RpcAccessClass::ProjectMutate,
+    // -------------------------------------------------------------------------
+    // ProjectMutate (50)
+    // -------------------------------------------------------------------------
+    SwarmCreate                  => "swarm.create"                    { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: CreateTarget,  ua: None, filter: None },
+    SwarmAdd                     => "swarm.add"                       { access: ProjectMutate, cos: Default, mp: Denied,      hop: AntiLoop,               scope: CreateTarget,  ua: None, filter: None },
+    SwarmKill                    => "swarm.kill"                      { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    SwarmArchive                 => "swarm.archive"                   { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    SwarmModel                   => "swarm.model"                     { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    SwarmSetModel                => "swarm.set_model"                 { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    BoardPost                    => "board.post"                      { access: ProjectMutate, cos: Default, mp: BoardPost,   hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    BoardResolve                 => "board.resolve"                   { access: ProjectMutate, cos: Default, mp: BoardPost,   hop: None,                   scope: SwarmId,       ua: None, filter: None },
+    CardAsk                      => "card.ask"                        { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardPost                     => "card.post"                       { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardRespond                  => "card.respond"                    { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardResolve                  => "card.resolve"                    { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardCancel                   => "card.cancel"                     { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardTriage                   => "card.triage"                     { access: ProjectMutate, cos: Default, mp: CardRespond, hop: RejectForwardingParams, scope: CardScope,     ua: None, filter: None },
+    SessionCreate                => "session.create"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: CreateTarget,  ua: None, filter: None },
+    SessionPrompt                => "session.prompt"                  { access: ProjectMutate, cos: Default, mp: Prompt,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionCancel                => "session.cancel"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionSwitchBranch          => "session.switch_branch"           { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionCompact               => "session.compact"                 { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionPromote               => "session.promote"                 { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionSetModel              => "session.set_model"               { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    SessionSetTools              => "session.set_tools"               { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    AgentSpawn                   => "agent.spawn"                     { access: ProjectMutate, cos: Default, mp: Denied,      hop: AntiLoop,               scope: CreateTarget,  ua: None, filter: None },
+    AgentSend                    => "agent.send"                      { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    AgentKill                    => "agent.kill"                      { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    AgentArchive                 => "agent.archive"                   { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    AgentModel                   => "agent.model"                     { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    AgentSwitchBranch            => "agent.switch_branch"             { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    AgentCompact                 => "agent.compact"                   { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: AgentId,       ua: None, filter: None },
+    TaskInput                    => "task.input"                      { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: TaskId,        ua: None, filter: None },
+    TaskKill                     => "task.kill"                       { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: TaskId,        ua: None, filter: None },
+    ScheduleCreate               => "schedule.create"                 { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    ScheduleCancel               => "schedule.cancel"                 { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ScheduleId,    ua: None, filter: None },
+    McpCall                      => "mcp.call"                        { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    McpRestart                   => "mcp.restart"                     { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    TransferBegin                => "transfer.begin"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    TransferChunk                => "transfer.chunk"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    TransferGet                  => "transfer.get"                    { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    TransferAbort                => "transfer.abort"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    GitBundleApply               => "git.bundle_apply"                { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    GitBundleCreate              => "git.bundle_create"               { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    GitBundleCleanup             => "git.bundle_cleanup"              { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: WorkspacePath, ua: None, filter: None },
+    AgentSnoozeGrace             => "agent.snooze_grace"              { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: SessionId,     ua: None, filter: None },
+    ArtifactPublish              => "artifact.publish"                { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ArtifactScope, ua: None, filter: None },
+    ArtifactPutBegin             => "artifact.put_begin"              { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ArtifactScope, ua: None, filter: None },
+    ArtifactPutChunk             => "artifact.put_chunk"              { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ArtifactScope, ua: None, filter: None },
+    ArtifactPin                  => "artifact.pin"                    { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ArtifactScope, ua: None, filter: None },
+    ArtifactUnpin                => "artifact.unpin"                  { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: ArtifactScope, ua: None, filter: None },
+    CardPromote                  => "card.promote"                    { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardCite                     => "card.cite"                       { access: ProjectMutate, cos: Default, mp: Denied,      hop: None,                   scope: CardScope,     ua: None, filter: None },
 
-            Self::ProjectList
-            | Self::ProjectGet
-            | Self::SwarmList
-            | Self::SwarmStatus
-            | Self::SwarmTree
-            | Self::SwarmSyncStatus
-            | Self::AgentList
-            | Self::AgentGet
-            | Self::AgentTree
-            | Self::AgentDigest
-            | Self::AgentBranches
-            | Self::BoardTail
-            | Self::BoardList
-            | Self::BoardThreads
-            | Self::CardList
-            | Self::CardShow
-            | Self::CardGet
-            | Self::SessionOpen
-            | Self::SessionTree
-            | Self::TaskStatus
-            | Self::InboxList
-            | Self::TelemetryStatus
-            | Self::TelemetrySessions
-            | Self::MeshBudgetSummary
-            | Self::McpServers
-            | Self::McpTools
-            | Self::AgentHealth
-            | Self::AgentForensics
-            | Self::ArtifactStat
-            | Self::ArtifactGet
-            | Self::ArtifactRead
-            | Self::ArtifactList
-            | Self::FileStat
-            | Self::FileRead
-            | Self::FileDiff => RpcAccessClass::ScopedRead,
+    // -------------------------------------------------------------------------
+    // ScopedRead (35)
+    // -------------------------------------------------------------------------
+    ProjectList                  => "project.list"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: None,                  ua: None,                  filter: ProjectsArray },
+    ProjectGet                   => "project.get"                     { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: ProjectParam,          ua: None,                  filter: None },
+    SwarmList                    => "swarm.list"                      { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: SwarmsArray },
+    SwarmStatus                  => "swarm.status"                    { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    SwarmTree                    => "swarm.tree"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    SwarmSyncStatus              => "swarm.sync.status"               { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    AgentList                    => "agent.list"                      { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: AgentsArray },
+    AgentGet                     => "agent.get"                       { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: AgentId,               ua: DenyCosAgentParam,     filter: None },
+    AgentTree                    => "agent.tree"                      { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: AgentTree },
+    AgentDigest                  => "agent.digest"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: AgentId,               ua: DenyCosAgentParam,     filter: AgentDigestNodes },
+    AgentBranches                => "agent.branches"                  { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: AgentId,               ua: DenyCosAgentParam,     filter: None },
+    BoardTail                    => "board.tail"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    BoardList                    => "board.list"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    BoardThreads                 => "board.threads"                   { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    CardList                     => "card.list"                       { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: CardsArray },
+    CardShow                     => "card.show"                       { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: None },
+    CardGet                      => "card.get"                        { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: None },
+    SessionOpen                  => "session.open"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: SessionId,             ua: DenyCosSessionParam,   filter: None },
+    SessionTree                  => "session.tree"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: SessionId,             ua: DenyCosSessionParam,   filter: None },
+    TaskStatus                   => "task.status"                     { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: TaskId,                ua: DenyCosTaskParam,      filter: None },
+    InboxList                    => "inbox.list"                      { access: ScopedRead, cos: Default, mp: Denied,    hop: ForceLocalInbox,  scope: OptionalProjectFilter, ua: None,                  filter: InboxProjection },
+    TelemetryStatus              => "telemetry.status"                { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: TelemetryStatus },
+    TelemetrySessions            => "telemetry.sessions"              { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: TelemetrySessions },
+    MeshBudgetSummary            => "mesh.budget.summary"             { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: OptionalProjectFilter, ua: None,                  filter: BudgetSummary },
+    McpServers                   => "mcp.servers"                     { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: WorkspacePath,         ua: None,                  filter: None },
+    McpTools                     => "mcp.tools"                       { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: WorkspacePath,         ua: None,                  filter: None },
+    AgentHealth                  => "agent.health"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: SessionId,             ua: DenyCosSessionParam,   filter: SessionsArray },
+    AgentForensics               => "agent.forensics"                 { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: SessionId,             ua: DenyCosSessionParam,   filter: None },
+    ArtifactStat                 => "artifact.stat"                   { access: ScopedRead, cos: Default, mp: Denied,    hop: RejectOriginPeer, scope: ArtifactScope,         ua: DenyCosCardOrArtifact, filter: None },
+    ArtifactGet                  => "artifact.get"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: RejectOriginPeer, scope: ArtifactScope,         ua: DenyCosCardOrArtifact, filter: None },
+    ArtifactRead                 => "artifact.read"                   { access: ScopedRead, cos: Default, mp: Denied,    hop: RejectOriginPeer, scope: ArtifactScope,         ua: DenyCosCardOrArtifact, filter: None },
+    ArtifactList                 => "artifact.list"                   { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: ArtifactScope,         ua: DenyCosCardOrArtifact, filter: None },
+    FileStat                     => "file.stat"                       { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: WorkspacePath,         ua: DenyCosFilePath,       filter: None },
+    FileRead                     => "file.read"                       { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: WorkspacePath,         ua: DenyCosFilePath,       filter: None },
+    FileDiff                     => "file.diff"                       { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: WorkspacePath,         ua: DenyCosFilePath,       filter: None },
 
-            Self::DaemonPing
-            | Self::DaemonInfo
-            | Self::LayersInfo
-            | Self::ModelsList
-            | Self::SessionList
-            | Self::TaskList
-            | Self::ScheduleList
-            | Self::MeshStatus
-            | Self::MeshRelayGet
-            | Self::MeshList
-            | Self::MeshBusId
-            | Self::MeshNodeSummary
-            | Self::PolicyGet => RpcAccessClass::NodeRead,
+    // -------------------------------------------------------------------------
+    // NodeRead (13)
+    // -------------------------------------------------------------------------
+    DaemonPing                   => "daemon.ping"                     { access: NodeRead, cos: AllowCos,      mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    DaemonInfo                   => "daemon.info"                     { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    LayersInfo                   => "layers.info"                     { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    ModelsList                   => "models.list"                     { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    SessionList                  => "session.list"                    { access: NodeRead, cos: DenyGlobalCos, mp: Denied, hop: None, scope: None, ua: None, filter: SessionsArray },
+    TaskList                     => "task.list"                       { access: NodeRead, cos: DenyGlobalCos, mp: Denied, hop: None, scope: None, ua: None, filter: TasksArray },
+    ScheduleList                 => "schedule.list"                   { access: NodeRead, cos: DenyGlobalCos, mp: Denied, hop: None, scope: None, ua: None, filter: SchedulesArray },
+    MeshStatus                   => "mesh.status"                     { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshRelayGet                 => "mesh.relay.get"                  { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshList                     => "mesh.list"                       { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshBusId                    => "mesh.bus.id"                     { access: NodeRead, cos: Default,       mp: Denied, hop: None, scope: None, ua: None, filter: None },
+    MeshNodeSummary              => "mesh.node.summary"               { access: NodeRead, cos: DenyGlobalCos, mp: Denied, hop: None, scope: None, ua: None, filter: NodeSummary },
+    PolicyGet                    => "policy.get"                      { access: NodeRead, cos: DenyGlobalCos, mp: Denied, hop: None, scope: None, ua: None, filter: None },
 
-            Self::EventsSubscribe => RpcAccessClass::EventStream,
-        }
-    }
-
-    /// Return `true` iff this method mutates state or performs privileged administrative side
-    /// effects requiring anti-replay enforcement on unary RPC proxy frames (`SEC-09`).
-    pub const fn is_mutating(&self) -> bool {
-        matches!(
-            self.access_class(),
-            RpcAccessClass::LocalOnly | RpcAccessClass::OwnerAdmin | RpcAccessClass::ProjectMutate
-        )
-    }
+    // -------------------------------------------------------------------------
+    // EventStream (1)
+    // -------------------------------------------------------------------------
+    EventsSubscribe              => "events.subscribe"                { access: EventStream, cos: Default, mp: Denied, hop: None, scope: None, ua: None, filter: None },
 }
 
 impl fmt::Display for DaemonRpcMethod {
@@ -1363,7 +747,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 162);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 169);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -1373,6 +757,10 @@ mod tests {
             assert_eq!(DaemonRpcMethod::from_method_name(name), Some(method));
             assert_eq!(method.to_string(), name);
             assert_eq!(name.parse::<DaemonRpcMethod>().unwrap(), method);
+            let spec = method.spec();
+            assert_eq!(spec.method, method);
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.access, method.access_class());
 
             let wire = serde_json::to_string(&method).expect("serialize DaemonRpcMethod");
             assert_eq!(wire, format!("\"{name}\""));
@@ -1391,7 +779,7 @@ mod tests {
             }
         }
 
-        assert_eq!(counts[&RpcAccessClass::LocalOnly], 24);
+        assert_eq!(counts[&RpcAccessClass::LocalOnly], 31);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 39);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 50);
         assert_eq!(counts[&RpcAccessClass::ScopedRead], 35);
@@ -1643,5 +1031,79 @@ mod tests {
         expected.extend_from_slice(b"https://relay.example");
 
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn daemon_rpc_method_declarative_registry_is_exhaustive_and_consistent() {
+        let mut seen_names = std::collections::BTreeSet::new();
+        let mut seen_variants = std::collections::BTreeSet::new();
+        assert!(!DaemonRpcMethod::ALL.is_empty());
+
+        for &method in DaemonRpcMethod::ALL {
+            assert!(
+                seen_variants.insert(format!("{method:?}")),
+                "duplicate DaemonRpcMethod variant: {method:?}"
+            );
+            let name = method.as_method_name();
+            assert!(!name.is_empty(), "empty wire name for {method:?}");
+            assert!(
+                seen_names.insert(name),
+                "duplicate wire method name '{name}'"
+            );
+
+            // Round-trip name & Display / FromStr.
+            assert_eq!(DaemonRpcMethod::from_method_name(name), Some(method));
+            assert_eq!(method.to_string(), name);
+            assert_eq!(name.parse::<DaemonRpcMethod>().ok(), Some(method));
+
+            // Spec self-consistency.
+            let spec = method.spec();
+            assert_eq!(spec.method, method);
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.access, method.access_class());
+
+            // Security invariants on LocalOnly / EventStream classes.
+            if matches!(
+                spec.access,
+                RpcAccessClass::LocalOnly | RpcAccessClass::EventStream
+            ) {
+                assert_eq!(
+                    spec.multiplayer_scope,
+                    RpcMultiplayerScope::Denied,
+                    "{name} must not be exposed to cross-CA multiplayer"
+                );
+                assert_eq!(
+                    spec.cos_policy,
+                    RpcCosPolicy::Default,
+                    "{name} must not carry a remote CoS override"
+                );
+            }
+        }
+
+        // All 7 former `try_dispatch_local_s2b_rpc` shadow RPCs are now catalogued as LocalOnly (`SEC-01`).
+        for former_shadow in [
+            "daemon.reload_config",
+            "daemon.configure_provider",
+            "wait.arm",
+            "wait.resume",
+            "wait.cancel",
+            "agent.set_disposition",
+            "swarm.spawn",
+        ] {
+            let method = DaemonRpcMethod::from_method_name(former_shadow).unwrap_or_else(|| {
+                panic!("former shadow RPC '{former_shadow}' missing from registry")
+            });
+            assert_eq!(
+                method.access_class(),
+                RpcAccessClass::LocalOnly,
+                "former shadow RPC '{former_shadow}' must be strictly LocalOnly"
+            );
+        }
+
+        // [D68]: `policy.set` is strictly LocalOnly.
+        assert_eq!(
+            DaemonRpcMethod::PolicySet.access_class(),
+            RpcAccessClass::LocalOnly
+        );
     }
 }

@@ -14,7 +14,7 @@ use epsilon_crypto::{
     CHACHA20_POLY1305_NONCE_LEN, ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier,
     EnvelopeCipher, SwarmKey, Zeroize, Zeroizing, decode_base64, encode_base64, sha256, sha256_hex,
 };
-use epsilon_proto::{DaemonRpcMethod, PeerId, RpcAccessClass, SwarmId};
+use epsilon_proto::{DaemonRpcMethod, PeerId, RpcAccessClass, RpcMultiplayerScope, SwarmId};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
@@ -1066,37 +1066,28 @@ impl SwarmAccessPolicy {
             | RpcAccessClass::EventStream => {}
         }
 
-        // Strict allowlist of shared-swarm RPC methods only; everything else fails closed!
-        match method {
-            DaemonRpcMethod::BoardTail
-            | DaemonRpcMethod::BoardList
-            | DaemonRpcMethod::BoardThreads
-            | DaemonRpcMethod::SwarmStatus
-            | DaemonRpcMethod::SwarmTree => {
+        // Strict declarative allowlist via `DaemonRpcMethod::spec().multiplayer_scope` (SEC-01).
+        match method.spec().multiplayer_scope {
+            RpcMultiplayerScope::BoardRead => {
                 require_scope(member, SwarmCapabilityScope::SwarmBoardRead)
             }
-            DaemonRpcMethod::BoardPost | DaemonRpcMethod::BoardResolve => {
+            RpcMultiplayerScope::BoardPost => {
                 require_collaborator(member)?;
                 require_scope(member, SwarmCapabilityScope::SwarmBoardPost)
             }
-            DaemonRpcMethod::CardList | DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet => {
+            RpcMultiplayerScope::CardRead => {
                 require_scope(member, SwarmCapabilityScope::SwarmCardRead)
             }
-            DaemonRpcMethod::CardAsk
-            | DaemonRpcMethod::CardPost
-            | DaemonRpcMethod::CardRespond
-            | DaemonRpcMethod::CardResolve
-            | DaemonRpcMethod::CardCancel
-            | DaemonRpcMethod::CardTriage => {
+            RpcMultiplayerScope::CardRespond => {
                 require_collaborator(member)?;
                 require_scope(member, SwarmCapabilityScope::SwarmCardRespond)
             }
-            DaemonRpcMethod::SessionPrompt => {
+            RpcMultiplayerScope::Prompt => {
                 require_collaborator(member)?;
                 require_scope(member, SwarmCapabilityScope::SwarmPrompt)
             }
-            other => Err(CoordError::PolicyDenied(format!(
-                "RPC method '{other}' is outside allowed shared-swarm multiplayer scopes"
+            RpcMultiplayerScope::Denied => Err(CoordError::PolicyDenied(format!(
+                "RPC method '{method}' is outside allowed shared-swarm multiplayer scopes"
             ))),
         }
     }

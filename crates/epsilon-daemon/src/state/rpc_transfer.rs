@@ -76,10 +76,6 @@ impl DaemonState {
     // Chunked Peer File Transfer & Git-Bundle Sync RPCs (`[D61]`, ADR 0016)
     // -------------------------------------------------------------------------
 
-    pub(super) async fn rpc_transfer_begin(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_transfer_begin_owned(params, None, None).await
-    }
-
     pub(crate) async fn rpc_transfer_begin_owned(
         &self,
         params: Value,
@@ -134,10 +130,6 @@ impl DaemonState {
             "total_bytes": total_bytes,
             "max_bytes": self.config.max_transfer_bytes,
         }))
-    }
-
-    pub(super) async fn rpc_transfer_chunk(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_transfer_chunk_owned(params, None).await
     }
 
     pub(crate) async fn rpc_transfer_chunk_owned(
@@ -306,10 +298,6 @@ impl DaemonState {
             "header": header,
             "chunk": chunk,
         }))
-    }
-
-    pub(super) async fn rpc_transfer_abort(&self, params: Value) -> Result<Value, RpcError> {
-        self.rpc_transfer_abort_owned(params, None).await
     }
 
     pub(crate) async fn rpc_transfer_abort_owned(
