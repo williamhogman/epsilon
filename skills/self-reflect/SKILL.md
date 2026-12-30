@@ -1,35 +1,37 @@
 ---
 name: self-reflect
-description: Read-only post-session harness self-reflection and scheduled cross-session synthesis with first-class NothingNotable outcome and evidence-backed Card routing.
+description: Read-only post-session harness self-reflection and cross-session synthesis using zero-token SessionMetrics and open Cards, with quiet NothingNotable exit and evidence-backed Card routing.
 ---
 
 # Two-Speed Self-Reflection (`epsilon`)
 
 Use this skill in a fresh-context, strictly read-only reflector session to audit
-a finished session transcript for real harness, tool, prompt, or workflow
-defects (`[D79]`, ADR 0006, `PR-08`).
+finished session transcripts for genuine harness, tool, test, prompt, or
+workflow defects (`[D79]`, `[D82]`, ADR 0006, `PR-08`).
 
 ## Hard Rules (Read-Only & Zero Recursion)
 
 1. **Strictly read-only**: NEVER modify source files, apply patches, create git
    commits, or mutate project workspaces.
 2. **Hard zero-recursion invariant (`PR-08`)**: Reflector sessions carry
-   persisted `SessionMeta.is_reflector = true`. Never spawn another reflector or
-   trigger recursive reflection on a reflector session.
-3. **Prefer `nothing_notable`**: A clean session is a success. Never invent
-   nitpicks, speculative refactors, or style comments just to produce output.
+   persisted `SessionMeta.is_reflector = true` and sticky
+   `no_recurse_inherited = true` (`wake_depth <= 4`). Never spawn another
+   reflector or trigger recursive reflection.
+3. **Prefer quiet `NothingNotable`**: A clean session is a success. If no
+   genuine harness/tool/prompt/workflow defect occurred, finish quietly with a
+   short `NothingNotable` summary and emit **zero Cards** and **zero Attention
+   Inbox noise**.
 
 ## 1. Inspect Zero-Token Telemetry and Session Transcript
 
-Review the target session's deterministic `SessionMetrics` and append-only JSONL
-transcript:
+Read deterministic `SessionMetrics` from `<home>/telemetry/sessions.jsonl` and
+the target session transcript:
 
 ```bash
+epsilon telemetry status --json
 epsilon telemetry sessions --session <session_id> --json
-# Read the session JSONL directly (path provided in the reflector brief or under ~/.epsilon/sessions/)
+epsilon telemetry sessions --project <project_slug> --anomalous --limit 50 --json
 cat <session_jsonl_path>
-# Or query the daemon `session.open` RPC over stdio:
-printf '{"id":1,"method":"session.open","params":{"session_id":"<session_id>"}}\n' | epsilon attach --stdio
 ```
 
 Look for concrete, reproducible signals:
@@ -41,87 +43,79 @@ Look for concrete, reproducible signals:
 - **Flaky tests or polling loops**: `sleep` polling workarounds where an
   event-driven wait should exist, or nondeterministic test failures.
 - **Prompt, skill, or context gaps**: missing instructions causing wasted turns
-  or low prefix cache hit ratios (anomaly thresholds are proposed defaults,
+  or low prefix cache hit ratios (thresholds are proposed defaults,
   `"TBD, measure first"`).
 
-## 2. Record `nothing_notable` When No Genuine Defect Exists (Preferred)
+## 2. Deduplication, Cooldown, and Open-Card Check (Before Emitting Any Card)
 
-If the session executed normally, or any errors were ordinary user-code
-compilation/test iterations rather than harness defects, record the first-class
-`nothing_notable` outcome:
+Before posting any Card, inspect existing Cards in the target swarm or project:
 
 ```bash
-epsilon telemetry record \
-  --session <session_id> \
-  --status nothing_notable \
-  --summary "Clean execution; no harness, tool, prompt, or workflow defects observed."
+epsilon card list --json
+epsilon card list --open --json
 ```
 
-`nothing_notable` logs quietly to `<home>/telemetry/reflections.jsonl`, emits
-**zero Cards**, and creates **zero board or Attention Inbox noise**.
+Apply these anti-noise rules strictly:
 
-## 3. Record `defects_found` Only for Evidence-Backed Defects
+1. **Open-Card dedup**: If an `open` or `responded` Card already covers the
+   same root defect (`defect_key` or same normalized category + root cause), do
+   **not** emit a duplicate Card.
+2. **Post-fix cooldown (24h default, `"TBD, measure first"`)**: If a matching
+   Card was `resolved` within the last 24 hours, suppress re-emission unless
+   new post-fix `sessions.jsonl` records strictly after the resolution timestamp
+   demonstrate concrete recurrence on a newer commit.
 
-Only when concrete transcript evidence (exact command, exit code, and JSONL
-`entry_id`) demonstrates a real harness, tool, test, prompt, or workflow defect,
-record `defects_found` with 1..=16 structured findings:
+## 3. Quiet `NothingNotable` vs Evidence-Backed Card Emission
 
-- Route **mechanical harness, tool, or flaky-test bugs** to `"target": "coordinator"`
-  (emits an actionable `[D78]` Alert Card to `@coordinator` on the swarm board).
-- Route **prompt, skill, or design judgment calls** to `"target": "owner"`
-  (emits a `[D78]` Question Card addressed to `@user`, projected into the
-  Attention Inbox).
-
-```bash
-epsilon telemetry record \
-  --session <session_id> \
-  --swarm <swarm_id> \
-  --project <project_slug> \
-  --status defects_found \
-  --summary "Repeated CLI flag error during patch invocation." \
-  --finding-json '{
-    "category": "tool_error",
-    "defect_key": "tool_error:patch-positional-file-flag",
-    "summary": "Agent passed positional path to epsilon patch instead of --file",
-    "evidence": "ent-12: `epsilon patch foo.rs` exited 2 twice before `--help`",
-    "target": "coordinator",
-    "proposed_fix": "Document `epsilon patch --file <path>` concisely in system prompt."
-  }'
-```
+- **If no genuine defect exists** (or ordinary user-code edit/compile/test
+  iteration explains the errors): state `NothingNotable: <concise reason>` and
+  stop. Emit **zero Cards**.
+- **If concrete transcript evidence** (exact command, exit code, and JSONL
+  `entry_id`) demonstrates a real defect:
+  - Route **mechanical harness, tool, or flaky-test bugs** to `@coordinator` as
+    an Alert Card:
+    ```bash
+    epsilon card post \
+      --swarm <swarm_id> \
+      --kind alert \
+      --to @coordinator \
+      --title "Reflect: <short defect title>" \
+      "defect_key=<category>:<slug> | evidence=<entry_id + cmd + exit> | proposed_fix=<concise fix>"
+    ```
+  - Route **prompt, skill, or design judgment calls** to `@user` as a Question
+    Card (projected into the Attention Inbox):
+    ```bash
+    epsilon card ask \
+      --swarm <swarm_id> \
+      --to @user \
+      --title "Reflect: <short question title>" \
+      --choice "adopt=Adopt proposed change" \
+      --choice "dismiss=Keep current behavior" \
+      "defect_key=<category>:<slug> | evidence=<entry_id + summary> | proposed_fix=<concise fix>"
+    ```
 
 Recommended lowercase category slugs: `harness_bug`, `tool_error`, `flaky_test`,
-`prompt_gap`, `workflow_friction`. Supply a stable lowercase `defect_key`
-(`^[a-z0-9][a-z0-9_.:-]*$`) when known (otherwise normalized deterministically
-from `category` + `summary`): duplicate Cards are suppressed automatically while
-an identical Card remains open or during the post-fix cooldown (proposed default
-24h, `"TBD, measure first"`).
+`prompt_gap`, `workflow_friction`.
 
-## 4. Flywheel Health, Post-Fix Outcome Verification, and Scheduled Synthesis
+## 4. Cross-Session Synthesis, Outcome Verification, and Calibration
 
-Inspect overall `[D82]` flywheel health and track whether landed fixes actually
-eliminated recurrence (`[D4]` Verifiability):
+When invoked for periodic synthesis (e.g. via `epsilon schedule create`) or
+ad-hoc health review:
 
-```bash
-epsilon telemetry status --project <project_slug> --json
-epsilon telemetry mark-resolved --defect-key <key> --commit <commit_sha>
-epsilon telemetry verify-outcomes --project <project_slug> --json
-```
-
-Configure or inspect recurring zero-token-gated cross-session synthesis
-(proposed default cron `"0 */6 * * *"`, `"TBD, measure first"`):
-
-```bash
-epsilon telemetry schedule-synthesis --project <project_slug> --expression "0 */6 * * *"
-epsilon telemetry synthesize --project <project_slug> --limit 200 --json
-epsilon telemetry reflections --project <project_slug> --limit 100 --json
-```
-
-When scheduled synthesis fires, the daemon evaluates the zero-token gate first
-over records strictly newer than the persisted synthesis watermark:
-
-- If no new anomalous sessions or unresolved defects occurred, it logs
-  `nothing_notable` quietly with **zero LLM tokens** and **zero Cards**.
-- When a synthesis reflector does run, review `recurring_categories`,
-  `anomalous_sessions`, `total_repeated_failed_cmds`, `total_sleep_calls`, and
-  `avg_cache_hit_ratio`, and emit a single batched, non-duplicate set of `[D78]`
-  Cards only for genuine systemic patterns.
+1. **Aggregate recent sessions**: run
+   `epsilon telemetry sessions --project <project_slug> --limit 200 --json` and
+   `epsilon telemetry status --project <project_slug> --json`.
+2. **Verify post-fix outcomes (`[D4]` Verifiability)**: compare resolved
+   reflection Cards from `epsilon card list --json` against strictly newer
+   `sessions.jsonl` rows (`recorded_at_ms > resolved_at_ms`):
+   - **Verified non-recurring**: post-fix sessions exist and show no matching
+     failure pattern.
+   - **Recurred**: post-fix sessions repeat the same defect signature — post a
+     single follow-up Card referencing the prior Card ID and fix commit.
+   - **Awaiting sessions**: no post-fix sessions yet — do nothing.
+3. **Threshold calibration**: once `>= 10` unique sessions exist for a project,
+   inspect empirical `wall_ms`, `cache_hit_ratio`, and `tool_errors / tool_calls`
+   distributions in `sessions.jsonl` before recommending any threshold changes
+   (`"TBD, measure first"`).
+4. If no systemic pattern or recurrence exists, exit quietly with
+   `NothingNotable` and **zero Cards**.

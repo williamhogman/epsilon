@@ -6,13 +6,13 @@
 //! `BTreeMap`-backed store persisted via [`WorkspaceFs`], avoiding `HashMap`, `HashSet`, and
 //! ambient OS/wall-clock access (`PR-01`, ADR 0011).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 use epsilon_proto::{
     AgentKind, AgentRecord, AgentTreeNode, BootSkillSnapshot, CausalProvenance, MESH_COS_SCOPE_ID,
     ProjectSlug, ReflectionPolicy, ScopeId, ScopeKind, ScopeNode, ScopePolicy, SessionId,
-    SkillNamespace, SkillRef, SwarmId, WorkspaceMode,
+    SessionMeta, SkillNamespace, SkillRef, SwarmId, WorkspaceMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1086,6 +1086,144 @@ fn build_generic_subtree(
         }
     }
     Some(AgentTreeNode { agent, children })
+}
+
+/// Hard cap on archived terminal sessions in [`CausalProvenanceRegistry`] (`PR-08`, `F2-C4`).
+pub const MAX_TRACKED_PROVENANCE_SESSIONS: usize = 2048;
+
+/// Returns `true` when `provenance` represents an active causal ancestor rather than an empty
+/// default [`CausalProvenance`].
+pub fn is_active_provenance(provenance: &CausalProvenance) -> bool {
+    !provenance.root_trigger_id.is_empty()
+        || !provenance.causation_chain.is_empty()
+        || provenance.wake_depth > 0
+        || provenance.no_recurse_inherited
+}
+
+/// Build a `PR-02` compatibility [`CausalProvenance`] for sessions persisted with
+/// `SessionMeta.is_reflector == true` (`PR-02`, `PR-08`).
+pub fn legacy_no_recurse_provenance(session_id: &SessionId) -> CausalProvenance {
+    let root = format!("legacy_reflector_{}", session_id.as_str());
+    CausalProvenance {
+        root_trigger_id: root.clone(),
+        causation_chain: vec![
+            root,
+            crate::reflection::BUILTIN_SELF_REFLECT_SKILL_REF.to_owned(),
+        ],
+        wake_depth: 1,
+        no_recurse_inherited: true,
+        structural_chain: Vec::new(),
+        bubble_hops: 0,
+    }
+}
+
+/// Derive server-side child [`CausalProvenance`] from an optional parent provenance without ever
+/// weakening `no_recurse_inherited`, `causation_chain`, or `wake_depth` (`OPP-09`, `PR-08`).
+pub fn inherit_child_session_provenance(
+    parent: Option<&CausalProvenance>,
+    child_trigger_id: &str,
+    client_requested_no_recurse: bool,
+) -> CausalProvenance {
+    let trigger = if child_trigger_id.trim().is_empty() {
+        "child_spawn"
+    } else {
+        child_trigger_id.trim()
+    };
+    match parent.filter(|p| is_active_provenance(p)) {
+        None => CausalProvenance {
+            root_trigger_id: trigger.to_owned(),
+            causation_chain: vec![trigger.to_owned()],
+            wake_depth: 0,
+            no_recurse_inherited: client_requested_no_recurse,
+            structural_chain: Vec::new(),
+            bubble_hops: 0,
+        },
+        Some(p) => p.child(trigger, client_requested_no_recurse),
+    }
+}
+
+/// Split deterministic daemon-side registry mapping `SessionId -> CausalProvenance`
+/// (`OPP-09`, `PR-01`, `PR-08`, `F2-C4`):
+/// - `active_sessions`: non-evicting while non-terminal.
+/// - `archived_terminal_sessions`: FIFO-bounded at [`MAX_TRACKED_PROVENANCE_SESSIONS`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CausalProvenanceRegistry {
+    #[serde(default)]
+    pub active_sessions: BTreeMap<SessionId, CausalProvenance>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub archived_terminal_sessions: BTreeMap<SessionId, CausalProvenance>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub archived_order: VecDeque<SessionId>,
+}
+
+impl CausalProvenanceRegistry {
+    pub fn get(&self, session_id: &SessionId) -> Option<&CausalProvenance> {
+        self.active_sessions
+            .get(session_id)
+            .or_else(|| self.archived_terminal_sessions.get(session_id))
+    }
+
+    pub fn register(&mut self, session_id: SessionId, mut provenance: CausalProvenance) {
+        if let Some(existing) = self
+            .active_sessions
+            .get(&session_id)
+            .or_else(|| self.archived_terminal_sessions.get(&session_id))
+        {
+            provenance.no_recurse_inherited =
+                existing.no_recurse_inherited || provenance.no_recurse_inherited;
+            provenance.wake_depth = existing.wake_depth.max(provenance.wake_depth);
+            provenance.bubble_hops = existing.bubble_hops.max(provenance.bubble_hops);
+            if provenance.structural_chain.len() < existing.structural_chain.len() {
+                provenance.structural_chain = existing.structural_chain.clone();
+            }
+        }
+        self.archived_terminal_sessions.remove(&session_id);
+        self.active_sessions.insert(session_id, provenance);
+    }
+
+    pub fn mark_session_terminal(&mut self, session_id: &SessionId) {
+        if let Some(prov) = self.active_sessions.remove(session_id) {
+            if !self.archived_terminal_sessions.contains_key(session_id) {
+                self.archived_order.push_back(session_id.clone());
+            }
+            self.archived_terminal_sessions
+                .insert(session_id.clone(), prov);
+            while self.archived_terminal_sessions.len() > MAX_TRACKED_PROVENANCE_SESSIONS {
+                if let Some(oldest) = self.archived_order.pop_front() {
+                    self.archived_terminal_sessions.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn register_child_from_parent(
+        &mut self,
+        parent_session_id: &SessionId,
+        child_session_id: SessionId,
+        child_trigger_id: &str,
+        client_requested_no_recurse: bool,
+    ) -> CausalProvenance {
+        let parent_prov = self.get(parent_session_id).cloned();
+        let child_prov = inherit_child_session_provenance(
+            parent_prov.as_ref(),
+            child_trigger_id,
+            client_requested_no_recurse,
+        );
+        self.register(child_session_id, child_prov.clone());
+        child_prov
+    }
+
+    pub fn resolve_for_session_meta(&self, meta: &SessionMeta) -> Option<CausalProvenance> {
+        if let Some(prov) = self.get(&meta.session_id) {
+            return Some(prov.clone());
+        }
+        if meta.is_reflector {
+            return Some(legacy_no_recurse_provenance(&meta.session_id));
+        }
+        None
+    }
 }
 
 #[cfg(test)]

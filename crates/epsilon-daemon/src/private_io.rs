@@ -402,25 +402,6 @@ pub(crate) fn write_private_json_atomic<T: Serialize>(
     write_private_bytes_atomic(dir, path, &bytes)
 }
 
-pub(crate) fn write_private_json_compact_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    value: &T,
-    max_bytes: usize,
-) -> CoreResult<()> {
-    let mut bytes = serde_json::to_vec(value)
-        .map_err(|e| CoreError::InvalidEntry(format!("serialize JSON failed: {e}")))?;
-    bytes.push(b'\n');
-    if bytes.len() > max_bytes {
-        return Err(CoreError::InvalidState(format!(
-            "refusing to write oversized JSON '{}' ({} bytes > max {max_bytes} bytes)",
-            path.display(),
-            bytes.len()
-        )));
-    }
-    write_private_bytes_atomic(dir, path, &bytes)
-}
-
 pub(crate) fn read_private_json<T: DeserializeOwned>(
     dir: &Path,
     path: &Path,
@@ -434,18 +415,6 @@ pub(crate) fn read_private_json<T: DeserializeOwned>(
         .map_err(|e| CoreError::InvalidState(format!("corrupt JSON in '{}': {e}", path.display())))
 }
 
-pub(crate) fn read_private_json_or_default<T: DeserializeOwned + Default>(
-    dir: &Path,
-    path: &Path,
-    max_bytes: usize,
-) -> CoreResult<T> {
-    let Some(raw) = read_private_bytes_bounded(Some(dir), path, max_bytes as u64, false)? else {
-        return Ok(T::default());
-    };
-    serde_json::from_slice(&raw)
-        .map_err(|e| CoreError::InvalidState(format!("corrupt JSON in '{}': {e}", path.display())))
-}
-
 pub(crate) fn append_private_jsonl_line<T: Serialize>(
     dir: &Path,
     path: &Path,
@@ -454,21 +423,6 @@ pub(crate) fn append_private_jsonl_line<T: Serialize>(
     let line = serde_json::to_string(value)
         .map_err(|e| CoreError::InvalidEntry(format!("serialize JSONL failed: {e}")))?;
     append_private_line(Some(dir), path, line.as_bytes())
-}
-
-pub(crate) fn write_private_jsonl_atomic<T: Serialize>(
-    dir: &Path,
-    path: &Path,
-    rows: &[T],
-) -> CoreResult<()> {
-    let mut buf = Vec::new();
-    for row in rows {
-        let line = serde_json::to_string(row)
-            .map_err(|e| CoreError::InvalidEntry(format!("serialize JSONL failed: {e}")))?;
-        buf.extend_from_slice(line.as_bytes());
-        buf.push(b'\n');
-    }
-    write_private_bytes_atomic(dir, path, &buf)
 }
 
 pub(crate) fn read_private_jsonl_lines<T: DeserializeOwned>(
@@ -521,10 +475,6 @@ mod tests {
         assert_eq!(
             read_private_json::<Sample>(&dir, &json_path, 4096).unwrap(),
             None
-        );
-        assert_eq!(
-            read_private_json_or_default::<Sample>(&dir, &json_path, 4096).unwrap(),
-            Sample::default()
         );
 
         let v = Sample {

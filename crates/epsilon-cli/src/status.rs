@@ -9,7 +9,7 @@ use epsilon_proto::reflection::FlywheelHealthStatus;
 use epsilon_proto::{
     CrossNodeBudgetSummary, GatewayNodeSnapshot, InboxProjectionSnapshot, MemberState,
     MeshErrorKind, MeshGatewaySnapshot, MeshRelaySummary, NodeHealthState, NodeTrustTier, PeerId,
-    ReflectionPolicy, SessionId, SynthesisDigest, TransportPath,
+    ReflectionPolicy, SessionId, TransportPath,
 };
 use epsilon_tui::ConnectionTarget;
 use serde::{Deserialize, Serialize};
@@ -465,9 +465,8 @@ pub struct ReflectionHealthSummary {
     pub total_projects: usize,
     pub sessions_audited: u32,
     pub anomalous_sessions: u32,
-    pub reflections_total: u32,
-    pub nothing_notable: u32,
-    pub defects_flagged: u32,
+    pub tool_errors: u32,
+    pub in_flight_reflectors: u32,
 }
 
 /// Per-remote-node flywheel health entry collected via `ReadOnlyProxyMethod::TelemetryStatus`.
@@ -523,7 +522,7 @@ pub fn build_status_report(
     daemon_info: &Value,
     snapshot: &MeshGatewaySnapshot,
     inbox_val: &Value,
-    synthesis: Option<&SynthesisDigest>,
+    flywheel: Option<&FlywheelHealthStatus>,
 ) -> StatusReport {
     let daemon = DaemonInfoSummary::from_value(daemon_info);
     let attention = AttentionSummary::from_inbox_value(inbox_val);
@@ -664,26 +663,18 @@ pub fn build_status_report(
             .then_with(|| a.swarm_id.cmp(&b.swarm_id))
     });
 
-    let reflection = match synthesis {
-        Some(digest) => ReflectionHealthSummary {
-            available: true,
-            enabled_projects: reflection_enabled_projects,
-            total_projects: projects_total,
-            sessions_audited: digest.total_sessions,
-            anomalous_sessions: digest.anomalous_sessions,
-            reflections_total: digest.total_reflections,
-            nothing_notable: digest.nothing_notable_count,
-            defects_flagged: digest.defects_found_count,
-        },
+    let reflection = match flywheel {
+        Some(st) => {
+            reflection_summary_from_flywheel(st, reflection_enabled_projects, projects_total)
+        }
         None => ReflectionHealthSummary {
             available: false,
             enabled_projects: reflection_enabled_projects,
             total_projects: projects_total,
             sessions_audited: 0,
             anomalous_sessions: 0,
-            reflections_total: 0,
-            nothing_notable: 0,
-            defects_flagged: 0,
+            tool_errors: 0,
+            in_flight_reflectors: 0,
         },
     };
 
@@ -722,9 +713,8 @@ pub fn reflection_summary_from_flywheel(
         total_projects,
         sessions_audited: status.total_unique_sessions_audited,
         anomalous_sessions: status.anomalous_sessions,
-        reflections_total: status.total_reflections,
-        nothing_notable: status.nothing_notable_count,
-        defects_flagged: status.defects_found_count,
+        tool_errors: status.total_tool_errors,
+        in_flight_reflectors: status.in_flight_reflectors,
     }
 }
 
@@ -938,13 +928,13 @@ pub fn format_status_report(report: &StatusReport) -> String {
     }
     if report.reflection.available {
         out.push_str(&format!(
-            "Reflection: {}/{} projects enabled | audited={} reflections={} (nothing_notable={}, defects={})\n",
+            "Reflection: {}/{} projects enabled | audited={} anomalous={} (tool_errors={}, in_flight={})\n",
             report.reflection.enabled_projects,
             report.reflection.total_projects,
             report.reflection.sessions_audited,
-            report.reflection.reflections_total,
-            report.reflection.nothing_notable,
-            report.reflection.defects_flagged
+            report.reflection.anomalous_sessions,
+            report.reflection.tool_errors,
+            report.reflection.in_flight_reflectors
         ));
     } else {
         out.push_str(&format!(
@@ -957,12 +947,12 @@ pub fn format_status_report(report: &StatusReport) -> String {
         for rf in &report.remote_flywheel {
             if rf.reflection.available {
                 out.push_str(&format!(
-                    "  - {}: audited={} reflections={} (nothing_notable={}, defects={})\n",
+                    "  - {}: audited={} anomalous={} (tool_errors={}, in_flight={})\n",
                     rf.label,
                     rf.reflection.sessions_audited,
-                    rf.reflection.reflections_total,
-                    rf.reflection.nothing_notable,
-                    rf.reflection.defects_flagged
+                    rf.reflection.anomalous_sessions,
+                    rf.reflection.tool_errors,
+                    rf.reflection.in_flight_reflectors
                 ));
             } else {
                 out.push_str(&format!("  - {}: telemetry unavailable\n", rf.label));
@@ -1434,21 +1424,19 @@ mod tests {
             "open_decisions_count": 3,
             "open_alerts_count": 1
         });
-        let digest = SynthesisDigest {
-            total_sessions: 10,
+        let fw = FlywheelHealthStatus {
+            total_unique_sessions_audited: 10,
             anomalous_sessions: 2,
-            total_reflections: 4,
-            nothing_notable_count: 3,
-            defects_found_count: 1,
-            total_tool_errors: 0,
-            total_repeated_failed_cmds: 0,
+            total_tool_errors: 4,
+            total_repeated_failed_cmds: 1,
             total_sleep_calls: 0,
-            avg_cache_hit_ratio: 0.85,
-            recurring_categories: vec![],
-            suggested_focus: vec![],
+            avg_cache_hit_ratio: Some(0.85),
+            project_policies: BTreeMap::new(),
+            auto_reflection_enabled: true,
+            in_flight_reflectors: 1,
         };
 
-        let report = build_status_report(true, &daemon_info, &snap, &inbox, Some(&digest));
+        let report = build_status_report(true, &daemon_info, &snap, &inbox, Some(&fw));
         assert_eq!(report.nodes_total, 3);
         assert_eq!(report.nodes_online, 2);
         assert_eq!(report.nodes_offline, 1);
@@ -1458,7 +1446,7 @@ mod tests {
         assert_eq!(report.retired_agents_total, 2);
         assert_eq!(report.attention.total_pending, 7);
         assert_eq!(report.reflection.enabled_projects, 2);
-        assert_eq!(report.reflection.defects_flagged, 1);
+        assert_eq!(report.reflection.anomalous_sessions, 2);
 
         let rendered = format_status_report(&report);
         assert!(rendered.contains("epsilon status (local: home-server | pid=4242"));
@@ -1468,13 +1456,15 @@ mod tests {
         assert!(rendered.contains(
             "Mesh: 2/3 nodes online | 3 projects | 2 swarms | 3 active / 2 retired agents"
         ));
-        assert!(rendered.contains("Reflection: 2/3 projects enabled | audited=10 reflections=4 (nothing_notable=3, defects=1)"));
+        assert!(rendered.contains(
+            "Reflection: 2/3 projects enabled | audited=10 anomalous=2 (tool_errors=4, in_flight=1)"
+        ));
         assert!(rendered.contains("epsilon: 15000 tokens (local=12000/100000)"));
 
         let json_val = serde_json::to_value(&report).expect("serialize status report");
         assert_eq!(json_val["daemon"]["pid"], 4242);
         assert_eq!(json_val["attention"]["total_pending"], 7);
-        assert_eq!(json_val["reflection"]["nothing_notable"], 3);
+        assert_eq!(json_val["reflection"]["anomalous_sessions"], 2);
     }
 
     #[test]
