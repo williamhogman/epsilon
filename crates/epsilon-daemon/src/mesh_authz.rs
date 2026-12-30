@@ -1739,26 +1739,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::TelemetryRecordReflection => {
-                let sid_str = params
-                    .get("source_session_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "telemetry.record_reflection requires 'source_session_id'",
-                        )
-                    })?;
-                validate_id_slug("source_session_id", sid_str)?;
-                let sid = SessionId::from(sid_str);
-                if !self.is_session_in_allowed_projects(&sid, allowed).await {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("scoped owner_device is not authorized for session '{sid}'"),
-                    ));
-                }
-                Ok(())
-            }
+
             DaemonRpcMethod::AgentNudge
             | DaemonRpcMethod::AgentUnstick
             | DaemonRpcMethod::AgentSalvage => {
@@ -1827,33 +1808,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::TelemetrySynthesize
-            | DaemonRpcMethod::TelemetryMarkResolved
-            | DaemonRpcMethod::TelemetryVerifyOutcomes
-            | DaemonRpcMethod::TelemetryScheduleSynthesis
-            | DaemonRpcMethod::TelemetryCalibrate => {
-                let slug_str = params
-                    .get("project")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "scoped owner_device requires explicit 'project' for '{}'",
-                                method.as_method_name()
-                            ),
-                        )
-                    })?;
-                let slug = ProjectSlug::parse(slug_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                if !allowed.contains(&slug) {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("scoped owner_device is not authorized for project '{slug}'"),
-                    ));
-                }
-                Ok(())
-            }
+
             // Browser peer WebAuthn enrollment is strictly self-scoped inside `rpc_mesh_webauthn_enroll`
             // (enforces `target_peer_id == caller.peer_id`, `bound_origin` match, and first-time only).
             DaemonRpcMethod::MeshWebauthnEnroll => Ok(()),
@@ -3906,7 +3861,7 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::TelemetrySessions | DaemonRpcMethod::TelemetryReflections => {
+            DaemonRpcMethod::TelemetrySessions => {
                 check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
                 if let Some(sid_val) = params.get("session_id")
                     && !sid_val.is_null()
@@ -4181,15 +4136,9 @@ impl DaemonState {
 
                     let mut total_unique_sessions_audited = 0u32;
                     let mut anomalous_sessions = 0u32;
-                    let mut total_reflections = 0u32;
-                    let mut nothing_notable_count = 0u32;
-                    let mut defects_found_count = 0u32;
-                    let mut defects_emitted = 0u32;
-                    let mut defects_suppressed_dedup = 0u32;
-                    let mut defects_resolved = 0u32;
-                    let mut defects_verified_non_recurring = 0u32;
-                    let mut defects_recurred = 0u32;
-                    let mut defects_awaiting_verification = 0u32;
+                    let mut total_tool_errors = 0u32;
+                    let mut total_repeated_failed_cmds = 0u32;
+                    let mut total_sleep_calls = 0u32;
 
                     for slug in &scoped_projects {
                         if let Ok(proj_val) = self
@@ -4207,70 +4156,28 @@ impl DaemonState {
                                 .saturating_add(add_u32("total_unique_sessions_audited"));
                             anomalous_sessions =
                                 anomalous_sessions.saturating_add(add_u32("anomalous_sessions"));
-                            total_reflections =
-                                total_reflections.saturating_add(add_u32("total_reflections"));
-                            nothing_notable_count = nothing_notable_count
-                                .saturating_add(add_u32("nothing_notable_count"));
-                            defects_found_count =
-                                defects_found_count.saturating_add(add_u32("defects_found_count"));
-                            defects_emitted =
-                                defects_emitted.saturating_add(add_u32("defects_emitted"));
-                            defects_suppressed_dedup = defects_suppressed_dedup
-                                .saturating_add(add_u32("defects_suppressed_dedup"));
-                            defects_resolved =
-                                defects_resolved.saturating_add(add_u32("defects_resolved"));
-                            defects_verified_non_recurring = defects_verified_non_recurring
-                                .saturating_add(add_u32("defects_verified_non_recurring"));
-                            defects_recurred =
-                                defects_recurred.saturating_add(add_u32("defects_recurred"));
-                            defects_awaiting_verification = defects_awaiting_verification
-                                .saturating_add(add_u32("defects_awaiting_verification"));
+                            total_tool_errors =
+                                total_tool_errors.saturating_add(add_u32("total_tool_errors"));
+                            total_repeated_failed_cmds = total_repeated_failed_cmds
+                                .saturating_add(add_u32("total_repeated_failed_cmds"));
+                            total_sleep_calls =
+                                total_sleep_calls.saturating_add(add_u32("total_sleep_calls"));
                         }
                     }
-
-                    let nothing_notable_rate = if total_reflections > 0 {
-                        (f64::from(nothing_notable_count) / f64::from(total_reflections))
-                            .clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
 
                     status_obj.insert(
                         "total_unique_sessions_audited".to_owned(),
                         json!(total_unique_sessions_audited),
                     );
                     status_obj.insert("anomalous_sessions".to_owned(), json!(anomalous_sessions));
-                    status_obj.insert("total_reflections".to_owned(), json!(total_reflections));
+                    status_obj.insert("total_tool_errors".to_owned(), json!(total_tool_errors));
                     status_obj.insert(
-                        "nothing_notable_count".to_owned(),
-                        json!(nothing_notable_count),
+                        "total_repeated_failed_cmds".to_owned(),
+                        json!(total_repeated_failed_cmds),
                     );
-                    status_obj.insert(
-                        "nothing_notable_rate".to_owned(),
-                        json!(nothing_notable_rate),
-                    );
-                    status_obj.insert("defects_found_count".to_owned(), json!(defects_found_count));
-                    status_obj.insert("defects_emitted".to_owned(), json!(defects_emitted));
-                    status_obj.insert(
-                        "defects_suppressed_dedup".to_owned(),
-                        json!(defects_suppressed_dedup),
-                    );
-                    status_obj.insert("defects_resolved".to_owned(), json!(defects_resolved));
-                    status_obj.insert(
-                        "defects_verified_non_recurring".to_owned(),
-                        json!(defects_verified_non_recurring),
-                    );
-                    status_obj.insert("defects_recurred".to_owned(), json!(defects_recurred));
-                    status_obj.insert(
-                        "defects_awaiting_verification".to_owned(),
-                        json!(defects_awaiting_verification),
-                    );
+                    status_obj.insert("total_sleep_calls".to_owned(), json!(total_sleep_calls));
+                    status_obj.insert("avg_cache_hit_ratio".to_owned(), Value::Null);
                     status_obj.insert("in_flight_reflectors".to_owned(), json!(0));
-                    status_obj.insert("last_synthesis_at_ms".to_owned(), Value::Null);
-                    status_obj.insert("last_synthesis_watermark_ms".to_owned(), Value::Null);
-                    status_obj.insert("last_synthesis_outcome".to_owned(), Value::Null);
-                    status_obj.insert("next_synthesis_at_ms".to_owned(), Value::Null);
-                    status_obj.insert("synthesis_cron_expression".to_owned(), Value::Null);
                 }
             }
             DaemonRpcMethod::TelemetrySessions => {
@@ -4282,15 +4189,7 @@ impl DaemonState {
                     });
                 }
             }
-            DaemonRpcMethod::TelemetryReflections => {
-                if let Some(arr) = value.get_mut("reflections").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                }
-            }
+
             DaemonRpcMethod::MeshBudgetSummary => {
                 if let Some(arr) = value.get_mut("budgets").and_then(Value::as_array_mut) {
                     arr.retain(|item| {

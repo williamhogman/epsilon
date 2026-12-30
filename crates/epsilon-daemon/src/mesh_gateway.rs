@@ -2382,7 +2382,6 @@ mod tests {
             !filtered_policies.contains_key("proj-b"),
             "out-of-scope proj-b policy MUST be stripped for EphemeralVm"
         );
-        assert!(telemetry_val["status"]["last_synthesis_outcome"].is_null());
         assert_eq!(
             telemetry_val["status"]["in_flight_reflectors"].as_u64(),
             Some(0)

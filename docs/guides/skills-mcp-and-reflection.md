@@ -180,11 +180,11 @@ Implicit prefix caching and the built-in `view_image` tool cover context reuse a
 
 ### How the two-speed flywheel works
 
-1. **Zero-token metrics capture (every session)**: When a session completes, the daemon computes deterministic `SessionMetrics` (turns, tool calls, tool errors, repeated failed commands, `sleep` calls, cache hit ratio, outcome) and appends them to `~/.epsilon/telemetry/sessions.jsonl` (strict `0700` directory, `0600` files).
-2. **Gated post-session reflection**: Based on the project's reflection policy, the daemon optionally spawns a fresh-context reflector (`builtin:self-reflect`) that audits the transcript and appends a `ReflectionRecord` to `~/.epsilon/telemetry/reflections.jsonl`:
-   - `nothing-notable`: recorded quietly with **zero** Attention Inbox Cards emitted.
-   - `defects-found`: routes actionable structured Cards to the owning swarm or project.
-3. **Anti-recursion and untrusted-repo safety**: Every reflector session is stamped with `is_reflector=true` and causal `no_recurse` provenance so reflection sessions can never spawn recursive child reflectors. Reflectors always run the compiled-in `builtin:self-reflect` skill and never load untrusted repo-local `self-reflect/SKILL.md`.
+1. **Zero-token metrics capture (every session)**: When a session completes, the daemon computes deterministic `SessionMetrics` (turns, tool calls, tool errors, repeated failed commands, `sleep` calls, cache hit ratio, outcome) and appends them to a single private append-only log, `~/.epsilon/telemetry/sessions.jsonl` (strict `0700` directory, `0600` non-symlink file).
+2. **Gated post-session reflection via `builtin:self-reflect`**: Based on the project's reflection policy, the daemon optionally spawns a fresh-context, strictly read-only session booted with the compiled-in `builtin:self-reflect` skill (`skills/self-reflect/SKILL.md`). The skill inspects `sessions.jsonl`, the session transcript, and open/recent Cards (`epsilon card list --json`) to handle deduplication, 24h post-fix cooldown, cross-session synthesis, and post-fix outcome verification:
+   - Clean sessions exit quietly with `NothingNotable` and **zero** Cards emitted.
+   - Evidence-backed defects emit structured Alert Cards to `@coordinator` or Question Cards to `@user`.
+3. **Anti-recursion and untrusted-repo safety**: Every reflector session is stamped with `is_reflector=true` and sticky causal `no_recurse_inherited=true` provenance (`wake_depth <= 4`) so reflection sessions can never spawn recursive child reflectors. Reflectors always run the compiled-in `builtin:self-reflect` skill and never load untrusted repo-local `self-reflect/SKILL.md`.
 
 ### Runtime and per-project controls
 
@@ -196,71 +196,13 @@ Implicit prefix caching and the built-in `view_image` tool cover context reuse a
   epsilon project update api-service --reflect off
   ```
 
-### Full operational CLI loop
-
-**1. Inspect flywheel health, session metrics, and reflection records:**
+### CLI surface (`epsilon telemetry`)
 
 ```bash
+# Inspect zero-token telemetry and reflection health (also shown in `epsilon status`)
 epsilon telemetry status --project api-service
+
+# List recent zero-token SessionMetrics (add `--anomalous` to filter anomalies)
 epsilon telemetry sessions --project api-service --limit 25
-epsilon telemetry reflections --project api-service --status defects-found
-epsilon telemetry reflections --status nothing-notable --limit 10
-```
-
-**2. Record manual or agent reflections and run cross-session synthesis:**
-
-```bash
-# Record a clean reflection (emits zero Inbox Cards)
-epsilon telemetry record \
-  --session sess-a1b2c3d4 \
-  --project api-service \
-  --status nothing-notable \
-  --summary "All tests passed on first run with healthy cache hit ratio."
-
-# Compute a deterministic cross-session SynthesisDigest immediately
-epsilon telemetry synthesize --project api-service --limit 100
-
-# Schedule recurring zero-token-gated synthesis (default UTC cron: 0 */6 * * *)
-epsilon telemetry schedule-synthesis \
-  --expression "0 */6 * * *" \
-  --project api-service
-
-# Disable scheduled synthesis when no longer needed
-epsilon telemetry schedule-synthesis --disable
-```
-
-**3. Record a resolution and check for later reports (proposed)**
-
-`mark-resolved` has no `--project` filter. `--reflection-id` alone selects every finding in that reflection. `--defect-key` alone selects matching findings across Projects. Together they select only matches within that reflection. The command records the commit reference, sets the resolution time (defaulting to the Daemon's clock) and resets each selected finding's recurrence count.
-
-```bash
-# Inspect the findings and substitute the ID, key and fix commit below
-epsilon telemetry reflections --project api-service --status defects-found --json
-epsilon telemetry mark-resolved \
-  --reflection-id refl-example \
-  --defect-key repeated-cargo-lock-timeout \
-  --commit a1b2c3d
-```
-
-`verify-outcomes` updates changed recurrence counts in `reflections.jsonl` by default. `--no-persist` leaves those counts untouched. `--json` exposes the full report.
-
-```bash
-epsilon telemetry verify-outcomes --project api-service --no-persist --json
-```
-
-`--project` filters both session metrics and reflections. Each entry in `report.outcomes` uses the latest resolution for a normalized defect key. Only records strictly after `resolved_at_ms` count.
-
-| Status | Evidence |
-| --- | --- |
-| `recurred` | Another reflection reports the same key, even if there are no later session metrics. |
-| `awaiting_post_fix_sessions` | No later session metrics or matching reflections. |
-| `verified_non_recurring` | Later session metrics exist, but no matching reflection followed the resolution. |
-
-`post_fix_sessions` counts only the latest cumulative snapshot per session ID. `post_fix_anomalous_sessions` counts those snapshots that meet the general `on-anomaly` criteria. An unrelated anomaly can coexist with `verified_non_recurring`. Each matching later reflection counts once toward `recurrence_count`.
-
-The report cannot establish whether a session exercised the failing path. To test the fix, reproduce the original failure and rerun the same check with the same inputs on the fix commit (proposed).
-
-```bash
-# Compute zero-token quantile calibration tables once enough sessions exist (default min 10)
-epsilon telemetry calibrate --project api-service --min-samples 10
+epsilon telemetry sessions --project api-service --anomalous --json
 ```

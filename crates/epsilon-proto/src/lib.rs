@@ -128,11 +128,8 @@ pub use project::{
 };
 pub use qr::{DEFAULT_QR_QUIET_ZONE, EcLevel, MAX_QR_VERSION, MIN_QR_VERSION, QrCode, QrError};
 pub use reflection::{
-    DEFAULT_TELEMETRY_QUERY_LIMIT, MAX_FINDING_CATEGORY_LEN, MAX_FINDING_EVIDENCE_BYTES,
-    MAX_FINDING_FIX_BYTES, MAX_FINDING_SUMMARY_BYTES, MAX_REFLECTION_FINDINGS,
-    MAX_REFLECTION_SUMMARY_BYTES, MAX_TELEMETRY_QUERY_LIMIT, ReflectionFinding, ReflectionPolicy,
-    ReflectionRecord, ReflectionStatus, ReflectionTarget, SessionMetrics, SessionOutcome,
-    SynthesisDigest,
+    DEFAULT_TELEMETRY_QUERY_LIMIT, FlywheelHealthStatus, MAX_COMMIT_REF_LEN,
+    MAX_TELEMETRY_QUERY_LIMIT, ReflectionPolicy, SessionMetrics, SessionOutcome, TelemetryStatus,
 };
 pub use rendezvous_v2::{
     ApprovalWakeupHint, ContactCard, MAX_CONTACT_BODY_BYTES, MAX_CONTACT_CARD_TTL_MS,

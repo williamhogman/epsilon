@@ -12,11 +12,11 @@ use epsilon_core::{
     ProviderBreakerConfig, ProviderBreakerKey, ProviderCircuitBreaker, ReplicatedWakeCommitRequest,
     ReplicatedWakeCommitResult, ScopeBoardEventPayload, ScopeRecoveryBudgetConfig,
     ScopeRecoveryBudgetState, ScopeSyncEnvelope, ScopeSyncLog, ScopeSyncOpKind, SignatureSigner,
-    SubscriptionDeliveryCursor, SubscriptionSyncOp, TurnExitContext, VictimRank, WaitRequirement,
-    WfgNode, classify_turn_exit, commit_replicated_wake, derive_pending_unsubscribed_faults,
-    detect_deadlocked_nodes, fold_canonical_dedup_key, is_breaker_trip_eligible,
-    loop_guard_alert_dedup_key, plan_unsubscribed_fault_delivery, project_barriers_and_wakes,
-    sha256_hex, sweep_deadlocks_until_free, validate_reactive_hop,
+    SubscriptionSyncOp, TurnExitContext, VictimRank, WaitRequirement, WfgNode, classify_turn_exit,
+    commit_replicated_wake, derive_pending_unsubscribed_faults, detect_deadlocked_nodes,
+    fold_canonical_dedup_key, is_breaker_trip_eligible, loop_guard_alert_dedup_key,
+    plan_unsubscribed_fault_delivery, project_barriers_and_wakes, sha256_hex,
+    sweep_deadlocks_until_free, validate_reactive_hop,
 };
 use epsilon_proto::{
     AgentDisposition, BlockReason, BoardEventKind, BranchOutcome, CausalProvenance, EntryId,
@@ -1459,42 +1459,6 @@ fn sim_f2_13_working_children_implicit_strict_and_urgent_steer_suspends_barrier(
             ..
         }
     ));
-}
-
-/// `SIM-F2-14` (5,000-Event Streaming Supervisor Restart Zero Replay, LB-6 / `F2-H2`):
-/// Deliver 5,000 `MemberStateChanged` events to `builtin:supervisor`, persist cursor as JSON,
-/// reload, replay full 5,000-event log -> assert **0** historical events re-delivered (`INV-W3`).
-#[test]
-fn sim_f2_14_5000_event_streaming_supervisor_restart_zero_replay() {
-    let peer = PeerId::from("peer-sup");
-    let mut cursor = SubscriptionDeliveryCursor::new("builtin:supervisor");
-    for seq in 1..=5_000u64 {
-        let op_id = format!("{}:{seq}", peer.as_str());
-        assert!(cursor.mark_delivered_with_origin(op_id, peer.as_str(), seq));
-    }
-    assert_eq!(cursor.delivered_clock.get(&peer), 5_000);
-    assert!(cursor.above_watermark_seqs.is_empty());
-
-    // Persist and reload across simulated restart.
-    let json = serde_json::to_string(&cursor).expect("serialize cursor");
-    let mut reloaded: SubscriptionDeliveryCursor =
-        serde_json::from_str(&json).expect("deserialize cursor");
-    reloaded.normalize();
-
-    let mut replayed = 0usize;
-    for seq in 1..=5_000u64 {
-        let op_id = format!("{}:{seq}", peer.as_str());
-        if reloaded.mark_delivered_with_origin(op_id, peer.as_str(), seq) {
-            replayed += 1;
-        }
-    }
-    assert_eq!(
-        replayed, 0,
-        "restart MUST replay 0 historical events (LB-6)"
-    );
-    // 5001st new event delivers cleanly.
-    assert!(reloaded.mark_delivered_with_origin("peer-sup:5001", peer.as_str(), 5001));
-    assert_eq!(reloaded.delivered_clock.get(&peer), 5_001);
 }
 
 /// `SIM-F2-15` (Scoped `ProviderCircuitBreaker` & Round-Robin `HalfOpen` Anti-Starvation, `F2-H4`):

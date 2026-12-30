@@ -549,19 +549,6 @@ pub enum DaemonRpcMethod {
     InboxTriage,
     #[serde(rename = "mesh.gateway.snapshot")]
     MeshGatewaySnapshot,
-
-    #[serde(rename = "telemetry.record_reflection")]
-    TelemetryRecordReflection,
-    #[serde(rename = "telemetry.synthesize")]
-    TelemetrySynthesize,
-    #[serde(rename = "telemetry.mark_resolved")]
-    TelemetryMarkResolved,
-    #[serde(rename = "telemetry.verify_outcomes")]
-    TelemetryVerifyOutcomes,
-    #[serde(rename = "telemetry.schedule_synthesis")]
-    TelemetryScheduleSynthesis,
-    #[serde(rename = "telemetry.calibrate")]
-    TelemetryCalibrate,
     #[serde(rename = "agent.nudge")]
     AgentNudge,
     #[serde(rename = "agent.unstick")]
@@ -714,8 +701,6 @@ pub enum DaemonRpcMethod {
     TelemetryStatus,
     #[serde(rename = "telemetry.sessions")]
     TelemetrySessions,
-    #[serde(rename = "telemetry.reflections")]
-    TelemetryReflections,
     #[serde(rename = "mesh.budget.summary")]
     MeshBudgetSummary,
     #[serde(rename = "mcp.servers")]
@@ -832,12 +817,6 @@ impl DaemonRpcMethod {
         Self::InboxRespond,
         Self::InboxTriage,
         Self::MeshGatewaySnapshot,
-        Self::TelemetryRecordReflection,
-        Self::TelemetrySynthesize,
-        Self::TelemetryMarkResolved,
-        Self::TelemetryVerifyOutcomes,
-        Self::TelemetryScheduleSynthesis,
-        Self::TelemetryCalibrate,
         Self::AgentNudge,
         Self::AgentUnstick,
         Self::AgentSalvage,
@@ -914,7 +893,6 @@ impl DaemonRpcMethod {
         Self::InboxList,
         Self::TelemetryStatus,
         Self::TelemetrySessions,
-        Self::TelemetryReflections,
         Self::MeshBudgetSummary,
         Self::McpServers,
         Self::McpTools,
@@ -1003,13 +981,6 @@ impl DaemonRpcMethod {
             Self::InboxRespond => "inbox.respond",
             Self::InboxTriage => "inbox.triage",
             Self::MeshGatewaySnapshot => "mesh.gateway.snapshot",
-
-            Self::TelemetryRecordReflection => "telemetry.record_reflection",
-            Self::TelemetrySynthesize => "telemetry.synthesize",
-            Self::TelemetryMarkResolved => "telemetry.mark_resolved",
-            Self::TelemetryVerifyOutcomes => "telemetry.verify_outcomes",
-            Self::TelemetryScheduleSynthesis => "telemetry.schedule_synthesis",
-            Self::TelemetryCalibrate => "telemetry.calibrate",
             Self::AgentNudge => "agent.nudge",
             Self::AgentUnstick => "agent.unstick",
             Self::AgentSalvage => "agent.salvage",
@@ -1086,7 +1057,6 @@ impl DaemonRpcMethod {
             Self::InboxList => "inbox.list",
             Self::TelemetryStatus => "telemetry.status",
             Self::TelemetrySessions => "telemetry.sessions",
-            Self::TelemetryReflections => "telemetry.reflections",
             Self::MeshBudgetSummary => "mesh.budget.summary",
             Self::McpServers => "mcp.servers",
             Self::McpTools => "mcp.tools",
@@ -1176,13 +1146,6 @@ impl DaemonRpcMethod {
             "inbox.respond" => Some(Self::InboxRespond),
             "inbox.triage" => Some(Self::InboxTriage),
             "mesh.gateway.snapshot" => Some(Self::MeshGatewaySnapshot),
-
-            "telemetry.record_reflection" => Some(Self::TelemetryRecordReflection),
-            "telemetry.synthesize" => Some(Self::TelemetrySynthesize),
-            "telemetry.mark_resolved" => Some(Self::TelemetryMarkResolved),
-            "telemetry.verify_outcomes" => Some(Self::TelemetryVerifyOutcomes),
-            "telemetry.schedule_synthesis" => Some(Self::TelemetryScheduleSynthesis),
-            "telemetry.calibrate" => Some(Self::TelemetryCalibrate),
             "agent.nudge" => Some(Self::AgentNudge),
             "agent.unstick" => Some(Self::AgentUnstick),
             "agent.salvage" => Some(Self::AgentSalvage),
@@ -1259,7 +1222,6 @@ impl DaemonRpcMethod {
             "inbox.list" => Some(Self::InboxList),
             "telemetry.status" => Some(Self::TelemetryStatus),
             "telemetry.sessions" => Some(Self::TelemetrySessions),
-            "telemetry.reflections" => Some(Self::TelemetryReflections),
             "mesh.budget.summary" => Some(Self::MeshBudgetSummary),
             "mcp.servers" => Some(Self::McpServers),
             "mcp.tools" => Some(Self::McpTools),
@@ -1349,12 +1311,6 @@ impl DaemonRpcMethod {
             | Self::InboxRespond
             | Self::InboxTriage
             | Self::MeshGatewaySnapshot
-            | Self::TelemetryRecordReflection
-            | Self::TelemetrySynthesize
-            | Self::TelemetryMarkResolved
-            | Self::TelemetryVerifyOutcomes
-            | Self::TelemetryScheduleSynthesis
-            | Self::TelemetryCalibrate
             | Self::AgentNudge
             | Self::AgentUnstick
             | Self::AgentSalvage
@@ -1431,7 +1387,6 @@ impl DaemonRpcMethod {
             | Self::InboxList
             | Self::TelemetryStatus
             | Self::TelemetrySessions
-            | Self::TelemetryReflections
             | Self::MeshBudgetSummary
             | Self::McpServers
             | Self::McpTools
@@ -1827,7 +1782,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 160);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 153);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -1856,9 +1811,9 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 24);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 44);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 38);
         assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
-        assert_eq!(counts[&RpcAccessClass::ScopedRead], 34);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 33);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 

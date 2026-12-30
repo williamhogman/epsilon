@@ -1666,7 +1666,6 @@ async fn remote_rpc_scoped_read_denies_inbox_list_mcp_and_unfiltered_global_list
         ("agent.tree", json!({})),
         ("telemetry.status", json!({})),
         ("telemetry.sessions", json!({})),
-        ("telemetry.reflections", json!({})),
         ("mesh.budget.summary", json!({})),
     ];
 

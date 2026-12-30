@@ -12,7 +12,6 @@ pub mod bus;
 pub mod circuit_breaker;
 pub mod compaction;
 pub mod compute;
-pub mod contrast;
 pub mod credential_pool;
 pub mod discovery;
 pub mod dispatch;
@@ -104,12 +103,7 @@ pub use compute::{
     validate_sandbox_id, validate_sandbox_inventory, validate_sandbox_slug, validate_sandbox_spec,
     validate_sandbox_workdir, validate_sandbox_workspace_path, validate_vm_spec,
 };
-pub use contrast::{
-    ArmEvidence, ArmScoreSummary, CONTRAST_TRIAL_SCHEMA_VERSION, CandidateAssessment, CaseOutcome,
-    CaseResult, ContrastBudgets, ContrastDecision, ContrastReport, ContrastTrial, ControlSpec,
-    EvidenceKind, KeepBaseReason, MAX_CONTRAST_ID_LEN, RejectionReason, evaluate_contrast,
-    format_contrast_review_markdown, is_safe_contrast_id,
-};
+
 pub use credential_pool::{
     CredentialAcquire, CredentialFailureKind, CredentialFailureOutcome, CredentialHealthState,
     CredentialInput, CredentialKeyStatus, CredentialLease, CredentialPool, CredentialPoolConfig,
@@ -186,19 +180,12 @@ pub use project_config::{
     resolve_effective_project_config, validate_repo_rel_path,
 };
 pub use reflection::{
-    BUILTIN_SELF_REFLECT_SUBSCRIPTION_ID, BoardEventSubscription, CacheHitQuantiles,
-    CalibrationRecommendation, CausalProvenanceRegistry, CausalWakeRejection,
-    DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO, DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE,
-    DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE, DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD,
-    DEFAULT_CALIBRATION_MIN_SAMPLES, DEFAULT_MAX_CAUSAL_WAKE_DEPTH, DurationQuantiles,
-    MAX_DELIVERED_EVENT_CURSORS, MAX_OUT_OF_ORDER_GAP_PER_PEER, MAX_TRACKED_PROVENANCE_SESSIONS,
-    ReflectionBoardEvent, ReflectionBoardLog, ReflectionDecision, SCHEDULE_FIRED_SYNTHESIS_TARGET,
-    SCHEDULE_FIRED_SYNTHESIS_TRIGGER_PREFIX, SubscriptionDeliveryCursor, SubscriptionMatchOutcome,
-    TBD_MEASURE_FIRST, TelemetryCalibrationReport, ToolErrorRateQuantiles, build_synthesis_digest,
-    calibrate_telemetry, drain_subscription_events, evaluate_causal_wake, extract_session_metrics,
-    extract_session_metrics_with_context, inherit_child_session_provenance, is_active_provenance,
-    is_synthesis_trigger_id, legacy_no_recurse_provenance, match_and_advance_subscription,
-    should_reflect, synthesis_schedule_trigger_id,
+    BUILTIN_SELF_REFLECT_SKILL_REF, DEFAULT_ANOMALY_LOW_CACHE_HIT_RATIO,
+    DEFAULT_ANOMALY_MIN_PROMPT_TOKENS_FOR_CACHE, DEFAULT_ANOMALY_MIN_TURNS_FOR_CACHE,
+    DEFAULT_ANOMALY_TOOL_ERROR_THRESHOLD, DEFAULT_MAX_CAUSAL_WAKE_DEPTH, ReflectionDecision,
+    add_unpersisted_usage_to_metrics, deduplicate_sessions_latest, extract_persisted_session_usage,
+    extract_session_metrics, extract_session_metrics_with_context, session_metrics_usage,
+    should_reflect, summarize_telemetry_status, unpersisted_usage_baseline_from_snapshot,
 };
 pub use retry::{
     RetryConfig, RetryDecision, RetryEngine, RetryFaultClass, SideEffectCommitPhase,
@@ -213,11 +200,13 @@ pub use safe_file::{
 pub use safety::{BoundedSlotTable, PanicRollbackGuard, SlotTableError};
 pub use scheduler::{CronExpr, Scheduler, SchedulerTrigger, StallMonitorEntry};
 pub use scope::{
-    DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID, PROJECT_COS_AGENT_PREFIX,
-    PROJECT_COS_SCOPE_PREFIX, ScopeCapability, ScopeStore, authorize_skill_ref,
-    build_agent_tree_from_records, is_cos_agent_id, is_cos_scope_id, is_repo_skill_allowlisted,
-    parse_project_cos_agent_id, parse_project_cos_scope_id, project_cos_agent_id,
-    project_cos_scope_id, sort_agent_records, validate_spawn_provenance,
+    CausalProvenanceRegistry, DEFAULT_MAX_WAKE_DEPTH, DEFAULT_MESH_SCOPE_ID,
+    MAX_TRACKED_PROVENANCE_SESSIONS, PROJECT_COS_AGENT_PREFIX, PROJECT_COS_SCOPE_PREFIX,
+    ScopeCapability, ScopeStore, authorize_skill_ref, build_agent_tree_from_records,
+    inherit_child_session_provenance, is_active_provenance, is_cos_agent_id, is_cos_scope_id,
+    is_repo_skill_allowlisted, legacy_no_recurse_provenance, parse_project_cos_agent_id,
+    parse_project_cos_scope_id, project_cos_agent_id, project_cos_scope_id, sort_agent_records,
+    validate_spawn_provenance,
 };
 pub use seams::{
     BashOutputEvent, BashRunRequest, BashRunResult, Clock, DirtyStatus, McpClient, ModelClient,

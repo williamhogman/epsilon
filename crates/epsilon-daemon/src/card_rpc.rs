@@ -2027,20 +2027,7 @@ impl DaemonState {
         };
         let resumed_targets = actually_delivered;
 
-        if updated_card.state == CardLifecycleState::Resolved
-            && let Err(err) = self
-                .auto_mark_reflection_resolved_for_card(
-                    &updated_card.card_id,
-                    resolved_commit,
-                    now_ms,
-                )
-                .await
-        {
-            tracing::warn!(
-                "card.respond failed to sync telemetry resolution for card '{}': {err}",
-                updated_card.card_id
-            );
-        }
+        let _ = resolved_commit;
 
         self.events().publish(
             EventScope::Scope(scope_id.clone()),
@@ -2624,17 +2611,7 @@ impl DaemonState {
             (entry, card, None)
         };
 
-        if status == BoardResolutionStatus::Resolved
-            && card.state == CardLifecycleState::Resolved
-            && let Err(err) = self
-                .auto_mark_reflection_resolved_for_card(&card.card_id, resolved_commit, now_ms)
-                .await
-        {
-            tracing::warn!(
-                "card.resolve failed to sync telemetry resolution for card '{}': {err}",
-                card.card_id
-            );
-        }
+        let _ = resolved_commit;
 
         let _ = emitted_swarm_id;
         self.events().publish(
