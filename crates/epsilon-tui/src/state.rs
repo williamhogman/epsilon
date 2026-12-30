@@ -9,27 +9,30 @@ use std::str::FromStr;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
-    AgentKind, AgentRecord, AgentTreeNode, ApprovalRecord, ApprovalStatus, AssistantPart, BashArgs,
-    BoardMessage, BoardThreadSummary, Card, CardKind, CardLifecycleState, CardRefRole, CoreTool,
-    CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope,
-    FileAnchor, FilePresentationRef, GatewayNodeSnapshot, InboxProjectionItem,
-    InboxProjectionSnapshot, InboxTier, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId,
-    ProjectRecord, ProjectSlug, PromptMode, ResolvedBoardEntry, RpcId, RpcResponse, ScopeId,
-    ServerFrame, SessionEntry, SessionId, SessionMeta, SessionState, SkillRef, StreamChannel,
-    SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind, TaskId, TaskInfo, TaskState,
-    ThinkingLevel, TokenUsage, ToolCall, ToolResult, UserAgentPlacement, UserAgentRecord,
-    ViewImageArgs, WorkspaceMode, cmp_inbox_projection_items, parse_epsilon_uri,
+    AgentDisposition, AgentId, AgentKind, AgentNode, AgentRecord, AgentTreeNode, ApprovalRecord,
+    ApprovalStatus, AssistantPart, BashArgs, BoardBinding, BoardMessage, BoardThreadSummary, Card,
+    CardKind, CardLifecycleState, CardRefRole, CoreTool, CrossNodeBudgetSummary, DaemonEvent,
+    EntryId, EntryKind, EpsilonUri, EventEnvelope, EventScope, FileAnchor, FilePresentationRef,
+    GatewayNodeSnapshot, InboxProjectionItem, InboxProjectionSnapshot, InboxTier,
+    MESH_COS_SCOPE_ID, MemberFaultCounters, MemberState, MeshGatewaySnapshot, ModelConfig, PeerId,
+    PrivacyBoundary, ProjectRecord, ProjectSlug, PromptMode, ReplicationScope, ResolvedBoardEntry,
+    RpcId, RpcResponse, ScopeId, ScopePolicy, ServerFrame, SessionEntry, SessionId, SessionMeta,
+    SessionState, SkillRef, StreamChannel, SwarmId, SwarmMember, SwarmRoster, SystemNoticeKind,
+    TaskId, TaskInfo, TaskState, ThinkingLevel, TokenUsage, ToolCall, ToolResult,
+    UserAgentPlacement, UserAgentRecord, ViewImageArgs, WaitReason, WorkspaceMode,
+    cmp_inbox_projection_items, parse_epsilon_uri,
 };
 pub use epsilon_ui_model::RemoteInboxNodeStatus;
 pub use epsilon_ui_model::thinking_level_label;
 use epsilon_ui_model::{
-    ArtifactFormatKind, ArtifactTabItem, DIRTY_TRANSCRIPT, DaemonInfoSnapshot, DirtySections,
-    OnboardingStage, OnboardingView, PeerSubscriptionKey, RpcAccessClass, SidebarFilterMode,
-    SidebarProjectGroup, SidebarSwarmNode, SurfaceCapabilities, SwarmKey, TargetNode, TreeNodeRow,
-    UiEffect, UiIntent, UiModel, UiWireInput, WebSessionSummary, WebSwarmSummary, WebUiState,
-    WritabilityCheck, detect_preview_kind, sort_inbox_snapshot,
+    AgentTreeNodeView, ArtifactFormatKind, ArtifactTabItem, DIRTY_TRANSCRIPT, DaemonInfoSnapshot,
+    DirtySections, OnboardingStage, OnboardingView, ParsedSlashCommand, PeerSubscriptionKey,
+    RpcAccessClass, SidebarFilterMode, SidebarProjectGroup, SidebarSwarmNode, SurfaceCapabilities,
+    SwarmKey, TargetNode, TreeNodeRow, UiEffect, UiIntent, UiModel, UiWireInput, WebSessionSummary,
+    WebSwarmSummary, WebUiState, WritabilityCheck, detect_preview_kind, parse_slash_command,
+    sort_inbox_snapshot,
     transport::{ConnectionStatus as ModelConnectionStatus, UiEvent},
-    validate_artifact_rel_path,
+    truncate_single_line, validate_artifact_rel_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -498,16 +501,36 @@ pub enum TuiAction {
         swarm_id: Option<SwarmId>,
     },
     SpawnAgent {
+        parent: Option<String>,
         name: Option<String>,
         kind: AgentKind,
         swarm_id: Option<SwarmId>,
         project: Option<ProjectSlug>,
         workspace_mode: WorkspaceMode,
         skills: Vec<String>,
+        has_memory: bool,
+        privacy: PrivacyBoundary,
         model: Option<String>,
         pin: Option<String>,
         brief: Option<String>,
         persistent: bool,
+        new_board: bool,
+    },
+    /// Canonical ADR 0028 `agent.send` action (`/send <target> [--no-wait] <message>`).
+    SendToAgent {
+        target: String,
+        prompt: String,
+        mode: Option<String>,
+        wait: bool,
+    },
+    /// Canonical ADR 0028 `agent.digest` action (`/digest [target] [--project <slug>]`).
+    RequestAgentDigest {
+        target: Option<String>,
+        project: Option<ProjectSlug>,
+    },
+    /// Canonical ADR 0028 `agent.branches` action (`/branches` for intra-session JSONL history).
+    AgentBranches {
+        target: Option<String>,
     },
     ListCards {
         swarm_id: Option<SwarmId>,
@@ -719,28 +742,57 @@ impl std::fmt::Debug for TuiAction {
                 .field("swarm_id", swarm_id)
                 .finish(),
             Self::SpawnAgent {
+                parent,
                 name,
                 kind,
                 swarm_id,
                 project,
                 workspace_mode,
                 skills,
+                has_memory,
+                privacy,
                 model,
                 pin,
                 brief,
                 persistent,
+                new_board,
             } => f
                 .debug_struct("SpawnAgent")
+                .field("parent", parent)
                 .field("name", name)
                 .field("kind", kind)
                 .field("swarm_id", swarm_id)
                 .field("project", project)
                 .field("workspace_mode", workspace_mode)
                 .field("skills", skills)
+                .field("has_memory", has_memory)
+                .field("privacy", privacy)
                 .field("model", model)
                 .field("pin", pin)
                 .field("brief", brief)
                 .field("persistent", persistent)
+                .field("new_board", new_board)
+                .finish(),
+            Self::SendToAgent {
+                target,
+                prompt,
+                mode,
+                wait,
+            } => f
+                .debug_struct("SendToAgent")
+                .field("target", target)
+                .field("prompt", &format!("<{} bytes>", prompt.len()))
+                .field("mode", mode)
+                .field("wait", wait)
+                .finish(),
+            Self::RequestAgentDigest { target, project } => f
+                .debug_struct("RequestAgentDigest")
+                .field("target", target)
+                .field("project", project)
+                .finish(),
+            Self::AgentBranches { target } => f
+                .debug_struct("AgentBranches")
+                .field("target", target)
                 .finish(),
             Self::ListCards {
                 swarm_id,
@@ -1392,11 +1444,28 @@ impl SwarmOverlayState {
 /// Display mode inside [`ActiveView::SessionsOverlay`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionsNavigatorMode {
-    /// Project-grouped hierarchical tree rendered directly from [`UiModel::sidebar_tree_view`].
+    /// Unified recursive `AgentTree` navigator projected from hydrated `AgentNode`s /
+    /// `AgentTreeNode`s (ADR 0028, retiring the legacy `FlatSessions` fallback).
     #[default]
+    AgentTree,
+    /// Project-grouped hierarchical tree rendered directly from [`UiModel::sidebar_tree_view`].
     ProjectTree,
-    /// Legacy flat session list picker (`/sessions` when only raw sessions are hydrated).
-    FlatSessions,
+}
+
+/// One flattened navigable row projected recursively from [`UiModel::agent_tree_sidebar_view`]
+/// (ADR 0028).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentTreeNavRow {
+    Node {
+        view: Box<AgentTreeNodeView>,
+        rail_prefix: String,
+        is_last_sibling: bool,
+        has_children: bool,
+        is_active_session: bool,
+    },
+    AttentionInbox {
+        badge_count: usize,
+    },
 }
 
 /// One flattened navigable row projected deterministically from [`UiModel::sidebar_tree_view`].
@@ -2521,11 +2590,166 @@ impl AppState {
         ));
     }
 
-    /// Apply an `agent.tree` response.
+    /// Apply an `agent.tree` response (`roots` only, backwards-compatible helper).
     pub fn apply_agent_tree(&mut self, roots: Vec<AgentTreeNode>) {
-        let total = count_agent_tree_nodes(&roots);
+        self.apply_agent_tree_payload(roots, &Value::Null);
+    }
+
+    /// Apply a canonical ADR 0028 `agent.tree` response, hydrating canonical [`AgentNode`]s from
+    /// `"nodes"` alongside legacy [`AgentTreeNode`] `"roots"` into `ui_model`.
+    pub fn apply_agent_tree_payload(&mut self, roots: Vec<AgentTreeNode>, raw_payload: &Value) {
+        let mut hydrated_nodes: BTreeMap<AgentId, AgentNode> = BTreeMap::new();
+        let mut hydrated_paths: BTreeMap<AgentId, String> = BTreeMap::new();
+
+        if let Some(raw_nodes) = raw_payload.get("nodes") {
+            match raw_nodes {
+                Value::Array(items) => {
+                    for item in items {
+                        if let Some(node_val) = item.get("node")
+                            && let Ok(node) = serde_json::from_value::<AgentNode>(node_val.clone())
+                        {
+                            if let Some(p) = item.get("path").and_then(Value::as_str)
+                                && !p.trim().is_empty()
+                            {
+                                hydrated_paths.insert(node.id.clone(), p.trim().to_owned());
+                            }
+                            hydrated_nodes.insert(node.id.clone(), node);
+                        } else if let Ok(node) = serde_json::from_value::<AgentNode>(item.clone()) {
+                            hydrated_nodes.insert(node.id.clone(), node);
+                        }
+                    }
+                }
+                Value::Object(map) => {
+                    for node_val in map.values() {
+                        if let Ok(node) = serde_json::from_value::<AgentNode>(node_val.clone()) {
+                            hydrated_nodes.insert(node.id.clone(), node);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if hydrated_nodes.is_empty() && !roots.is_empty() {
+            synthesize_nodes_from_agent_tree_roots(&roots, None, &mut hydrated_nodes);
+        }
+
+        if !hydrated_nodes.is_empty() {
+            let ms = self.ui_model.state_mut();
+            ms.agent_nodes = hydrated_nodes;
+            ms.agent_node_paths = hydrated_paths;
+            ms.collapsed_agent_nodes
+                .retain(|id| ms.agent_nodes.contains_key(id));
+        }
+
+        let total = if !self.ui_model.state().agent_nodes.is_empty() {
+            self.ui_model.state().agent_nodes.len()
+        } else {
+            count_agent_tree_nodes(&roots)
+        };
         self.agent_tree = roots;
+        if self.sessions_overlay.mode == SessionsNavigatorMode::AgentTree {
+            let count = self.agent_tree_nav_rows().len();
+            self.sessions_overlay.clamp_tree_selection(count);
+        }
         self.set_status_message(format!("Agent tree: {total} agent(s)"));
+    }
+
+    /// Apply a canonical `agent.send` response (ADR 0028).
+    pub fn apply_agent_send_result(&mut self, target: &str, val: Value) {
+        let route = val
+            .get("route")
+            .or_else(|| val.get("delivery"))
+            .and_then(Value::as_str)
+            .unwrap_or("direct");
+        let reply_preview = val
+            .get("reply")
+            .or_else(|| val.get("assistant_text"))
+            .or_else(|| val.get("text"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(reply) = reply_preview {
+            let snippet = truncate_single_line(reply, 120);
+            self.set_status_message(format!("[{target}] ({route}): {snippet}"));
+        } else if let Some(path) = val.get("path").and_then(Value::as_str) {
+            self.set_status_message(format!("Sent to {path} ({route})"));
+        } else {
+            self.set_status_message(format!("Sent to {target} ({route})"));
+        }
+    }
+
+    /// Apply a canonical `agent.digest` response (ADR 0028).
+    pub fn apply_agent_digest_result(&mut self, target: Option<&str>, val: Value) {
+        let scope = target
+            .or_else(|| val.get("path").and_then(Value::as_str))
+            .unwrap_or("/");
+        if let Some(summary) = val
+            .get("summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.set_status_message(format!(
+                "Digest [{scope}]: {}",
+                truncate_single_line(summary, 140)
+            ));
+            return;
+        }
+        let total = val
+            .get("nodes")
+            .and_then(Value::as_array)
+            .map(|a| a.len())
+            .or_else(|| {
+                val.get("counts")
+                    .and_then(|c| c.get("total"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+            })
+            .unwrap_or(0);
+        let working = val
+            .get("counts")
+            .and_then(|c| c.get("working"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let approvals = val
+            .get("open_approvals")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let questions = val
+            .get("open_questions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        self.set_status_message(format!(
+            "Digest [{scope}]: {total} node(s), {working} working, {approvals} approval(s), {questions} question(s)"
+        ));
+    }
+
+    /// Apply a canonical `agent.branches` response (ADR 0004, ADR 0028) into the intra-session
+    /// JSONL branches overlay (`TreeOverlay`).
+    pub fn apply_agent_branches_result(&mut self, val: Value) {
+        let entries: Vec<SessionEntry> = val
+            .get("entries")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let head_id: Option<EntryId> = val
+            .get("head_id")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        self.tree_entries = entries;
+        let effective_head = head_id
+            .as_ref()
+            .or_else(|| self.session_meta.as_ref().and_then(|m| m.head_id.as_ref()));
+        self.tree_overlay
+            .rebuild(&self.tree_entries, effective_head);
+        self.active_view = ActiveView::TreeOverlay;
+        if let Some(path) = val.get("path").and_then(Value::as_str) {
+            self.set_status_message(format!(
+                "Branches for {path}: {} entries",
+                self.tree_overlay.rows.len()
+            ));
+        }
     }
 
     /// Apply a `card.list` response.
@@ -3302,6 +3526,198 @@ impl AppState {
         self.sessions_overlay.clamp_tree_selection(count);
         self.set_active_view(ActiveView::SessionsOverlay);
         vec![TuiAction::OpenSessions]
+    }
+
+    /// Open [`ActiveView::SessionsOverlay`] in the canonical recursive `AgentTree` navigator
+    /// (`/tree`, ADR 0028).
+    pub fn open_agent_tree(&mut self) -> Vec<TuiAction> {
+        self.sessions_overlay.mode = SessionsNavigatorMode::AgentTree;
+        let count = self.agent_tree_nav_rows().len();
+        self.sessions_overlay.clamp_tree_selection(count);
+        self.set_active_view(ActiveView::SessionsOverlay);
+        vec![TuiAction::AgentTree { swarm_id: None }]
+    }
+
+    /// Flatten [`UiModel::agent_tree_sidebar_view`] recursively into deterministic navigable
+    /// [`AgentTreeNavRow`] entries with Unicode box-drawing rail prefixes (ADR 0028).
+    pub fn agent_tree_nav_rows(&self) -> Vec<AgentTreeNavRow> {
+        let sidebar = self.ui_model.sidebar_tree_view();
+        let active_only = sidebar.filter_mode == SidebarFilterMode::Active;
+        let agent_tree = &sidebar.agent_tree;
+
+        fn subtree_is_active(node: &AgentTreeNodeView) -> bool {
+            node.is_active
+                || node.disposition.is_working()
+                || node.children.iter().any(subtree_is_active)
+        }
+
+        fn push_recursive(
+            nodes: &[AgentTreeNodeView],
+            ancestor_continuations: &[bool],
+            active_only: bool,
+            active_sid: Option<&SessionId>,
+            out: &mut Vec<AgentTreeNavRow>,
+        ) {
+            let visible: Vec<&AgentTreeNodeView> = nodes
+                .iter()
+                .filter(|n| !active_only || subtree_is_active(n))
+                .collect();
+            let total = visible.len();
+            for (idx, node) in visible.into_iter().enumerate() {
+                let is_last = idx + 1 == total;
+                let mut rail = String::new();
+                if !ancestor_continuations.is_empty() {
+                    for &cont in &ancestor_continuations[..ancestor_continuations.len() - 1] {
+                        rail.push_str(if cont { "│  " } else { "   " });
+                    }
+                    rail.push_str(if is_last { "└─ " } else { "├─ " });
+                }
+                let has_children = !node.children.is_empty();
+                let is_active_session = active_sid == Some(&node.session_id);
+                out.push(AgentTreeNavRow::Node {
+                    view: Box::new(node.clone()),
+                    rail_prefix: rail,
+                    is_last_sibling: is_last,
+                    has_children,
+                    is_active_session,
+                });
+                if has_children && !node.collapsed {
+                    let mut next_ancestors = ancestor_continuations.to_vec();
+                    next_ancestors.push(!is_last);
+                    push_recursive(
+                        &node.children,
+                        &next_ancestors,
+                        active_only,
+                        active_sid,
+                        out,
+                    );
+                }
+            }
+        }
+
+        let mut rows = Vec::new();
+        push_recursive(
+            &agent_tree.roots,
+            &[],
+            active_only,
+            self.active_session_id.as_ref(),
+            &mut rows,
+        );
+        // When canonical `agent_nodes` have not yet been hydrated from `agent.tree`, ensure any
+        // raw `session.list` entries (including swarm-scoped sessions whose roster was not yet
+        // fetched) remain reachable inside the unified `AgentTree` navigator without needing the
+        // retired `FlatSessions` fallback.
+        if self.ui_model.state().agent_nodes.is_empty() {
+            let mut seen_sessions: BTreeSet<SessionId> = rows
+                .iter()
+                .filter_map(|r| match r {
+                    AgentTreeNavRow::Node { view, .. } => Some(view.session_id.clone()),
+                    AgentTreeNavRow::AttentionInbox { .. } => None,
+                })
+                .collect();
+            for summary in &self.sessions_overlay.sessions {
+                if !seen_sessions.insert(summary.meta.session_id.clone()) {
+                    continue;
+                }
+                let is_working = matches!(
+                    summary.state,
+                    SessionState::Streaming | SessionState::RunningTool | SessionState::Compacting
+                );
+                if active_only && !is_working {
+                    continue;
+                }
+                let disp = match summary.state {
+                    SessionState::Streaming
+                    | SessionState::RunningTool
+                    | SessionState::Compacting => AgentDisposition::Working,
+                    SessionState::Waiting => AgentDisposition::Waiting {
+                        reason: WaitReason::ExternalEvent,
+                    },
+                    SessionState::Idle => AgentDisposition::Idle {
+                        implicit: false,
+                        summary: None,
+                    },
+                };
+                let slug = summary
+                    .meta
+                    .agent_name
+                    .as_deref()
+                    .unwrap_or(summary.meta.session_id.as_str())
+                    .to_owned();
+                let label = summary
+                    .meta
+                    .title
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                    .or(summary.meta.agent_name.as_deref())
+                    .unwrap_or(summary.meta.session_id.as_str())
+                    .to_owned();
+                let path = match &summary.meta.swarm_id {
+                    Some(sw) => format!("/{}/{}", sw.as_str(), slug),
+                    None => format!("/{slug}"),
+                };
+                let id_raw: String = summary
+                    .meta
+                    .session_id
+                    .as_str()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                            c
+                        } else {
+                            '-'
+                        }
+                    })
+                    .collect();
+                let Ok(id) = AgentId::new(&id_raw) else {
+                    continue;
+                };
+                let board_scope_id = summary
+                    .meta
+                    .swarm_id
+                    .as_ref()
+                    .and_then(|sw| ScopeId::new(sw.as_str()).ok());
+                let is_active_session =
+                    self.active_session_id.as_ref() == Some(&summary.meta.session_id);
+                rows.push(AgentTreeNavRow::Node {
+                    view: Box::new(AgentTreeNodeView {
+                        id,
+                        path,
+                        slug: slug.clone(),
+                        label,
+                        session_id: summary.meta.session_id.clone(),
+                        parent_id: None,
+                        project: None,
+                        privacy: PrivacyBoundary::Standard,
+                        disposition: disp,
+                        model_id: summary.meta.model.model.clone(),
+                        workspace_mode: WorkspaceMode::Inherit,
+                        has_memory: false,
+                        board_scope_id,
+                        board_handle: summary.meta.swarm_id.as_ref().map(|_| slug),
+                        pinned_node: None,
+                        unread_mentions: 0,
+                        depth: 0,
+                        collapsed: false,
+                        is_active: is_working,
+                        is_root: false,
+                        is_persistent: false,
+                        archived: false,
+                        children: Vec::new(),
+                    }),
+                    rail_prefix: String::new(),
+                    is_last_sibling: true,
+                    has_children: false,
+                    is_active_session,
+                });
+            }
+        }
+        if agent_tree.unread_inbox_count > 0 || !rows.is_empty() {
+            rows.push(AgentTreeNavRow::AttentionInbox {
+                badge_count: agent_tree.unread_inbox_count,
+            });
+        }
+        rows
     }
 
     /// Flatten [`UiModel::sidebar_tree_view`] into deterministic navigable rows with crisp Unicode
@@ -4307,40 +4723,133 @@ impl AppState {
 
     fn handle_sessions_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
         match self.sessions_overlay.mode {
+            SessionsNavigatorMode::AgentTree => self.handle_agent_tree_key(key),
             SessionsNavigatorMode::ProjectTree => self.handle_project_tree_key(key),
-            SessionsNavigatorMode::FlatSessions => match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.active_view = ActiveView::Transcript;
-                    Vec::new()
-                }
-                KeyCode::Tab | KeyCode::Char('v') => {
-                    self.sessions_overlay.mode = SessionsNavigatorMode::ProjectTree;
-                    let count = self.project_tree_nav_rows().len();
+        }
+    }
+
+    fn handle_agent_tree_key(&mut self, key: KeyEvent) -> Vec<TuiAction> {
+        let rows = self.agent_tree_nav_rows();
+        self.sessions_overlay.clamp_tree_selection(rows.len());
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.active_view = ActiveView::Transcript;
+                Vec::new()
+            }
+            KeyCode::Tab | KeyCode::Char('v') => {
+                self.sessions_overlay.mode = SessionsNavigatorMode::ProjectTree;
+                let count = self.project_tree_nav_rows().len();
+                self.sessions_overlay.clamp_tree_selection(count);
+                Vec::new()
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sessions_overlay.select_prev_tree();
+                Vec::new()
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sessions_overlay.select_next_tree(rows.len());
+                Vec::new()
+            }
+            KeyCode::Char('a') => {
+                let next_mode = match self.ui_model.sidebar_tree_view().filter_mode {
+                    SidebarFilterMode::Active => SidebarFilterMode::All,
+                    SidebarFilterMode::All => SidebarFilterMode::Active,
+                };
+                let _ = self
+                    .ui_model
+                    .dispatch(UiIntent::SetSidebarFilterMode { mode: next_mode });
+                let count = self.agent_tree_nav_rows().len();
+                self.sessions_overlay.clamp_tree_selection(count);
+                Vec::new()
+            }
+            KeyCode::Char('i') => {
+                self.inbox_overlay.project_scope = None;
+                self.inbox_overlay.selected = 0;
+                self.active_view = ActiveView::InboxOverlay;
+                vec![TuiAction::ListInbox]
+            }
+            KeyCode::Char(' ') => {
+                if let Some(AgentTreeNavRow::Node {
+                    view,
+                    has_children: true,
+                    ..
+                }) = rows.get(self.sessions_overlay.tree_selected).cloned()
+                {
+                    let _ =
+                        self.ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::ToggleAgentNodeCollapsed {
+                                node_id: view.id,
+                            }));
+                    let count = self.agent_tree_nav_rows().len();
                     self.sessions_overlay.clamp_tree_selection(count);
-                    Vec::new()
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.sessions_overlay.select_prev();
-                    Vec::new()
+                Vec::new()
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if let Some(AgentTreeNavRow::Node {
+                    view,
+                    has_children: true,
+                    ..
+                }) = rows.get(self.sessions_overlay.tree_selected).cloned()
+                    && !view.collapsed
+                {
+                    let _ =
+                        self.ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::ToggleAgentNodeCollapsed {
+                                node_id: view.id,
+                            }));
+                    let count = self.agent_tree_nav_rows().len();
+                    self.sessions_overlay.clamp_tree_selection(count);
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.sessions_overlay.select_next();
-                    Vec::new()
+                Vec::new()
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if let Some(AgentTreeNavRow::Node {
+                    view,
+                    has_children: true,
+                    ..
+                }) = rows.get(self.sessions_overlay.tree_selected).cloned()
+                    && view.collapsed
+                {
+                    let _ =
+                        self.ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::ToggleAgentNodeCollapsed {
+                                node_id: view.id,
+                            }));
+                    let count = self.agent_tree_nav_rows().len();
+                    self.sessions_overlay.clamp_tree_selection(count);
                 }
-                KeyCode::Enter => {
-                    if let Some(summary) = self.sessions_overlay.selected_session().cloned() {
+                Vec::new()
+            }
+            KeyCode::Enter => {
+                let Some(selected) = rows.get(self.sessions_overlay.tree_selected).cloned() else {
+                    self.active_view = ActiveView::Transcript;
+                    return Vec::new();
+                };
+                match selected {
+                    AgentTreeNavRow::AttentionInbox { .. } => {
+                        self.inbox_overlay.project_scope = None;
+                        self.inbox_overlay.selected = 0;
+                        self.active_view = ActiveView::InboxOverlay;
+                        vec![TuiAction::ListInbox]
+                    }
+                    AgentTreeNavRow::Node { view, .. } => {
+                        let _ = self
+                            .ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::SelectAgentNode {
+                                node_id: view.id.clone(),
+                                tab: None,
+                            }));
                         self.active_view = ActiveView::Transcript;
                         self.jumped_from_swarm = false;
                         vec![TuiAction::SwitchSession {
-                            session_id: summary.meta.session_id,
+                            session_id: view.session_id,
                         }]
-                    } else {
-                        self.active_view = ActiveView::Transcript;
-                        Vec::new()
                     }
                 }
-                _ => Vec::new(),
-            },
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -4354,7 +4863,9 @@ impl AppState {
                 Vec::new()
             }
             KeyCode::Tab | KeyCode::Char('v') => {
-                self.sessions_overlay.mode = SessionsNavigatorMode::FlatSessions;
+                self.sessions_overlay.mode = SessionsNavigatorMode::AgentTree;
+                let count = self.agent_tree_nav_rows().len();
+                self.sessions_overlay.clamp_tree_selection(count);
                 Vec::new()
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -4947,19 +5458,114 @@ impl AppState {
     }
 
     fn dispatch_slash_command(&mut self, rest: &str, force_steer: bool) -> Vec<TuiAction> {
+        // Canonical ADR 0028 slash commands parsed identically to `epsilon-ui-model/src/commands.rs`:
+        // `/send`, `/tree`, `/spawn`, `/digest`, `/branches`.
+        match parse_slash_command(&format!("/{rest}")) {
+            Ok(Some(ParsedSlashCommand::Send {
+                target,
+                prompt,
+                mode,
+                wait,
+            })) => {
+                self.set_status_message(format!("Sending to {target}..."));
+                return vec![TuiAction::SendToAgent {
+                    target,
+                    prompt,
+                    mode,
+                    wait,
+                }];
+            }
+            Ok(Some(ParsedSlashCommand::Digest { target, project })) => {
+                let scope = target.as_deref().unwrap_or("/");
+                self.set_status_message(format!("Fetching digest for {scope}..."));
+                return vec![TuiAction::RequestAgentDigest { target, project }];
+            }
+            Ok(Some(ParsedSlashCommand::Branches)) => {
+                let head = self.session_meta.as_ref().and_then(|m| m.head_id.as_ref());
+                self.tree_overlay.rebuild(&self.tree_entries, head);
+                self.active_view = ActiveView::TreeOverlay;
+                if let Some(node_id) = self.ui_model.state().active_agent_id.clone() {
+                    let nodes = self.ui_model.state().effective_agent_nodes();
+                    let target = self.ui_model.state().canonical_agent_path(&node_id, &nodes);
+                    return vec![TuiAction::AgentBranches {
+                        target: Some(target),
+                    }];
+                }
+                return vec![TuiAction::OpenTree {
+                    session_id: self.active_session_id.clone(),
+                }];
+            }
+            Ok(Some(ParsedSlashCommand::Tree { target })) => {
+                if let Some(raw_target) = target {
+                    let trimmed = raw_target.trim();
+                    let nodes = self.ui_model.state().effective_agent_nodes();
+                    if let Some((node_id, node)) = nodes.iter().find(|(id, n)| {
+                        let path = self.ui_model.state().canonical_agent_path(id, &nodes);
+                        path == trimmed
+                            || id.as_str() == trimmed
+                            || n.slug == trimmed
+                            || trimmed.strip_prefix("id:") == Some(id.as_str())
+                    }) {
+                        let _ = self
+                            .ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::SelectAgentNode {
+                                node_id: node_id.clone(),
+                                tab: None,
+                            }));
+                        self.active_view = ActiveView::Transcript;
+                        self.set_status_message(format!(
+                            "Switched to {}",
+                            self.ui_model.state().canonical_agent_path(node_id, &nodes)
+                        ));
+                        return vec![TuiAction::SwitchSession {
+                            session_id: node.session_id.clone(),
+                        }];
+                    }
+                    self.set_status_message(format!(
+                        "Agent '{trimmed}' not cached; refreshing AgentTree..."
+                    ));
+                }
+                return self.open_agent_tree();
+            }
+            Ok(Some(ParsedSlashCommand::Spawn { args })) => {
+                let Some(args) = args else {
+                    self.set_status_message(
+                        "Usage: /spawn <name> [--parent <path>] [--project <slug>] [--workspace <mode>] [--skill <ns:name>] [--memory] [--privacy <standard|owner_private|sealed>] [--new-board] [--persistent] [--brief ...]",
+                    );
+                    return Vec::new();
+                };
+                self.set_status_message(format!("Spawning agent '{}'...", args.name));
+                return vec![TuiAction::SpawnAgent {
+                    parent: args.parent,
+                    name: Some(args.name),
+                    kind: AgentKind::Solo,
+                    swarm_id: None,
+                    project: args
+                        .project
+                        .or_else(|| self.active_project.as_ref().map(|p| p.slug.clone())),
+                    workspace_mode: args.workspace_mode,
+                    skills: args.skills,
+                    has_memory: args.has_memory,
+                    privacy: args.privacy,
+                    model: args.model,
+                    pin: None,
+                    brief: args.brief,
+                    persistent: args.persistent,
+                    new_board: args.new_board,
+                }];
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.set_status_message(err);
+                return Vec::new();
+            }
+        }
+
         let mut parts = rest.splitn(2, char::is_whitespace);
         let cmd = parts.next().unwrap_or("").trim();
         let arg = parts.next().map(str::trim).unwrap_or("");
 
         match cmd {
-            "tree" => {
-                let head = self.session_meta.as_ref().and_then(|m| m.head_id.as_ref());
-                self.tree_overlay.rebuild(&self.tree_entries, head);
-                self.active_view = ActiveView::TreeOverlay;
-                vec![TuiAction::OpenTree {
-                    session_id: self.active_session_id.clone(),
-                }]
-            }
             "compact" => {
                 let focus = if arg.is_empty() {
                     None
@@ -5136,15 +5742,18 @@ impl AppState {
                 }
             }
             "sessions" => {
-                self.sessions_overlay.mode = if self.has_project_tree_data() {
-                    SessionsNavigatorMode::ProjectTree
+                self.sessions_overlay.mode = if !self.ui_model.state().agent_nodes.is_empty()
+                    || !self.has_project_tree_data()
+                {
+                    SessionsNavigatorMode::AgentTree
                 } else {
-                    SessionsNavigatorMode::FlatSessions
+                    SessionsNavigatorMode::ProjectTree
                 };
-                if self.sessions_overlay.mode == SessionsNavigatorMode::ProjectTree {
-                    let count = self.project_tree_nav_rows().len();
-                    self.sessions_overlay.clamp_tree_selection(count);
-                }
+                let count = match self.sessions_overlay.mode {
+                    SessionsNavigatorMode::AgentTree => self.agent_tree_nav_rows().len(),
+                    SessionsNavigatorMode::ProjectTree => self.project_tree_nav_rows().len(),
+                };
+                self.sessions_overlay.clamp_tree_selection(count);
                 self.active_view = ActiveView::SessionsOverlay;
                 vec![TuiAction::OpenSessions]
             }
@@ -5278,9 +5887,40 @@ impl AppState {
             "cos" => {
                 let trimmed = arg.trim();
                 self.active_view = ActiveView::Transcript;
-                if trimmed.is_empty() {
-                    self.set_status_message("Opening Global Chief of Staff...");
+                if trimmed.is_empty() || trimmed == "open" {
+                    let nodes = self.ui_model.state().effective_agent_nodes();
+                    if let Ok(root_id) = AgentId::new(MESH_COS_SCOPE_ID)
+                        && let Some(root) = nodes.get(&root_id).cloned()
+                    {
+                        if let Some(rec) = &self.user_agent {
+                            let placement = match &rec.placement {
+                                UserAgentPlacement::Pinned { server_id } => {
+                                    format!("Pinned({server_id})")
+                                }
+                            };
+                            self.set_status_message(format!(
+                                "Opening Root Agent (/): placement={placement} epoch={} session_id={} model={}",
+                                rec.epoch, rec.session_id, rec.model.model
+                            ));
+                        } else {
+                            self.set_status_message("Opening Root Agent (/)...");
+                        }
+                        let _ = self
+                            .ui_model
+                            .dispatch(UiIntent::Ui(UiEvent::SelectAgentNode {
+                                node_id: root_id,
+                                tab: None,
+                            }));
+                        return vec![TuiAction::SwitchSession {
+                            session_id: root.session_id,
+                        }];
+                    }
+                    self.set_status_message("Opening Root Agent (/)...");
                     self.dispatch_ui_intent(UiIntent::Ui(UiEvent::OpenUserAgent))
+                } else if trimmed == "status" {
+                    self.user_agent_loading = true;
+                    self.set_status_message("Fetching Root Agent (/) status...");
+                    vec![TuiAction::UserAgentStatus { open: false }]
                 } else {
                     let mut parts = trimmed.split_whitespace();
                     let first = parts.next().unwrap_or("");
@@ -5384,22 +6024,7 @@ impl AppState {
                     })
                 }
             }
-            "user-agent" | "user_agent" => match arg {
-                "" | "status" => {
-                    self.user_agent_loading = true;
-                    self.set_status_message("Fetching User Agent status...");
-                    vec![TuiAction::UserAgentStatus { open: false }]
-                }
-                "open" => {
-                    self.user_agent_loading = true;
-                    self.set_status_message("Opening User Agent session...");
-                    vec![TuiAction::UserAgentStatus { open: true }]
-                }
-                _ => {
-                    self.set_status_message("Usage: /user-agent [status|open]");
-                    Vec::new()
-                }
-            },
+
             "inbox" => {
                 if matches!(arg, "open" | "view" | "ui") {
                     self.active_view = ActiveView::InboxOverlay;
@@ -5733,16 +6358,20 @@ impl AppState {
                 };
                 self.set_status_message("Spawning agent...");
                 vec![TuiAction::SpawnAgent {
+                    parent: None,
                     name,
                     kind,
                     swarm_id,
                     project,
                     workspace_mode,
                     skills,
+                    has_memory: false,
+                    privacy: PrivacyBoundary::Standard,
                     model,
                     pin,
                     brief,
                     persistent,
+                    new_board: false,
                 }]
             }
             _ => {
@@ -8120,6 +8749,114 @@ fn count_agent_tree_nodes(roots: &[AgentTreeNode]) -> usize {
         .iter()
         .map(|node| 1 + count_agent_tree_nodes(&node.children))
         .sum()
+}
+
+fn lifecycle_to_disposition(state: epsilon_proto::AgentLifecycleState) -> AgentDisposition {
+    match state {
+        epsilon_proto::AgentLifecycleState::Working
+        | epsilon_proto::AgentLifecycleState::Streaming
+        | epsilon_proto::AgentLifecycleState::RunningTool
+        | epsilon_proto::AgentLifecycleState::Compacting => AgentDisposition::Working,
+        epsilon_proto::AgentLifecycleState::Waiting => AgentDisposition::Waiting {
+            reason: WaitReason::ExternalEvent,
+        },
+        epsilon_proto::AgentLifecycleState::Idle => AgentDisposition::Idle {
+            implicit: false,
+            summary: None,
+        },
+        epsilon_proto::AgentLifecycleState::Stopped => AgentDisposition::Stopped {
+            reason: "stopped".to_owned(),
+        },
+        epsilon_proto::AgentLifecycleState::Killed => AgentDisposition::Killed {
+            reason: "killed".to_owned(),
+        },
+    }
+}
+
+fn synthesize_nodes_from_agent_tree_roots(
+    roots: &[AgentTreeNode],
+    parent_id: Option<&AgentId>,
+    out: &mut BTreeMap<AgentId, AgentNode>,
+) {
+    for tree_node in roots {
+        let rec = &tree_node.agent;
+        let sanitized_id = if rec.kind == AgentKind::UserAgent {
+            MESH_COS_SCOPE_ID.to_owned()
+        } else {
+            rec.agent_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                        c
+                    } else {
+                        '-'
+                    }
+                })
+                .collect()
+        };
+        let Ok(id) = AgentId::new(&sanitized_id) else {
+            continue;
+        };
+        let slug = if rec.kind == AgentKind::UserAgent {
+            "root".to_owned()
+        } else if !rec.name.trim().is_empty() {
+            rec.name.trim().to_owned()
+        } else {
+            sanitized_id.clone()
+        };
+        let label = if rec.kind == AgentKind::UserAgent {
+            "Chief of Staff".to_owned()
+        } else if !rec.name.trim().is_empty() {
+            rec.name.clone()
+        } else {
+            rec.agent_id.clone()
+        };
+        let board = rec.swarm_id.as_ref().and_then(|sw| {
+            ScopeId::new(sw.as_str())
+                .ok()
+                .map(|board_scope_id| BoardBinding {
+                    board_scope_id,
+                    handle: slug.clone(),
+                    last_board_seq: 0,
+                })
+        });
+        let node = AgentNode {
+            id: id.clone(),
+            slug,
+            parent_id: parent_id.cloned(),
+            session_id: rec.session_id.clone(),
+            label,
+            project: rec.project.clone(),
+            privacy: PrivacyBoundary::Standard,
+            replication: ReplicationScope::default(),
+            single_voice: rec.kind == AgentKind::UserAgent,
+            policy: ScopePolicy::default(),
+            model: rec.model.clone(),
+            workspace_mode: rec.workspace_mode.unwrap_or(WorkspaceMode::Inherit),
+            workspace_path: rec.workspace_path.clone(),
+            branch: rec.branch.clone(),
+            direnv_mode: None,
+            shared_cached_content: None,
+            has_memory: rec.kind == AgentKind::UserAgent,
+            boot_skills: Vec::new(),
+            board,
+            disposition: lifecycle_to_disposition(rec.state),
+            dispatch_epoch: 0,
+            fault_counters: MemberFaultCounters::default(),
+            ephemeral: false,
+            enabled: true,
+            archived: false,
+            archived_at_ms: None,
+            provenance: None,
+            pinned_node: rec.host_peer.clone(),
+            lease_epoch: rec.epoch.unwrap_or(0),
+            remote_dispatched: false,
+            created_at_ms: rec.created_at_ms,
+            updated_at_ms: rec.created_at_ms,
+        };
+        out.insert(id.clone(), node);
+        synthesize_nodes_from_agent_tree_roots(&tree_node.children, Some(&id), out);
+    }
 }
 
 fn parse_workspace_mode_str(raw: &str) -> Option<WorkspaceMode> {

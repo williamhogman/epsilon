@@ -4,8 +4,8 @@
 //! Guaranteed panic-free at every terminal dimension, including `0x0` and `20x6`.
 
 use epsilon_proto::{
-    InboxTier, MemberState, PromptMode, SessionState, SystemNoticeKind, WorkspaceMode,
-    is_forbidden_bidi_or_invisible,
+    AgentDisposition, InboxTier, MemberState, PrivacyBoundary, PromptMode, SessionState,
+    SystemNoticeKind, WorkspaceMode, is_forbidden_bidi_or_invisible,
 };
 use epsilon_ui_model::{IuiBlockView, IuiTextSegment, SidebarFilterMode, split_iui_segments};
 use ratatui::Frame;
@@ -19,9 +19,9 @@ use crate::onboarding_render::{
     push_onboarding_empty_transcript_lines, render_inbox_empty_state, render_onboarding_overlay,
 };
 use crate::state::{
-    ActiveView, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem, ProjectTreeNavRow,
-    SessionsNavigatorMode, SwarmBoardTab, TranscriptItem, TuiArtifactItem, member_state_label,
-    session_state_label, thinking_level_label,
+    ActiveView, AgentTreeNavRow, AppState, AssistantTurnItem, BashBlockItem, ImageMarkerItem,
+    ProjectTreeNavRow, SessionsNavigatorMode, SwarmBoardTab, TranscriptItem, TuiArtifactItem,
+    member_state_label, session_state_label, thinking_level_label,
 };
 use crate::transport::ConnectionStatus;
 
@@ -962,7 +962,7 @@ fn render_tree_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     frame.render_widget(Clear, modal);
 
     let block = Block::default()
-        .title(" Session Tree (/tree) — Enter: switch | Esc: close ")
+        .title(" Session Branches (/branches) — Enter: switch | Esc: close ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(modal);
@@ -1508,8 +1508,8 @@ fn render_swarm_board(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
 fn render_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
     match state.sessions_overlay.mode {
+        SessionsNavigatorMode::AgentTree => render_agent_tree_overlay(frame, area, state),
         SessionsNavigatorMode::ProjectTree => render_project_tree_overlay(frame, area, state),
-        SessionsNavigatorMode::FlatSessions => render_flat_sessions_overlay(frame, area, state),
     }
 }
 
@@ -1994,15 +1994,37 @@ fn render_project_tree_row(
     }
 }
 
-fn render_flat_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
-    let modal = centered_rect(88, 80, area);
+fn disposition_glyph_and_label(
+    disposition: &AgentDisposition,
+) -> (&'static str, &'static str, Color) {
+    match disposition {
+        AgentDisposition::Working => ("●", "working", Color::Green),
+        AgentDisposition::Waiting { .. } => ("◌", "waiting", Color::Yellow),
+        AgentDisposition::Blocked { .. } => ("⊘", "blocked", Color::Yellow),
+        AgentDisposition::Idle { .. } => ("○", "idle", Color::DarkGray),
+        AgentDisposition::Faulted { .. } => ("✕", "faulted", Color::Red),
+        AgentDisposition::Stopped { .. } => ("■", "stopped", Color::DarkGray),
+        AgentDisposition::Killed { .. } => ("✕", "killed", Color::Red),
+    }
+}
+
+fn render_agent_tree_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
+    let modal = centered_rect(90, 84, area);
     if modal.width < 4 || modal.height < 3 {
         return;
     }
     frame.render_widget(Clear, modal);
 
+    let sidebar = state.ui_model.sidebar_tree_view();
+    let filter_tag = match sidebar.filter_mode {
+        SidebarFilterMode::Active => "Active",
+        SidebarFilterMode::All => "All",
+    };
+    let title = format!(
+        " AgentTree (/tree) [{filter_tag}] — Space/←→: fold | Enter: open | a: active/all | i: inbox | v: projects | Esc: close "
+    );
     let block = Block::default()
-        .title(" Sessions (/sessions) — Enter: switch | v: tree | Esc: close ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(modal);
@@ -2011,9 +2033,10 @@ fn render_flat_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppSt
         return;
     }
 
-    if state.sessions_overlay.sessions.is_empty() {
+    let rows = state.agent_tree_nav_rows();
+    if rows.is_empty() {
         frame.render_widget(
-            Paragraph::new("No sessions reported by daemon.")
+            Paragraph::new("No agents in AgentTree yet. Use /spawn <name> to create one.")
                 .style(Style::default().fg(Color::DarkGray)),
             inner,
         );
@@ -2023,56 +2046,132 @@ fn render_flat_sessions_overlay(frame: &mut Frame<'_>, area: Rect, state: &AppSt
     let viewport = inner.height as usize;
     let selected = state
         .sessions_overlay
-        .selected
-        .min(state.sessions_overlay.sessions.len().saturating_sub(1));
+        .tree_selected
+        .min(rows.len().saturating_sub(1));
     let scroll = selected.saturating_sub(viewport.saturating_sub(1));
 
-    let lines: Vec<Line<'static>> = state
-        .sessions_overlay
-        .sessions
+    let lines: Vec<Line<'static>> = rows
         .iter()
         .enumerate()
-        .map(|(idx, summary)| {
-            let is_selected = idx == selected;
-            let is_active = state.active_session_id.as_ref() == Some(&summary.meta.session_id);
-            let marker = if is_active { "*" } else { " " };
-            let title = summary
-                .meta
-                .title
-                .as_deref()
-                .or(summary.meta.agent_name.as_deref())
-                .unwrap_or(summary.meta.project_key.as_str());
-            let swarm_badge = summary
-                .meta
-                .swarm_id
-                .as_ref()
-                .map(|id| format!(" [swarm:{id}]"))
-                .unwrap_or_default();
-            let line_text = format!(
-                "{marker} {} | {} | {} | [{}]{swarm_badge}",
-                summary.meta.session_id,
-                title,
-                summary.meta.model.model,
-                session_state_label(summary.state),
-            );
-            let style = if is_selected {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Cyan)
-                    .add_modifier(Modifier::BOLD)
-            } else if is_active {
-                Style::default()
-                    .fg(Color::Green)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(Color::White)
-            };
-            Line::from(Span::styled(line_text, style))
-        })
+        .map(|(idx, row)| render_agent_tree_nav_row(row, idx == selected))
         .collect();
 
     let para = Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0));
     frame.render_widget(para, inner);
+}
+
+fn render_agent_tree_nav_row(row: &AgentTreeNavRow, is_selected: bool) -> Line<'static> {
+    let selected_style = Style::default()
+        .fg(Color::Black)
+        .bg(Color::Cyan)
+        .add_modifier(Modifier::BOLD);
+    let cursor = if is_selected { "▶ " } else { "  " };
+
+    match row {
+        AgentTreeNavRow::AttentionInbox { badge_count } => {
+            let badge = if *badge_count > 0 {
+                format!(" ({badge_count})")
+            } else {
+                String::new()
+            };
+            let text = format!("{cursor}▪ Attention Inbox{badge}");
+            let style = if is_selected {
+                selected_style
+            } else if *badge_count > 0 {
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            Line::from(Span::styled(text, style))
+        }
+        AgentTreeNavRow::Node {
+            view,
+            rail_prefix,
+            has_children,
+            is_active_session,
+            ..
+        } => {
+            let chevron = if *has_children {
+                if view.collapsed { "▸ " } else { "▾ " }
+            } else {
+                "  "
+            };
+            let star = if *is_active_session { "*" } else { "" };
+            let raw_label = if view.label.trim().is_empty() {
+                view.slug.as_str()
+            } else {
+                view.label.as_str()
+            };
+            let clean_label = sanitize_tui_text(raw_label);
+            let clean_path = sanitize_tui_text(&view.path);
+            let (glyph, disp_label, disp_color) = disposition_glyph_and_label(&view.disposition);
+
+            let mut pills = String::new();
+            match view.privacy {
+                PrivacyBoundary::Sealed => pills.push_str(" [Sealed]"),
+                PrivacyBoundary::OwnerPrivate => pills.push_str(" [OwnerPrivate]"),
+                PrivacyBoundary::Standard => {}
+            }
+            if view.has_memory {
+                pills.push_str(" [MEM]");
+            }
+            if view.board_scope_id.is_some() {
+                pills.push_str(" [BOARD]");
+            }
+            if view.unread_mentions > 0 {
+                pills.push_str(&format!(" @{}", view.unread_mentions));
+            }
+
+            let session_tag =
+                if view.label.trim().is_empty() || view.slug == view.session_id.as_str() {
+                    String::new()
+                } else {
+                    format!(" ({})", view.session_id)
+                };
+
+            if is_selected {
+                Line::from(Span::styled(
+                    format!(
+                        "{cursor}{rail_prefix}{chevron}{star}{clean_label} [{clean_path}]{session_tag} {glyph} {disp_label}{pills}"
+                    ),
+                    selected_style,
+                ))
+            } else {
+                let label_style = if *is_active_session {
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                let mut spans = vec![
+                    Span::raw(cursor),
+                    Span::styled(rail_prefix.clone(), Style::default().fg(Color::DarkGray)),
+                    Span::styled(chevron, Style::default().fg(Color::Cyan)),
+                    Span::styled(format!("{star}{clean_label} "), label_style),
+                    Span::styled(
+                        format!("[{clean_path}]{session_tag} "),
+                        Style::default().fg(Color::DarkGray),
+                    ),
+                    Span::styled(
+                        format!("{glyph} {disp_label}"),
+                        Style::default().fg(disp_color),
+                    ),
+                ];
+                if !pills.is_empty() {
+                    let pill_color = match view.privacy {
+                        PrivacyBoundary::Sealed => Color::Magenta,
+                        PrivacyBoundary::OwnerPrivate => Color::Yellow,
+                        PrivacyBoundary::Standard => Color::Cyan,
+                    };
+                    spans.push(Span::styled(pills, Style::default().fg(pill_color)));
+                }
+                Line::from(spans)
+            }
+        }
+    }
 }
 
 fn inbox_tier_heading(tier: InboxTier) -> (&'static str, Color) {

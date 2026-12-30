@@ -7,15 +7,15 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    CosBoundaryPolicy, CrossNodeBudgetSummary, MemberState, ProjectKind, SessionId, SessionState,
-    UserAgentPlacement,
+    AgentDisposition, CosBoundaryPolicy, CrossNodeBudgetSummary, MemberState, PrivacyBoundary,
+    ProjectKind, SessionId, SessionState, UserAgentPlacement,
+};
+use epsilon_ui_model::{
+    AgentTreeNodeView, AgentTreeSidebarView, OnboardingView, SidebarFilterMode,
+    SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView, SwarmTreeRow, sanitize_human_label,
 };
 #[cfg(test)]
 use epsilon_ui_model::{OnboardingState, SurfaceCapabilities, derive_onboarding_view};
-use epsilon_ui_model::{
-    OnboardingView, SidebarFilterMode, SidebarProjectGroup, SidebarSwarmNode, SidebarTreeView,
-    SwarmTreeRow, sanitize_human_label,
-};
 
 use crate::html::{
     escape_html, format_compact_tokens, member_dot_class, member_state_label, render_tree_guides,
@@ -71,14 +71,30 @@ pub(crate) fn render_sidebar_with_views(
     );
     out.push_str("</div></div>");
 
+    let use_unified_agent_tree = !tree.agent_tree.roots.is_empty()
+        && (!state.agent_nodes.is_empty()
+            || (state.user_agent.is_none()
+                && state.projects.is_empty()
+                && state.swarms.is_empty()
+                && state.sessions.is_empty()));
+
     // 1. Quiet One-Click "Active only" Filter Row (+ optional Setup Guide pill)
-    render_sidebar_controls(tree, ob, out);
+    render_sidebar_controls(tree, ob, use_unified_agent_tree, out);
 
     // Scrollable navigation body (keyboard-scrollable via tabindex="0")
     out.push_str(r#"<div class="eps-sidebar-scroll" data-scroll-key="sidebar" tabindex="0">"#);
 
     let active_only = tree.filter_mode == SidebarFilterMode::Active;
 
+    if use_unified_agent_tree {
+        render_agent_tree_sidebar(state, &tree.agent_tree, active_only, out);
+        out.push_str("</div>");
+        render_sidebar_footer(state, out);
+        out.push_str("</aside>");
+        return;
+    }
+
+    // Legacy 5-bucket fallback (pre-ADR-0028 daemons without hydrated `agent_nodes`)
     // 2. Unified Top Chats List: Chief of Staff + standalone solo chats + standalone swarms
     let top_solo_sessions: &[WebSessionSummary] = if active_only {
         &tree.active_solo_sessions
@@ -169,28 +185,307 @@ pub(crate) fn render_sidebar_with_views(
     out.push_str("</aside>");
 }
 
-fn render_sidebar_controls(tree: &SidebarTreeView, ob: &OnboardingView, out: &mut String) {
+pub(crate) fn disposition_badge_meta(
+    disposition: &AgentDisposition,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    match disposition {
+        AgentDisposition::Working => ("working", "Working", "eps-disp-working", "dot-working"),
+        AgentDisposition::Waiting { .. } => {
+            ("waiting", "Waiting", "eps-disp-waiting", "dot-waiting")
+        }
+        AgentDisposition::Blocked { .. } => {
+            ("blocked", "Blocked", "eps-disp-blocked", "dot-waiting")
+        }
+        AgentDisposition::Idle { .. } => ("idle", "Idle", "eps-disp-idle", "dot-muted"),
+        AgentDisposition::Faulted { .. } => {
+            ("faulted", "Faulted", "eps-disp-faulted", "dot-danger")
+        }
+        AgentDisposition::Stopped { .. } => ("stopped", "Stopped", "eps-disp-stopped", "dot-muted"),
+        AgentDisposition::Killed { .. } => ("killed", "Killed", "eps-disp-killed", "dot-danger"),
+    }
+}
+
+fn agent_subtree_has_active(node: &AgentTreeNodeView) -> bool {
+    if node.is_active || node.disposition.is_working() {
+        return true;
+    }
+    node.children.iter().any(agent_subtree_has_active)
+}
+
+/// Render PR 4's unified recursive [`AgentTreeSidebarView`] (ADR 0028), replacing the legacy
+/// 5-bucket sidebar boilerplate whenever canonical `agent_tree` nodes are populated.
+pub(crate) fn render_agent_tree_sidebar(
+    state: &WebUiState,
+    agent_tree: &AgentTreeSidebarView,
+    active_only: bool,
+    out: &mut String,
+) {
+    // Canonical Route 1: Attention Inbox shortcut
+    let inbox_active = state.active_view == WebView::Inbox;
+    let inbox_cls = if inbox_active { " is-active" } else { "" };
+    let inbox_aria = if inbox_active { "true" } else { "false" };
+    out.push_str(
+        r#"<section class="eps-sidebar-section eps-agent-tree-inbox-nav" aria-label="Attention Inbox">"#,
+    );
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-nav-item eps-chat-row{inbox_cls}" data-action="open-inbox" aria-current="{inbox_aria}"><span class="eps-row-chevron-spacer" aria-hidden="true"></span><span class="eps-nav-title">Inbox</span>"#
+    );
+    if agent_tree.unread_inbox_count > 0 {
+        let n = agent_tree.unread_inbox_count;
+        let _ = write!(
+            out,
+            r#"<span class="eps-inbox-count-pill eps-tabular" title="{n} open inbox items">{n}</span>"#
+        );
+    }
+    out.push_str("</button></section>");
+
+    // Canonical Route 2: Recursive AgentTree hierarchy
+    out.push_str(
+        r#"<section class="eps-sidebar-section eps-agent-tree-section" aria-label="Agent Tree">"#,
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-section-head"><span>Agents</span><div class="eps-section-actions"><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="spawn_agent" title="Spawn Agent" aria-label="Spawn Agent">{}</button></div></div>"#,
+        icons::PLUS
+    );
+
+    let visible_roots: Vec<&AgentTreeNodeView> = agent_tree
+        .roots
+        .iter()
+        .filter(|root| !active_only || agent_subtree_has_active(root))
+        .collect();
+
+    if visible_roots.is_empty() {
+        if active_only {
+            out.push_str(
+                r#"<div class="eps-sidebar-empty-active"><span>No agents currently running</span><button type="button" class="eps-link-btn" data-action="toggle-active-only" data-mode="all">Show all</button></div>"#,
+            );
+        } else {
+            out.push_str(r#"<div class="eps-empty-inline">No agents in tree.</div>"#);
+        }
+    } else {
+        out.push_str(r#"<ul class="eps-agent-tree-list" role="tree" aria-label="Agent Tree">"#);
+        for root in visible_roots {
+            render_agent_tree_node_view(
+                root,
+                agent_tree.selected_node_id.as_ref(),
+                active_only,
+                agent_tree.unread_inbox_count,
+                out,
+            );
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</section>");
+}
+
+/// Recursive renderer for a single [`AgentTreeNodeView`] and its uncollapsed children (ADR 0028).
+/// Strictly XSS-safe (`escape_html` on every user/agent string) and CSP-clean (zero `style=`).
+pub(crate) fn render_agent_tree_node_view(
+    node: &AgentTreeNodeView,
+    selected_node_id: Option<&epsilon_proto::AgentId>,
+    active_only: bool,
+    unread_inbox_count: usize,
+    out: &mut String,
+) {
+    if active_only && !agent_subtree_has_active(node) {
+        return;
+    }
+
+    let id_esc = escape_html(node.id.as_str());
+    let path_esc = escape_html(&node.path);
+    let label_raw = if node.label.trim().is_empty() {
+        node.slug.as_str()
+    } else {
+        node.label.as_str()
+    };
+    let label_esc = escape_html(label_raw);
+    let sid_esc = escape_html(node.session_id.as_str());
+    let has_children = !node.children.is_empty();
+    let is_selected = selected_node_id == Some(&node.id);
+    let active_cls = if is_selected { " is-active" } else { "" };
+    let aria_current = if is_selected { "true" } else { "false" };
+    let archived_cls = if node.archived { " is-archived" } else { "" };
+    let (disp_slug, disp_label, disp_cls, dot_cls) = disposition_badge_meta(&node.disposition);
+    let title_esc = escape_html(&format!("{} ({}) · {}", label_raw, node.path, disp_label));
+
+    let expanded_attr = if has_children {
+        if node.collapsed {
+            r#" aria-expanded="false""#
+        } else {
+            r#" aria-expanded="true""#
+        }
+    } else {
+        ""
+    };
+
+    let _ = write!(
+        out,
+        r#"<li class="eps-agent-tree-item{archived_cls}" role="treeitem"{expanded_attr} data-node-id="{id_esc}" data-agent-path="{path_esc}" data-depth="{}">"#,
+        node.depth
+    );
+    let _ = write!(
+        out,
+        r#"<div class="eps-agent-tree-row{active_cls}" data-depth="{}">"#,
+        node.depth
+    );
+
+    // Indentation rails via CSP-clean CSS spans (zero inline style=)
+    if node.depth > 0 {
+        out.push_str(r#"<span class="eps-tree-guides" aria-hidden="true">"#);
+        for _ in 0..node.depth {
+            out.push_str(r#"<span class="eps-tree-rail is-pipe"></span>"#);
+        }
+        out.push_str("</span>");
+    }
+
+    // Expand/collapse chevron dispatching ToggleAgentNodeCollapsed
+    if has_children {
+        let chevron = if node.collapsed {
+            icons::CHEVRON_RIGHT
+        } else {
+            icons::CHEVRON_DOWN
+        };
+        let btn_expanded = if node.collapsed { "false" } else { "true" };
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-agent-chevron-btn" data-action="toggle-agent-node" data-node-id="{id_esc}" aria-expanded="{btn_expanded}" aria-label="Toggle {label_esc} children">{chevron}</button>"#
+        );
+    } else {
+        out.push_str(r#"<span class="eps-row-chevron-spacer" aria-hidden="true"></span>"#);
+    }
+
+    // Node selection button dispatching SelectAgentNode
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-nav-item eps-agent-tree-btn{active_cls}" data-action="select-agent-node" data-node-id="{id_esc}" data-session-id="{sid_esc}" data-agent-path="{path_esc}" aria-current="{aria_current}" title="{title_esc}">"#
+    );
+    let _ = write!(
+        out,
+        r#"<span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-agent-label">{label_esc}</span><span class="eps-agent-path">{path_esc}</span>"#
+    );
+    let _ = write!(
+        out,
+        r#"<span class="eps-pill eps-disposition-badge {disp_cls}" data-disposition="{disp_slug}">{disp_label}</span>"#
+    );
+
+    match node.privacy {
+        PrivacyBoundary::Sealed => {
+            let _ = write!(
+                out,
+                r#"<span class="eps-pill eps-pill-sealed" data-privacy="sealed" title="Sealed privacy boundary">{}<span>Sealed</span></span>"#,
+                icons::LOCK
+            );
+        }
+        PrivacyBoundary::OwnerPrivate => {
+            let _ = write!(
+                out,
+                r#"<span class="eps-pill eps-pill-owner-private" data-privacy="owner_private" title="OwnerPrivate privacy boundary">{}<span>OwnerPrivate</span></span>"#,
+                icons::LOCK
+            );
+        }
+        PrivacyBoundary::Standard => {}
+    }
+
+    if node.has_memory {
+        out.push_str(
+            r#"<span class="eps-pill eps-pill-memory" data-indicator="memory" title="Private MEMORY.md enabled">MEM</span>"#,
+        );
+    }
+    if node.board_scope_id.is_some() {
+        out.push_str(
+            r#"<span class="eps-pill eps-pill-board" data-indicator="board" title="Board attached">BOARD</span>"#,
+        );
+    }
+    if node.unread_mentions > 0 {
+        let n = node.unread_mentions;
+        let _ = write!(
+            out,
+            r#"<span class="eps-inbox-count-pill eps-tabular" title="{n} unread mentions">{n}</span>"#
+        );
+    } else if node.is_root && unread_inbox_count > 0 {
+        let _ = write!(
+            out,
+            r#"<span class="eps-inbox-count-pill eps-tabular" title="{unread_inbox_count} open inbox items">{unread_inbox_count}</span>"#
+        );
+    }
+    out.push_str("</button>");
+
+    // Quick + Spawn Child action
+    let proj_attr = node
+        .project
+        .as_ref()
+        .map(|p| format!(r#" data-project-slug="{}""#, escape_html(p.as_str())))
+        .unwrap_or_default();
+    let _ = write!(
+        out,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs eps-agent-spawn-btn" data-action="open-spawn-child" data-parent-id="{path_esc}"{proj_attr} title="Spawn child under {path_esc}" aria-label="Spawn child under {path_esc}">{}</button>"#,
+        icons::PLUS
+    );
+    out.push_str("</div>");
+
+    // Recurse into children only when expanded
+    if has_children && !node.collapsed {
+        let visible_children: Vec<&AgentTreeNodeView> = node
+            .children
+            .iter()
+            .filter(|c| !active_only || agent_subtree_has_active(c))
+            .collect();
+        if !visible_children.is_empty() {
+            out.push_str(r#"<ul class="eps-agent-tree-children" role="group">"#);
+            for child in visible_children {
+                render_agent_tree_node_view(
+                    child,
+                    selected_node_id,
+                    active_only,
+                    unread_inbox_count,
+                    out,
+                );
+            }
+            out.push_str("</ul>");
+        }
+    }
+
+    out.push_str("</li>");
+}
+
+fn render_sidebar_controls(
+    tree: &SidebarTreeView,
+    ob: &OnboardingView,
+    use_unified_agent_tree: bool,
+    out: &mut String,
+) {
     let is_active = tree.filter_mode == SidebarFilterMode::Active;
     let is_active_cls = if is_active { " is-active" } else { "" };
     let next_mode = if is_active { "all" } else { "active" };
     let pressed = if is_active { "true" } else { "false" };
+    let running_count = if use_unified_agent_tree {
+        tree.agent_tree.active_nodes
+    } else {
+        tree.running_agents_total
+    };
 
     out.push_str(r#"<div class="eps-sidebar-controls">"#);
     let _ = write!(
         out,
         r#"<button type="button" class="eps-active-filter-btn{is_active_cls}" data-action="toggle-active-only" data-mode="{next_mode}" aria-pressed="{pressed}"><span class="eps-dot dot-working" aria-hidden="true"></span><span>Active only</span>"#
     );
-    if tree.running_agents_total > 0 {
+    if running_count > 0 {
         let _ = write!(
             out,
-            r#"<span class="eps-active-filter-count eps-tabular">{}</span>"#,
-            tree.running_agents_total
+            r#"<span class="eps-active-filter-count eps-tabular">{running_count}</span>"#
         );
     }
     out.push_str("</button>");
+    let (modal_kind, btn_title) = if use_unified_agent_tree {
+        ("spawn_agent", "Spawn agent")
+    } else {
+        ("new_session", "New chat")
+    };
     let _ = write!(
         out,
-        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="new_session" title="New chat" aria-label="New chat">{}</button>"#,
+        r#"<button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="open-modal" data-modal="{modal_kind}" title="{btn_title}" aria-label="{btn_title}">{}</button>"#,
         icons::PLUS
     );
     out.push_str("</div>");

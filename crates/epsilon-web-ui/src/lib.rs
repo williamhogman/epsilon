@@ -3308,7 +3308,7 @@ mod tests {
                 .any(|p| p.title == "Promote Session to Swarm")
         );
 
-        // Open Promote modal -> renders PromoteSession modal form.
+        // Open Promote modal -> collapsed onto unified SpawnAgent modal with new_board checked (ADR 0028).
         state.handle_ui_event(
             UiEvent::OpenPromoteModal {
                 session_id: Some("sess-solo-7".to_owned()),
@@ -3317,9 +3317,9 @@ mod tests {
         );
         assert_eq!(state.active_modal, ActiveModal::PromoteSession);
         let modal_html = state.render_app_html();
-        assert!(modal_html.contains("Promote Solo Session to Swarm"));
-        assert!(modal_html.contains(r#"data-action="promote-session""#));
-        assert!(modal_html.contains("sess-solo-7"));
+        assert!(modal_html.contains("Spawn Agent"));
+        assert!(modal_html.contains(r#"data-action="spawn-agent-node""#));
+        assert!(modal_html.contains(r#"name="new_board" checked"#));
 
         // Submit PromoteSession modal -> emits exact `session.promote` RPC.
         state.handle_ui_event(
@@ -7639,5 +7639,294 @@ mod tests {
         assert!(inbox_html.contains("via Global CoS · on behalf of you"));
         assert!(inbox_html.contains("Discuss with cos.atlas"));
         assert!(!inbox_html.contains("style="));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_agent_node(
+        id: &str,
+        parent: Option<&str>,
+        slug: &str,
+        label: &str,
+        session_id: &str,
+        project: Option<&str>,
+        privacy: epsilon_proto::PrivacyBoundary,
+        disposition: epsilon_proto::AgentDisposition,
+        has_memory: bool,
+        board_scope: Option<&str>,
+    ) -> epsilon_proto::AgentNode {
+        use epsilon_proto::{
+            AgentId, AgentNode, BoardBinding, MemberFaultCounters, ReplicationScope, ScopeId,
+            ScopePolicy, SessionId, WorkspaceMode,
+        };
+        AgentNode {
+            id: AgentId::new(id).expect("agent id"),
+            parent_id: parent.map(|p| AgentId::new(p).expect("parent id")),
+            slug: slug.to_owned(),
+            label: label.to_owned(),
+            session_id: SessionId::from(session_id),
+            project: project.map(ProjectSlug::from),
+            privacy,
+            replication: ReplicationScope::default(),
+            single_voice: false,
+            policy: ScopePolicy::default(),
+            workspace_mode: WorkspaceMode::Worktree,
+            workspace_path: "/tmp/repo".to_owned(),
+            branch: None,
+            direnv_mode: None,
+            shared_cached_content: None,
+            has_memory,
+            boot_skills: vec![],
+            board: board_scope.map(|scope| BoardBinding {
+                board_scope_id: ScopeId::new(scope).expect("scope"),
+                handle: slug.to_owned(),
+                last_board_seq: 0,
+            }),
+            model: ModelConfig::new("gemini-2.5-pro"),
+            disposition,
+            dispatch_epoch: 0,
+            fault_counters: MemberFaultCounters::default(),
+            ephemeral: false,
+            enabled: true,
+            archived: false,
+            archived_at_ms: None,
+            provenance: None,
+            pinned_node: None,
+            lease_epoch: 1,
+            remote_dispatched: false,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn pr5_recursive_agent_tree_sidebar_renders_hierarchy_pills_collapse_and_escapes_xss() {
+        use crate::state::WebUiDomActionExt;
+        use epsilon_proto::{AgentDisposition, AgentId, MESH_COS_SCOPE_ID, PrivacyBoundary};
+
+        let mut state = WebUiState::new();
+        let root = make_agent_node(
+            MESH_COS_SCOPE_ID,
+            None,
+            "root",
+            "Root CoS",
+            "sess-root",
+            None,
+            PrivacyBoundary::Standard,
+            AgentDisposition::Working,
+            true,
+            None,
+        );
+        let project = make_agent_node(
+            "cos.atlas",
+            Some(MESH_COS_SCOPE_ID),
+            "atlas",
+            "Atlas <script>alert(1)</script>",
+            "sess-atlas",
+            Some("atlas"),
+            PrivacyBoundary::Sealed,
+            AgentDisposition::Working,
+            true,
+            Some("board.atlas"),
+        );
+        let coord = make_agent_node(
+            "ag-coord",
+            Some("cos.atlas"),
+            "coord",
+            "Coordinator \"&\" Lead",
+            "sess-coord",
+            Some("atlas"),
+            PrivacyBoundary::OwnerPrivate,
+            AgentDisposition::Working,
+            false,
+            Some("board.atlas"),
+        );
+        let worker = make_agent_node(
+            "ag-worker",
+            Some("ag-coord"),
+            "worker-1",
+            "Worker <img src=x onerror=alert(2)>",
+            "sess-worker",
+            Some("atlas"),
+            PrivacyBoundary::Sealed,
+            AgentDisposition::Idle {
+                implicit: false,
+                summary: None,
+            },
+            false,
+            None,
+        );
+
+        for n in [root, project, coord, worker] {
+            state.agent_nodes.insert(n.id.clone(), n);
+        }
+        state.active_agent_id = Some(AgentId::new("ag-coord").expect("coord id"));
+
+        let html = render_app_html(&state);
+        // Replaced 5-bucket legacy sidebar with unified recursive AgentTree.
+        assert!(html.contains("eps-agent-tree-section"));
+        assert!(!html.contains("eps-sidebar-top-chats"));
+        // All 4 levels rendered with canonical paths, badges, and data-action attributes.
+        assert!(html.contains(&format!(
+            r#"data-action="select-agent-node" data-node-id="{MESH_COS_SCOPE_ID}""#
+        )));
+        assert!(html.contains(r#"data-action="toggle-agent-node" data-node-id="cos.atlas""#));
+        assert!(html.contains(r#"data-agent-path="/atlas/coord/worker-1""#));
+        assert!(html.contains(r#"data-privacy="sealed""#));
+        assert!(html.contains(r#"data-privacy="owner_private""#));
+        assert!(html.contains(r#"data-indicator="memory""#));
+        assert!(html.contains(r#"data-indicator="board""#));
+        assert!(html.contains(r#"data-disposition="working""#));
+        assert!(html.contains(r#"data-disposition="idle""#));
+        // Hostile XSS strings are strictly escaped; zero inline style= (CSP clean).
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x onerror=alert(2)>"));
+        assert!(html.contains("Atlas &lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("Worker &lt;img src=x onerror=alert(2)&gt;"));
+        assert!(!html.contains("style="));
+
+        // Collapsing `ag-coord` via DOM action hides `ag-worker` cleanly.
+        let mut transport = QueueTransport::new(TransportKind::InMemory, PlaintextJsonCodec);
+        state
+            .dispatch_dom_action(
+                "toggle-agent-node",
+                &json!({ "node_id": "ag-coord" }),
+                &mut transport,
+            )
+            .expect("toggle-agent-node");
+        let collapsed_html = render_app_html(&state);
+        assert!(collapsed_html.contains(r#"data-node-id="ag-coord""#));
+        assert!(!collapsed_html.contains(r#"data-node-id="ag-worker""#));
+    }
+
+    #[test]
+    fn pr5_ui_route_agent_renders_unified_header_chat_board_tabs_and_spawn_modal() {
+        use crate::state::WebUiDomActionExt;
+        use epsilon_proto::{AgentDisposition, AgentId, PrivacyBoundary, WorkspaceMode};
+        use epsilon_ui_model::{AgentTab, SpawnAgentModalState, SurfaceCapabilities, UiModel};
+
+        let mut model = UiModel::new(SurfaceCapabilities::web(), 100);
+        let node = make_agent_node(
+            "ag-lead",
+            None,
+            "lead",
+            "Release Lead",
+            "sess-lead",
+            Some("epsilon"),
+            PrivacyBoundary::Sealed,
+            AgentDisposition::Working,
+            true,
+            Some("sw-release"),
+        );
+        model
+            .state_mut()
+            .agent_nodes
+            .insert(node.id.clone(), node.clone());
+
+        // Select Agent node via DOM action on Chat tab.
+        let mut transport = QueueTransport::new(TransportKind::InMemory, PlaintextJsonCodec);
+        model
+            .state_mut()
+            .dispatch_dom_action(
+                "select-agent-node",
+                &json!({ "node_id": "ag-lead", "tab": "chat" }),
+                &mut transport,
+            )
+            .expect("select-agent-node");
+        assert_eq!(
+            model.state().active_agent_id,
+            Some(AgentId::new("ag-lead").expect("id"))
+        );
+        assert_eq!(model.state().active_agent_tab, AgentTab::Chat);
+
+        let chat_html = crate::html::render_model_app_html(&model);
+        assert!(chat_html.contains("eps-agent-header"));
+        assert!(chat_html.contains("/lead"));
+        assert!(chat_html.contains("gemini-2.5-pro"));
+        assert!(chat_html.contains("worktree"));
+        assert!(chat_html.contains(r#"data-privacy="sealed""#));
+        assert!(
+            chat_html.contains(
+                r#"data-action="select-agent-node" data-node-id="ag-lead" data-tab="chat""#
+            )
+        );
+        assert!(chat_html.contains(
+            r#"data-action="select-agent-node" data-node-id="ag-lead" data-tab="board""#
+        ));
+        assert!(chat_html.contains(r#"data-action="open-spawn-child" data-parent-id="/lead""#));
+        assert!(chat_html.contains("+ Spawn Child"));
+        assert!(!chat_html.contains("style="));
+
+        // Switch to Board tab -> renders Board canvas instead of transcript.
+        model
+            .state_mut()
+            .dispatch_dom_action(
+                "select-agent-node",
+                &json!({ "node_id": "ag-lead", "tab": "board" }),
+                &mut transport,
+            )
+            .expect("select board tab");
+        assert_eq!(model.state().active_agent_tab, AgentTab::Board);
+        let board_html = crate::html::render_model_app_html(&model);
+        assert!(board_html.contains("eps-board-canvas"));
+        assert!(board_html.contains(r#"data-tab="board""#));
+
+        // Open unified SpawnAgent modal backed by ModalView.spawn_agent.
+        model.state_mut().active_modal = ActiveModal::SpawnAgent;
+        model.state_mut().spawn_agent_modal = SpawnAgentModalState {
+            parent_id: Some("/lead".to_owned()),
+            name: "audit-worker".to_owned(),
+            project: Some(ProjectSlug::from("epsilon")),
+            workspace_mode: WorkspaceMode::Fork,
+            skills: vec!["builtin:self-reflect".to_owned()],
+            has_memory: true,
+            privacy: PrivacyBoundary::Sealed,
+            model: Some("gemini-2.5-pro".to_owned()),
+            brief: Some("Inspect <script>x</script>".to_owned()),
+            persistent: true,
+            new_board: true,
+        };
+        let modal_html = crate::html::render_model_region_html(&model, crate::html::REGION_MODAL);
+        assert!(modal_html.contains(r#"data-action="spawn-agent-node""#));
+        assert!(modal_html.contains(r#"name="parent""#));
+        assert!(modal_html.contains(r#"value="/lead""#));
+        assert!(modal_html.contains(r#"value="audit-worker""#));
+        assert!(modal_html.contains(r#"value="fork" selected"#));
+        assert!(modal_html.contains(r#"value="sealed" selected"#));
+        assert!(modal_html.contains(r#"name="has_memory" checked"#));
+        assert!(modal_html.contains(r#"name="new_board" checked"#));
+        assert!(modal_html.contains(r#"name="persistent" checked"#));
+        assert!(modal_html.contains("Inspect &lt;script&gt;x&lt;/script&gt;"));
+        assert!(!modal_html.contains("<script>x</script>"));
+        assert!(!modal_html.contains("style="));
+
+        // Dispatch unified spawn modal DOM action -> emits canonical `agent.spawn` RPC with parent!
+        let _ = transport.drain_outgoing_requests();
+        model
+            .state_mut()
+            .dispatch_dom_action(
+                "spawn-agent-node",
+                &json!({
+                    "parent": "/lead",
+                    "name": "audit-worker",
+                    "project": "epsilon",
+                    "workspace_mode": "fork",
+                    "skills": "builtin:self-reflect",
+                    "has_memory": true,
+                    "privacy": "sealed",
+                    "new_board": true,
+                    "persistent": true,
+                    "brief": "Audit security boundary"
+                }),
+                &mut transport,
+            )
+            .expect("spawn-agent-node");
+        let reqs = transport.drain_outgoing_requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "agent.spawn");
+        assert_eq!(reqs[0].params["parent"], "/lead");
+        assert_eq!(reqs[0].params["name"], "audit-worker");
+        assert_eq!(reqs[0].params["privacy"], "sealed");
+        assert_eq!(reqs[0].params["has_memory"], true);
+        assert_eq!(reqs[0].params["new_board"], true);
     }
 }

@@ -1124,29 +1124,40 @@ async fn dispatch_one_action<T: TuiTransport>(
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
-                state.apply_agent_tree(roots);
+                state.apply_agent_tree_payload(roots, &val);
             }
             Err(err) => {
                 state.set_status_message(format!("agent.tree failed: {err}"));
             }
         },
         TuiAction::SpawnAgent {
+            parent,
             name,
             kind,
             swarm_id,
             project,
             workspace_mode,
             skills,
+            has_memory,
+            privacy,
             model,
             pin,
             brief,
             persistent,
+            new_board,
         } => {
             let mut params = json!({
                 "kind": kind,
                 "workspace_mode": workspace_mode,
+                "has_memory": has_memory,
+                "privacy": privacy,
+                "persistent": persistent,
+                "new_board": new_board,
             });
             if let Some(obj) = params.as_object_mut() {
+                if let Some(p) = parent {
+                    obj.insert("parent".to_owned(), Value::String(p));
+                }
                 if let Some(n) = name {
                     obj.insert("name".to_owned(), Value::String(n));
                 }
@@ -1174,7 +1185,29 @@ async fn dispatch_one_action<T: TuiTransport>(
             }
             match transport.agent_spawn(params).await {
                 Ok(val) => {
-                    if let Some(agent) = val
+                    if let Some(node) = val
+                        .get("node")
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<epsilon_proto::AgentNode>(v).ok())
+                    {
+                        let node_id = node.id.clone();
+                        let label = if node.label.is_empty() {
+                            node.slug.clone()
+                        } else {
+                            node.label.clone()
+                        };
+                        let path = val.get("path").and_then(Value::as_str).map(str::to_owned);
+                        let ms = state.ui_model.state_mut();
+                        if let Some(ref p) = path {
+                            ms.agent_node_paths.insert(node_id.clone(), p.clone());
+                        }
+                        ms.agent_nodes.insert(node_id, node);
+                        state.set_status_message(format!(
+                            "Spawned agent {} ({})",
+                            label,
+                            path.as_deref().unwrap_or("/")
+                        ));
+                    } else if let Some(agent) = val
                         .get("agent")
                         .cloned()
                         .and_then(|v| serde_json::from_value::<AgentRecord>(v).ok())
@@ -1186,6 +1219,55 @@ async fn dispatch_one_action<T: TuiTransport>(
                 }
                 Err(err) => {
                     state.set_status_message(format!("agent.spawn failed: {err}"));
+                }
+            }
+        }
+        TuiAction::SendToAgent {
+            target,
+            prompt,
+            mode,
+            wait,
+        } => {
+            let mut params = json!({
+                "target": target,
+                "prompt": prompt,
+                "wait": wait,
+            });
+            if let Some(m) = mode
+                && let Some(obj) = params.as_object_mut()
+            {
+                obj.insert("mode".to_owned(), Value::String(m));
+            }
+            match transport.agent_send(params).await {
+                Ok(val) => state.apply_agent_send_result(&target, val),
+                Err(err) => {
+                    state.set_status_message(format!("agent.send failed: {err}"));
+                }
+            }
+        }
+        TuiAction::RequestAgentDigest { target, project } => {
+            let mut params = json!({});
+            if let Some(obj) = params.as_object_mut() {
+                if let Some(ref t) = target {
+                    obj.insert("target".to_owned(), Value::String(t.clone()));
+                }
+                if let Some(p) = project {
+                    obj.insert("project".to_owned(), Value::String(p.as_str().to_owned()));
+                }
+            }
+            match transport.agent_digest(params).await {
+                Ok(val) => state.apply_agent_digest_result(target.as_deref(), val),
+                Err(err) => {
+                    state.set_status_message(format!("agent.digest failed: {err}"));
+                }
+            }
+        }
+        TuiAction::AgentBranches { target } => {
+            let resolved_target = target.unwrap_or_else(|| "/".to_owned());
+            match transport.agent_branches(&resolved_target).await {
+                Ok(val) => state.apply_agent_branches_result(val),
+                Err(err) => {
+                    state.set_status_message(format!("agent.branches failed: {err}"));
                 }
             }
         }

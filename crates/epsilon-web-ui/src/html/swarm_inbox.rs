@@ -1086,6 +1086,41 @@ fn render_projection_item(
 // 2. First-Class Center Tab: Swarm Board (Full Center Reading Width)
 // -----------------------------------------------------------------------------
 
+/// Render the Board tab for canonical `UiRoute::Agent { node_id, tab: AgentTab::Board }` (ADR 0028).
+/// Delegates to [`render_swarm_board_canvas`] when the node has a lazy Board binding, or renders
+/// a calm lazy-board empty state with a `+ Spawn Child with Board` trigger otherwise.
+pub(crate) fn render_agent_board_canvas(
+    state: &WebUiState,
+    node_id: &epsilon_proto::AgentId,
+    out: &mut String,
+) {
+    let nodes = state.effective_agent_nodes();
+    if let Some(node) = nodes.get(node_id) {
+        if node.board.is_some() || state.active_swarm_id.is_some() {
+            render_swarm_board_canvas(state, out);
+            return;
+        }
+        let path_esc = escape_html(&state.canonical_agent_path(node_id, &nodes));
+        let proj_attr = node
+            .project
+            .as_ref()
+            .map(|p| format!(r#" data-project-slug="{}""#, escape_html(p.as_str())))
+            .unwrap_or_default();
+        out.push_str(
+            r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="board" tabindex="0"><main class="eps-center-main eps-board-canvas"><section class="eps-panel eps-agent-lazy-board" aria-label="Agent Board">"#,
+        );
+        let _ = write!(
+            out,
+            r#"<div class="eps-empty-view"><div class="eps-empty-icon" aria-hidden="true">{}</div><h3>No board attached to <code>{path_esc}</code></h3><p>Boards are created lazily when coordinating sibling or child agents (ADR 0028). Spawn a child with a new board to coordinate asynchronously.</p><button type="button" class="eps-btn eps-btn-primary" data-action="open-spawn-child" data-parent-id="{path_esc}"{proj_attr} data-new-board="true">{}<span>Spawn Child with Board</span></button></div>"#,
+            icons::SWARM,
+            icons::PLUS
+        );
+        out.push_str("</section></main></div>");
+        return;
+    }
+    render_swarm_board_canvas(state, out);
+}
+
 pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
     let board_swarm_key = active_swarm_board_key(state);
     let board_swarm_key_esc = escape_html(&board_swarm_key);
@@ -1731,6 +1766,25 @@ pub(crate) fn render_swarm_agents_canvas_with_roster(
     roster_view: &AgentsRosterView,
     out: &mut String,
 ) {
+    // When canonical ADR 0028 `agent_nodes` are hydrated, supersede the legacy Org-Tree canvas
+    // with the unified recursive `AgentTree` projection.
+    if !state.agent_nodes.is_empty() {
+        let sidebar_view = crate::html::sidebar_tree_from_state(state);
+        if !sidebar_view.agent_tree.roots.is_empty() {
+            out.push_str(
+                r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="agents" tabindex="0"><main class="eps-center-main eps-agents-canvas"><section class="eps-panel eps-unified-agent-tree-canvas" aria-label="Agent Tree">"#,
+            );
+            crate::html::sidebar::render_agent_tree_sidebar(
+                state,
+                &sidebar_view.agent_tree,
+                false,
+                out,
+            );
+            out.push_str("</section></main></div>");
+            return;
+        }
+    }
+
     let is_remote = state.is_remote_swarm() || state.is_viewing_remote();
     out.push_str(
         r#"<div class="eps-scroll-area eps-center-scroll" data-scroll-key="agents" tabindex="0"><main class="eps-center-main eps-agents-canvas">"#,

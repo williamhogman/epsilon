@@ -798,8 +798,8 @@ fn tree_overlay_navigation_branch_switch_and_render() {
     // Active branch projection has e0 -> e1 -> e2b -> e3b (not e2a).
     assert_eq!(state.transcript.len(), 4);
 
-    // Open /tree overlay.
-    type_text(&mut state, "/tree");
+    // Open intra-session JSONL branches overlay via canonical `/branches` (ADR 0028).
+    type_text(&mut state, "/branches");
     assert_eq!(
         state.handle_key(key(KeyCode::Enter)),
         vec![TuiAction::OpenTree {
@@ -814,7 +814,7 @@ fn tree_overlay_navigation_branch_switch_and_render() {
     );
 
     let tree_screen = render_to_string(&state, 96, 22);
-    assert!(tree_screen.contains("Session Tree (/tree)"));
+    assert!(tree_screen.contains("Session Branches (/branches)"));
     assert!(tree_screen.contains("Try approach A"));
     assert!(tree_screen.contains("Try approach B"));
     assert!(tree_screen.contains("[fork]"));
@@ -984,12 +984,12 @@ fn sessions_overlay_switching_and_render() {
     );
     assert_eq!(state.active_view, ActiveView::SessionsOverlay);
 
-    let screen = render_to_string(&state, 100, 20);
-    assert!(screen.contains("Sessions (/sessions)"));
+    let screen = render_to_string(&state, 110, 20);
+    assert!(screen.contains("AgentTree (/tree)"));
     assert!(screen.contains("sess-1"));
     assert!(screen.contains("Refactor Daemon"));
-    assert!(screen.contains("[swarm:sw-9]"));
-    assert!(screen.contains("[streaming]"));
+    assert!(screen.contains("[BOARD]"));
+    assert!(screen.contains("working"));
 
     state.handle_key(key(KeyCode::Down));
     assert_eq!(
@@ -2924,8 +2924,8 @@ async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() 
     })));
     tokio::task::yield_now().await;
 
-    // 3. Submit `/user-agent` -> spawns detached `user_agent.status`. Do NOT reply yet!
-    send_line(&input_tx, "/user-agent");
+    // 3. Submit `/cos status` -> spawns detached `user_agent.status` (replacing retired `/user-agent`).
+    send_line(&input_tx, "/cos status");
     let pending_ua = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
         .await
         .expect("user_agent.status timeout")
@@ -2962,17 +2962,8 @@ async fn slash_projects_project_get_and_user_agent_non_blocking_in_event_loop() 
     })));
     tokio::task::yield_now().await;
 
-    // 5. Submit `/user-agent open` -> queries `user_agent.status` and switches to `sess-ua-1`.
-    send_line(&input_tx, "/user-agent open");
-    let ua_open_status = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
-        .await
-        .expect("user_agent.status (open) timeout")
-        .expect("user_agent.status (open) call");
-    assert_eq!(ua_open_status.method, "user_agent.status");
-    let _ = ua_open_status.reply.send(Ok(json!({
-        "initialized": true,
-        "user_agent": ua_record,
-    })));
+    // 5. Submit `/cos open` -> forwards cleanly to `/` Root node (`sess-ua-1`).
+    send_line(&input_tx, "/cos open");
 
     let open_call = tokio::time::timeout(Duration::from_secs(2), handle.rpc_rx.recv())
         .await
@@ -5130,5 +5121,286 @@ fn tui_disabled_sealed_cos_and_offline_pinned_cos_fail_closed_on_submit_composer
             .status_message
             .as_deref()
             .is_some_and(|m| m.contains("offline") || m.contains("read-only"))
+    );
+}
+
+#[tokio::test]
+async fn pr5_canonical_slash_commands_send_digest_branches_spawn_and_retired_user_agent() {
+    use epsilon_proto::{
+        AgentDisposition, AgentId, AgentNode, BoardBinding, MESH_COS_SCOPE_ID, MemberFaultCounters,
+        PrivacyBoundary, ReplicationScope, ScopeId, ScopePolicy, WorkspaceMode,
+    };
+    use epsilon_tui::{AgentTreeNavRow, SessionsNavigatorMode, TuiTransport, dispatch_action};
+
+    let (transport, mut handle) =
+        ChannelTransport::pair(ConnectionStatus::connected(ConnectionTarget::Local));
+    let mut state = AppState::with_connection_status(transport.status());
+
+    // 1. `/user-agent` is retired; `/cos` forwards cleanly to `/` Root node.
+    type_text(&mut state, "/user-agent");
+    assert!(state.handle_key(key(KeyCode::Enter)).is_empty());
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Unknown slash command: /user-agent"))
+    );
+
+    // 2. `/send <target> --no-wait --mode steer <msg>` -> `agent.send` RPC.
+    type_text(
+        &mut state,
+        "/send /atlas/coord --no-wait --mode steer Ship PR 5",
+    );
+    let send_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        send_actions,
+        vec![TuiAction::SendToAgent {
+            target: "/atlas/coord".to_owned(),
+            prompt: "Ship PR 5".to_owned(),
+            mode: Some("steer".to_owned()),
+            wait: false,
+        }]
+    );
+    let send_fut = dispatch_action(&transport, &mut state, send_actions[0].clone());
+    let send_rpc = tokio::spawn(async move {
+        let req = handle.rpc_rx.recv().await.expect("agent.send rpc");
+        assert_eq!(req.method, "agent.send");
+        assert_eq!(req.params["target"], "/atlas/coord");
+        assert_eq!(req.params["prompt"], "Ship PR 5");
+        assert_eq!(req.params["mode"], "steer");
+        assert_eq!(req.params["wait"], false);
+        let _ = req
+            .reply
+            .send(Ok(json!({ "route": "direct", "reply": "Queued PR 5" })));
+        handle
+    });
+    assert!(!send_fut.await);
+    let mut handle = send_rpc.await.expect("send_rpc join");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Queued PR 5"))
+    );
+
+    // 3. `/digest /atlas --project atlas` -> `agent.digest` RPC.
+    type_text(&mut state, "/digest /atlas --project atlas");
+    let digest_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        digest_actions,
+        vec![TuiAction::RequestAgentDigest {
+            target: Some("/atlas".to_owned()),
+            project: Some(ProjectSlug::from("atlas")),
+        }]
+    );
+    let digest_fut = dispatch_action(&transport, &mut state, digest_actions[0].clone());
+    let digest_rpc = tokio::spawn(async move {
+        let req = handle.rpc_rx.recv().await.expect("agent.digest rpc");
+        assert_eq!(req.method, "agent.digest");
+        assert_eq!(req.params["target"], "/atlas");
+        assert_eq!(req.params["project"], "atlas");
+        let _ = req.reply.send(Ok(json!({
+            "path": "/atlas",
+            "counts": { "total": 3, "working": 2 },
+            "open_approvals": 1,
+            "open_questions": 0
+        })));
+        handle
+    });
+    assert!(!digest_fut.await);
+    let mut handle = digest_rpc.await.expect("digest_rpc join");
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("3 node(s)") && m.contains("2 working"))
+    );
+
+    // 4. `/spawn` with `--parent`, `--memory`, `--privacy sealed`, `--new-board` -> `agent.spawn`.
+    type_text(
+        &mut state,
+        "/spawn reviewer --parent /atlas --project atlas --workspace worktree --skill builtin:self-reflect --memory --privacy sealed --new-board --persistent --brief Verify tree",
+    );
+    let spawn_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(spawn_actions.len(), 1);
+    let spawn_fut = dispatch_action(&transport, &mut state, spawn_actions[0].clone());
+    let spawn_rpc = tokio::spawn(async move {
+        let req = handle.rpc_rx.recv().await.expect("agent.spawn rpc");
+        assert_eq!(req.method, "agent.spawn");
+        assert_eq!(req.params["parent"], "/atlas");
+        assert_eq!(req.params["name"], "reviewer");
+        assert_eq!(req.params["privacy"], "sealed");
+        assert_eq!(req.params["has_memory"], true);
+        assert_eq!(req.params["new_board"], true);
+        assert_eq!(req.params["persistent"], true);
+        let _ = req.reply.send(Ok(json!({ "ok": true })));
+        handle
+    });
+    assert!(!spawn_fut.await);
+    let mut handle = spawn_rpc.await.expect("spawn_rpc join");
+
+    // 5. `/tree` -> opens unified recursive `AgentTree` navigator and hydrates canonical `"nodes"`.
+    let make_node = |id: &str,
+                     parent: Option<&str>,
+                     slug: &str,
+                     label: &str,
+                     sid: &str,
+                     privacy: PrivacyBoundary,
+                     disp: AgentDisposition,
+                     has_memory: bool,
+                     board: Option<&str>| AgentNode {
+        id: AgentId::new(id).expect("id"),
+        slug: slug.to_owned(),
+        parent_id: parent.map(|p| AgentId::new(p).expect("pid")),
+        session_id: SessionId::from(sid),
+        label: label.to_owned(),
+        project: Some(ProjectSlug::from("atlas")),
+        privacy,
+        replication: ReplicationScope::default(),
+        single_voice: false,
+        policy: ScopePolicy::default(),
+        model: ModelConfig::new("gemini-2.5-pro"),
+        workspace_mode: WorkspaceMode::Worktree,
+        workspace_path: "/tmp/atlas".to_owned(),
+        branch: None,
+        direnv_mode: None,
+        shared_cached_content: None,
+        has_memory,
+        boot_skills: vec![],
+        board: board.map(|b| BoardBinding {
+            board_scope_id: ScopeId::new(b).expect("scope"),
+            handle: slug.to_owned(),
+            last_board_seq: 0,
+        }),
+        disposition: disp,
+        dispatch_epoch: 0,
+        fault_counters: MemberFaultCounters::default(),
+        ephemeral: false,
+        enabled: true,
+        archived: false,
+        archived_at_ms: None,
+        provenance: None,
+        pinned_node: None,
+        lease_epoch: 1,
+        remote_dispatched: false,
+        created_at_ms: 1,
+        updated_at_ms: 1,
+    };
+    let root_node = make_node(
+        MESH_COS_SCOPE_ID,
+        None,
+        "root",
+        "Root CoS",
+        "sess-root",
+        PrivacyBoundary::Standard,
+        AgentDisposition::Working,
+        true,
+        None,
+    );
+    let child_node = make_node(
+        "ag-atlas-coord",
+        Some(MESH_COS_SCOPE_ID),
+        "atlas",
+        "Atlas Lead",
+        "sess-atlas",
+        PrivacyBoundary::Sealed,
+        AgentDisposition::Working,
+        true,
+        Some("board.atlas"),
+    );
+
+    type_text(&mut state, "/tree");
+    let tree_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(tree_actions, vec![TuiAction::AgentTree { swarm_id: None }]);
+    assert_eq!(state.active_view, ActiveView::SessionsOverlay);
+    assert_eq!(
+        state.sessions_overlay.mode,
+        SessionsNavigatorMode::AgentTree
+    );
+
+    let tree_fut = dispatch_action(&transport, &mut state, tree_actions[0].clone());
+    let tree_rpc = tokio::spawn(async move {
+        let req = handle.rpc_rx.recv().await.expect("agent.tree rpc");
+        assert_eq!(req.method, "agent.tree");
+        let _ = req.reply.send(Ok(json!({
+            "roots": [],
+            "nodes": [
+                { "node": root_node, "path": "/" },
+                { "node": child_node, "path": "/atlas" }
+            ]
+        })));
+        handle
+    });
+    assert!(!tree_fut.await);
+    let mut handle = tree_rpc.await.expect("tree_rpc join");
+
+    let rows = state.agent_tree_nav_rows();
+    assert!(matches!(
+        &rows[0],
+        AgentTreeNavRow::Node { view, .. } if view.path == "/"
+    ));
+    assert!(matches!(
+        &rows[1],
+        AgentTreeNavRow::Node { view, .. } if view.path == "/atlas"
+    ));
+
+    let screen = render_to_string(&state, 120, 20);
+    assert!(screen.contains("AgentTree (/tree)"));
+    assert!(screen.contains("Root CoS"));
+    assert!(screen.contains("Atlas Lead"));
+    assert!(screen.contains("[/atlas]"));
+    assert!(screen.contains("[Sealed]"));
+    assert!(screen.contains("[MEM]"));
+    assert!(screen.contains("[BOARD]"));
+
+    // Collapse root via Space -> hides `/atlas` child!
+    assert!(state.handle_key(key(KeyCode::Char(' '))).is_empty());
+    let collapsed_rows = state.agent_tree_nav_rows();
+    assert!(
+        !collapsed_rows
+            .iter()
+            .any(|r| matches!(r, AgentTreeNavRow::Node { view, .. } if view.path == "/atlas"))
+    );
+
+    // Expand root via Right, navigate Down to `/atlas`, press Enter -> switches session + sets active_agent_id!
+    assert!(state.handle_key(key(KeyCode::Right)).is_empty());
+    assert!(state.handle_key(key(KeyCode::Down)).is_empty());
+    let open_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        open_actions,
+        vec![TuiAction::SwitchSession {
+            session_id: SessionId::from("sess-atlas"),
+        }]
+    );
+
+    // 6. `/branches` with active AgentNode -> emits canonical `agent.branches` RPC!
+    type_text(&mut state, "/branches");
+    let branch_actions = state.handle_key(key(KeyCode::Enter));
+    assert_eq!(
+        branch_actions,
+        vec![TuiAction::AgentBranches {
+            target: Some("/atlas".to_owned()),
+        }]
+    );
+    let br_fut = dispatch_action(&transport, &mut state, branch_actions[0].clone());
+    let br_rpc = tokio::spawn(async move {
+        let req = handle.rpc_rx.recv().await.expect("agent.branches rpc");
+        assert_eq!(req.method, "agent.branches");
+        assert_eq!(req.params["target"], "/atlas");
+        let _ = req.reply.send(Ok(json!({
+            "path": "/atlas",
+            "entries": [],
+            "head_id": null
+        })));
+        handle
+    });
+    assert!(!br_fut.await);
+    let _handle = br_rpc.await.expect("br_rpc join");
+    assert_eq!(state.active_view, ActiveView::TreeOverlay);
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Branches for /atlas"))
     );
 }
