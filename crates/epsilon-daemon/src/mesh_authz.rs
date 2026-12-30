@@ -13,8 +13,9 @@ use epsilon_proto::{
     CardKind, CosBoundaryPolicy, DaemonEvent, DaemonRpcMethod, EventEnvelope, EventScope,
     FileRootRef, InboundPolicyMode, InboxProjectionSnapshot, InboxTier, InboxTierCounts,
     MESH_COS_PROVENANCE_PARAM_KEY, MeshCosCallerProvenance, MeshErrorKind, NodeTrustTier, PeerId,
-    ProjectSlug, ReplicationScope, RpcAccessClass, RpcError, RpcRequest, RpcResponse, ScheduleId,
-    ScopeId, SessionId, Sha256Digest, SwarmId, TaskId, UserAgentPlacement,
+    ProjectSlug, ReplicationScope, RpcAccessClass, RpcCosPolicy, RpcError, RpcHopPolicy,
+    RpcMethodSpec, RpcRequest, RpcResponse, RpcResponseFilter, RpcScopeExtractor, RpcUaGuard,
+    ScheduleId, ScopeId, SessionId, Sha256Digest, SwarmId, TaskId, UserAgentPlacement,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
@@ -132,6 +133,14 @@ impl Drop for RemoteSubscriptionGuard {
     }
 }
 
+/// Declarative post-dispatch response filtering & redaction policy (`SEC-06`, `SEC-11`, `[D58]`).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResponseFilterPolicy<'a> {
+    pub redact_cos: bool,
+    pub redact_sealed: bool,
+    pub allowed_projects: Option<&'a BTreeSet<ProjectSlug>>,
+}
+
 /// Post-authorization event filtering policy enforced on replay, live events, and catch-up
 /// snapshots for remote `events.subscribe` streams (`SEC-04`, `SEC-06`, `SEC-11`).
 #[derive(Debug, Clone, Default)]
@@ -198,16 +207,6 @@ impl DaemonState {
         req: RpcRequest,
     ) -> RpcResponse {
         let id = req.id;
-        if matches!(caller, RpcCallerContext::LocalUnix)
-            && let Some(res) = self
-                .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
-                .await
-        {
-            return match res {
-                Ok(val) => RpcResponse::ok(id, val),
-                Err(err) => RpcResponse::err(id, err),
-            };
-        }
         match self
             .authorize_and_dispatch_rpc(caller, &req.method, req.params)
             .await
@@ -424,30 +423,22 @@ impl DaemonState {
                     .as_ref()
                     .is_some_and(|c| c.identity.scope_id.as_str() == USER_AGENT_SCOPE_ID);
 
-                // Must-Fix #1 (`PR-08`, `[D4]`, `[D58]`, `[D68]`): for verified remote CoS callers,
-                // hard-deny ALL `OwnerAdmin` methods EXCEPT the explicit CoS-permitted subset.
-                if verified_remote_cos.is_some()
-                    && parsed.access_class() == RpcAccessClass::OwnerAdmin
-                {
-                    let cos_allowed_owner_admin = matches!(
-                        parsed,
-                        DaemonRpcMethod::InboxTriage
-                            | DaemonRpcMethod::InboxRespond
-                            | DaemonRpcMethod::CosList
-                            | DaemonRpcMethod::CosStatus
-                            | DaemonRpcMethod::CosDigest
-                            | DaemonRpcMethod::CosPrompt
-                            | DaemonRpcMethod::AgentNudge
-                            | DaemonRpcMethod::AgentUnstick
-                            | DaemonRpcMethod::AgentSalvage
-                    ) || (remote_is_global_cos
-                        && parsed == DaemonRpcMethod::UserAgentStatus);
+                let spec = parsed.spec();
+
+                // Must-Fix #1 (`PR-08`, `[D4]`, `[D58]`, `[D68]`): enforce declarative CoS policy
+                // on `OwnerAdmin` methods from `DaemonRpcMethod::spec().cos_policy`.
+                if verified_remote_cos.is_some() && spec.access == RpcAccessClass::OwnerAdmin {
+                    let cos_allowed_owner_admin = match spec.cos_policy {
+                        RpcCosPolicy::AllowCos => true,
+                        RpcCosPolicy::AllowGlobalCosOnly => remote_is_global_cos,
+                        RpcCosPolicy::Default | RpcCosPolicy::DenyGlobalCos => false,
+                    };
                     if !cos_allowed_owner_admin {
                         return Err(RpcError::new(
                             error_codes::INVALID_STATE,
                             format!(
                                 "remote CoS caller cannot invoke owner-only method '{}' ([D4], [D58], [D68])",
-                                parsed.as_method_name()
+                                spec.name
                             ),
                         ));
                     }
@@ -495,7 +486,7 @@ impl DaemonState {
                 VERIFIED_MESH_PEER_CALLER
                     .scope(
                         Some(peer_for_scope),
-                        VERIFIED_MESH_COS_CALLER.scope(verified_remote_cos, async move {
+                        VERIFIED_MESH_COS_CALLER.scope(verified_remote_cos, pin_boxed_fut(move || async move {
                 match parsed.access_class() {
                     // SEC-03: LocalOnly hard block for ALL remote tiers.
                     RpcAccessClass::LocalOnly => Err(mesh_rpc_error(
@@ -555,26 +546,12 @@ impl DaemonState {
                                 .await;
                         }
 
-                        // SEC-10: remote `mesh.gateway.snapshot` MUST NOT fan out remotely.
-                        if parsed == DaemonRpcMethod::MeshGatewaySnapshot {
-                            force_bool_param(&mut params, "refresh_remote", false)?;
-                        }
-
-                        // SEC-10: remote inbox/triage actions MUST execute strictly locally on the
-                        // receiving node (zero multi-hop `A -> B -> C` bounce via peer_id/node/ssh_host).
-                        if matches!(
-                            parsed,
-                            DaemonRpcMethod::InboxRespond
-                                | DaemonRpcMethod::InboxTriage
-                                | DaemonRpcMethod::InboxApprove
-                                | DaemonRpcMethod::InboxDeny
-                                | DaemonRpcMethod::CardTriage
-                        ) {
-                            reject_remote_forwarding_params(parsed, &params)?;
-                        }
+                        // SEC-10: declarative anti-hop / anti-fan-out policy.
+                        self.enforce_hop_policy(spec, caller_peer, tier, &mut params)
+                            .await?;
 
                         if let Some(ref allowed) = allowed_scope {
-                            self.enforce_scoped_owner_admin(parsed, &params, allowed)
+                            pin_boxed_fut(|| self.enforce_scoped_owner_admin(parsed, &params, allowed))
                                 .await?;
                         }
 
@@ -589,7 +566,7 @@ impl DaemonState {
                                 MeshErrorKind::AuthDenied,
                                 format!(
                                     "ephemeral_vm peer '{caller_peer}' is denied project_mutate method '{}'",
-                                    parsed.as_method_name()
+                                    spec.name
                                 ),
                             ));
                         }
@@ -614,16 +591,13 @@ impl DaemonState {
                                 .await;
                         }
 
-                        // SEC-10: remote `card.triage` MUST NOT forward to another peer.
-                        if parsed == DaemonRpcMethod::CardTriage {
-                            reject_remote_forwarding_params(parsed, &params)?;
-                        }
-
                         // Special case: `card.triage` without `swarm_id` or `scope_id` routes to inbox triage (OwnerAdmin)!
                         if parsed == DaemonRpcMethod::CardTriage
                             && params.get("swarm_id").and_then(Value::as_str).is_none()
                             && params.get("scope_id").and_then(Value::as_str).is_none()
                         {
+                            self.enforce_hop_policy(spec, caller_peer, tier, &mut params)
+                                .await?;
                             if tier != NodeTrustTier::OwnerDevice {
                                 let dev_cos_slug = if tier == NodeTrustTier::DevServer {
                                     verified_cos_for_policy.as_ref().and_then(|c| {
@@ -678,29 +652,26 @@ impl DaemonState {
                                 .await;
                         }
 
+                        // SEC-10: declarative hop/anti-loop enforcement (checked after early
+                        // `DevServer` `per_peer == Off` so Off peers always get PolicyDenied).
                         let mut transfer_project: Option<ProjectSlug> = None;
 
                         match tier {
                             NodeTrustTier::OwnerDevice => {
-                                // SEC-10: forbid `A -> B -> A` loop on remote `swarm.add`.
-                                if matches!(
-                                    parsed,
-                                    DaemonRpcMethod::SwarmAdd | DaemonRpcMethod::AgentSpawn
-                                ) {
-                                    self.enforce_owner_swarm_add_anti_loop(caller_peer, &params)
-                                        .await?;
-                                }
+                                self.enforce_hop_policy(spec, caller_peer, tier, &mut params)
+                                    .await?;
 
                                 if let Some(ref allowed) = allowed_scope {
-                                    let proj = self
-                                        .resolve_and_check_mutate_project(
+                                    let proj = pin_boxed_fut(|| {
+                                        self.resolve_and_check_mutate_project(
                                             caller_peer,
                                             tier,
                                             parsed,
                                             &params,
                                             Some(allowed),
                                         )
-                                        .await?;
+                                    })
+                                    .await?;
                                     transfer_project = Some(proj);
                                 } else {
                                     // Unscoped OwnerDevice: still enforce transfer ownership (SEC-11)
@@ -751,32 +722,23 @@ impl DaemonState {
                                     ));
                                 }
 
-                                // Step 2 (SEC-10): DevServer MUST NOT chain remote worker placement.
-                                if matches!(
-                                    parsed,
-                                    DaemonRpcMethod::SwarmAdd | DaemonRpcMethod::AgentSpawn
-                                ) && (params.get("node").is_some_and(|v| !v.is_null())
-                                    || params.get("pinned_node").is_some_and(|v| !v.is_null())
-                                    || params.get("node_selector").is_some_and(|v| !v.is_null()))
-                                {
-                                    return Err(mesh_rpc_error(
-                                        MeshErrorKind::AuthDenied,
-                                        "dev_server peers are forbidden from invoking remote swarm.add or agent.spawn with 'node', 'pinned_node', or 'node_selector'",
-                                    ));
-                                }
+                                // Step 2 (SEC-10): declarative hop/anti-loop enforcement.
+                                self.enforce_hop_policy(spec, caller_peer, tier, &mut params)
+                                    .await?;
 
                                 // Step 3: resolve target project (enforcing canonical path
                                 // containment, UserAgent isolation, transfer peer ownership, and
                                 // `allowed_projects` if set).
-                                let target_project = self
-                                    .resolve_and_check_mutate_project(
+                                let target_project = pin_boxed_fut(|| {
+                                    self.resolve_and_check_mutate_project(
                                         caller_peer,
                                         tier,
                                         parsed,
                                         &params,
                                         allowed_scope.as_ref(),
                                     )
-                                    .await?;
+                                })
+                                .await?;
 
                                 // Step 4 ([D68]): evaluate receiver-side `inbound-policy.json`.
                                 // For `swarm.add` and `swarm.kill`, `Ask` is admitted into the
@@ -800,8 +762,7 @@ impl DaemonState {
                         }
 
                         // Must-Fix #1: enforce Single-Voice + Sealed containment for remote Global
-                        // CoS (`user-agent`) across ALL `ProjectMutate` methods (including
-                        // `session.*`, `task.*`, `schedule.*`, `artifact.*`, `transfer.*`).
+                        // CoS (`user-agent`) across ALL `ProjectMutate` methods.
                         if remote_is_global_cos
                             && let Some(ref cos) = verified_cos_for_policy
                         {
@@ -822,7 +783,7 @@ impl DaemonState {
                                 &crate::state::CallerKind::Agent(cos.identity.clone()),
                                 target_proj.as_ref(),
                                 true,
-                                parsed.as_method_name(),
+                                spec.name,
                                 Some("resource not found"),
                             )
                             .await?;
@@ -845,7 +806,7 @@ impl DaemonState {
                                 MeshErrorKind::AuthDenied,
                                 format!(
                                     "ephemeral_vm peer '{caller_peer}' is denied node_read method '{}'",
-                                    parsed.as_method_name()
+                                    spec.name
                                 ),
                             ));
                         }
@@ -853,40 +814,31 @@ impl DaemonState {
                             self.enforce_dev_server_not_off(caller_peer).await?;
                         }
                         if remote_cos_project_slug.is_some()
-                            && parsed != DaemonRpcMethod::DaemonPing
+                            && spec.cos_policy != RpcCosPolicy::AllowCos
                         {
                             return Err(RpcError::new(
                                 error_codes::INVALID_STATE,
                                 format!(
                                     "remote project CoS cannot invoke unscoped node_read method '{}' ([D58])",
-                                    parsed.as_method_name()
+                                    spec.name
                                 ),
                             ));
                         }
-                        if remote_is_global_cos
-                            && matches!(
-                                parsed,
-                                DaemonRpcMethod::SessionList
-                                    | DaemonRpcMethod::TaskList
-                                    | DaemonRpcMethod::ScheduleList
-                                    | DaemonRpcMethod::MeshNodeSummary
-                                    | DaemonRpcMethod::PolicyGet
-                            )
-                        {
+                        if remote_is_global_cos && spec.cos_policy == RpcCosPolicy::DenyGlobalCos {
                             return Err(RpcError::new(
                                 error_codes::INVALID_STATE,
                                 format!(
                                     "remote Global CoS cannot invoke node_read method '{}' (PR-08 Sealed isolation)",
-                                    parsed.as_method_name()
+                                    spec.name
                                 ),
                             ));
                         }
-                        if allowed_scope.is_some() && parsed != DaemonRpcMethod::DaemonPing {
+                        if allowed_scope.is_some() && spec.cos_policy != RpcCosPolicy::AllowCos {
                             return Err(mesh_rpc_error(
                                 MeshErrorKind::AuthDenied,
                                 format!(
                                     "scoped {tier} peer '{caller_peer}' is denied unscoped node_read method '{}'",
-                                    parsed.as_method_name()
+                                    spec.name
                                 ),
                             ));
                         }
@@ -895,11 +847,21 @@ impl DaemonState {
                             .dispatch_parsed_rpc_method(caller, parsed, params, None, None)
                             .await?;
 
-                        // SEC-11: Redact pinned UserAgent session from `session.list` &
-                        // `mesh.node.summary` for non-OwnerDevice callers.
+                        // SEC-11: Redact pinned CoS & Sealed entries for non-OwnerDevice callers.
                         if tier != NodeTrustTier::OwnerDevice {
-                            self.redact_user_agent_from_node_read(parsed, &mut value)
-                                .await;
+                            let filter_policy = ResponseFilterPolicy {
+                                redact_cos: true,
+                                redact_sealed: true,
+                                allowed_projects: None,
+                            };
+                            pin_boxed_fut(|| {
+                                self.filter_and_redact_response(
+                                    spec.response_filter,
+                                    &filter_policy,
+                                    &mut value,
+                                )
+                            })
+                            .await;
                         }
                         Ok(value)
                     }
@@ -910,101 +872,49 @@ impl DaemonState {
                             self.enforce_dev_server_not_off(caller_peer).await?;
                         }
 
-                        // SEC-10: remote `inbox.list` MUST be strictly local-only (zero fan-out).
-                        let effective_local_inbox = parsed == DaemonRpcMethod::InboxList;
-                        if effective_local_inbox {
-                            force_bool_param(&mut params, "include_remote", false)?;
-                        }
+                        // SEC-10: declarative hop/fan-out policy (`inbox.list`, `artifact.{stat,get,read}`).
+                        let effective_local_inbox =
+                            spec.hop_policy == RpcHopPolicy::ForceLocalInbox;
+                        self.enforce_hop_policy(spec, caller_peer, tier, &mut params)
+                            .await?;
 
-                        // SEC-10: remote artifact reads MUST NOT bounce to a 3rd peer via `origin_peer`.
-                        if matches!(
-                            parsed,
-                            DaemonRpcMethod::ArtifactStat
-                                | DaemonRpcMethod::ArtifactGet
-                                | DaemonRpcMethod::ArtifactRead
-                        ) && params.get("origin_peer").is_some_and(|v| !v.is_null())
-                        {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::ProxyHopLimit,
-                                format!(
-                                    "remote '{}' cannot specify 'origin_peer' (SEC-10 hop_count == 0)",
-                                    parsed.as_method_name()
-                                ),
-                            ));
-                        }
-
-                        // Spec §5.2: Per-peer-tier live workspace `file.{stat,read,diff}` policy.
-                        if matches!(
-                            parsed,
-                            DaemonRpcMethod::FileStat
-                                | DaemonRpcMethod::FileRead
-                                | DaemonRpcMethod::FileDiff
-                        ) {
-                            match tier {
-                                NodeTrustTier::EphemeralVm => {
-                                    return Err(mesh_rpc_error(
-                                        MeshErrorKind::AuthDenied,
-                                        format!(
-                                            "ephemeral_vm peer '{caller_peer}' is hard-denied live workspace method '{}'",
-                                            parsed.as_method_name()
-                                        ),
-                                    ));
-                                }
-                                NodeTrustTier::DevServer => {
-                                    let target_project = self
-                                        .require_file_root_project_param(
-                                            &params,
-                                            tier,
-                                            allowed_scope.as_ref(),
-                                        )
-                                        .await?;
-                                    let policy =
-                                        self.load_inbound_policy_config().await.map_err(|err| {
-                                            mesh_rpc_error(
-                                                MeshErrorKind::PolicyDenied,
-                                                format!("failed to load inbound policy: {err}"),
-                                            )
-                                        })?;
-                                    evaluate_dev_server_inbound_policy(
-                                        &policy,
-                                        caller_peer,
-                                        &target_project,
-                                    )?;
-                                }
-                                NodeTrustTier::OwnerDevice => {}
-                            }
-                        }
-
-                        // SEC-04 / SEC-06: MCP read restrictions.
-                        if matches!(
-                            parsed,
-                            DaemonRpcMethod::McpServers | DaemonRpcMethod::McpTools
-                        ) {
+                        // Spec §5.2 & SEC-04/SEC-06: Per-peer-tier workspace-path read restrictions.
+                        if spec.scope_extractor == RpcScopeExtractor::WorkspacePath {
                             if tier == NodeTrustTier::EphemeralVm {
                                 return Err(mesh_rpc_error(
                                     MeshErrorKind::AuthDenied,
                                     format!(
-                                        "ephemeral_vm peer '{caller_peer}' is denied '{}'",
-                                        parsed.as_method_name()
+                                        "ephemeral_vm peer '{caller_peer}' is hard-denied workspace method '{}'",
+                                        spec.name
                                     ),
                                 ));
                             }
-                            if let Some(ref allowed) = allowed_scope {
-                                let ws = params
-                                    .get("workspace_path")
-                                    .and_then(Value::as_str)
-                                    .ok_or_else(|| {
+                            if matches!(
+                                parsed,
+                                DaemonRpcMethod::FileStat
+                                    | DaemonRpcMethod::FileRead
+                                    | DaemonRpcMethod::FileDiff
+                            ) && tier == NodeTrustTier::DevServer
+                            {
+                                let target_project = self
+                                    .require_file_root_project_param(
+                                        &params,
+                                        tier,
+                                        allowed_scope.as_ref(),
+                                    )
+                                    .await?;
+                                let policy =
+                                    self.load_inbound_policy_config().await.map_err(|err| {
                                         mesh_rpc_error(
-                                            MeshErrorKind::AuthDenied,
-                                            format!(
-                                                "{} requires canonical 'workspace_path' inside an allowed project for scoped {tier} peer",
-                                                parsed.as_method_name()
-                                            ),
+                                            MeshErrorKind::PolicyDenied,
+                                            format!("failed to load inbound policy: {err}"),
                                         )
                                     })?;
-                                let _ = self
-                                    .resolve_project_for_canonical_path(ws, Some(allowed))
-                                    .await?;
+                                evaluate_dev_server_inbound_policy(
+                                    &policy,
+                                    caller_peer,
+                                    &target_project,
+                                )?;
                             }
                         }
 
@@ -1013,31 +923,33 @@ impl DaemonState {
                         let deny_user_agent_reads =
                             tier != NodeTrustTier::OwnerDevice || remote_cos_project_slug.is_some();
                         if deny_user_agent_reads {
-                            self.enforce_non_user_agent_read(parsed, &params).await?;
+                            pin_boxed_fut(|| self.enforce_ua_guard(spec, &params)).await?;
                         }
 
                         // Must-Fix #1: enforce Sealed project boundary for remote Global CoS
-                        // (`user-agent`) across ALL `ScopedRead` methods (`session.*`, `task.*`,
-                        // `schedule.*`, `file.*`, `artifact.*`, `mcp.*`, `telemetry.*`, etc.).
+                        // (`user-agent`) across ALL `ScopedRead` methods via generic scope extractor.
                         if remote_is_global_cos
                             && let Some(ref cos) = verified_cos_for_policy
                         {
-                            let target_proj = self
-                                .infer_scoped_read_target_project(parsed, &params)
-                                .await;
+                            let target_proj = pin_boxed_fut(|| {
+                                self.resolve_target_scope(spec.scope_extractor, parsed, &params)
+                            })
+                            .await;
                             self.enforce_single_voice_and_project_boundary(
                                 &crate::state::CallerKind::Agent(cos.identity.clone()),
                                 target_proj.as_ref(),
                                 false,
-                                parsed.as_method_name(),
+                                spec.name,
                                 Some("resource not found"),
                             )
                             .await?;
                         }
 
                         if let Some(ref allowed) = allowed_scope {
-                            self.enforce_scoped_read_precheck(tier, parsed, &params, allowed)
-                                .await?;
+                            pin_boxed_fut(|| {
+                                self.enforce_scoped_read_precheck(tier, parsed, &params, allowed)
+                            })
+                            .await?;
                         }
 
                         let mut value = if effective_local_inbox {
@@ -1054,21 +966,26 @@ impl DaemonState {
                                 verified_cos_for_policy.as_ref(),
                             )
                             .await?;
-                            self.redact_user_agent_from_scoped_read(parsed, &mut value)
-                                .await;
                         }
-                        if remote_is_global_cos {
-                            self.redact_sealed_projects_from_scoped_read(parsed, &mut value)
-                                .await;
-                        }
-                        if let Some(ref allowed) = allowed_scope {
-                            self.filter_scoped_read_result(parsed, &mut value, allowed)
-                                .await;
-                        }
+
+                        let filter_policy = ResponseFilterPolicy {
+                            redact_cos: deny_user_agent_reads,
+                            redact_sealed: tier != NodeTrustTier::OwnerDevice
+                                || remote_is_global_cos,
+                            allowed_projects: allowed_scope.as_ref(),
+                        };
+                        pin_boxed_fut(|| {
+                            self.filter_and_redact_response(
+                                spec.response_filter,
+                                &filter_policy,
+                                &mut value,
+                            )
+                        })
+                        .await;
                         Ok(value)
                     }
                 }
-                    }),
+                    })),
                     )
                     .await
             }
@@ -1693,51 +1610,80 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Declarative `SEC-10` anti-hop / anti-fan-out enforcement driven by `spec.hop_policy`.
+    async fn enforce_hop_policy(
+        &self,
+        spec: RpcMethodSpec,
+        caller_peer: &PeerId,
+        tier: NodeTrustTier,
+        params: &mut Value,
+    ) -> Result<(), RpcError> {
+        match spec.hop_policy {
+            RpcHopPolicy::None => Ok(()),
+            RpcHopPolicy::ForceLocalSnapshot => force_bool_param(params, "refresh_remote", false),
+            RpcHopPolicy::ForceLocalInbox => force_bool_param(params, "include_remote", false),
+            RpcHopPolicy::RejectForwardingParams => {
+                reject_remote_forwarding_params(spec.method, params)
+            }
+            RpcHopPolicy::RejectOriginPeer => {
+                if params.get("origin_peer").is_some_and(|v| !v.is_null()) {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::ProxyHopLimit,
+                        format!(
+                            "remote '{}' cannot specify 'origin_peer' (SEC-10 hop_count == 0)",
+                            spec.name
+                        ),
+                    ));
+                }
+                Ok(())
+            }
+            RpcHopPolicy::AntiLoop => match tier {
+                NodeTrustTier::OwnerDevice => {
+                    self.enforce_owner_swarm_add_anti_loop(caller_peer, params)
+                        .await
+                }
+                NodeTrustTier::DevServer => {
+                    if params.get("node").is_some_and(|v| !v.is_null())
+                        || params.get("pinned_node").is_some_and(|v| !v.is_null())
+                        || params.get("node_selector").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            "dev_server peers are forbidden from invoking remote swarm.add or agent.spawn with 'node', 'pinned_node', or 'node_selector'",
+                        ));
+                    }
+                    Ok(())
+                }
+                NodeTrustTier::EphemeralVm => Ok(()),
+            },
+        }
+    }
+
     async fn enforce_scoped_owner_admin(
         &self,
         method: DaemonRpcMethod,
         params: &Value,
         allowed: &BTreeSet<ProjectSlug>,
     ) -> Result<(), RpcError> {
-        match method {
-            DaemonRpcMethod::ProjectCreate | DaemonRpcMethod::ProjectDelete => Err(mesh_rpc_error(
-                MeshErrorKind::AuthDenied,
-                format!(
-                    "scoped owner_device is denied node-wide project lifecycle method '{}'",
-                    method.as_method_name()
-                ),
-            )),
-            DaemonRpcMethod::ProjectUpdate => {
-                let slug_str = params.get("slug").and_then(Value::as_str).ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        "project.update requires string 'slug'",
-                    )
-                })?;
-                let slug = ProjectSlug::parse(slug_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                if !allowed.contains(&slug) {
-                    return Err(mesh_rpc_error(
+        let spec = method.spec();
+        match spec.scope_extractor {
+            RpcScopeExtractor::ProjectParam => match method {
+                DaemonRpcMethod::ProjectCreate | DaemonRpcMethod::ProjectDelete => {
+                    Err(mesh_rpc_error(
                         MeshErrorKind::AuthDenied,
-                        format!("scoped owner_device is not authorized for project '{slug}'"),
-                    ));
+                        format!(
+                            "scoped owner_device is denied node-wide project lifecycle method '{}'",
+                            spec.name
+                        ),
+                    ))
                 }
-                if let Some(obj) = params.as_object() {
-                    for forbidden in ["repo_path", "mcp_config_path", "skills_paths"] {
-                        if obj.contains_key(forbidden) {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "scoped owner_device cannot modify '{forbidden}' via project.update"
-                                ),
-                            ));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::ProjectResolveSlug => {
-                if let Some(slug_str) = params.get("slug").and_then(Value::as_str) {
+                DaemonRpcMethod::ProjectUpdate => {
+                    let slug_str = params.get("slug").and_then(Value::as_str).ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "project.update requires string 'slug'",
+                        )
+                    })?;
                     let slug = ProjectSlug::parse(slug_str)
                         .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
                     if !allowed.contains(&slug) {
@@ -1746,19 +1692,84 @@ impl DaemonState {
                             format!("scoped owner_device is not authorized for project '{slug}'"),
                         ));
                     }
+                    if let Some(obj) = params.as_object() {
+                        for forbidden in ["repo_path", "mcp_config_path", "skills_paths"] {
+                            if obj.contains_key(forbidden) {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "scoped owner_device cannot modify '{forbidden}' via project.update"
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Ok(())
                 }
-                if let Some(path) = params.get("repo_path").and_then(Value::as_str) {
-                    let _ = self
-                        .resolve_project_for_canonical_path(path, Some(allowed))
-                        .await?;
+                DaemonRpcMethod::ProjectResolveSlug => {
+                    if let Some(slug_str) = params.get("slug").and_then(Value::as_str) {
+                        let slug = ProjectSlug::parse(slug_str)
+                            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                        if !allowed.contains(&slug) {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "scoped owner_device is not authorized for project '{slug}'"
+                                ),
+                            ));
+                        }
+                    }
+                    if let Some(path) = params.get("repo_path").and_then(Value::as_str) {
+                        let _ = self
+                            .resolve_project_for_canonical_path(path, Some(allowed))
+                            .await?;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-
-            DaemonRpcMethod::InboxApprove
-            | DaemonRpcMethod::InboxDeny
-            | DaemonRpcMethod::InboxRespond
-            | DaemonRpcMethod::InboxTriage => {
+                // `cos.{status,digest,prompt}`
+                _ => {
+                    let target_slug = if let Some(p) = params.get("project").and_then(Value::as_str)
+                    {
+                        ProjectSlug::parse(p).ok()
+                    } else if let Some(cid) = params.get("cos_id").and_then(Value::as_str) {
+                        ScopeId::new(cid)
+                            .ok()
+                            .and_then(|sc| parse_project_cos_scope_id(&sc))
+                    } else {
+                        None
+                    };
+                    if !target_slug.as_ref().is_some_and(|p| allowed.contains(p)) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("scoped caller is not authorized for '{}'", spec.name),
+                        ));
+                    }
+                    Ok(())
+                }
+            },
+            RpcScopeExtractor::InboxTarget => {
+                if method == DaemonRpcMethod::InboxApproveSigned {
+                    let approval_id = params
+                        .get("decision")
+                        .and_then(|d| d.get("approval_id"))
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "inbox.approve_signed requires decision.approval_id",
+                            )
+                        })?;
+                    let proj = self.approval_project_for(approval_id).await;
+                    if !proj.as_ref().is_some_and(|p| allowed.contains(p)) {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "scoped owner_device is not authorized for approval '{approval_id}'"
+                            ),
+                        ));
+                    }
+                    return Ok(());
+                }
                 if let Some(approval_id) = params.get("approval_id").and_then(Value::as_str) {
                     let proj = self.approval_project_for(approval_id).await;
                     if !proj.as_ref().is_some_and(|p| allowed.contains(p)) {
@@ -1814,60 +1825,11 @@ impl DaemonState {
                     MeshErrorKind::AuthDenied,
                     format!(
                         "scoped owner_device requires target approval_id, swarm_id, or card_id within allowed_projects for '{}'",
-                        method.as_method_name()
+                        spec.name
                     ),
                 ))
             }
-            DaemonRpcMethod::CosList => Ok(()),
-            DaemonRpcMethod::CosStatus
-            | DaemonRpcMethod::CosDigest
-            | DaemonRpcMethod::CosPrompt => {
-                let target_slug = if let Some(p) = params.get("project").and_then(Value::as_str) {
-                    ProjectSlug::parse(p).ok()
-                } else if let Some(cid) = params.get("cos_id").and_then(Value::as_str) {
-                    ScopeId::new(cid)
-                        .ok()
-                        .and_then(|sc| parse_project_cos_scope_id(&sc))
-                } else {
-                    None
-                };
-                if !target_slug.as_ref().is_some_and(|p| allowed.contains(p)) {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!(
-                            "scoped caller is not authorized for '{}'",
-                            method.as_method_name()
-                        ),
-                    ));
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::InboxApproveSigned => {
-                let approval_id = params
-                    .get("decision")
-                    .and_then(|d| d.get("approval_id"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "inbox.approve_signed requires decision.approval_id",
-                        )
-                    })?;
-                let proj = self.approval_project_for(approval_id).await;
-                if !proj.as_ref().is_some_and(|p| allowed.contains(p)) {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!(
-                            "scoped owner_device is not authorized for approval '{approval_id}'"
-                        ),
-                    ));
-                }
-                Ok(())
-            }
-
-            DaemonRpcMethod::AgentNudge
-            | DaemonRpcMethod::AgentUnstick
-            | DaemonRpcMethod::AgentSalvage => {
+            RpcScopeExtractor::SessionId => {
                 reject_remote_forwarding_params(method, params)?;
                 let sid_str = params
                     .get("session_id")
@@ -1875,7 +1837,7 @@ impl DaemonState {
                     .ok_or_else(|| {
                         RpcError::new(
                             RpcError::INVALID_PARAMS,
-                            format!("{} requires string 'session_id'", method.as_method_name()),
+                            format!("{} requires string 'session_id'", spec.name),
                         )
                     })?;
                 validate_id_slug("session_id", sid_str)?;
@@ -1933,14 +1895,14 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            DaemonRpcMethod::AgentMigrate => {
+            RpcScopeExtractor::AgentId => {
                 let target = params
                     .get("target")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
                         RpcError::new(
                             RpcError::INVALID_PARAMS,
-                            "agent.migrate requires string 'target'",
+                            format!("{} requires string 'target'", spec.name),
                         )
                     })?;
                 let _ = self
@@ -1953,14 +1915,19 @@ impl DaemonState {
                     .await?;
                 Ok(())
             }
-            // Browser peer WebAuthn enrollment is strictly self-scoped inside `rpc_mesh_webauthn_enroll`
-            // (enforces `target_peer_id == caller.peer_id`, `bound_origin` match, and first-time only).
-            DaemonRpcMethod::MeshWebauthnEnroll => Ok(()),
+            RpcScopeExtractor::None
+                if matches!(
+                    method,
+                    DaemonRpcMethod::CosList | DaemonRpcMethod::MeshWebauthnEnroll
+                ) =>
+            {
+                Ok(())
+            }
             _ => Err(mesh_rpc_error(
                 MeshErrorKind::AuthDenied,
                 format!(
                     "scoped owner_device is denied node-wide owner_admin method '{}'",
-                    method.as_method_name()
+                    spec.name
                 ),
             )),
         }
@@ -1982,337 +1949,19 @@ impl DaemonState {
         params: &Value,
         allowed: Option<&BTreeSet<ProjectSlug>>,
     ) -> Result<ProjectSlug, RpcError> {
-        let slug = match method {
-            DaemonRpcMethod::SwarmCreate => {
-                let base_repo = params
-                    .get("base_repo_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "swarm.create requires string 'base_repo_path'",
-                        )
-                    })?;
-                let (path_project, _canon) = self
-                    .resolve_project_for_canonical_path(base_repo, allowed)
-                    .await?;
-                if let Some(explicit) = params.get("project").and_then(Value::as_str) {
-                    let explicit_slug = ProjectSlug::parse(explicit)
-                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                    if explicit_slug != path_project {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "swarm.create project '{explicit_slug}' does not match canonical base_repo_path project '{path_project}'"
-                            ),
-                        ));
-                    }
-                }
-                path_project
-            }
-            DaemonRpcMethod::SwarmAdd => {
-                let slug = self
-                    .require_swarm_add_project_param(params, tier, allowed)
-                    .await?;
-                if let Some(ws_dir) = params.get("workspace_dir").and_then(Value::as_str) {
-                    let (ws_proj, _) = self
-                        .resolve_project_for_canonical_path(ws_dir, allowed)
-                        .await?;
-                    if ws_proj != slug {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "swarm.add workspace_dir belongs to project '{ws_proj}', not swarm project '{slug}'"
-                            ),
-                        ));
-                    }
-                }
-                slug
-            }
-            DaemonRpcMethod::SwarmKill
-            | DaemonRpcMethod::SwarmArchive
-            | DaemonRpcMethod::SwarmModel
-            | DaemonRpcMethod::SwarmSetModel
-            | DaemonRpcMethod::BoardPost
-            | DaemonRpcMethod::BoardResolve => {
-                self.require_swarm_project_param(params, tier).await?
-            }
-            DaemonRpcMethod::CardAsk | DaemonRpcMethod::CardPost => {
-                let scope_proj = self.require_card_scope_project_param(params, tier).await?;
-                self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
-                    .await?;
-                scope_proj
-            }
-            DaemonRpcMethod::CardRespond
-            | DaemonRpcMethod::CardResolve
-            | DaemonRpcMethod::CardCancel
-            | DaemonRpcMethod::CardTriage => {
-                self.require_card_scope_project_param(params, tier).await?
-            }
-            DaemonRpcMethod::ArtifactPublish => {
-                let source = params.get("source").ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        "artifact.publish requires 'source' object",
-                    )
-                })?;
-                match source.get("source_kind").and_then(Value::as_str) {
-                    Some("workspace_file") => {
-                        let root_val =
-                            source
-                                .get("file")
-                                .and_then(|f| f.get("root"))
-                                .ok_or_else(|| {
-                                    RpcError::new(
-                                        RpcError::INVALID_PARAMS,
-                                        "artifact.publish workspace_file requires 'file.root'",
-                                    )
-                                })?;
-                        let root: FileRootRef =
-                            serde_json::from_value(root_val.clone()).map_err(|err| {
-                                RpcError::new(
-                                    RpcError::INVALID_PARAMS,
-                                    format!("invalid file.root: {err}"),
-                                )
-                            })?;
-                        let resolved = self.resolve_file_root(&root).await?;
-                        if resolved.is_user_agent && tier != NodeTrustTier::OwnerDevice {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "{tier} peer is forbidden from publishing UserAgent files (SEC-11)"
-                                ),
-                            ));
-                        }
-                        let root_proj = resolved.project.ok_or_else(|| {
-                            mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "{tier} peer cannot publish artifact from root without a registered project"
-                                ),
-                            )
-                        })?;
-                        if let Some(prov_proj_str) = params
-                            .get("provenance")
-                            .and_then(|p| p.get("project"))
-                            .and_then(Value::as_str)
-                        {
-                            let prov_proj = ProjectSlug::parse(prov_proj_str)
-                                .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                            if prov_proj != root_proj {
-                                return Err(mesh_rpc_error(
-                                    MeshErrorKind::AuthDenied,
-                                    format!(
-                                        "artifact.publish provenance project '{prov_proj}' does not match file root project '{root_proj}'"
-                                    ),
-                                ));
-                            }
-                        }
-                        root_proj
-                    }
-                    Some("inline_base64") => {
-                        self.resolve_artifact_provenance_project(params, tier)
-                            .await?
-                    }
-                    _ => {
-                        return Err(RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "artifact.publish 'source.source_kind' must be 'workspace_file' or 'inline_base64'",
-                        ));
-                    }
-                }
-            }
-            DaemonRpcMethod::ArtifactPutBegin => {
-                self.resolve_artifact_provenance_project(params, tier)
-                    .await?
-            }
-            DaemonRpcMethod::ArtifactPutChunk => self
-                .check_artifact_upload_owner(caller_peer, tier, params, true)
-                .await?
-                .ok_or_else(|| {
-                    mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer upload has no bound registered project"),
-                    )
-                })?,
-            DaemonRpcMethod::ArtifactPin | DaemonRpcMethod::ArtifactUnpin => {
-                let sha_str = params
-                    .get("sha256")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} requires string 'sha256'", method.as_method_name()),
-                        )
-                    })?;
-                let sha = Sha256Digest::parse(sha_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                let uniform_deny = || {
-                    mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer is not authorized for artifact '{sha}'"),
-                    )
-                };
-                let meta = self
-                    .blob_store()
-                    .stat(&sha)
-                    .await
-                    .map_err(crate::artifact_rpc::map_blob_store_err)?
-                    .ok_or_else(uniform_deny)?;
-                if meta.provenance.is_user_agent && tier != NodeTrustTier::OwnerDevice {
-                    return Err(uniform_deny());
-                }
-                let proj = meta.provenance.project.ok_or_else(uniform_deny)?;
-                if let Some(allowed_set) = allowed
-                    && !allowed_set.contains(&proj)
-                {
-                    return Err(uniform_deny());
-                }
-                proj
-            }
-            DaemonRpcMethod::CardPromote => {
-                let src_str = params
-                    .get("source_scope_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "card.promote requires string 'source_scope_id'",
-                        )
-                    })?;
-                let dst_str = params
-                    .get("target_scope_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "card.promote requires string 'target_scope_id'",
-                        )
-                    })?;
-                let src_scope = ScopeId::new(src_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                let dst_scope = ScopeId::new(dst_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                if tier != NodeTrustTier::OwnerDevice
-                    && (self.is_user_agent_scope(&src_scope).await
-                        || self.is_user_agent_scope(&dst_scope).await)
-                {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer is forbidden from UserAgent card.promote (SEC-11)"),
-                    ));
-                }
-                let src_proj = self.scope_project_for(&src_scope).await.ok_or_else(|| {
-                    mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer is not authorized for source scope '{src_scope}'"),
-                    )
-                })?;
-                if let Some(allowed_set) = allowed
-                    && !allowed_set.contains(&src_proj)
-                {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!(
-                            "{tier} peer '{caller_peer}' is not authorized for source project '{src_proj}'"
-                        ),
-                    ));
-                }
-                let dst_proj = self.scope_project_for(&dst_scope).await.ok_or_else(|| {
-                    mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer is not authorized for target scope '{dst_scope}'"),
-                    )
-                })?;
-                self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
-                    .await?;
-                dst_proj
-            }
-            DaemonRpcMethod::CardCite => {
-                let sess_proj = self.require_session_project_param(params, tier).await?;
-                let sc_str = params
-                    .get("scope_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "card.cite requires string 'scope_id'",
-                        )
-                    })?;
-                let scope_id = ScopeId::new(sc_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                if tier != NodeTrustTier::OwnerDevice && self.is_user_agent_scope(&scope_id).await {
-                    return Err(mesh_rpc_error(
-                        MeshErrorKind::AuthDenied,
-                        format!("{tier} peer is forbidden from citing UserAgent cards (SEC-11)"),
-                    ));
-                }
-                if let Some(allowed_set) = allowed {
-                    let src_proj = self.scope_project_for(&scope_id).await.ok_or_else(|| {
-                        mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!("{tier} peer is not authorized for scope '{scope_id}'"),
-                        )
-                    })?;
-                    if !allowed_set.contains(&src_proj) {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "{tier} peer '{caller_peer}' is not authorized for cited project '{src_proj}'"
-                            ),
-                        ));
-                    }
-                }
-                sess_proj
-            }
-            DaemonRpcMethod::SessionCreate => {
-                let ws = params
-                    .get("workspace_path")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "session.create requires explicit 'workspace_path' inside an authorized project for {tier} peer"
-                            ),
-                        )
-                    })?;
-                let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
-                if let Some(proj_val) = params.get("project")
-                    && !proj_val.is_null()
-                {
-                    let explicit = proj_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "session.create 'project' must be a string",
-                        )
-                    })?;
-                    let explicit_slug = ProjectSlug::parse(explicit)
-                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                    if explicit_slug != proj {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "session.create project '{explicit_slug}' does not match canonical workspace_path project '{proj}'"
-                            ),
-                        ));
-                    }
-                }
-                proj
-            }
-            DaemonRpcMethod::SessionPrompt
-            | DaemonRpcMethod::SessionCancel
-            | DaemonRpcMethod::SessionSwitchBranch
-            | DaemonRpcMethod::SessionCompact
-            | DaemonRpcMethod::SessionSetModel
-            | DaemonRpcMethod::SessionSetTools
-            | DaemonRpcMethod::ScheduleCreate
-            | DaemonRpcMethod::AgentSnoozeGrace => {
-                self.require_session_project_param(params, tier).await?
-            }
-            DaemonRpcMethod::SessionPromote => {
+        let spec = method.spec();
+        if spec.access != RpcAccessClass::ProjectMutate {
+            return Err(mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("unexpected non-project_mutate method '{}'", spec.name),
+            ));
+        }
+        let slug = match spec.scope_extractor {
+            RpcScopeExtractor::SwarmId => self.require_swarm_project_param(params, tier).await?,
+            RpcScopeExtractor::SessionId => {
                 let session_project = self.require_session_project_param(params, tier).await?;
-                if let Some(proj_val) = params.get("project")
+                if method == DaemonRpcMethod::SessionPromote
+                    && let Some(proj_val) = params.get("project")
                     && !proj_val.is_null()
                 {
                     let explicit = proj_val.as_str().ok_or_else(|| {
@@ -2334,131 +1983,20 @@ impl DaemonState {
                 }
                 session_project
             }
-            DaemonRpcMethod::AgentSend
-            | DaemonRpcMethod::AgentKill
-            | DaemonRpcMethod::AgentArchive
-            | DaemonRpcMethod::AgentModel
-            | DaemonRpcMethod::AgentSwitchBranch
-            | DaemonRpcMethod::AgentCompact => {
+            RpcScopeExtractor::AgentId => {
                 let target = params
                     .get("target")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
                         RpcError::new(
                             RpcError::INVALID_PARAMS,
-                            format!("{} requires string 'target'", method.as_method_name()),
+                            format!("{} requires string 'target'", spec.name),
                         )
                     })?;
                 self.resolve_agent_tree_target_project(target, tier, allowed, true)
                     .await?
             }
-            DaemonRpcMethod::AgentSpawn => {
-                if let Some(parent_str) = params.get("parent").and_then(Value::as_str) {
-                    let parent_proj = self
-                        .resolve_agent_tree_target_project(parent_str, tier, allowed, true)
-                        .await?;
-                    if let Some(ws) = params.get("workspace_path").and_then(Value::as_str)
-                        && !ws.trim().is_empty()
-                    {
-                        let (ws_proj, _) =
-                            self.resolve_project_for_canonical_path(ws, allowed).await?;
-                        if ws_proj != parent_proj {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "agent.spawn workspace_path belongs to project '{ws_proj}', not parent project '{parent_proj}'"
-                                ),
-                            ));
-                        }
-                    }
-                    return Ok(parent_proj);
-                }
-                let has_swarm_id = params.get("swarm_id").is_some_and(|v| !v.is_null());
-                let has_workspace_path = params.get("workspace_path").is_some_and(|v| !v.is_null());
-                let has_non_empty_swarm_id = params
-                    .get("swarm_id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let has_non_empty_name = params
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty());
-                let is_solo = match params.get("kind") {
-                    Some(Value::String(k)) if k == "solo" => true,
-                    Some(Value::String(k)) if k == "swarm_member" => false,
-                    Some(_) => {
-                        return Err(RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "agent.spawn 'kind' must be 'solo' or 'swarm_member'",
-                        ));
-                    }
-                    None => !(has_non_empty_swarm_id && has_non_empty_name),
-                };
-
-                let workspace_project = if has_workspace_path || is_solo {
-                    let ws = params
-                        .get("workspace_path")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "agent.spawn requires canonical 'workspace_path' inside an authorized project for {tier} peer"
-                                ),
-                            )
-                        })?;
-                    let (ws_proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
-                    Some(ws_proj)
-                } else {
-                    None
-                };
-
-                if has_swarm_id {
-                    let swarm_proj = self.require_swarm_project_param(params, tier).await?;
-                    if let Some(ws_dir_val) = params.get("workspace_dir")
-                        && !ws_dir_val.is_null()
-                    {
-                        let ws_dir = ws_dir_val.as_str().ok_or_else(|| {
-                            RpcError::new(
-                                RpcError::INVALID_PARAMS,
-                                "agent.spawn 'workspace_dir' must be a string",
-                            )
-                        })?;
-                        let (ws_dir_proj, _) = self
-                            .resolve_project_for_canonical_path(ws_dir, allowed)
-                            .await?;
-                        if ws_dir_proj != swarm_proj {
-                            return Err(mesh_rpc_error(
-                                MeshErrorKind::AuthDenied,
-                                format!(
-                                    "agent.spawn workspace_dir belongs to project '{ws_dir_proj}', not swarm project '{swarm_proj}'"
-                                ),
-                            ));
-                        }
-                    }
-                    if let Some(ref ws_proj) = workspace_project
-                        && ws_proj != &swarm_proj
-                    {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "agent.spawn workspace_path belongs to project '{ws_proj}', not swarm project '{swarm_proj}'"
-                            ),
-                        ));
-                    }
-                    swarm_proj
-                } else {
-                    workspace_project.ok_or_else(|| {
-                        mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            format!(
-                                "agent.spawn requires 'swarm_id' or canonical 'workspace_path' for {tier} peer"
-                            ),
-                        )
-                    })?
-                }
-            }
-            DaemonRpcMethod::TaskInput | DaemonRpcMethod::TaskKill => {
+            RpcScopeExtractor::TaskId => {
                 let task_id_str =
                     params
                         .get("task_id")
@@ -2466,7 +2004,7 @@ impl DaemonState {
                         .ok_or_else(|| {
                             RpcError::new(
                                 RpcError::INVALID_PARAMS,
-                                format!("{} requires string 'task_id'", method.as_method_name()),
+                                format!("{} requires string 'task_id'", spec.name),
                             )
                         })?;
                 let task_id = TaskId::from(task_id_str);
@@ -2478,7 +2016,7 @@ impl DaemonState {
                 })?;
                 self.require_project_for_session_id(&sid, tier).await?
             }
-            DaemonRpcMethod::ScheduleCancel => {
+            RpcScopeExtractor::ScheduleId => {
                 let sched_id_str = params
                     .get("schedule_id")
                     .and_then(Value::as_str)
@@ -2497,59 +2035,495 @@ impl DaemonState {
                 })?;
                 self.require_project_for_session_id(&sid, tier).await?
             }
-            DaemonRpcMethod::McpCall | DaemonRpcMethod::McpRestart => {
-                let ws = params
+            RpcScopeExtractor::WorkspacePath => match method {
+                DaemonRpcMethod::McpCall | DaemonRpcMethod::McpRestart => {
+                    let ws = params
+                        .get("workspace_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "{} requires explicit 'workspace_path' inside an authorized project for {tier} peer",
+                                    spec.name
+                                ),
+                            )
+                        })?;
+                    let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
+                    proj
+                }
+                DaemonRpcMethod::TransferChunk | DaemonRpcMethod::TransferAbort => {
+                    let (owner_project, canon_ws) =
+                        self.check_transfer_owner(caller_peer, params).await?;
+                    if let Some(proj) = owner_project {
+                        proj
+                    } else {
+                        let ws_str = canon_ws.to_string_lossy().into_owned();
+                        let (proj, _) = self
+                            .resolve_project_for_canonical_path(&ws_str, allowed)
+                            .await?;
+                        proj
+                    }
+                }
+                _ => {
+                    let ws = params
+                        .get("workspace")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                format!("{} requires string 'workspace'", spec.name),
+                            )
+                        })?;
+                    let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
+                    proj
+                }
+            },
+            RpcScopeExtractor::CardScope => match method {
+                DaemonRpcMethod::CardAsk | DaemonRpcMethod::CardPost => {
+                    let scope_proj = self.require_card_scope_project_param(params, tier).await?;
+                    self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
+                        .await?;
+                    scope_proj
+                }
+                DaemonRpcMethod::CardPromote => {
+                    let src_str = params
+                        .get("source_scope_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "card.promote requires string 'source_scope_id'",
+                            )
+                        })?;
+                    let dst_str = params
+                        .get("target_scope_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "card.promote requires string 'target_scope_id'",
+                            )
+                        })?;
+                    let src_scope = ScopeId::new(src_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    let dst_scope = ScopeId::new(dst_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if tier != NodeTrustTier::OwnerDevice
+                        && (self.is_user_agent_scope(&src_scope).await
+                            || self.is_user_agent_scope(&dst_scope).await)
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{tier} peer is forbidden from UserAgent card.promote (SEC-11)"
+                            ),
+                        ));
+                    }
+                    let src_proj = self.scope_project_for(&src_scope).await.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("{tier} peer is not authorized for source scope '{src_scope}'"),
+                        )
+                    })?;
+                    if let Some(allowed_set) = allowed
+                        && !allowed_set.contains(&src_proj)
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{tier} peer '{caller_peer}' is not authorized for source project '{src_proj}'"
+                            ),
+                        ));
+                    }
+                    let dst_proj = self.scope_project_for(&dst_scope).await.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("{tier} peer is not authorized for target scope '{dst_scope}'"),
+                        )
+                    })?;
+                    self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
+                        .await?;
+                    dst_proj
+                }
+                DaemonRpcMethod::CardCite => {
+                    let sess_proj = self.require_session_project_param(params, tier).await?;
+                    let sc_str =
+                        params
+                            .get("scope_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                RpcError::new(
+                                    RpcError::INVALID_PARAMS,
+                                    "card.cite requires string 'scope_id'",
+                                )
+                            })?;
+                    let scope_id = ScopeId::new(sc_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    if tier != NodeTrustTier::OwnerDevice
+                        && self.is_user_agent_scope(&scope_id).await
+                    {
+                        return Err(mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "{tier} peer is forbidden from citing UserAgent cards (SEC-11)"
+                            ),
+                        ));
+                    }
+                    if let Some(allowed_set) = allowed {
+                        let src_proj =
+                            self.scope_project_for(&scope_id).await.ok_or_else(|| {
+                                mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!("{tier} peer is not authorized for scope '{scope_id}'"),
+                                )
+                            })?;
+                        if !allowed_set.contains(&src_proj) {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "{tier} peer '{caller_peer}' is not authorized for cited project '{src_proj}'"
+                                ),
+                            ));
+                        }
+                    }
+                    sess_proj
+                }
+                _ => self.require_card_scope_project_param(params, tier).await?,
+            },
+            RpcScopeExtractor::ArtifactScope => match method {
+                DaemonRpcMethod::ArtifactPublish => {
+                    let source = params.get("source").ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "artifact.publish requires 'source' object",
+                        )
+                    })?;
+                    match source.get("source_kind").and_then(Value::as_str) {
+                        Some("workspace_file") => {
+                            let root_val = source
+                                .get("file")
+                                .and_then(|f| f.get("root"))
+                                .ok_or_else(|| {
+                                    RpcError::new(
+                                        RpcError::INVALID_PARAMS,
+                                        "artifact.publish workspace_file requires 'file.root'",
+                                    )
+                                })?;
+                            let root: FileRootRef = serde_json::from_value(root_val.clone())
+                                .map_err(|err| {
+                                    RpcError::new(
+                                        RpcError::INVALID_PARAMS,
+                                        format!("invalid file.root: {err}"),
+                                    )
+                                })?;
+                            let resolved = self.resolve_file_root(&root).await?;
+                            if resolved.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "{tier} peer is forbidden from publishing UserAgent files (SEC-11)"
+                                    ),
+                                ));
+                            }
+                            let root_proj = resolved.project.ok_or_else(|| {
+                            mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "{tier} peer cannot publish artifact from root without a registered project"
+                                ),
+                            )
+                        })?;
+                            if let Some(prov_proj_str) = params
+                                .get("provenance")
+                                .and_then(|p| p.get("project"))
+                                .and_then(Value::as_str)
+                            {
+                                let prov_proj = ProjectSlug::parse(prov_proj_str)
+                                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                                if prov_proj != root_proj {
+                                    return Err(mesh_rpc_error(
+                                        MeshErrorKind::AuthDenied,
+                                        format!(
+                                            "artifact.publish provenance project '{prov_proj}' does not match file root project '{root_proj}'"
+                                        ),
+                                    ));
+                                }
+                            }
+                            root_proj
+                        }
+                        Some("inline_base64") => {
+                            self.resolve_artifact_provenance_project(params, tier)
+                                .await?
+                        }
+                        _ => {
+                            return Err(RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "artifact.publish 'source.source_kind' must be 'workspace_file' or 'inline_base64'",
+                            ));
+                        }
+                    }
+                }
+                DaemonRpcMethod::ArtifactPutBegin => {
+                    self.resolve_artifact_provenance_project(params, tier)
+                        .await?
+                }
+                DaemonRpcMethod::ArtifactPutChunk => self
+                    .check_artifact_upload_owner(caller_peer, tier, params, true)
+                    .await?
+                    .ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("{tier} peer upload has no bound registered project"),
+                        )
+                    })?,
+                DaemonRpcMethod::ArtifactPin | DaemonRpcMethod::ArtifactUnpin => {
+                    let sha_str =
+                        params
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| {
+                                RpcError::new(
+                                    RpcError::INVALID_PARAMS,
+                                    format!("{} requires string 'sha256'", method.as_method_name()),
+                                )
+                            })?;
+                    let sha = Sha256Digest::parse(sha_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    let uniform_deny = || {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!("{tier} peer is not authorized for artifact '{sha}'"),
+                        )
+                    };
+                    let meta = self
+                        .blob_store()
+                        .stat(&sha)
+                        .await
+                        .map_err(crate::artifact_rpc::map_blob_store_err)?
+                        .ok_or_else(uniform_deny)?;
+                    if meta.provenance.is_user_agent && tier != NodeTrustTier::OwnerDevice {
+                        return Err(uniform_deny());
+                    }
+                    let proj = meta.provenance.project.ok_or_else(uniform_deny)?;
+                    if let Some(allowed_set) = allowed
+                        && !allowed_set.contains(&proj)
+                    {
+                        return Err(uniform_deny());
+                    }
+                    proj
+                }
+                _ => {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("unexpected artifact_scope mutate method '{}'", spec.name),
+                    ));
+                }
+            },
+            RpcScopeExtractor::CreateTarget => match method {
+                DaemonRpcMethod::SwarmCreate => {
+                    let base_repo = params
+                        .get("base_repo_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "swarm.create requires string 'base_repo_path'",
+                            )
+                        })?;
+                    let (path_project, _canon) = self
+                        .resolve_project_for_canonical_path(base_repo, allowed)
+                        .await?;
+                    if let Some(explicit) = params.get("project").and_then(Value::as_str) {
+                        let explicit_slug = ProjectSlug::parse(explicit)
+                            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                        if explicit_slug != path_project {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "swarm.create project '{explicit_slug}' does not match canonical base_repo_path project '{path_project}'"
+                                ),
+                            ));
+                        }
+                    }
+                    path_project
+                }
+                DaemonRpcMethod::SwarmAdd => {
+                    let slug = self
+                        .require_swarm_add_project_param(params, tier, allowed)
+                        .await?;
+                    if let Some(ws_dir) = params.get("workspace_dir").and_then(Value::as_str) {
+                        let (ws_proj, _) = self
+                            .resolve_project_for_canonical_path(ws_dir, allowed)
+                            .await?;
+                        if ws_proj != slug {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "swarm.add workspace_dir belongs to project '{ws_proj}', not swarm project '{slug}'"
+                                ),
+                            ));
+                        }
+                    }
+                    slug
+                }
+                DaemonRpcMethod::SessionCreate => {
+                    let ws = params
                     .get("workspace_path")
                     .and_then(Value::as_str)
                     .ok_or_else(|| {
                         mesh_rpc_error(
                             MeshErrorKind::AuthDenied,
                             format!(
-                                "{} requires explicit 'workspace_path' inside an authorized project for {tier} peer",
-                                method.as_method_name()
+                                "session.create requires explicit 'workspace_path' inside an authorized project for {tier} peer"
                             ),
                         )
                     })?;
-                let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
-                proj
-            }
-            DaemonRpcMethod::TransferBegin
-            | DaemonRpcMethod::TransferGet
-            | DaemonRpcMethod::GitBundleApply
-            | DaemonRpcMethod::GitBundleCreate
-            | DaemonRpcMethod::GitBundleCleanup => {
-                let ws = params
-                    .get("workspace")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} requires string 'workspace'", method.as_method_name()),
-                        )
-                    })?;
-                let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
-                proj
-            }
-            DaemonRpcMethod::TransferChunk | DaemonRpcMethod::TransferAbort => {
-                let (owner_project, canon_ws) =
-                    self.check_transfer_owner(caller_peer, params).await?;
-                if let Some(proj) = owner_project {
-                    proj
-                } else {
-                    let ws_str = canon_ws.to_string_lossy().into_owned();
-                    let (proj, _) = self
-                        .resolve_project_for_canonical_path(&ws_str, allowed)
-                        .await?;
+                    let (proj, _) = self.resolve_project_for_canonical_path(ws, allowed).await?;
+                    if let Some(proj_val) = params.get("project")
+                        && !proj_val.is_null()
+                    {
+                        let explicit = proj_val.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "session.create 'project' must be a string",
+                            )
+                        })?;
+                        let explicit_slug = ProjectSlug::parse(explicit)
+                            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                        if explicit_slug != proj {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "session.create project '{explicit_slug}' does not match canonical workspace_path project '{proj}'"
+                                ),
+                            ));
+                        }
+                    }
                     proj
                 }
-            }
-            other => {
+                DaemonRpcMethod::AgentSpawn => {
+                    if let Some(parent_str) = params.get("parent").and_then(Value::as_str) {
+                        let parent_proj = self
+                            .resolve_agent_tree_target_project(parent_str, tier, allowed, true)
+                            .await?;
+                        if let Some(ws) = params.get("workspace_path").and_then(Value::as_str)
+                            && !ws.trim().is_empty()
+                        {
+                            let (ws_proj, _) =
+                                self.resolve_project_for_canonical_path(ws, allowed).await?;
+                            if ws_proj != parent_proj {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "agent.spawn workspace_path belongs to project '{ws_proj}', not parent project '{parent_proj}'"
+                                    ),
+                                ));
+                            }
+                        }
+                        return Ok(parent_proj);
+                    }
+                    let has_swarm_id = params.get("swarm_id").is_some_and(|v| !v.is_null());
+                    let has_workspace_path =
+                        params.get("workspace_path").is_some_and(|v| !v.is_null());
+                    let has_non_empty_swarm_id = params
+                        .get("swarm_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let has_non_empty_name = params
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    let is_solo = match params.get("kind") {
+                        Some(Value::String(k)) if k == "solo" => true,
+                        Some(Value::String(k)) if k == "swarm_member" => false,
+                        Some(_) => {
+                            return Err(RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "agent.spawn 'kind' must be 'solo' or 'swarm_member'",
+                            ));
+                        }
+                        None => !(has_non_empty_swarm_id && has_non_empty_name),
+                    };
+
+                    let workspace_project = if has_workspace_path || is_solo {
+                        let ws = params
+                        .get("workspace_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "agent.spawn requires canonical 'workspace_path' inside an authorized project for {tier} peer"
+                                ),
+                            )
+                        })?;
+                        let (ws_proj, _) =
+                            self.resolve_project_for_canonical_path(ws, allowed).await?;
+                        Some(ws_proj)
+                    } else {
+                        None
+                    };
+
+                    if has_swarm_id {
+                        let swarm_proj = self.require_swarm_project_param(params, tier).await?;
+                        if let Some(ws_dir_val) = params.get("workspace_dir")
+                            && !ws_dir_val.is_null()
+                        {
+                            let ws_dir = ws_dir_val.as_str().ok_or_else(|| {
+                                RpcError::new(
+                                    RpcError::INVALID_PARAMS,
+                                    "agent.spawn 'workspace_dir' must be a string",
+                                )
+                            })?;
+                            let (ws_dir_proj, _) = self
+                                .resolve_project_for_canonical_path(ws_dir, allowed)
+                                .await?;
+                            if ws_dir_proj != swarm_proj {
+                                return Err(mesh_rpc_error(
+                                    MeshErrorKind::AuthDenied,
+                                    format!(
+                                        "agent.spawn workspace_dir belongs to project '{ws_dir_proj}', not swarm project '{swarm_proj}'"
+                                    ),
+                                ));
+                            }
+                        }
+                        if let Some(ref ws_proj) = workspace_project
+                            && ws_proj != &swarm_proj
+                        {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "agent.spawn workspace_path belongs to project '{ws_proj}', not swarm project '{swarm_proj}'"
+                                ),
+                            ));
+                        }
+                        swarm_proj
+                    } else {
+                        workspace_project.ok_or_else(|| {
+                        mesh_rpc_error(
+                            MeshErrorKind::AuthDenied,
+                            format!(
+                                "agent.spawn requires 'swarm_id' or canonical 'workspace_path' for {tier} peer"
+                            ),
+                        )
+                    })?
+                    }
+                }
+                _ => {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!("unexpected create_target mutate method '{}'", spec.name),
+                    ));
+                }
+            },
+            RpcScopeExtractor::None
+            | RpcScopeExtractor::ProjectParam
+            | RpcScopeExtractor::OptionalProjectFilter
+            | RpcScopeExtractor::InboxTarget => {
                 return Err(mesh_rpc_error(
                     MeshErrorKind::AuthDenied,
-                    format!(
-                        "unexpected non-project_mutate method '{}'",
-                        other.as_method_name()
-                    ),
+                    format!("unexpected non-project_mutate method '{}'", spec.name),
                 ));
             }
         };
@@ -3108,11 +3082,11 @@ impl DaemonState {
         }
     }
 
-    async fn enforce_non_user_agent_read(
-        &self,
-        method: DaemonRpcMethod,
-        params: &Value,
-    ) -> Result<(), RpcError> {
+    /// Declarative UserAgent / Chief-of-Staff pre-dispatch guard driven by `spec.ua_guard` (`SEC-06`, `SEC-11`).
+    async fn enforce_ua_guard(&self, spec: RpcMethodSpec, params: &Value) -> Result<(), RpcError> {
+        if spec.ua_guard == RpcUaGuard::None {
+            return Ok(());
+        }
         let cos_sids = self.all_cos_session_ids().await;
         let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
         let is_cos_scope_str = |s: &str| {
@@ -3120,11 +3094,9 @@ impl DaemonState {
                 || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
                 || is_cos_sid(s)
         };
-        match method {
-            DaemonRpcMethod::SessionOpen
-            | DaemonRpcMethod::SessionTree
-            | DaemonRpcMethod::AgentHealth
-            | DaemonRpcMethod::AgentForensics => {
+        match spec.ua_guard {
+            RpcUaGuard::None => {}
+            RpcUaGuard::DenyCosSessionParam => {
                 if params
                     .get("session_id")
                     .and_then(Value::as_str)
@@ -3136,7 +3108,7 @@ impl DaemonState {
                     ));
                 }
             }
-            DaemonRpcMethod::TaskStatus => {
+            RpcUaGuard::DenyCosTaskParam => {
                 if let Some(task_id_str) = params.get("task_id").and_then(Value::as_str)
                     && let Ok(sid) = self.task_session_id(&TaskId::from(task_id_str)).await
                     && cos_sids.contains(&sid)
@@ -3147,7 +3119,7 @@ impl DaemonState {
                     ));
                 }
             }
-            DaemonRpcMethod::AgentGet
+            RpcUaGuard::DenyCosAgentParam => {
                 if params
                     .get("agent_id")
                     .and_then(Value::as_str)
@@ -3155,14 +3127,13 @@ impl DaemonState {
                     || params
                         .get("session_id")
                         .and_then(Value::as_str)
-                        .is_some_and(is_cos_sid) =>
-            {
-                return Err(mesh_rpc_error(
-                    MeshErrorKind::AuthDenied,
-                    "non-owner peers are forbidden from reading pinned Chief of Staff agent (SEC-11)",
-                ));
-            }
-            DaemonRpcMethod::AgentBranches | DaemonRpcMethod::AgentDigest => {
+                        .is_some_and(is_cos_sid)
+                {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        "non-owner peers are forbidden from reading pinned Chief of Staff agent (SEC-11)",
+                    ));
+                }
                 if let Some(target) = params.get("target").and_then(Value::as_str) {
                     let _ = self
                         .resolve_agent_tree_target_project(
@@ -3174,50 +3145,26 @@ impl DaemonState {
                         .await?;
                 }
             }
-            DaemonRpcMethod::CardShow
-            | DaemonRpcMethod::CardGet
-            | DaemonRpcMethod::CardList
-            | DaemonRpcMethod::ArtifactStat
-            | DaemonRpcMethod::ArtifactGet
-            | DaemonRpcMethod::ArtifactRead
-            | DaemonRpcMethod::ArtifactList => {
-                if let Some(sc) = params.get("scope_id").and_then(Value::as_str) {
-                    if is_cos_scope_str(sc) {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            "non-owner peers are forbidden from reading Chief of Staff scope (SEC-11)",
-                        ));
-                    }
-                    if let Ok(parsed_sc) = ScopeId::new(sc)
-                        && self.is_scope_in_sealed_project(&parsed_sc).await
-                    {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            "non-owner peers are forbidden from reading Sealed project scope (SEC-11)",
-                        ));
+            RpcUaGuard::DenyCosCardOrArtifact => {
+                for key in ["scope_id", "swarm_id"] {
+                    if let Some(raw) = params.get(key).and_then(Value::as_str) {
+                        if is_cos_scope_str(raw) {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                "non-owner peers are forbidden from reading Chief of Staff scope (SEC-11)",
+                            ));
+                        }
+                        if let Ok(parsed_sc) = ScopeId::new(raw)
+                            && self.is_scope_in_sealed_project(&parsed_sc).await
+                        {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                "non-owner peers are forbidden from reading Sealed project scope (SEC-11)",
+                            ));
+                        }
                     }
                 }
-                if let Some(sw) = params.get("swarm_id").and_then(Value::as_str) {
-                    if is_cos_scope_str(sw) {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            "non-owner peers are forbidden from reading Chief of Staff scope (SEC-11)",
-                        ));
-                    }
-                    if let Ok(parsed_sw) = ScopeId::new(sw)
-                        && self.is_scope_in_sealed_project(&parsed_sw).await
-                    {
-                        return Err(mesh_rpc_error(
-                            MeshErrorKind::AuthDenied,
-                            "non-owner peers are forbidden from reading Sealed project scope (SEC-11)",
-                        ));
-                    }
-                }
-                if matches!(method, DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet)
-                    && let Some(raw_cid) = params.get("card_id").and_then(Value::as_str)
-                {
-                    // Reject BOTH canonical `card:<scope>:<id>` AND colon-prefixed `<scope>:<id>`
-                    // targeting any CoS scope (`user-agent`, `cos.<slug>`) or `Sealed` project.
+                if let Some(raw_cid) = params.get("card_id").and_then(Value::as_str) {
                     let (_, inferred) = crate::card_rpc::parse_qualified_card_id(raw_cid);
                     let mut candidate_scopes: Vec<String> = Vec::new();
                     if let Some(sc) = inferred {
@@ -3263,7 +3210,7 @@ impl DaemonState {
                     }
                 }
             }
-            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff => {
+            RpcUaGuard::DenyCosFilePath => {
                 if let Some(root_sid) = params
                     .get("file")
                     .and_then(|f| f.get("root"))
@@ -3277,7 +3224,6 @@ impl DaemonState {
                     ));
                 }
             }
-            _ => {}
         }
         Ok(())
     }
@@ -3348,133 +3294,6 @@ impl DaemonState {
         false
     }
 
-    async fn redact_user_agent_from_node_read(&self, method: DaemonRpcMethod, value: &mut Value) {
-        let cos_sids = self.all_cos_session_ids().await;
-        let is_cos_sid = |item: &Value| {
-            item.get("session_id")
-                .and_then(Value::as_str)
-                .is_some_and(|s| cos_sids.contains(&SessionId::from(s)))
-                || item
-                    .get("agent_name")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_cos_agent_id)
-        };
-        let sealed = self.sealed_project_slugs().await;
-        let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
-        match method {
-            DaemonRpcMethod::SessionList | DaemonRpcMethod::AgentHealth => {
-                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !is_cos_sid(&item)
-                            && !self
-                                .is_sealed_session_value(
-                                    &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
-                                )
-                                .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-            }
-            DaemonRpcMethod::MeshNodeSummary => {
-                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !is_cos_sid(&item)
-                            && !self
-                                .is_sealed_session_value(
-                                    &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
-                                )
-                                .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-                // SEC-11: Redact ALL `cos_agents`, `Sealed` projects, `Sealed` swarms, and
-                // `Sealed` worker sessions from `MeshNodeSummary` for non-`OwnerDevice` peers.
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("cos_agents".to_owned(), json!([]));
-                }
-                if !sealed.is_empty() {
-                    if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
-                        arr.retain(|item| {
-                            item.get("slug")
-                                .and_then(Value::as_str)
-                                .and_then(|s| ProjectSlug::parse(s).ok())
-                                .is_none_or(|slug| !sealed.contains(&slug))
-                        });
-                    }
-                    if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
-                        arr.retain(|item| {
-                            let proj_sealed = item
-                                .get("project")
-                                .and_then(Value::as_str)
-                                .and_then(|s| ProjectSlug::parse(s).ok())
-                                .is_some_and(|slug| sealed.contains(&slug));
-                            let sw_sealed = item
-                                .get("swarm_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|sw| sealed_swarms.contains(&SwarmId::from(sw)));
-                            !proj_sealed && !sw_sealed
-                        });
-                    }
-                }
-            }
-            DaemonRpcMethod::TaskList => {
-                if let Some(arr) = value.get_mut("tasks").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !is_cos_sid(&item)
-                            && !self
-                                .is_sealed_session_value(
-                                    &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
-                                )
-                                .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-            }
-            DaemonRpcMethod::ScheduleList => {
-                if let Some(arr) = value.get_mut("schedules").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !is_cos_sid(&item)
-                            && !self
-                                .is_sealed_session_value(
-                                    &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
-                                )
-                                .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-            }
-            _ => {}
-        }
-    }
-
     async fn enforce_non_user_agent_scoped_read_result(
         &self,
         method: DaemonRpcMethod,
@@ -3534,13 +3353,16 @@ impl DaemonState {
         Ok(())
     }
 
-    /// Infer the target project for a `ScopedRead` RPC so remote Global CoS (`user-agent`)
-    /// requests are uniformly checked against `Sealed` project boundaries (`PR-08`).
-    async fn infer_scoped_read_target_project(
+    /// Generic declarative target-project resolver driven by `spec.scope_extractor` (`PR-08`, `[D58]`).
+    async fn resolve_target_scope(
         &self,
+        extractor: RpcScopeExtractor,
         method: DaemonRpcMethod,
         params: &Value,
     ) -> Option<ProjectSlug> {
+        if extractor == RpcScopeExtractor::None {
+            return None;
+        }
         if let Some(raw) = params
             .get("project")
             .or_else(|| params.get("slug"))
@@ -3549,227 +3371,290 @@ impl DaemonState {
         {
             return Some(slug);
         }
-        if let Some(sw) = params.get("swarm_id").and_then(Value::as_str) {
-            let swarm_id = SwarmId::from(sw);
-            if let Some(proj) = self.swarm_project_for(&swarm_id).await {
-                return Some(proj);
+        match extractor {
+            RpcScopeExtractor::None => None,
+            RpcScopeExtractor::ProjectParam => params
+                .get("cos_id")
+                .and_then(Value::as_str)
+                .and_then(|cid| ScopeId::new(cid).ok())
+                .and_then(|sc| parse_project_cos_scope_id(&sc)),
+            RpcScopeExtractor::OptionalProjectFilter => {
+                if let Some(sw) = params.get("swarm_id").and_then(Value::as_str)
+                    && let Some(proj) = self.swarm_project_for(&SwarmId::from(sw)).await
+                {
+                    return Some(proj);
+                }
+                if let Some(sid_str) = params.get("session_id").and_then(Value::as_str)
+                    && let Some(proj) = self
+                        .resolve_session_owning_project_including_cos(&SessionId::from(sid_str))
+                        .await
+                {
+                    return Some(proj);
+                }
+                None
+            }
+            RpcScopeExtractor::SwarmId => {
+                let sw = params.get("swarm_id").and_then(Value::as_str)?;
+                self.swarm_project_for(&SwarmId::from(sw)).await
+            }
+            RpcScopeExtractor::SessionId => {
+                let sid_str = params.get("session_id").and_then(Value::as_str)?;
+                self.resolve_session_owning_project_including_cos(&SessionId::from(sid_str))
+                    .await
+            }
+            RpcScopeExtractor::AgentId => {
+                if let Some(sid_str) = params.get("session_id").and_then(Value::as_str)
+                    && let Some(proj) = self
+                        .resolve_session_owning_project_including_cos(&SessionId::from(sid_str))
+                        .await
+                {
+                    return Some(proj);
+                }
+                if let Some(target) = params
+                    .get("target")
+                    .or_else(|| params.get("agent_id"))
+                    .and_then(Value::as_str)
+                {
+                    let _ = self.sync_agent_tree_snapshot().await;
+                    let tree = self.agent_tree.lock().await;
+                    if let Ok(id) = tree.resolve_path(target, None, |_| true)
+                        && let Some(proj) = tree.get(&id).and_then(|n| n.project.clone())
+                    {
+                        return Some(proj);
+                    }
+                }
+                None
+            }
+            RpcScopeExtractor::TaskId => {
+                let tid_str = params.get("task_id").and_then(Value::as_str)?;
+                let info = self.lookup_task_status(&TaskId::from(tid_str)).await.ok()?;
+                self.resolve_session_owning_project_including_cos(&info.session_id)
+                    .await
+            }
+            RpcScopeExtractor::ScheduleId => {
+                let sched_id = params.get("schedule_id").and_then(Value::as_str)?;
+                let sid = self
+                    .schedule_session_id(&ScheduleId::from(sched_id))
+                    .await?;
+                self.resolve_session_owning_project_including_cos(&sid)
+                    .await
+            }
+            RpcScopeExtractor::CardScope | RpcScopeExtractor::InboxTarget => {
+                if let Some(approval_id) = params.get("approval_id").and_then(Value::as_str)
+                    && let Some(proj) = self.approval_project_for(approval_id).await
+                {
+                    return Some(proj);
+                }
+                if let Some(sw) = params.get("swarm_id").and_then(Value::as_str)
+                    && let Some(proj) = self.swarm_project_for(&SwarmId::from(sw)).await
+                {
+                    return Some(proj);
+                }
+                if let Some(sc_str) = params.get("scope_id").and_then(Value::as_str)
+                    && let Ok(sc) = ScopeId::new(sc_str)
+                    && let Some(proj) = self.scope_owning_project_including_cos(&sc).await
+                {
+                    return Some(proj);
+                }
+                if let Some(raw_card_id) = params
+                    .get("card_id")
+                    .or_else(|| params.get("item_id"))
+                    .and_then(Value::as_str)
+                {
+                    let (bare_card_id, inferred_scope) =
+                        crate::card_rpc::parse_qualified_card_id(raw_card_id);
+                    let scope_opt = match inferred_scope {
+                        Some(sc) => Some(sc),
+                        None => self.find_local_scope_for_card(&bare_card_id).await.ok(),
+                    };
+                    if let Some(scope_id) = scope_opt {
+                        return self.scope_owning_project_including_cos(&scope_id).await;
+                    }
+                }
+                None
+            }
+            RpcScopeExtractor::ArtifactScope => {
+                if let Some(sc_str) = params.get("scope_id").and_then(Value::as_str)
+                    && let Ok(sc) = ScopeId::new(sc_str)
+                    && let Some(proj) = self.scope_owning_project_including_cos(&sc).await
+                {
+                    return Some(proj);
+                }
+                if let Some(sid_str) = params.get("session_id").and_then(Value::as_str)
+                    && let Some(proj) = self
+                        .resolve_session_owning_project_including_cos(&SessionId::from(sid_str))
+                        .await
+                {
+                    return Some(proj);
+                }
+                None
+            }
+            RpcScopeExtractor::WorkspacePath | RpcScopeExtractor::CreateTarget => {
+                if let Some(ws) = params
+                    .get("workspace_path")
+                    .or_else(|| params.get("workspace"))
+                    .or_else(|| params.get("base_repo_path"))
+                    .and_then(Value::as_str)
+                    && let Ok((proj, _)) = self.resolve_project_for_canonical_path(ws, None).await
+                {
+                    return Some(proj);
+                }
+                if matches!(
+                    method,
+                    DaemonRpcMethod::FileStat
+                        | DaemonRpcMethod::FileRead
+                        | DaemonRpcMethod::FileDiff
+                ) && let Some(root) = params
+                    .get("file")
+                    .and_then(|f| f.get("root"))
+                    .or_else(|| params.get("root"))
+                    && let Ok(parsed_root) = serde_json::from_value::<FileRootRef>(root.clone())
+                    && let Ok(resolved) = self.resolve_file_root(&parsed_root).await
+                {
+                    return resolved.project;
+                }
+                if let Some(sw) = params.get("swarm_id").and_then(Value::as_str) {
+                    return self.swarm_project_for(&SwarmId::from(sw)).await;
+                }
+                None
             }
         }
-        if let Some(sc_str) = params.get("scope_id").and_then(Value::as_str)
-            && let Ok(sc) = ScopeId::new(sc_str)
-            && let Some(proj) = self.scope_owning_project_including_cos(&sc).await
-        {
-            return Some(proj);
-        }
-        if let Some(sid_str) = params.get("session_id").and_then(Value::as_str) {
-            let sid = SessionId::from(sid_str);
-            if let Some(proj) = self
-                .resolve_session_owning_project_including_cos(&sid)
-                .await
-            {
-                return Some(proj);
+    }
+
+    async fn retain_session_like_array(
+        &self,
+        value: &mut Value,
+        key: &str,
+        ctx: &RedactionCtx,
+        policy: &ResponseFilterPolicy<'_>,
+    ) {
+        let Some(arr) = value.get_mut(key).and_then(Value::as_array_mut) else {
+            return;
+        };
+        let mut kept = Vec::with_capacity(arr.len());
+        for item in arr.drain(..) {
+            if policy.redact_cos && ctx.is_cos_session_item(&item) {
+                continue;
             }
-        }
-        if let Some(tid_str) = params.get("task_id").and_then(Value::as_str) {
-            let tid = TaskId::from(tid_str);
-            if let Ok(info) = self.lookup_task_status(&tid).await
-                && let Some(proj) = self
-                    .resolve_session_owning_project_including_cos(&info.session_id)
+            if policy.redact_sealed
+                && self
+                    .is_sealed_session_value(
+                        &item,
+                        &ctx.sealed,
+                        &ctx.sealed_swarms,
+                        &ctx.sealed_sessions,
+                    )
                     .await
             {
-                return Some(proj);
+                continue;
             }
-        }
-        if let Some(sched_id) = params.get("schedule_id").and_then(Value::as_str)
-            && let Some(sid) = self.schedule_session_id(&ScheduleId::from(sched_id)).await
-            && let Some(proj) = self
-                .resolve_session_owning_project_including_cos(&sid)
-                .await
-        {
-            return Some(proj);
-        }
-        if let Some(raw_card_id) = params
-            .get("card_id")
-            .or_else(|| params.get("item_id"))
-            .and_then(Value::as_str)
-        {
-            let (bare_card_id, inferred_scope) =
-                crate::card_rpc::parse_qualified_card_id(raw_card_id);
-            let scope_opt = match inferred_scope {
-                Some(sc) => Some(sc),
-                None => self.find_local_scope_for_card(&bare_card_id).await.ok(),
-            };
-            if let Some(scope_id) = scope_opt
-                && let Some(proj) = self.scope_owning_project_including_cos(&scope_id).await
-            {
-                return Some(proj);
+            if let Some(allowed) = policy.allowed_projects {
+                let ok = match item.get("session_id").and_then(Value::as_str) {
+                    Some(sid) => {
+                        self.is_session_in_allowed_projects(&SessionId::from(sid), allowed)
+                            .await
+                    }
+                    None => false,
+                };
+                if !ok {
+                    continue;
+                }
             }
+            kept.push(item);
         }
-        if let Some(ws) = params.get("workspace_path").and_then(Value::as_str)
-            && let Ok((proj, _)) = self.resolve_project_for_canonical_path(ws, None).await
-        {
-            return Some(proj);
-        }
-        if matches!(
-            method,
-            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff
-        ) && let Some(root) = params
-            .get("file")
-            .and_then(|f| f.get("root"))
-            .or_else(|| params.get("root"))
-            && let Ok(parsed_root) =
-                serde_json::from_value::<epsilon_proto::FileRootRef>(root.clone())
-            && let Ok(resolved) = self.resolve_file_root(&parsed_root).await
-        {
-            return resolved.project;
-        }
-        None
+        *arr = kept;
     }
 
-    /// Filter out `Sealed` project entries from `ScopedRead` list responses returned to remote
-    /// Global CoS (`user-agent`) callers (`PR-08`, `[D58]`).
-    async fn redact_sealed_projects_from_scoped_read(
+    /// Unified generic post-dispatch response redaction & project-scope filter driven by
+    /// `DaemonRpcMethod::spec().response_filter` (`SEC-06`, `SEC-11`, `[D58]`).
+    pub(crate) async fn filter_and_redact_response(
         &self,
-        method: DaemonRpcMethod,
+        filter: RpcResponseFilter,
+        policy: &ResponseFilterPolicy<'_>,
         value: &mut Value,
     ) {
-        let sealed = self.sealed_project_slugs().await;
-        if sealed.is_empty() {
+        if filter == RpcResponseFilter::None
+            || (!policy.redact_cos && !policy.redact_sealed && policy.allowed_projects.is_none())
+        {
             return;
         }
-        let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
-        match method {
-            DaemonRpcMethod::ProjectList => {
-                if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
-                    arr.retain(|p| {
-                        p.get("slug")
-                            .and_then(Value::as_str)
-                            .and_then(|s| ProjectSlug::parse(s).ok())
-                            .is_none_or(|slug| !sealed.contains(&slug))
-                    });
-                }
-            }
-            DaemonRpcMethod::SwarmList => {
-                if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
-                    arr.retain(|s| {
-                        let proj_sealed = s
-                            .get("project")
-                            .and_then(Value::as_str)
-                            .and_then(|p| ProjectSlug::parse(p).ok())
-                            .is_some_and(|slug| sealed.contains(&slug));
-                        let sw_sealed = s
-                            .get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| sealed_swarms.contains(&SwarmId::from(id)));
-                        !proj_sealed && !sw_sealed
-                    });
-                }
-            }
-            DaemonRpcMethod::AgentList => {
-                if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !self
-                            .is_sealed_session_value(
-                                &item,
-                                &sealed,
-                                &sealed_swarms,
-                                &sealed_sessions,
-                            )
-                            .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                    let count = arr.len();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), Value::from(count));
-                    }
-                }
-                redact_sealed_agent_tree_nodes_array(value, &sealed, &sealed_sessions);
-            }
-            DaemonRpcMethod::AgentTree | DaemonRpcMethod::AgentDigest => {
-                redact_sealed_agent_tree_nodes_array(value, &sealed, &sealed_sessions);
-            }
-            DaemonRpcMethod::AgentHealth => {
-                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        if !self
-                            .is_sealed_session_value(
-                                &item,
-                                &sealed,
-                                &sealed_swarms,
-                                &sealed_sessions,
-                            )
-                            .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-            }
-            DaemonRpcMethod::InboxList => {
-                if let Some(arr) = value
-                    .get_mut("projection")
-                    .and_then(|p| p.get_mut("items"))
-                    .and_then(Value::as_array_mut)
-                {
-                    arr.retain(|item| {
-                        let proj_sealed = item
-                            .get("project")
-                            .and_then(Value::as_str)
-                            .and_then(|p| ProjectSlug::parse(p).ok())
-                            .is_some_and(|slug| sealed.contains(&slug));
-                        let sw_sealed = item
-                            .get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| sealed_swarms.contains(&SwarmId::from(id)));
-                        !proj_sealed && !sw_sealed
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    async fn redact_user_agent_from_scoped_read(&self, method: DaemonRpcMethod, value: &mut Value) {
-        let cos_sids = self.all_cos_session_ids().await;
-        let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
-        let is_cos_scope_str = |s: &str| {
-            s == USER_AGENT_SCOPE_ID
-                || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
-                || is_cos_sid(s)
+        let cos_sids = if policy.redact_cos {
+            self.all_cos_session_ids().await
+        } else {
+            BTreeSet::new()
         };
-        let sealed = self.sealed_project_slugs().await;
+        let sealed = if policy.redact_sealed {
+            self.sealed_project_slugs().await
+        } else {
+            BTreeSet::new()
+        };
         let (sealed_swarms, sealed_sessions) = self.sealed_swarms_and_sessions(&sealed).await;
-        match method {
-            DaemonRpcMethod::AgentList => {
+        let ctx = RedactionCtx {
+            cos_sids,
+            sealed,
+            sealed_swarms,
+            sealed_sessions,
+        };
+
+        match filter {
+            RpcResponseFilter::None => {}
+            RpcResponseFilter::SessionsArray => {
+                self.retain_session_like_array(value, "sessions", &ctx, policy)
+                    .await;
+            }
+            RpcResponseFilter::TasksArray => {
+                self.retain_session_like_array(value, "tasks", &ctx, policy)
+                    .await;
+            }
+            RpcResponseFilter::SchedulesArray => {
+                self.retain_session_like_array(value, "schedules", &ctx, policy)
+                    .await;
+            }
+            RpcResponseFilter::NodeSummary => {
+                self.retain_session_like_array(value, "sessions", &ctx, policy)
+                    .await;
+                if policy.redact_cos
+                    && let Some(obj) = value.as_object_mut()
+                {
+                    obj.insert("cos_agents".to_owned(), json!([]));
+                }
+                retain_projects_array(value, &ctx.sealed, policy);
+                retain_swarms_array(value, &ctx.sealed, &ctx.sealed_swarms, policy);
+            }
+            RpcResponseFilter::ProjectsArray => {
+                retain_projects_array(value, &ctx.sealed, policy);
+            }
+            RpcResponseFilter::SwarmsArray => {
+                retain_swarms_array(value, &ctx.sealed, &ctx.sealed_swarms, policy);
+            }
+            RpcResponseFilter::AgentsArray => {
                 if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
                     let mut kept = Vec::with_capacity(arr.len());
                     for item in arr.drain(..) {
-                        let is_cos = item
-                            .get("agent_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_cos_agent_id)
-                            || item
-                                .get("session_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(is_cos_sid);
-                        if !is_cos
-                            && !self
+                        if policy.redact_cos && ctx.is_cos_agent_item(&item) {
+                            continue;
+                        }
+                        if policy.redact_sealed
+                            && self
                                 .is_sealed_session_value(
                                     &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
+                                    &ctx.sealed,
+                                    &ctx.sealed_swarms,
+                                    &ctx.sealed_sessions,
                                 )
                                 .await
                         {
-                            kept.push(item);
+                            continue;
                         }
+                        if let Some(allowed) = policy.allowed_projects
+                            && !item
+                                .get("project")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                        {
+                            continue;
+                        }
+                        kept.push(item);
                     }
                     *arr = kept;
                     let count = arr.len();
@@ -3777,698 +3662,102 @@ impl DaemonState {
                         obj.insert("count".to_owned(), json!(count));
                     }
                 }
-                redact_cos_and_sealed_agent_tree_nodes_array(
-                    value,
-                    &cos_sids,
-                    &sealed,
-                    &sealed_sessions,
-                );
+                filter_agent_tree_nodes_array(value, &ctx, policy);
             }
-            DaemonRpcMethod::AgentTree => {
+            RpcResponseFilter::AgentTree => {
                 if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
-                    let total = redact_user_agent_tree_nodes(roots, &cos_sids);
+                    let total = filter_agent_tree_roots(roots, &ctx, policy);
                     if let Some(obj) = value.as_object_mut() {
                         obj.insert("total".to_owned(), json!(total));
                     }
                 }
-                redact_cos_and_sealed_agent_tree_nodes_array(
-                    value,
-                    &cos_sids,
-                    &sealed,
-                    &sealed_sessions,
-                );
+                filter_agent_tree_nodes_array(value, &ctx, policy);
             }
-            DaemonRpcMethod::AgentDigest => {
-                redact_cos_and_sealed_agent_tree_nodes_array(
-                    value,
-                    &cos_sids,
-                    &sealed,
-                    &sealed_sessions,
-                );
+            RpcResponseFilter::AgentDigestNodes => {
+                filter_agent_tree_nodes_array(value, &ctx, policy);
             }
-            DaemonRpcMethod::AgentHealth => {
-                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in arr.drain(..) {
-                        let is_cos = item
-                            .get("session_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_cos_sid);
-                        if !is_cos
-                            && !self
-                                .is_sealed_session_value(
-                                    &item,
-                                    &sealed,
-                                    &sealed_swarms,
-                                    &sealed_sessions,
-                                )
-                                .await
-                        {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                }
-            }
-            DaemonRpcMethod::CardList => {
+            RpcResponseFilter::CardsArray => {
+                let allowed_swarms = match policy.allowed_projects {
+                    Some(allowed) => self.allowed_swarm_id_strings(allowed).await,
+                    None => BTreeSet::new(),
+                };
                 if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
                     let mut kept = Vec::with_capacity(arr.len());
                     for item in arr.drain(..) {
                         let sc = item.get("scope_id").and_then(Value::as_str);
                         let from = item.get("from").and_then(Value::as_str);
-                        let is_cos =
-                            sc.is_some_and(is_cos_scope_str) || from.is_some_and(is_cos_agent_id);
-                        let is_sealed = if !sealed.is_empty() {
-                            if let Some(sc_str) = sc
-                                && let Ok(parsed_sc) = ScopeId::new(sc_str)
-                            {
-                                self.is_scope_in_sealed_project(&parsed_sc).await
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        };
-                        if !is_cos && !is_sealed {
-                            kept.push(item);
-                        }
-                    }
-                    *arr = kept;
-                    let count = arr.len();
-                    let open_count = arr
-                        .iter()
-                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
-                        .count();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), json!(count));
-                        obj.insert("open_count".to_owned(), json!(open_count));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    pub(crate) async fn enforce_scoped_read_precheck(
-        &self,
-        tier: NodeTrustTier,
-        method: DaemonRpcMethod,
-        params: &Value,
-        allowed: &BTreeSet<ProjectSlug>,
-    ) -> Result<(), RpcError> {
-        let deny = |msg: String| mesh_rpc_error(MeshErrorKind::AuthDenied, msg);
-        match method {
-            DaemonRpcMethod::ProjectList => Ok(()),
-            DaemonRpcMethod::ProjectGet => {
-                let slug_str = params.get("slug").and_then(Value::as_str).ok_or_else(|| {
-                    RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        "project.get requires string 'slug'",
-                    )
-                })?;
-                let slug = ProjectSlug::parse(slug_str)
-                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                if !allowed.contains(&slug) {
-                    return Err(deny(format!(
-                        "{tier} peer is not authorized for project '{slug}'"
-                    )));
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::SwarmList
-            | DaemonRpcMethod::TelemetryStatus
-            | DaemonRpcMethod::MeshBudgetSummary => {
-                check_optional_project_param(params, method.as_method_name(), tier, allowed)
-            }
-            DaemonRpcMethod::SwarmStatus
-            | DaemonRpcMethod::SwarmTree
-            | DaemonRpcMethod::SwarmSyncStatus
-            | DaemonRpcMethod::BoardTail
-            | DaemonRpcMethod::BoardList
-            | DaemonRpcMethod::BoardThreads => {
-                let swarm_id_str =
-                    params
-                        .get("swarm_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            RpcError::new(
-                                RpcError::INVALID_PARAMS,
-                                format!(
-                                    "{} requires string 'swarm_id' for scoped {tier} peer",
-                                    method.as_method_name()
-                                ),
-                            )
-                        })?;
-                validate_id_slug("swarm_id", swarm_id_str)?;
-                let swarm_id = SwarmId::from(swarm_id_str);
-                match self.swarm_project_for(&swarm_id).await {
-                    Some(slug) if allowed.contains(&slug) => Ok(()),
-                    _ => Err(deny(format!(
-                        "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                    ))),
-                }
-            }
-            DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet => {
-                let swarm_opt = params
-                    .get("swarm_id")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(SwarmId::from);
-                let scope_opt = params
-                    .get("scope_id")
-                    .and_then(Value::as_str)
-                    .map(|s| {
-                        ScopeId::new(s).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))
-                    })
-                    .transpose()?;
-                let (scope_id, _) = crate::card_rpc::resolve_card_scope(swarm_opt, scope_opt)
-                    .map_err(|_| {
-                        deny(format!(
-                            "{} requires explicit string 'swarm_id' or 'scope_id' for scoped {tier} peer",
-                            method.as_method_name()
-                        ))
-                    })?;
-                match self.scope_project_for(&scope_id).await {
-                    Some(slug) if allowed.contains(&slug) => Ok(()),
-                    _ => Err(deny(format!(
-                        "{tier} peer is not authorized to read scope '{scope_id}'"
-                    ))),
-                }
-            }
-            DaemonRpcMethod::CardList => {
-                check_optional_project_param(params, "card.list", tier, allowed)?;
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "card.list 'swarm_id' must be a string",
-                        )
-                    })?;
-                    validate_id_slug("swarm_id", swarm_id_str)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(deny(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            )));
-                        }
-                    }
-                }
-                if let Some(scope_val) = params.get("scope_id")
-                    && !scope_val.is_null()
-                {
-                    let scope_str = scope_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "card.list 'scope_id' must be a string",
-                        )
-                    })?;
-                    let scope_id = ScopeId::new(scope_str)
-                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                    match self.scope_project_for(&scope_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(deny(format!(
-                                "{tier} peer is not authorized to read scope '{scope_id}'"
-                            )));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::ArtifactStat
-            | DaemonRpcMethod::ArtifactGet
-            | DaemonRpcMethod::ArtifactRead
-            | DaemonRpcMethod::ArtifactList => {
-                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
-                if let Some(scope_val) = params.get("scope_id")
-                    && !scope_val.is_null()
-                {
-                    let scope_str = scope_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} 'scope_id' must be a string", method.as_method_name()),
-                        )
-                    })?;
-                    let scope_id = ScopeId::new(scope_str)
-                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
-                    match self.scope_project_for(&scope_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(deny(format!(
-                                "{tier} peer is not authorized to read artifacts in scope '{scope_id}'"
-                            )));
-                        }
-                    }
-                }
-                if let Some(sid_val) = params.get("session_id")
-                    && !sid_val.is_null()
-                {
-                    let sid_str = sid_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} 'session_id' must be a string", method.as_method_name()),
-                        )
-                    })?;
-                    validate_id_slug("session_id", sid_str)?;
-                    let sid = SessionId::from(sid_str);
-                    if !self.is_session_in_allowed_projects(&sid, allowed).await {
-                        return Err(deny(format!(
-                            "{tier} peer is not authorized for session '{sid}'"
-                        )));
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::FileStat | DaemonRpcMethod::FileRead | DaemonRpcMethod::FileDiff => {
-                let _ = self
-                    .require_file_root_project_param(params, tier, Some(allowed))
-                    .await?;
-                Ok(())
-            }
-            DaemonRpcMethod::AgentList
-            | DaemonRpcMethod::AgentTree
-            | DaemonRpcMethod::InboxList => {
-                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
-                if let Some(swarm_val) = params.get("swarm_id")
-                    && !swarm_val.is_null()
-                {
-                    let swarm_id_str = swarm_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} 'swarm_id' must be a string", method.as_method_name()),
-                        )
-                    })?;
-                    validate_id_slug("swarm_id", swarm_id_str)?;
-                    let swarm_id = SwarmId::from(swarm_id_str);
-                    match self.swarm_project_for(&swarm_id).await {
-                        Some(slug) if allowed.contains(&slug) => {}
-                        _ => {
-                            return Err(deny(format!(
-                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
-                            )));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::AgentDigest => {
-                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
-                if let Some(target) = params.get("target").and_then(Value::as_str) {
-                    let _ = self
-                        .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
-                        .await?;
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::AgentBranches => {
-                let target = params
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            "agent.branches requires string 'target'",
-                        )
-                    })?;
-                let _ = self
-                    .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
-                    .await?;
-                Ok(())
-            }
-            DaemonRpcMethod::AgentGet => {
-                let req_agent_id = params.get("agent_id").and_then(Value::as_str);
-                let req_session_id = params.get("session_id").and_then(Value::as_str);
-                let req_target = params.get("target").and_then(Value::as_str);
-                if req_agent_id.is_none() && req_session_id.is_none() && req_target.is_none() {
-                    return Err(RpcError::new(
-                        RpcError::INVALID_PARAMS,
-                        "agent.get requires string 'agent_id', 'session_id', or 'target'",
-                    ));
-                }
-                if let Some(target) = req_target {
-                    let _ = self
-                        .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
-                        .await?;
-                    return Ok(());
-                }
-                let agents = self.collect_all_agents().await?;
-                let authorized = agents.into_iter().any(|agent| {
-                    req_agent_id.is_none_or(|id| agent.agent_id == id)
-                        && req_session_id.is_none_or(|sid| agent.session_id.as_str() == sid)
-                        && agent
-                            .project
-                            .as_ref()
-                            .is_some_and(|proj| allowed.contains(proj))
-                });
-                if !authorized {
-                    return Err(deny(format!(
-                        "{tier} peer is not authorized to read requested agent"
-                    )));
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::SessionOpen
-            | DaemonRpcMethod::SessionTree
-            | DaemonRpcMethod::AgentForensics => {
-                let session_id_str = params
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} requires string 'session_id'", method.as_method_name()),
-                        )
-                    })?;
-                validate_id_slug("session_id", session_id_str)?;
-                let session_id = SessionId::from(session_id_str);
-                if !self
-                    .is_session_in_allowed_projects(&session_id, allowed)
-                    .await
-                {
-                    return Err(deny(format!(
-                        "{tier} peer is not authorized to read session '{session_id}'"
-                    )));
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::AgentHealth => {
-                if let Some(session_id_str) = params.get("session_id").and_then(Value::as_str) {
-                    validate_id_slug("session_id", session_id_str)?;
-                    let session_id = SessionId::from(session_id_str);
-                    if !self
-                        .is_session_in_allowed_projects(&session_id, allowed)
-                        .await
-                    {
-                        return Err(deny(format!(
-                            "{tier} peer is not authorized to read health for session '{session_id}'"
-                        )));
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::TaskStatus => {
-                let task_id_str =
-                    params
-                        .get("task_id")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| {
-                            RpcError::new(
-                                RpcError::INVALID_PARAMS,
-                                "task.status requires string 'task_id'",
-                            )
-                        })?;
-                let task_id = TaskId::from(task_id_str);
-                let session_id = self.task_session_id(&task_id).await.map_err(|_| {
-                    deny(format!(
-                        "{tier} peer is not authorized to read task '{task_id}'"
-                    ))
-                })?;
-                if !self
-                    .is_session_in_allowed_projects(&session_id, allowed)
-                    .await
-                {
-                    return Err(deny(format!(
-                        "{tier} peer is not authorized to read task '{task_id}'"
-                    )));
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::TelemetrySessions => {
-                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
-                if let Some(sid_val) = params.get("session_id")
-                    && !sid_val.is_null()
-                {
-                    let sid_str = sid_val.as_str().ok_or_else(|| {
-                        RpcError::new(
-                            RpcError::INVALID_PARAMS,
-                            format!("{} 'session_id' must be a string", method.as_method_name()),
-                        )
-                    })?;
-                    validate_id_slug("session_id", sid_str)?;
-                    let sid = SessionId::from(sid_str);
-                    if !self.is_session_in_allowed_projects(&sid, allowed).await {
-                        return Err(deny(format!(
-                            "{tier} peer is not authorized for session '{sid}'"
-                        )));
-                    }
-                }
-                Ok(())
-            }
-            DaemonRpcMethod::McpServers | DaemonRpcMethod::McpTools => {
-                // Already prechecked for canonical workspace_path containment above.
-                Ok(())
-            }
-            _ => Err(deny(format!(
-                "{tier} peer is not authorized for '{}'",
-                method.as_method_name()
-            ))),
-        }
-    }
-
-    pub(crate) async fn filter_scoped_read_result(
-        &self,
-        method: DaemonRpcMethod,
-        value: &mut Value,
-        allowed: &BTreeSet<ProjectSlug>,
-    ) {
-        match method {
-            DaemonRpcMethod::ProjectList => {
-                if let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("slug")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                }
-            }
-            DaemonRpcMethod::SwarmList => {
-                if let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                }
-            }
-            DaemonRpcMethod::CardList => {
-                let allowed_swarms = self.allowed_swarm_id_strings(allowed).await;
-                if let Some(arr) = value.get_mut("cards").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in std::mem::take(arr) {
-                        let by_swarm = item
-                            .get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|sw| allowed_swarms.contains(sw));
-                        let by_scope = if by_swarm {
-                            true
-                        } else if let Some(sc_str) = item.get("scope_id").and_then(Value::as_str)
-                            && let Ok(sc) = ScopeId::new(sc_str)
+                        if policy.redact_cos
+                            && (sc.is_some_and(|s| ctx.is_cos_scope_str(s))
+                                || from.is_some_and(is_cos_agent_id))
                         {
-                            self.scope_project_for(&sc)
-                                .await
-                                .is_some_and(|slug| allowed.contains(&slug))
-                        } else {
-                            false
-                        };
-                        if by_scope {
-                            kept.push(item);
+                            continue;
                         }
-                    }
-                    *arr = kept;
-                    let count = arr.len();
-                    let open_count = arr
-                        .iter()
-                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
-                        .count();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), json!(count));
-                        obj.insert("open_count".to_owned(), json!(open_count));
-                    }
-                }
-            }
-            DaemonRpcMethod::AgentHealth => {
-                if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
-                    let mut kept = Vec::with_capacity(arr.len());
-                    for item in std::mem::take(arr) {
-                        let ok = match item.get("session_id").and_then(Value::as_str) {
-                            Some(sid) => {
-                                self.is_session_in_allowed_projects(&SessionId::from(sid), allowed)
-                                    .await
-                            }
-                            None => false,
-                        };
-                        if ok {
-                            kept.push(item);
+                        if policy.redact_sealed
+                            && !ctx.sealed.is_empty()
+                            && let Some(sc_str) = sc
+                            && let Ok(parsed_sc) = ScopeId::new(sc_str)
+                            && self.is_scope_in_sealed_project(&parsed_sc).await
+                        {
+                            continue;
                         }
-                    }
-                    *arr = kept;
-                }
-            }
-            DaemonRpcMethod::AgentList => {
-                if let Some(arr) = value.get_mut("agents").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                    let count = arr.len();
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("count".to_owned(), json!(count));
-                    }
-                }
-                filter_scoped_agent_tree_nodes_array(value, allowed);
-            }
-            DaemonRpcMethod::AgentTree => {
-                if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
-                    let total = filter_scoped_tree_nodes(roots, allowed);
-                    if let Some(obj) = value.as_object_mut() {
-                        obj.insert("total".to_owned(), json!(total));
-                    }
-                }
-                filter_scoped_agent_tree_nodes_array(value, allowed);
-            }
-            DaemonRpcMethod::AgentDigest => {
-                filter_scoped_agent_tree_nodes_array(value, allowed);
-            }
-            DaemonRpcMethod::InboxList => {
-                let allowed_swarms = self.allowed_swarm_id_strings(allowed).await;
-                let mut pending_count = 0usize;
-                if let Some(arr) = value.get_mut("approvals").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                    });
-                    pending_count = arr
-                        .iter()
-                        .filter(|item| {
-                            item.get("status").and_then(Value::as_str) == Some("pending")
-                        })
-                        .count();
-                }
-                let mut open_cards_count = 0usize;
-                if let Some(arr) = value.get_mut("open_cards").and_then(Value::as_array_mut) {
-                    arr.retain(|item| {
-                        item.get("project")
-                            .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
-                            || item
+                        if let Some(allowed) = policy.allowed_projects {
+                            let by_swarm = item
                                 .get("swarm_id")
                                 .and_then(Value::as_str)
-                                .is_some_and(|sw| allowed_swarms.contains(sw))
-                    });
-                    open_cards_count = arr.len();
-                }
-                let mut open_decisions_count = 0usize;
-                let mut open_alerts_count = 0usize;
-                let mut items_count = 0usize;
-                let mut recomputed_tiers: BTreeMap<String, usize> = BTreeMap::new();
-                if let Some(arr) = value.get_mut("items").and_then(Value::as_array_mut) {
-                    arr.retain(|item| match item.get("project").and_then(Value::as_str) {
-                        Some(proj) => allowed.contains(&ProjectSlug::from(proj)),
-                        None => item
-                            .get("swarm_id")
-                            .and_then(Value::as_str)
-                            .is_some_and(|sw| allowed_swarms.contains(sw)),
-                    });
-                    items_count = arr.len();
-                    for item in arr.iter() {
-                        match item.get("kind").and_then(Value::as_str) {
-                            Some("decision_request") => open_decisions_count += 1,
-                            Some("alert") => open_alerts_count += 1,
-                            _ => {}
-                        }
-                        if let Some(tier) = item.get("tier").and_then(Value::as_str) {
-                            *recomputed_tiers.entry(tier.to_owned()).or_insert(0) += 1;
-                        }
-                    }
-                }
-                if let Some(proj_val) = value.get_mut("projection") {
-                    if let Ok(mut snapshot) =
-                        serde_json::from_value::<InboxProjectionSnapshot>(proj_val.clone())
-                    {
-                        snapshot
-                            .items
-                            .retain(|item| match item.project_slug.as_ref() {
-                                Some(proj) => allowed.contains(proj),
-                                None => item
-                                    .swarm_id
-                                    .as_ref()
-                                    .is_some_and(|sw| allowed_swarms.contains(sw.as_str())),
-                            });
-                        snapshot.counts = InboxTierCounts::from_items(&snapshot.items);
-                        *proj_val = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
-                    } else if let Some(proj_obj) = proj_val.as_object_mut() {
-                        let mut counts = InboxTierCounts::default();
-                        if let Some(items_arr) =
-                            proj_obj.get_mut("items").and_then(Value::as_array_mut)
-                        {
-                            items_arr.retain(|item| {
-                                match item.get("project_slug").and_then(Value::as_str) {
-                                    Some(proj) => allowed.contains(&ProjectSlug::from(proj)),
-                                    None => item
-                                        .get("swarm_id")
-                                        .and_then(Value::as_str)
-                                        .is_some_and(|sw| allowed_swarms.contains(sw)),
-                                }
-                            });
-                            for item in items_arr.iter() {
-                                if let Some(tier_str) = item.get("tier").and_then(Value::as_str)
-                                    && let Ok(tier) = tier_str.parse::<InboxTier>()
-                                {
-                                    counts.increment(tier);
-                                }
+                                .is_some_and(|sw| allowed_swarms.contains(sw));
+                            let by_scope = if by_swarm {
+                                true
+                            } else if let Some(sc_str) = sc
+                                && let Ok(parsed_sc) = ScopeId::new(sc_str)
+                            {
+                                self.scope_project_for(&parsed_sc)
+                                    .await
+                                    .is_some_and(|slug| allowed.contains(&slug))
+                            } else {
+                                false
+                            };
+                            if !by_scope {
+                                continue;
                             }
                         }
-                        proj_obj.insert(
-                            "counts".to_owned(),
-                            serde_json::to_value(counts).unwrap_or(Value::Null),
-                        );
-                    } else {
-                        *proj_val = Value::Null;
+                        kept.push(item);
                     }
-                }
-                if let Some(obj) = value.as_object_mut() {
-                    obj.insert("pending_count".to_owned(), json!(pending_count));
-                    obj.insert("open_cards_count".to_owned(), json!(open_cards_count));
-                    obj.insert(
-                        "open_decisions_count".to_owned(),
-                        json!(open_decisions_count),
-                    );
-                    obj.insert("open_alerts_count".to_owned(), json!(open_alerts_count));
-                    if obj.contains_key("count") {
-                        obj.insert("count".to_owned(), json!(items_count));
-                    }
-                    if obj.contains_key("total_count") {
-                        obj.insert("total_count".to_owned(), json!(items_count));
-                    }
-                    obj.insert("items_count".to_owned(), json!(items_count));
-                    if let Some(tier_obj) =
-                        obj.get_mut("tier_counts").and_then(Value::as_object_mut)
-                    {
-                        for (tier_key, count_val) in tier_obj.iter_mut() {
-                            let updated = recomputed_tiers.get(tier_key).copied().unwrap_or(0);
-                            *count_val = json!(updated);
-                        }
-                        for (tier_key, count) in recomputed_tiers {
-                            tier_obj.entry(tier_key).or_insert_with(|| json!(count));
-                        }
+                    *arr = kept;
+                    let count = arr.len();
+                    let open_count = arr
+                        .iter()
+                        .filter(|item| item.get("state").and_then(Value::as_str) == Some("open"))
+                        .count();
+                    if let Some(obj) = value.as_object_mut() {
+                        obj.insert("count".to_owned(), json!(count));
+                        obj.insert("open_count".to_owned(), json!(open_count));
                     }
                 }
             }
-            DaemonRpcMethod::TelemetryStatus => {
+            RpcResponseFilter::InboxProjection => {
+                self.filter_inbox_response(value, &ctx, policy).await;
+            }
+            RpcResponseFilter::TelemetryStatus => {
+                if policy.allowed_projects.is_none()
+                    && (!policy.redact_sealed || ctx.sealed.is_empty())
+                {
+                    return;
+                }
                 if let Some(status_obj) = value.get_mut("status").and_then(Value::as_object_mut) {
                     let mut scoped_projects: Vec<ProjectSlug> = Vec::new();
                     if let Some(policies) = status_obj
                         .get_mut("project_policies")
                         .and_then(Value::as_object_mut)
                     {
-                        policies
-                            .retain(|slug, _| allowed.contains(&ProjectSlug::from(slug.as_str())));
+                        policies.retain(|slug, _| {
+                            let parsed = ProjectSlug::from(slug.as_str());
+                            if policy.redact_sealed && ctx.sealed.contains(&parsed) {
+                                return false;
+                            }
+                            policy
+                                .allowed_projects
+                                .is_none_or(|allowed| allowed.contains(&parsed))
+                        });
                         scoped_projects = policies
                             .keys()
                             .map(|k| ProjectSlug::from(k.as_str()))
@@ -4521,27 +3810,688 @@ impl DaemonState {
                     status_obj.insert("in_flight_reflectors".to_owned(), json!(0));
                 }
             }
-            DaemonRpcMethod::TelemetrySessions => {
+            RpcResponseFilter::TelemetrySessions => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
-                        item.get("project")
+                        let proj = item
+                            .get("project")
                             .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                            .and_then(|s| ProjectSlug::parse(s).ok());
+                        if policy.redact_sealed
+                            && proj.as_ref().is_some_and(|p| ctx.sealed.contains(p))
+                        {
+                            return false;
+                        }
+                        policy.allowed_projects.is_none_or(|allowed| {
+                            proj.as_ref().is_some_and(|p| allowed.contains(p))
+                        })
                     });
                 }
             }
-
-            DaemonRpcMethod::MeshBudgetSummary => {
+            RpcResponseFilter::BudgetSummary => {
                 if let Some(arr) = value.get_mut("budgets").and_then(Value::as_array_mut) {
                     arr.retain(|item| {
-                        item.get("project")
+                        let proj = item
+                            .get("project")
                             .and_then(Value::as_str)
-                            .is_some_and(|s| allowed.contains(&ProjectSlug::from(s)))
+                            .and_then(|s| ProjectSlug::parse(s).ok());
+                        if policy.redact_sealed
+                            && proj.as_ref().is_some_and(|p| ctx.sealed.contains(p))
+                        {
+                            return false;
+                        }
+                        policy.allowed_projects.is_none_or(|allowed| {
+                            proj.as_ref().is_some_and(|p| allowed.contains(p))
+                        })
                     });
                 }
             }
-            _ => {}
         }
+    }
+
+    async fn keep_inbox_json_item(
+        &self,
+        item: &Value,
+        project_key: &str,
+        ctx: &RedactionCtx,
+        policy: &ResponseFilterPolicy<'_>,
+        allowed_swarms: &BTreeSet<String>,
+    ) -> bool {
+        let proj = item
+            .get(project_key)
+            .or_else(|| item.get("project"))
+            .or_else(|| item.get("project_slug"))
+            .and_then(Value::as_str)
+            .and_then(|s| ProjectSlug::parse(s).ok());
+        let swarm_str = item.get("swarm_id").and_then(Value::as_str);
+        let scope_str = item.get("scope_id").and_then(Value::as_str);
+        let from_str = item.get("from").and_then(Value::as_str);
+
+        if policy.redact_cos
+            && (scope_str.is_some_and(|s| ctx.is_cos_scope_str(s))
+                || swarm_str.is_some_and(|s| ctx.is_cos_scope_str(s))
+                || from_str.is_some_and(|f| is_cos_agent_id(f) || ctx.is_cos_scope_str(f)))
+        {
+            return false;
+        }
+        if policy.redact_sealed {
+            if proj.as_ref().is_some_and(|p| ctx.sealed.contains(p)) {
+                return false;
+            }
+            if swarm_str.is_some_and(|id| ctx.sealed_swarms.contains(&SwarmId::from(id))) {
+                return false;
+            }
+            if !ctx.sealed.is_empty()
+                && let Some(sc_str) = scope_str
+                && let Ok(parsed_sc) = ScopeId::new(sc_str)
+                && self.is_scope_in_sealed_project(&parsed_sc).await
+            {
+                return false;
+            }
+        }
+        if let Some(allowed) = policy.allowed_projects {
+            if let Some(p) = proj {
+                return allowed.contains(&p);
+            }
+            if swarm_str.is_some_and(|sw| allowed_swarms.contains(sw)) {
+                return true;
+            }
+            if let Some(sc_str) = scope_str
+                && let Ok(parsed_sc) = ScopeId::new(sc_str)
+            {
+                return self
+                    .scope_project_for(&parsed_sc)
+                    .await
+                    .is_some_and(|slug| allowed.contains(&slug));
+            }
+            return false;
+        }
+        true
+    }
+
+    async fn filter_inbox_response(
+        &self,
+        value: &mut Value,
+        ctx: &RedactionCtx,
+        policy: &ResponseFilterPolicy<'_>,
+    ) {
+        let allowed_swarms = match policy.allowed_projects {
+            Some(allowed) => self.allowed_swarm_id_strings(allowed).await,
+            None => BTreeSet::new(),
+        };
+
+        let mut pending_count = 0usize;
+        if let Some(arr) = value.get_mut("approvals").and_then(Value::as_array_mut) {
+            arr.retain(|item| {
+                let proj = item
+                    .get("project")
+                    .and_then(Value::as_str)
+                    .and_then(|s| ProjectSlug::parse(s).ok());
+                if policy.redact_sealed && proj.as_ref().is_some_and(|p| ctx.sealed.contains(p)) {
+                    return false;
+                }
+                policy
+                    .allowed_projects
+                    .is_none_or(|allowed| proj.as_ref().is_some_and(|p| allowed.contains(p)))
+            });
+            pending_count = arr
+                .iter()
+                .filter(|item| item.get("status").and_then(Value::as_str) == Some("pending"))
+                .count();
+        }
+        let mut open_cards_count = 0usize;
+        if let Some(arr) = value.get_mut("open_cards").and_then(Value::as_array_mut) {
+            let mut kept = Vec::with_capacity(arr.len());
+            for item in arr.drain(..) {
+                if self
+                    .keep_inbox_json_item(&item, "project", ctx, policy, &allowed_swarms)
+                    .await
+                {
+                    kept.push(item);
+                }
+            }
+            *arr = kept;
+            open_cards_count = arr.len();
+        }
+        let mut open_decisions_count = 0usize;
+        let mut open_alerts_count = 0usize;
+        let mut items_count = 0usize;
+        let mut recomputed_tiers: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(arr) = value.get_mut("items").and_then(Value::as_array_mut) {
+            let mut kept = Vec::with_capacity(arr.len());
+            for item in arr.drain(..) {
+                if self
+                    .keep_inbox_json_item(&item, "project", ctx, policy, &allowed_swarms)
+                    .await
+                {
+                    kept.push(item);
+                }
+            }
+            *arr = kept;
+            items_count = arr.len();
+            for item in arr.iter() {
+                match item.get("kind").and_then(Value::as_str) {
+                    Some("decision_request") => open_decisions_count += 1,
+                    Some("alert") => open_alerts_count += 1,
+                    _ => {}
+                }
+                if let Some(tier) = item.get("tier").and_then(Value::as_str) {
+                    *recomputed_tiers.entry(tier.to_owned()).or_insert(0) += 1;
+                }
+            }
+        }
+        if let Some(proj_val) = value.get_mut("projection") {
+            if let Ok(mut snapshot) =
+                serde_json::from_value::<InboxProjectionSnapshot>(proj_val.clone())
+            {
+                let mut kept = Vec::with_capacity(snapshot.items.len());
+                for item in snapshot.items.drain(..) {
+                    if policy.redact_cos
+                        && (item
+                            .scope_id
+                            .as_ref()
+                            .is_some_and(|sc| ctx.is_cos_scope_str(sc.as_str()))
+                            || item
+                                .swarm_id
+                                .as_ref()
+                                .is_some_and(|sw| ctx.is_cos_scope_str(sw.as_str()))
+                            || item
+                                .from
+                                .as_deref()
+                                .is_some_and(|f| is_cos_agent_id(f) || ctx.is_cos_scope_str(f)))
+                    {
+                        continue;
+                    }
+                    if policy.redact_sealed {
+                        if item
+                            .project_slug
+                            .as_ref()
+                            .is_some_and(|p| ctx.sealed.contains(p))
+                        {
+                            continue;
+                        }
+                        if item
+                            .swarm_id
+                            .as_ref()
+                            .is_some_and(|sw| ctx.sealed_swarms.contains(sw))
+                        {
+                            continue;
+                        }
+                        if !ctx.sealed.is_empty()
+                            && let Some(ref sc) = item.scope_id
+                            && self.is_scope_in_sealed_project(sc).await
+                        {
+                            continue;
+                        }
+                    }
+                    if let Some(allowed) = policy.allowed_projects {
+                        let ok = if let Some(ref proj) = item.project_slug {
+                            allowed.contains(proj)
+                        } else if item
+                            .swarm_id
+                            .as_ref()
+                            .is_some_and(|sw| allowed_swarms.contains(sw.as_str()))
+                        {
+                            true
+                        } else if let Some(ref sc) = item.scope_id {
+                            self.scope_project_for(sc)
+                                .await
+                                .is_some_and(|slug| allowed.contains(&slug))
+                        } else {
+                            false
+                        };
+                        if !ok {
+                            continue;
+                        }
+                    }
+                    kept.push(item);
+                }
+                snapshot.items = kept;
+                snapshot.counts = InboxTierCounts::from_items(&snapshot.items);
+                *proj_val = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
+            } else if let Some(proj_obj) = proj_val.as_object_mut() {
+                let mut counts = InboxTierCounts::default();
+                if let Some(items_arr) = proj_obj.get_mut("items").and_then(Value::as_array_mut) {
+                    let mut kept = Vec::with_capacity(items_arr.len());
+                    for item in items_arr.drain(..) {
+                        if self
+                            .keep_inbox_json_item(
+                                &item,
+                                "project_slug",
+                                ctx,
+                                policy,
+                                &allowed_swarms,
+                            )
+                            .await
+                        {
+                            kept.push(item);
+                        }
+                    }
+                    *items_arr = kept;
+                    for item in items_arr.iter() {
+                        if let Some(tier_str) = item.get("tier").and_then(Value::as_str)
+                            && let Ok(tier) = tier_str.parse::<InboxTier>()
+                        {
+                            counts.increment(tier);
+                        }
+                    }
+                }
+                proj_obj.insert(
+                    "counts".to_owned(),
+                    serde_json::to_value(counts).unwrap_or(Value::Null),
+                );
+            } else {
+                *proj_val = Value::Null;
+            }
+        }
+        if (policy.allowed_projects.is_some() || policy.redact_sealed || policy.redact_cos)
+            && let Some(obj) = value.as_object_mut()
+        {
+            obj.insert("pending_count".to_owned(), json!(pending_count));
+            obj.insert("open_cards_count".to_owned(), json!(open_cards_count));
+            obj.insert(
+                "open_decisions_count".to_owned(),
+                json!(open_decisions_count),
+            );
+            obj.insert("open_alerts_count".to_owned(), json!(open_alerts_count));
+            if obj.contains_key("count") {
+                obj.insert("count".to_owned(), json!(items_count));
+            }
+            if obj.contains_key("total_count") {
+                obj.insert("total_count".to_owned(), json!(items_count));
+            }
+            obj.insert("items_count".to_owned(), json!(items_count));
+            if let Some(tier_obj) = obj.get_mut("tier_counts").and_then(Value::as_object_mut) {
+                for (tier_key, count_val) in tier_obj.iter_mut() {
+                    let updated = recomputed_tiers.get(tier_key).copied().unwrap_or(0);
+                    *count_val = json!(updated);
+                }
+                for (tier_key, count) in recomputed_tiers {
+                    tier_obj.entry(tier_key).or_insert_with(|| json!(count));
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn enforce_scoped_read_precheck(
+        &self,
+        tier: NodeTrustTier,
+        method: DaemonRpcMethod,
+        params: &Value,
+        allowed: &BTreeSet<ProjectSlug>,
+    ) -> Result<(), RpcError> {
+        let deny = |msg: String| mesh_rpc_error(MeshErrorKind::AuthDenied, msg);
+        let spec = method.spec();
+        if spec.access != RpcAccessClass::ScopedRead {
+            return Err(deny(format!(
+                "{tier} peer is not authorized for '{}'",
+                spec.name
+            )));
+        }
+        match spec.scope_extractor {
+            RpcScopeExtractor::None => Ok(()),
+            RpcScopeExtractor::ProjectParam => {
+                let slug_str = params.get("slug").and_then(Value::as_str).ok_or_else(|| {
+                    RpcError::new(
+                        RpcError::INVALID_PARAMS,
+                        format!("{} requires string 'slug'", spec.name),
+                    )
+                })?;
+                let slug = ProjectSlug::parse(slug_str)
+                    .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                if !allowed.contains(&slug) {
+                    return Err(deny(format!(
+                        "{tier} peer is not authorized for project '{slug}'"
+                    )));
+                }
+                Ok(())
+            }
+            RpcScopeExtractor::OptionalProjectFilter => {
+                check_optional_project_param(params, spec.name, tier, allowed)?;
+                if let Some(swarm_val) = params.get("swarm_id")
+                    && !swarm_val.is_null()
+                {
+                    let swarm_id_str = swarm_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'swarm_id' must be a string", spec.name),
+                        )
+                    })?;
+                    validate_id_slug("swarm_id", swarm_id_str)?;
+                    let swarm_id = SwarmId::from(swarm_id_str);
+                    match self.swarm_project_for(&swarm_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(deny(format!(
+                                "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                            )));
+                        }
+                    }
+                }
+                if let Some(sid_val) = params.get("session_id")
+                    && !sid_val.is_null()
+                {
+                    let sid_str = sid_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'session_id' must be a string", spec.name),
+                        )
+                    })?;
+                    validate_id_slug("session_id", sid_str)?;
+                    let sid = SessionId::from(sid_str);
+                    if !self.is_session_in_allowed_projects(&sid, allowed).await {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized for session '{sid}'"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            RpcScopeExtractor::SwarmId => {
+                let swarm_id_str =
+                    params
+                        .get("swarm_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                format!(
+                                    "{} requires string 'swarm_id' for scoped {tier} peer",
+                                    spec.name
+                                ),
+                            )
+                        })?;
+                validate_id_slug("swarm_id", swarm_id_str)?;
+                let swarm_id = SwarmId::from(swarm_id_str);
+                match self.swarm_project_for(&swarm_id).await {
+                    Some(slug) if allowed.contains(&slug) => Ok(()),
+                    _ => Err(deny(format!(
+                        "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                    ))),
+                }
+            }
+            RpcScopeExtractor::CardScope => {
+                if method == DaemonRpcMethod::CardList {
+                    check_optional_project_param(params, spec.name, tier, allowed)?;
+                    if let Some(swarm_val) = params.get("swarm_id")
+                        && !swarm_val.is_null()
+                    {
+                        let swarm_id_str = swarm_val.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "card.list 'swarm_id' must be a string",
+                            )
+                        })?;
+                        validate_id_slug("swarm_id", swarm_id_str)?;
+                        let swarm_id = SwarmId::from(swarm_id_str);
+                        match self.swarm_project_for(&swarm_id).await {
+                            Some(slug) if allowed.contains(&slug) => {}
+                            _ => {
+                                return Err(deny(format!(
+                                    "{tier} peer is not authorized to read swarm '{swarm_id}'"
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(scope_val) = params.get("scope_id")
+                        && !scope_val.is_null()
+                    {
+                        let scope_str = scope_val.as_str().ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "card.list 'scope_id' must be a string",
+                            )
+                        })?;
+                        let scope_id = ScopeId::new(scope_str)
+                            .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                        match self.scope_project_for(&scope_id).await {
+                            Some(slug) if allowed.contains(&slug) => {}
+                            _ => {
+                                return Err(deny(format!(
+                                    "{tier} peer is not authorized to read scope '{scope_id}'"
+                                )));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let swarm_opt = params
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(SwarmId::from);
+                let scope_opt = params
+                    .get("scope_id")
+                    .and_then(Value::as_str)
+                    .map(|s| {
+                        ScopeId::new(s).map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))
+                    })
+                    .transpose()?;
+                let (scope_id, _) = crate::card_rpc::resolve_card_scope(swarm_opt, scope_opt)
+                    .map_err(|_| {
+                        deny(format!(
+                            "{} requires explicit string 'swarm_id' or 'scope_id' for scoped {tier} peer",
+                            spec.name
+                        ))
+                    })?;
+                match self.scope_project_for(&scope_id).await {
+                    Some(slug) if allowed.contains(&slug) => Ok(()),
+                    _ => Err(deny(format!(
+                        "{tier} peer is not authorized to read scope '{scope_id}'"
+                    ))),
+                }
+            }
+            RpcScopeExtractor::ArtifactScope => {
+                check_optional_project_param(params, spec.name, tier, allowed)?;
+                if let Some(scope_val) = params.get("scope_id")
+                    && !scope_val.is_null()
+                {
+                    let scope_str = scope_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'scope_id' must be a string", spec.name),
+                        )
+                    })?;
+                    let scope_id = ScopeId::new(scope_str)
+                        .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
+                    match self.scope_project_for(&scope_id).await {
+                        Some(slug) if allowed.contains(&slug) => {}
+                        _ => {
+                            return Err(deny(format!(
+                                "{tier} peer is not authorized to read artifacts in scope '{scope_id}'"
+                            )));
+                        }
+                    }
+                }
+                if let Some(sid_val) = params.get("session_id")
+                    && !sid_val.is_null()
+                {
+                    let sid_str = sid_val.as_str().ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} 'session_id' must be a string", spec.name),
+                        )
+                    })?;
+                    validate_id_slug("session_id", sid_str)?;
+                    let sid = SessionId::from(sid_str);
+                    if !self.is_session_in_allowed_projects(&sid, allowed).await {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized for session '{sid}'"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            RpcScopeExtractor::WorkspacePath => {
+                if matches!(
+                    method,
+                    DaemonRpcMethod::McpServers | DaemonRpcMethod::McpTools
+                ) {
+                    let ws = params
+                        .get("workspace_path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            deny(format!(
+                                "{} requires canonical 'workspace_path' inside an allowed project for scoped {tier} peer",
+                                spec.name
+                            ))
+                        })?;
+                    let _ = self
+                        .resolve_project_for_canonical_path(ws, Some(allowed))
+                        .await?;
+                    return Ok(());
+                }
+                let _ = self
+                    .require_file_root_project_param(params, tier, Some(allowed))
+                    .await?;
+                Ok(())
+            }
+            RpcScopeExtractor::AgentId => match method {
+                DaemonRpcMethod::AgentDigest => {
+                    check_optional_project_param(params, spec.name, tier, allowed)?;
+                    if let Some(target) = params.get("target").and_then(Value::as_str) {
+                        let _ = self
+                            .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                            .await?;
+                    }
+                    Ok(())
+                }
+                DaemonRpcMethod::AgentBranches => {
+                    let target = params
+                        .get("target")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "agent.branches requires string 'target'",
+                            )
+                        })?;
+                    let _ = self
+                        .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                        .await?;
+                    Ok(())
+                }
+                _ => {
+                    // `agent.get`
+                    let req_agent_id = params.get("agent_id").and_then(Value::as_str);
+                    let req_session_id = params.get("session_id").and_then(Value::as_str);
+                    let req_target = params.get("target").and_then(Value::as_str);
+                    if req_agent_id.is_none() && req_session_id.is_none() && req_target.is_none() {
+                        return Err(RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "agent.get requires string 'agent_id', 'session_id', or 'target'",
+                        ));
+                    }
+                    if let Some(target) = req_target {
+                        let _ = self
+                            .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                            .await?;
+                        return Ok(());
+                    }
+                    let agents = self.collect_all_agents().await?;
+                    let authorized = agents.into_iter().any(|agent| {
+                        req_agent_id.is_none_or(|id| agent.agent_id == id)
+                            && req_session_id.is_none_or(|sid| agent.session_id.as_str() == sid)
+                            && agent
+                                .project
+                                .as_ref()
+                                .is_some_and(|proj| allowed.contains(proj))
+                    });
+                    if !authorized {
+                        return Err(deny(format!(
+                            "{tier} peer is not authorized to read requested agent"
+                        )));
+                    }
+                    Ok(())
+                }
+            },
+            RpcScopeExtractor::SessionId => {
+                if method == DaemonRpcMethod::AgentHealth {
+                    if let Some(session_id_str) = params.get("session_id").and_then(Value::as_str) {
+                        validate_id_slug("session_id", session_id_str)?;
+                        let session_id = SessionId::from(session_id_str);
+                        if !self
+                            .is_session_in_allowed_projects(&session_id, allowed)
+                            .await
+                        {
+                            return Err(deny(format!(
+                                "{tier} peer is not authorized to read health for session '{session_id}'"
+                            )));
+                        }
+                    }
+                    return Ok(());
+                }
+                let session_id_str = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} requires string 'session_id'", spec.name),
+                        )
+                    })?;
+                validate_id_slug("session_id", session_id_str)?;
+                let session_id = SessionId::from(session_id_str);
+                if !self
+                    .is_session_in_allowed_projects(&session_id, allowed)
+                    .await
+                {
+                    return Err(deny(format!(
+                        "{tier} peer is not authorized to read session '{session_id}'"
+                    )));
+                }
+                Ok(())
+            }
+            RpcScopeExtractor::TaskId => {
+                let task_id_str =
+                    params
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| {
+                            RpcError::new(
+                                RpcError::INVALID_PARAMS,
+                                "task.status requires string 'task_id'",
+                            )
+                        })?;
+                let task_id = TaskId::from(task_id_str);
+                let session_id = self.task_session_id(&task_id).await.map_err(|_| {
+                    deny(format!(
+                        "{tier} peer is not authorized to read task '{task_id}'"
+                    ))
+                })?;
+                if !self
+                    .is_session_in_allowed_projects(&session_id, allowed)
+                    .await
+                {
+                    return Err(deny(format!(
+                        "{tier} peer is not authorized to read task '{task_id}'"
+                    )));
+                }
+                Ok(())
+            }
+            RpcScopeExtractor::ScheduleId
+            | RpcScopeExtractor::InboxTarget
+            | RpcScopeExtractor::CreateTarget => Err(deny(format!(
+                "{tier} peer is not authorized for '{}'",
+                spec.name
+            ))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn filter_scoped_read_result(
+        &self,
+        method: DaemonRpcMethod,
+        value: &mut Value,
+        allowed: &BTreeSet<ProjectSlug>,
+    ) {
+        let policy = ResponseFilterPolicy {
+            redact_cos: false,
+            redact_sealed: false,
+            allowed_projects: Some(allowed),
+        };
+        self.filter_and_redact_response(method.spec().response_filter, &policy, value)
+            .await;
     }
 
     async fn allowed_swarm_id_strings(&self, allowed: &BTreeSet<ProjectSlug>) -> BTreeSet<String> {
@@ -4561,6 +4511,20 @@ impl DaemonState {
         }
         out
     }
+}
+
+/// Heap-pin a future inside its own `#[inline(never)]` frame so unoptimized debug builds
+/// (`opt-level = 0`) never stack-allocate multiple sibling futures on `authorize_and_dispatch_rpc`'s
+/// stack frame.
+#[inline(never)]
+fn pin_boxed_fut<'a, T, Make, Fut>(
+    make: Make,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>
+where
+    Make: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = T> + Send + 'a,
+{
+    Box::pin(make())
 }
 
 fn evaluate_dev_server_inbound_policy(
@@ -4694,6 +4658,99 @@ fn check_optional_project_param(
     Ok(())
 }
 
+struct RedactionCtx {
+    cos_sids: BTreeSet<SessionId>,
+    sealed: BTreeSet<ProjectSlug>,
+    sealed_swarms: BTreeSet<SwarmId>,
+    sealed_sessions: BTreeSet<SessionId>,
+}
+
+impl RedactionCtx {
+    fn is_cos_sid(&self, s: &str) -> bool {
+        self.cos_sids.contains(&SessionId::from(s))
+    }
+
+    fn is_cos_scope_str(&self, s: &str) -> bool {
+        s == USER_AGENT_SCOPE_ID
+            || ScopeId::new(s).is_ok_and(|sc| is_cos_scope_id(&sc))
+            || self.is_cos_sid(s)
+    }
+
+    fn is_cos_session_item(&self, item: &Value) -> bool {
+        item.get("session_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| self.is_cos_sid(s))
+            || item
+                .get("agent_name")
+                .and_then(Value::as_str)
+                .is_some_and(is_cos_agent_id)
+    }
+
+    fn is_cos_agent_item(&self, item: &Value) -> bool {
+        item.get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(is_cos_agent_id)
+            || item
+                .get("session_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| self.is_cos_sid(s))
+    }
+}
+
+fn retain_projects_array(
+    value: &mut Value,
+    sealed: &BTreeSet<ProjectSlug>,
+    policy: &ResponseFilterPolicy<'_>,
+) {
+    let Some(arr) = value.get_mut("projects").and_then(Value::as_array_mut) else {
+        return;
+    };
+    arr.retain(|item| {
+        let slug = item
+            .get("slug")
+            .and_then(Value::as_str)
+            .and_then(|s| ProjectSlug::parse(s).ok());
+        if policy.redact_sealed && slug.as_ref().is_some_and(|s| sealed.contains(s)) {
+            return false;
+        }
+        policy
+            .allowed_projects
+            .is_none_or(|allowed| slug.as_ref().is_some_and(|s| allowed.contains(s)))
+    });
+}
+
+fn retain_swarms_array(
+    value: &mut Value,
+    sealed: &BTreeSet<ProjectSlug>,
+    sealed_swarms: &BTreeSet<SwarmId>,
+    policy: &ResponseFilterPolicy<'_>,
+) {
+    let Some(arr) = value.get_mut("swarms").and_then(Value::as_array_mut) else {
+        return;
+    };
+    arr.retain(|item| {
+        let proj = item
+            .get("project")
+            .and_then(Value::as_str)
+            .and_then(|s| ProjectSlug::parse(s).ok());
+        if policy.redact_sealed {
+            if proj.as_ref().is_some_and(|s| sealed.contains(s)) {
+                return false;
+            }
+            if item
+                .get("swarm_id")
+                .and_then(Value::as_str)
+                .is_some_and(|sw| sealed_swarms.contains(&SwarmId::from(sw)))
+            {
+                return false;
+            }
+        }
+        policy
+            .allowed_projects
+            .is_none_or(|allowed| proj.as_ref().is_some_and(|s| allowed.contains(s)))
+    });
+}
+
 fn agent_tree_node_item_fields(
     item: &Value,
 ) -> (
@@ -4714,53 +4771,45 @@ fn agent_tree_node_item_fields(
     (inner, id, sid, proj, privacy)
 }
 
-fn redact_sealed_agent_tree_nodes_array(
+fn filter_agent_tree_nodes_array(
     value: &mut Value,
-    sealed: &BTreeSet<ProjectSlug>,
-    sealed_sessions: &BTreeSet<SessionId>,
-) {
-    let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
-        return;
-    };
-    arr.retain(|item| {
-        let (_, _, sid, proj, privacy) = agent_tree_node_item_fields(item);
-        let is_sealed_privacy = privacy == Some("sealed");
-        let is_sealed_proj = proj
-            .and_then(|p| ProjectSlug::parse(p).ok())
-            .is_some_and(|slug| sealed.contains(&slug));
-        let is_sealed_sid = sid.is_some_and(|s| sealed_sessions.contains(&SessionId::from(s)));
-        !is_sealed_privacy && !is_sealed_proj && !is_sealed_sid
-    });
-    let total = arr.len();
-    if value.get("total_nodes").is_some()
-        && let Some(obj) = value.as_object_mut()
-    {
-        obj.insert("total_nodes".to_owned(), json!(total));
-    }
-}
-
-fn redact_cos_and_sealed_agent_tree_nodes_array(
-    value: &mut Value,
-    cos_sids: &BTreeSet<SessionId>,
-    sealed: &BTreeSet<ProjectSlug>,
-    sealed_sessions: &BTreeSet<SessionId>,
+    ctx: &RedactionCtx,
+    policy: &ResponseFilterPolicy<'_>,
 ) {
     let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
         return;
     };
     arr.retain(|item| {
         let (_, id, sid, proj, privacy) = agent_tree_node_item_fields(item);
-        let is_cos = id.is_some_and(|raw| {
-            raw == USER_AGENT_SCOPE_ID
-                || is_cos_agent_id(raw)
-                || ScopeId::new(raw).is_ok_and(|sc| is_cos_scope_id(&sc))
-        }) || sid.is_some_and(|s| cos_sids.contains(&SessionId::from(s)));
-        let is_private_or_sealed = matches!(privacy, Some("sealed" | "owner_private"));
-        let is_sealed_proj = proj
-            .and_then(|p| ProjectSlug::parse(p).ok())
-            .is_some_and(|slug| sealed.contains(&slug));
-        let is_sealed_sid = sid.is_some_and(|s| sealed_sessions.contains(&SessionId::from(s)));
-        !is_cos && !is_private_or_sealed && !is_sealed_proj && !is_sealed_sid
+        if policy.redact_cos {
+            let is_cos = id.is_some_and(|raw| {
+                raw == USER_AGENT_SCOPE_ID
+                    || is_cos_agent_id(raw)
+                    || ScopeId::new(raw).is_ok_and(|sc| is_cos_scope_id(&sc))
+            }) || sid.is_some_and(|s| ctx.is_cos_sid(s));
+            if is_cos || privacy == Some("owner_private") {
+                return false;
+            }
+        }
+        if policy.redact_sealed {
+            let is_sealed_privacy = privacy == Some("sealed");
+            let is_sealed_proj = proj
+                .and_then(|p| ProjectSlug::parse(p).ok())
+                .is_some_and(|slug| ctx.sealed.contains(&slug));
+            let is_sealed_sid =
+                sid.is_some_and(|s| ctx.sealed_sessions.contains(&SessionId::from(s)));
+            if is_sealed_privacy || is_sealed_proj || is_sealed_sid {
+                return false;
+            }
+        }
+        if let Some(allowed) = policy.allowed_projects
+            && !proj
+                .and_then(|p| ProjectSlug::parse(p).ok())
+                .is_some_and(|slug| allowed.contains(&slug))
+        {
+            return false;
+        }
+        true
     });
     let total = arr.len();
     if value.get("total_nodes").is_some()
@@ -4770,65 +4819,45 @@ fn redact_cos_and_sealed_agent_tree_nodes_array(
     }
 }
 
-fn filter_scoped_agent_tree_nodes_array(value: &mut Value, allowed: &BTreeSet<ProjectSlug>) {
-    let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
-        return;
-    };
-    arr.retain(|item| {
-        let (_, _, _, proj, _) = agent_tree_node_item_fields(item);
-        proj.and_then(|p| ProjectSlug::parse(p).ok())
-            .is_some_and(|slug| allowed.contains(&slug))
-    });
-    let total = arr.len();
-    if value.get("total_nodes").is_some()
-        && let Some(obj) = value.as_object_mut()
-    {
-        obj.insert("total_nodes".to_owned(), json!(total));
-    }
-}
-
-fn filter_scoped_tree_nodes(nodes: &mut Vec<Value>, allowed: &BTreeSet<ProjectSlug>) -> usize {
+fn filter_agent_tree_roots(
+    nodes: &mut Vec<Value>,
+    ctx: &RedactionCtx,
+    policy: &ResponseFilterPolicy<'_>,
+) -> usize {
     let mut kept = Vec::with_capacity(nodes.len());
     let mut total = 0usize;
     for mut node in std::mem::take(nodes) {
         let mut child_total = 0usize;
         if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            child_total = filter_scoped_tree_nodes(children, allowed);
+            child_total = filter_agent_tree_roots(children, ctx, policy);
         }
-        let self_allowed = node
-            .get("agent")
-            .and_then(|a| a.get("project"))
-            .and_then(Value::as_str)
-            .is_some_and(|slug| allowed.contains(&ProjectSlug::from(slug)));
-        if self_allowed {
-            total += 1 + child_total;
-            kept.push(node);
-        } else if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            total += child_total;
-            kept.extend(std::mem::take(children));
-        }
-    }
-    *nodes = kept;
-    total
-}
-
-fn redact_user_agent_tree_nodes(nodes: &mut Vec<Value>, cos_sids: &BTreeSet<SessionId>) -> usize {
-    let mut kept = Vec::with_capacity(nodes.len());
-    let mut total = 0usize;
-    for mut node in std::mem::take(nodes) {
-        let mut child_total = 0usize;
-        if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
-            child_total = redact_user_agent_tree_nodes(children, cos_sids);
-        }
-        let is_cos = node.get("agent").is_some_and(|a| {
-            a.get("agent_id")
-                .and_then(Value::as_str)
-                .is_some_and(is_cos_agent_id)
-                || a.get("session_id")
+        let agent = node.get("agent");
+        let drop_cos = policy.redact_cos
+            && agent.is_some_and(|a| {
+                a.get("agent_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|s| cos_sids.contains(&SessionId::from(s)))
+                    .is_some_and(is_cos_agent_id)
+                    || a.get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| ctx.is_cos_sid(s))
+            });
+        let drop_sealed = policy.redact_sealed
+            && agent.is_some_and(|a| {
+                a.get("project")
+                    .and_then(Value::as_str)
+                    .and_then(|p| ProjectSlug::parse(p).ok())
+                    .is_some_and(|slug| ctx.sealed.contains(&slug))
+                    || a.get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| ctx.sealed_sessions.contains(&SessionId::from(s)))
+            });
+        let drop_scope = policy.allowed_projects.is_some_and(|allowed| {
+            !agent
+                .and_then(|a| a.get("project"))
+                .and_then(Value::as_str)
+                .is_some_and(|slug| allowed.contains(&ProjectSlug::from(slug)))
         });
-        if !is_cos {
+        if !drop_cos && !drop_sealed && !drop_scope {
             total += 1 + child_total;
             kept.push(node);
         } else if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
@@ -4894,6 +4923,23 @@ mod mf7_authz_tests {
     use super::*;
     use crate::DaemonConfig;
 
+    struct StubTestModel;
+
+    #[async_trait::async_trait]
+    impl epsilon_core::ModelClient for StubTestModel {
+        async fn stream_turn(
+            &self,
+            _req: epsilon_core::ModelRequest,
+        ) -> epsilon_core::CoreResult<epsilon_core::ModelEventStream> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(
+                epsilon_core::ModelStreamEvent::Done {
+                    usage: None,
+                    finish_reason: Some("STOP".to_owned()),
+                },
+            )])))
+        }
+    }
+
     #[tokio::test]
     async fn mf7_agent_health_redacts_pinned_user_agent_and_salvage_rejects_escaped_worktree() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -4930,7 +4976,15 @@ mod mf7_authz_tests {
             ]
         });
         state
-            .redact_user_agent_from_scoped_read(DaemonRpcMethod::AgentHealth, &mut health_payload)
+            .filter_and_redact_response(
+                DaemonRpcMethod::AgentHealth.spec().response_filter,
+                &ResponseFilterPolicy {
+                    redact_cos: true,
+                    redact_sealed: true,
+                    allowed_projects: None,
+                },
+                &mut health_payload,
+            )
             .await;
         let sessions = health_payload["sessions"]
             .as_array()
@@ -5004,6 +5058,352 @@ mod mf7_authz_tests {
                 .await
                 .is_err(),
             "MF-7: cross-project worktree_path outside session workspace MUST be denied"
+        );
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn declarative_registry_closes_all_former_shadow_rpcs_and_validates_all_specs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cfg = DaemonConfig::for_home_dir(tmp.path());
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        // Initialize personal mesh so `verify_mesh_peer_live` reaches the `LocalOnly` PEP gate.
+        let init_resp = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(1),
+                method: "mesh.init".to_owned(),
+                params: json!({ "label": "local-test" }),
+            })
+            .await;
+        assert!(
+            matches!(init_resp.outcome, epsilon_proto::RpcOutcome::Ok(_)),
+            "mesh.init failed: {:?}",
+            init_resp.outcome
+        );
+
+        let now = state.clock().now_ms();
+        let remote_owner = RpcCallerContext::MeshPeer(VerifiedMeshPeer {
+            auth_node: AuthorizedNode {
+                peer_id: PeerId::from("remote-owner-test"),
+                cert_id: "cert-owner-test".to_owned(),
+                label: "remote-owner".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: Vec::new(),
+                issued_at_ms: now.saturating_sub(1_000),
+                expires_at_ms: now.saturating_add(600_000),
+                delegation_depth: 0,
+                enrolled_by_peer_id: None,
+                enrolled_by_cert_id: None,
+            },
+            hop_count: 0,
+            negotiated_protocol: 1,
+            remote_daemon_version: None,
+        });
+
+        // 1. Exhaustive round-trip & spec check across `DaemonRpcMethod::ALL`.
+        for &method in DaemonRpcMethod::ALL {
+            let name = method.as_method_name();
+            assert_eq!(DaemonRpcMethod::from_method_name(name), Some(method));
+            let spec = method.spec();
+            assert_eq!(spec.method, method);
+            assert_eq!(spec.name, name);
+            assert_eq!(spec.access, method.access_class());
+        }
+
+        // 2. All 7 former `try_dispatch_local_s2b_rpc` shadow RPCs + `policy.set` MUST fail closed
+        //    with `AuthDenied` (`-32040`) when invoked by a remote `OwnerDevice` mesh peer.
+        for local_only in [
+            "daemon.reload_config",
+            "daemon.configure_provider",
+            "wait.arm",
+            "wait.resume",
+            "wait.cancel",
+            "agent.set_disposition",
+            "swarm.spawn",
+            "policy.set",
+        ] {
+            let method = DaemonRpcMethod::from_method_name(local_only)
+                .unwrap_or_else(|| panic!("missing '{local_only}' from DaemonRpcMethod"));
+            assert_eq!(method.access_class(), RpcAccessClass::LocalOnly);
+
+            let resp = state
+                .handle_request_with_caller(
+                    &remote_owner,
+                    epsilon_proto::RpcRequest {
+                        id: epsilon_proto::RpcId::Number(10),
+                        method: local_only.to_owned(),
+                        params: json!({}),
+                    },
+                )
+                .await;
+            match resp.outcome {
+                epsilon_proto::RpcOutcome::Err(err) => {
+                    assert!(
+                        err.message.contains("local_only"),
+                        "expected local_only denial for '{local_only}', got: {err:?}"
+                    );
+                }
+                epsilon_proto::RpcOutcome::Ok(val) => {
+                    panic!("remote OwnerDevice MUST NOT invoke local_only '{local_only}': {val}");
+                }
+            }
+        }
+
+        // 3. Unknown method fails closed with METHOD_NOT_FOUND on both LocalUnix and MeshPeer.
+        for caller in [&RpcCallerContext::LocalUnix, &remote_owner] {
+            let resp = state
+                .handle_request_with_caller(
+                    caller,
+                    epsilon_proto::RpcRequest {
+                        id: epsilon_proto::RpcId::Number(99),
+                        method: "nonexistent.shadow_rpc".to_owned(),
+                        params: json!({}),
+                    },
+                )
+                .await;
+            match resp.outcome {
+                epsilon_proto::RpcOutcome::Err(err) => {
+                    assert_eq!(err.code, RpcError::METHOD_NOT_FOUND);
+                }
+                epsilon_proto::RpcOutcome::Ok(val) => {
+                    panic!("unknown RPC must fail closed: {val}");
+                }
+            }
+        }
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn telemetry_status_redacts_sealed_projects_for_unscoped_non_owner_and_global_cos() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alpha_dir = tmp.path().join("alpha");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+        std::fs::create_dir_all(&vault_dir).expect("mkdir vault");
+
+        let cfg = DaemonConfig::for_home_dir(tmp.path());
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        for (slug, dir, boundary) in [
+            ("alpha", &alpha_dir, None),
+            ("vault", &vault_dir, Some("sealed")),
+        ] {
+            let mut params = json!({
+                "slug": slug,
+                "repo_path": dir.to_str().unwrap(),
+            });
+            if let Some(b) = boundary {
+                params["cos"] = json!({
+                    "boundary": b,
+                    "replication_scope": "owner_devices_only",
+                });
+                params["inherit_global_mcp"] = json!(false);
+            }
+            let resp = state
+                .handle_request(epsilon_proto::RpcRequest {
+                    id: epsilon_proto::RpcId::Number(1),
+                    method: "project.create".to_owned(),
+                    params,
+                })
+                .await;
+            assert!(
+                matches!(resp.outcome, epsilon_proto::RpcOutcome::Ok(_)),
+                "project.create {slug} failed: {:?}",
+                resp.outcome
+            );
+        }
+
+        let mut payload = json!({
+            "status": {
+                "project_policies": {
+                    "alpha": { "enabled": true },
+                    "vault": { "enabled": true },
+                },
+                "total_unique_sessions_audited": 99,
+                "anomalous_sessions": 7,
+                "total_tool_errors": 15,
+                "total_repeated_failed_cmds": 4,
+                "total_sleep_calls": 2,
+                "avg_cache_hit_ratio": 0.9,
+                "in_flight_reflectors": 3,
+            }
+        });
+
+        let policy = ResponseFilterPolicy {
+            redact_cos: true,
+            redact_sealed: true,
+            allowed_projects: None,
+        };
+        state
+            .filter_and_redact_response(RpcResponseFilter::TelemetryStatus, &policy, &mut payload)
+            .await;
+
+        let policies = payload["status"]["project_policies"]
+            .as_object()
+            .expect("project_policies object");
+        assert!(policies.contains_key("alpha"), "standard project preserved");
+        assert!(
+            !policies.contains_key("vault"),
+            "[D58] Sealed project slug MUST be stripped from telemetry.status"
+        );
+        assert_eq!(
+            payload["status"]["total_unique_sessions_audited"],
+            json!(0),
+            "Sealed session totals MUST be recomputed from surviving non-Sealed projects"
+        );
+        assert_eq!(payload["status"]["anomalous_sessions"], json!(0));
+        assert_eq!(payload["status"]["in_flight_reflectors"], json!(0));
+
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inbox_projection_redacts_sealed_and_cos_items_and_recomputes_counts_for_unscoped_non_owner()
+     {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let alpha_dir = tmp.path().join("alpha");
+        let vault_dir = tmp.path().join("vault");
+        std::fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+        std::fs::create_dir_all(&vault_dir).expect("mkdir vault");
+
+        let cfg = DaemonConfig::for_home_dir(tmp.path())
+            .with_model(Arc::new(StubTestModel))
+            .with_enable_iroh_inbound_supervisor(false);
+        let (state, _rx) = DaemonState::initialize(cfg).await.expect("init daemon");
+
+        for (slug, dir, boundary) in [
+            ("alpha", &alpha_dir, None),
+            ("vault", &vault_dir, Some("sealed")),
+        ] {
+            let mut params = json!({
+                "slug": slug,
+                "repo_path": dir.to_str().unwrap(),
+            });
+            if let Some(b) = boundary {
+                params["cos"] = json!({
+                    "boundary": b,
+                    "replication_scope": "owner_devices_only",
+                });
+                params["inherit_global_mcp"] = json!(false);
+            }
+            let resp = state
+                .handle_request(epsilon_proto::RpcRequest {
+                    id: epsilon_proto::RpcId::Number(1),
+                    method: "project.create".to_owned(),
+                    params,
+                })
+                .await;
+            assert!(
+                matches!(resp.outcome, epsilon_proto::RpcOutcome::Ok(_)),
+                "project.create {slug} failed: {:?}",
+                resp.outcome
+            );
+        }
+
+        // Create a swarm inside the Sealed `vault` project so `scope_id` resolves via
+        // `is_scope_in_sealed_project` even when `project`/`swarm_id` fields are absent.
+        let sw_resp = state
+            .handle_request(epsilon_proto::RpcRequest {
+                id: epsilon_proto::RpcId::Number(2),
+                method: "swarm.create".to_owned(),
+                params: json!({
+                    "swarm_id": "vault-sw",
+                    "title": "Vault Swarm",
+                    "base_repo_path": vault_dir.to_str().unwrap(),
+                    "project": "vault",
+                }),
+            })
+            .await;
+        assert!(
+            matches!(sw_resp.outcome, epsilon_proto::RpcOutcome::Ok(_)),
+            "swarm.create vault-sw failed: {:?}",
+            sw_resp.outcome
+        );
+
+        let mut payload = json!({
+            "approvals": [
+                { "approval_id": "appr-sealed", "project": "vault", "status": "pending" },
+                { "approval_id": "appr-alpha", "project": "alpha", "status": "pending" },
+            ],
+            "open_cards": [
+                { "card_id": "c-sealed-scope", "scope_id": "vault-sw", "from": "worker-1" },
+                { "card_id": "c-cos-scope", "scope_id": "user-agent", "from": "worker-1" },
+                { "card_id": "c-cos-author", "scope_id": "alpha-sw", "project": "alpha", "from": "cos/alpha" },
+                { "card_id": "c-alpha-ok", "scope_id": "alpha-sw", "project": "alpha", "from": "worker-1" },
+            ],
+            "items": [
+                { "id": "i-sealed", "scope_id": "vault-sw", "kind": "decision_request", "tier": "needs_approval" },
+                { "id": "i-cos-scope", "scope_id": "user-agent", "kind": "alert", "tier": "alerts_and_updates" },
+                { "id": "i-cos-author", "project": "alpha", "from": "cos/alpha", "kind": "alert", "tier": "alerts_and_updates" },
+                { "id": "i-alpha-ok", "project": "alpha", "from": "worker-1", "kind": "decision_request", "tier": "needs_approval" },
+            ],
+            "projection": {
+                "items": [
+                    { "id": "p-sealed", "scope_id": "vault-sw", "title": "s", "tier": "needs_approval" },
+                    { "id": "p-cos-scope", "scope_id": "user-agent", "title": "u", "tier": "alerts_and_updates" },
+                    { "id": "p-cos-author", "project_slug": "alpha", "from": "cos/alpha", "title": "c", "tier": "alerts_and_updates" },
+                    { "id": "p-alpha-ok", "project_slug": "alpha", "from": "worker-1", "title": "ok", "tier": "needs_approval" },
+                ],
+                "counts": { "needs_approval": 2, "questions": 0, "alerts_and_updates": 2, "snoozed": 0, "resolved": 0 }
+            },
+            "pending_count": 2,
+            "open_cards_count": 4,
+            "open_decisions_count": 2,
+            "open_alerts_count": 2,
+            "count": 4,
+            "total_count": 4,
+            "items_count": 4,
+            "tier_counts": {
+                "needs_approval": 2,
+                "alerts_and_updates": 2,
+            }
+        });
+
+        let policy = ResponseFilterPolicy {
+            redact_cos: true,
+            redact_sealed: true,
+            allowed_projects: None,
+        };
+        state
+            .filter_and_redact_response(RpcResponseFilter::InboxProjection, &policy, &mut payload)
+            .await;
+
+        let approvals = payload["approvals"].as_array().expect("approvals");
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0]["approval_id"], json!("appr-alpha"));
+
+        let open_cards = payload["open_cards"].as_array().expect("open_cards");
+        assert_eq!(open_cards.len(), 1);
+        assert_eq!(open_cards[0]["card_id"], json!("c-alpha-ok"));
+
+        let items = payload["items"].as_array().expect("items");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], json!("i-alpha-ok"));
+
+        let proj_items = payload["projection"]["items"]
+            .as_array()
+            .expect("projection.items");
+        assert_eq!(proj_items.len(), 1);
+        assert_eq!(proj_items[0]["id"], json!("p-alpha-ok"));
+
+        // Zero Sealed existence oracle: every top-level & projection count must be recomputed.
+        assert_eq!(payload["pending_count"], json!(1));
+        assert_eq!(payload["open_cards_count"], json!(1));
+        assert_eq!(payload["open_decisions_count"], json!(1));
+        assert_eq!(payload["open_alerts_count"], json!(0));
+        assert_eq!(payload["count"], json!(1));
+        assert_eq!(payload["total_count"], json!(1));
+        assert_eq!(payload["items_count"], json!(1));
+        assert_eq!(payload["tier_counts"]["needs_approval"], json!(1));
+        assert_eq!(payload["tier_counts"]["alerts_and_updates"], json!(0));
+        assert_eq!(payload["projection"]["counts"]["needs_approval"], json!(1));
+        assert_eq!(
+            payload["projection"]["counts"]["alerts_and_updates"],
+            json!(0)
         );
 
         state.shutdown().await;

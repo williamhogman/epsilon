@@ -101,8 +101,9 @@ pub use mesh::{
     CosSummary, CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
     MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
     MeshRelaySummary, NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
-    ProjectSpendReport, RelayTunnelStatusSummary, RpcAccessClass, SignedNodeCert,
-    SignedPeerEndpointRecord, StreamScope, TransportPath, TunnelOpenResponse,
+    ProjectSpendReport, RelayTunnelStatusSummary, RpcAccessClass, RpcCosPolicy, RpcHopPolicy,
+    RpcMethodSpec, RpcMultiplayerScope, RpcResponseFilter, RpcScopeExtractor, RpcUaGuard,
+    SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath, TunnelOpenResponse,
     WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
 };
 pub use mesh_wire::is_strict_64_lower_hex;

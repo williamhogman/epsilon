@@ -4406,44 +4406,14 @@ impl DaemonState {
     /// Dispatch one validated JSON-RPC request fail-closed across the 5 orthogonal layers
     /// (`[D74]`, ADR 0020, `PR-05`, `PR-08`) as a trusted local Unix socket caller.
     pub async fn handle_request(self: &Arc<Self>, req: RpcRequest) -> RpcResponse {
-        // Local Slice 2B RPCs (kept disjoint from mesh.rs/mesh_authz.rs during Slice 2A/2B
-        // parallel landing; MF-8).
-        if let Some(res) = self
-            .try_dispatch_local_s2b_rpc(&req.method, req.params.clone())
-            .await
-        {
-            return match res {
-                Ok(val) => RpcResponse::ok(req.id, val),
-                Err(err) => RpcResponse::err(req.id, err),
-            };
-        }
         self.handle_request_with_caller(&RpcCallerContext::LocalUnix, req)
             .await
     }
 
-    pub(crate) async fn try_dispatch_local_s2b_rpc(
-        self: &Arc<Self>,
-        method: &str,
-        params: Value,
-    ) -> Option<Result<Value, RpcError>> {
-        match method {
-            "daemon.reload_config" => Some(self.rpc_daemon_reload_config(params).await),
-            "daemon.configure_provider" => Some(self.rpc_daemon_configure_provider(params).await),
-            "wait.arm" => Some(Box::pin(self.rpc_wait_arm(params)).await),
-            "wait.resume" => Some(Box::pin(self.rpc_wait_resume_rpc(params)).await),
-            "wait.cancel" => Some(Box::pin(self.rpc_wait_cancel_rpc(params)).await),
-            "agent.set_disposition" => {
-                Some(Box::pin(self.rpc_agent_set_disposition_rpc(params)).await)
-            }
-            "swarm.spawn" => Some(Box::pin(self.rpc_swarm_spawn(params)).await),
-            _ => None,
-        }
-    }
-
-    /// Exhaustive compile-time dispatcher for every [`DaemonRpcMethod`] variant (`SEC-01`,
-    /// ADR 0024).
+    /// Exhaustive compile-time direct enum dispatcher for every [`DaemonRpcMethod`] variant
+    /// (`SEC-01`, ADR 0024). Zero `&str` round-trips, zero shadow bypasses, zero catch-alls.
     ///
-    /// Each sub-dispatcher is heap-pinned via `Box::pin` so the async frame stays bounded even in
+    /// Large sub-handlers are heap-pinned via `Box::pin` so the async frame stays bounded even in
     /// unoptimized debug builds.
     pub(crate) fn dispatch_parsed_rpc_method<'a>(
         self: &'a Arc<Self>,
@@ -4454,362 +4424,155 @@ impl DaemonState {
         owner_project: Option<ProjectSlug>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>>
     {
-        Box::pin(async move {
-            let name = method.as_method_name();
-            match method {
-                DaemonRpcMethod::DaemonPing
-                | DaemonRpcMethod::DaemonInfo
-                | DaemonRpcMethod::DaemonDrain
-                | DaemonRpcMethod::LayersInfo => {
-                    Box::pin(self.dispatch_daemon_rpc(name, params)).await
-                }
-
-                DaemonRpcMethod::SessionCreate
-                | DaemonRpcMethod::SessionList
-                | DaemonRpcMethod::SessionOpen
-                | DaemonRpcMethod::SessionTree
-                | DaemonRpcMethod::SessionPrompt
-                | DaemonRpcMethod::SessionCancel
-                | DaemonRpcMethod::SessionSwitchBranch
-                | DaemonRpcMethod::SessionCompact
-                | DaemonRpcMethod::SessionPromote
-                | DaemonRpcMethod::SessionSetModel
-                | DaemonRpcMethod::SessionSetTools
-                | DaemonRpcMethod::AgentSpawn
-                | DaemonRpcMethod::AgentList
-                | DaemonRpcMethod::AgentGet
-                | DaemonRpcMethod::AgentTree
-                | DaemonRpcMethod::AgentSend
-                | DaemonRpcMethod::AgentDigest
-                | DaemonRpcMethod::AgentKill
-                | DaemonRpcMethod::AgentArchive
-                | DaemonRpcMethod::AgentMigrate
-                | DaemonRpcMethod::AgentModel
-                | DaemonRpcMethod::AgentBranches
-                | DaemonRpcMethod::AgentSwitchBranch
-                | DaemonRpcMethod::AgentCompact
-                | DaemonRpcMethod::AgentHealth
-                | DaemonRpcMethod::AgentForensics
-                | DaemonRpcMethod::AgentSnoozeGrace
-                | DaemonRpcMethod::AgentNudge
-                | DaemonRpcMethod::AgentUnstick
-                | DaemonRpcMethod::AgentSalvage
-                | DaemonRpcMethod::ProjectCreate
-                | DaemonRpcMethod::ProjectList
-                | DaemonRpcMethod::ProjectGet
-                | DaemonRpcMethod::ProjectUpdate
-                | DaemonRpcMethod::ProjectDelete
-                | DaemonRpcMethod::ProjectResolveSlug
-                | DaemonRpcMethod::UserAgentInit
-                | DaemonRpcMethod::UserAgentStatus
-                | DaemonRpcMethod::UserAgentMigrate
-                | DaemonRpcMethod::UserAgentPrompt
-                | DaemonRpcMethod::UserAgentFence
-                | DaemonRpcMethod::UserAgentBackupExport
-                | DaemonRpcMethod::UserAgentBackupApply
-                | DaemonRpcMethod::CosList
-                | DaemonRpcMethod::CosEnable
-                | DaemonRpcMethod::CosDisable
-                | DaemonRpcMethod::CosStatus
-                | DaemonRpcMethod::CosDigest
-                | DaemonRpcMethod::CosPrompt
-                | DaemonRpcMethod::CosMigrate
-                | DaemonRpcMethod::CosFence
-                | DaemonRpcMethod::CosBackupExport
-                | DaemonRpcMethod::CosBackupApply
-                | DaemonRpcMethod::ModelsList
-                | DaemonRpcMethod::McpServers
-                | DaemonRpcMethod::McpTools
-                | DaemonRpcMethod::McpCall
-                | DaemonRpcMethod::McpRestart
-                | DaemonRpcMethod::ComputeProviders
-                | DaemonRpcMethod::ComputeProvision
-                | DaemonRpcMethod::ComputeList
-                | DaemonRpcMethod::ComputeStatus
-                | DaemonRpcMethod::ComputeDestroy
-                | DaemonRpcMethod::TaskList
-                | DaemonRpcMethod::TaskStatus
-                | DaemonRpcMethod::TaskInput
-                | DaemonRpcMethod::TaskKill
-                | DaemonRpcMethod::TelemetrySessions
-                | DaemonRpcMethod::TelemetryStatus => {
-                    Box::pin(self.dispatch_execution_rpc(name, params)).await
-                }
-
-                DaemonRpcMethod::SwarmCreate
-                | DaemonRpcMethod::SwarmList
-                | DaemonRpcMethod::SwarmStatus
-                | DaemonRpcMethod::SwarmTree
-                | DaemonRpcMethod::SwarmAdd
-                | DaemonRpcMethod::SwarmModel
-                | DaemonRpcMethod::SwarmSetModel
-                | DaemonRpcMethod::SwarmKill
-                | DaemonRpcMethod::SwarmArchive
-                | DaemonRpcMethod::SwarmSyncConfigure
-                | DaemonRpcMethod::SwarmSyncPush
-                | DaemonRpcMethod::SwarmSyncPull
-                | DaemonRpcMethod::SwarmSyncStatus
-                | DaemonRpcMethod::BoardPost
-                | DaemonRpcMethod::BoardTail
-                | DaemonRpcMethod::BoardList
-                | DaemonRpcMethod::BoardResolve
-                | DaemonRpcMethod::BoardThreads
-                | DaemonRpcMethod::CardAsk
-                | DaemonRpcMethod::CardPost
-                | DaemonRpcMethod::CardRespond
-                | DaemonRpcMethod::CardResolve
-                | DaemonRpcMethod::CardCancel
-                | DaemonRpcMethod::CardTriage
-                | DaemonRpcMethod::CardList
-                | DaemonRpcMethod::CardShow
-                | DaemonRpcMethod::CardGet
-                | DaemonRpcMethod::ScheduleCreate
-                | DaemonRpcMethod::ScheduleList
-                | DaemonRpcMethod::ScheduleCancel => {
-                    Box::pin(self.dispatch_coordination_rpc(caller, name, params)).await
-                }
-
-                DaemonRpcMethod::TransferBegin => {
-                    self.rpc_transfer_begin_owned(params, owner_peer, owner_project)
-                        .await
-                }
-                DaemonRpcMethod::TransferChunk => {
-                    self.rpc_transfer_chunk_owned(params, owner_peer.as_ref())
-                        .await
-                }
-                DaemonRpcMethod::TransferAbort => {
-                    self.rpc_transfer_abort_owned(params, owner_peer.as_ref())
-                        .await
-                }
-
-                DaemonRpcMethod::ArtifactPublish => {
-                    Box::pin(self.rpc_artifact_publish(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactPutBegin => {
-                    Box::pin(self.rpc_artifact_put_begin(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactPutChunk => {
-                    Box::pin(self.rpc_artifact_put_chunk(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactStat => {
-                    Box::pin(self.rpc_artifact_stat(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactGet => {
-                    Box::pin(self.rpc_artifact_get(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactRead => {
-                    Box::pin(self.rpc_artifact_read(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactList => {
-                    Box::pin(self.rpc_artifact_list(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactPin => {
-                    Box::pin(self.rpc_artifact_pin(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactUnpin => {
-                    Box::pin(self.rpc_artifact_unpin(caller, params)).await
-                }
-                DaemonRpcMethod::ArtifactGc => Box::pin(self.rpc_artifact_gc(caller, params)).await,
-                DaemonRpcMethod::FileStat => Box::pin(self.rpc_file_stat(caller, params)).await,
-                DaemonRpcMethod::FileRead => Box::pin(self.rpc_file_read(caller, params)).await,
-                DaemonRpcMethod::FileDiff => Box::pin(self.rpc_file_diff(caller, params)).await,
-                DaemonRpcMethod::CardPromote => {
-                    Box::pin(self.rpc_card_promote(caller, params)).await
-                }
-                DaemonRpcMethod::CardCite => Box::pin(self.rpc_card_cite(caller, params)).await,
-
-                DaemonRpcMethod::TransferGet
-                | DaemonRpcMethod::GitBundleApply
-                | DaemonRpcMethod::GitBundleCreate
-                | DaemonRpcMethod::GitBundleCleanup
-                | DaemonRpcMethod::MeshBusId
-                | DaemonRpcMethod::MeshInit
-                | DaemonRpcMethod::MeshStatus
-                | DaemonRpcMethod::MeshInvite
-                | DaemonRpcMethod::MeshJoin
-                | DaemonRpcMethod::MeshPair
-                | DaemonRpcMethod::MeshPairStart
-                | DaemonRpcMethod::MeshPairStatus
-                | DaemonRpcMethod::MeshPairConfirm
-                | DaemonRpcMethod::MeshPairCancel
-                | DaemonRpcMethod::MeshPairJoin
-                | DaemonRpcMethod::MeshRelayGet
-                | DaemonRpcMethod::MeshRelaySet
-                | DaemonRpcMethod::MeshRelayClear
-                | DaemonRpcMethod::MeshList
-                | DaemonRpcMethod::MeshRevoke
-                | DaemonRpcMethod::MeshCaExport
-                | DaemonRpcMethod::MeshRendezvousConfigure
-                | DaemonRpcMethod::MeshRendezvousStatus
-                | DaemonRpcMethod::MeshRendezvousResolveContact
-                | DaemonRpcMethod::MeshRendezvousDrainNotes
-                | DaemonRpcMethod::MeshGatewayProxy
-                | DaemonRpcMethod::MeshGatewaySnapshot
-                | DaemonRpcMethod::MeshBudgetSummary
-                | DaemonRpcMethod::MeshNodeSummary => {
-                    Box::pin(self.dispatch_transport_rpc(name, params)).await
-                }
-                DaemonRpcMethod::MeshWebauthnEnroll => {
-                    Box::pin(self.rpc_mesh_webauthn_enroll(caller, params)).await
-                }
-
-                DaemonRpcMethod::PolicyGet
-                | DaemonRpcMethod::PolicySet
-                | DaemonRpcMethod::InboxList
-                | DaemonRpcMethod::InboxTriage
-                | DaemonRpcMethod::InboxRespond
-                | DaemonRpcMethod::InboxApprove
-                | DaemonRpcMethod::InboxApproveSigned
-                | DaemonRpcMethod::InboxPairingUri
-                | DaemonRpcMethod::InboxDeny => {
-                    Box::pin(self.dispatch_governance_view_rpc(caller, name, params)).await
-                }
-
-                DaemonRpcMethod::MeshTunnelOpen => Err(RpcError::new(
-                    RpcError::INVALID_REQUEST,
-                    "mesh.tunnel.open must be invoked directly on a local streaming daemon socket",
-                )),
-                DaemonRpcMethod::EventsSubscribe => Err(RpcError::new(
-                    RpcError::INVALID_REQUEST,
-                    "events.subscribe must be invoked over a streaming RPC connection",
-                )),
-            }
-        })
-    }
-
-    async fn dispatch_daemon_rpc(
-        self: &Arc<Self>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        match method {
-            "daemon.ping" => self.rpc_daemon_ping(params).await,
-            "daemon.info" => self.rpc_daemon_info_with_shims(params).await,
-            "daemon.reload_config" => self.rpc_daemon_reload_config(params).await,
-            "daemon.drain" => self.rpc_daemon_drain(params).await,
-            "layers.info" => self.rpc_layers_info(params).await,
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
+        /// Construct and heap-pin the selected RPC handler future inside a dedicated
+        /// `#[inline(never)]` frame so unoptimized debug builds (`opt-level = 0`) never sum all
+        /// 169 handler `Future` sizes onto `dispatch_parsed_rpc_method`'s stack frame.
+        #[inline(never)]
+        fn pin_rpc<'a, Make, Fut>(
+            make: Make,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, RpcError>> + Send + 'a>>
+        where
+            Make: FnOnce() -> Fut,
+            Fut: std::future::Future<Output = Result<Value, RpcError>> + Send + 'a,
+        {
+            Box::pin(make())
         }
-    }
 
-    async fn dispatch_execution_rpc(
-        self: &Arc<Self>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
         match method {
-            "session.create" => Box::pin(self.rpc_session_create(params)).await,
-            "session.list" => self.rpc_session_list(params).await,
-            "session.open" => Box::pin(self.rpc_session_open(params)).await,
-            "session.prompt" => Box::pin(self.rpc_session_prompt(params)).await,
-            "session.cancel" => self.rpc_session_cancel(params).await,
-            "session.tree" => self.rpc_session_tree(params).await,
-            "session.switch_branch" => self.rpc_session_switch_branch(params).await,
-            "session.compact" => Box::pin(self.rpc_session_compact(params)).await,
-            "session.promote" => Box::pin(self.rpc_session_promote(params)).await,
-            "session.set_model" => self.rpc_session_set_model(params).await,
-            "session.set_tools" => self.rpc_session_set_tools_alias(params).await,
-            "agent.list" => self.rpc_agent_list(params).await,
-            "agent.get" => self.rpc_agent_get(params).await,
-            "agent.tree" => self.rpc_agent_tree(params).await,
-            "agent.spawn" => Box::pin(self.rpc_agent_spawn(params)).await,
-            "agent.send" => Box::pin(self.rpc_agent_send(params)).await,
-            "agent.digest" => Box::pin(self.rpc_agent_digest(params)).await,
-            "agent.kill" => Box::pin(self.rpc_agent_kill(params)).await,
-            "agent.archive" => Box::pin(self.rpc_agent_archive(params)).await,
-            "agent.migrate" => Box::pin(self.rpc_agent_migrate(params)).await,
-            "agent.model" => Box::pin(self.rpc_agent_model(params)).await,
-            "agent.branches" => Box::pin(self.rpc_agent_branches(params)).await,
-            "agent.switch_branch" => Box::pin(self.rpc_agent_switch_branch(params)).await,
-            "agent.compact" => Box::pin(self.rpc_agent_compact(params)).await,
-            "agent.health" | "agent.forensics" | "agent.snooze_grace" | "agent.nudge"
-            | "agent.unstick" | "agent.salvage" => {
-                crate::liveness::rpc::dispatch_liveness_rpc(self, method, params).await
+            // --- Daemon & Layers ---
+            DaemonRpcMethod::DaemonPing => pin_rpc(|| self.rpc_daemon_ping(params)),
+            DaemonRpcMethod::DaemonInfo => pin_rpc(|| self.rpc_daemon_info_with_shims(params)),
+            DaemonRpcMethod::DaemonDrain => pin_rpc(|| self.rpc_daemon_drain(params)),
+            DaemonRpcMethod::DaemonReloadConfig => {
+                pin_rpc(|| self.rpc_daemon_reload_config(params))
             }
-            "agent.set_disposition" => Box::pin(self.rpc_agent_set_disposition_rpc(params)).await,
-            "wait.arm" => Box::pin(self.rpc_wait_arm(params)).await,
-            "wait.resume" => Box::pin(self.rpc_wait_resume_rpc(params)).await,
-            "wait.cancel" => Box::pin(self.rpc_wait_cancel_rpc(params)).await,
-            "models.list" => self.rpc_models_list(params).await,
-            "task.list" => self.rpc_task_list(params).await,
-            "task.status" => self.rpc_task_status(params).await,
-            "task.input" => self.rpc_task_input(params).await,
-            "task.kill" => self.rpc_task_kill(params).await,
-            "project.create" => self.rpc_project_create(params).await,
-            "project.list" => self.rpc_project_list(params).await,
-            "project.get" => self.rpc_project_get(params).await,
-            "project.update" => self.rpc_project_update(params).await,
-            "project.delete" => self.rpc_project_delete(params).await,
-            "project.resolve_slug" => self.rpc_project_resolve_slug(params).await,
-            "user_agent.init" => self.rpc_user_agent_init(params).await,
-            "user_agent.status" => self.rpc_user_agent_status(params).await,
-            "user_agent.migrate" => Box::pin(self.rpc_user_agent_migrate(params)).await,
-            "user_agent.prompt" => Box::pin(self.rpc_user_agent_prompt(params)).await,
-            "user_agent.fence" => self.rpc_user_agent_fence(params).await,
-            "user_agent.backup.export" => self.rpc_user_agent_backup_export(params).await,
-            "user_agent.backup.apply" => self.rpc_user_agent_backup_apply(params).await,
-            "cos.list" => self.rpc_cos_list(params).await,
-            "cos.enable" => self.rpc_cos_enable(params).await,
-            "cos.disable" => self.rpc_cos_disable(params).await,
-            "cos.status" => self.rpc_cos_status(params).await,
-            "cos.digest" => self.rpc_cos_digest(params).await,
-            "cos.prompt" => Box::pin(self.rpc_cos_prompt(params)).await,
-            "cos.migrate" => Box::pin(self.rpc_cos_migrate(params)).await,
-            "cos.fence" => self.rpc_cos_fence(params).await,
-            "cos.backup.export" => self.rpc_cos_backup_export(params).await,
-            "cos.backup.apply" => self.rpc_cos_backup_apply(params).await,
-            "mcp.servers" => self.rpc_mcp_servers(params).await,
-            "mcp.tools" => self.rpc_mcp_tools(params).await,
-            "mcp.call" => self.rpc_mcp_call(params).await,
-            "mcp.restart" => self.rpc_mcp_restart(params).await,
-            "compute.providers" => self.rpc_compute_providers(params).await,
-            "compute.provision" => self.rpc_compute_provision(params).await,
-            "compute.list" => self.rpc_compute_list(params).await,
-            "compute.status" => self.rpc_compute_status(params).await,
-            "compute.destroy" => self.rpc_compute_destroy(params).await,
-            "telemetry.sessions" => self.rpc_telemetry_sessions(params).await,
-            "telemetry.status" => self.rpc_telemetry_status(params).await,
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
-        }
-    }
+            DaemonRpcMethod::DaemonConfigureProvider => {
+                pin_rpc(|| self.rpc_daemon_configure_provider(params))
+            }
+            DaemonRpcMethod::LayersInfo => pin_rpc(|| self.rpc_layers_info(params)),
 
-    async fn dispatch_coordination_rpc(
-        self: &Arc<Self>,
-        caller: &RpcCallerContext,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        match method {
-            "swarm.create" => Box::pin(self.rpc_swarm_create(params)).await,
-            "swarm.list" => self.rpc_swarm_list(params).await,
-            "swarm.status" => self.rpc_swarm_status(params).await,
-            "swarm.tree" => self.rpc_swarm_tree(params).await,
-            "swarm.add" => Box::pin(self.rpc_swarm_add(caller, params)).await,
-            "swarm.spawn" => Box::pin(self.rpc_swarm_add(caller, params)).await,
-            "swarm.model" | "swarm.set_model" => self.rpc_swarm_model(params).await,
-            "swarm.kill" => Box::pin(self.rpc_swarm_kill(caller, params)).await,
-            "swarm.archive" => self.rpc_swarm_archive(params).await,
-            "swarm.sync.configure" => self.rpc_swarm_sync_configure(params).await,
-            "swarm.sync.push" => Box::pin(self.rpc_swarm_sync_push(params)).await,
-            "swarm.sync.pull" => Box::pin(self.rpc_swarm_sync_pull(params)).await,
-            "swarm.sync.status" => self.rpc_swarm_sync_status(params).await,
-            "board.post" => Box::pin(self.rpc_board_post_v2(params)).await,
-            "board.tail" => self.rpc_board_tail(params).await,
-            "board.list" => self.rpc_board_list(params).await,
-            "board.resolve" => Box::pin(self.rpc_board_resolve(params)).await,
-            "board.threads" => self.rpc_board_threads(params).await,
-            "card.ask" => Box::pin(self.rpc_card_ask(params)).await,
-            "card.post" => Box::pin(self.rpc_card_post(params)).await,
-            "card.respond" => Box::pin(self.rpc_card_respond(caller, params)).await,
-            "card.resolve" => Box::pin(self.rpc_card_resolve(params)).await,
-            "card.cancel" => Box::pin(self.rpc_card_cancel(params)).await,
-            "card.triage" => {
+            // --- Sessions ---
+            DaemonRpcMethod::SessionCreate => pin_rpc(|| self.rpc_session_create(params)),
+            DaemonRpcMethod::SessionList => pin_rpc(|| self.rpc_session_list(params)),
+            DaemonRpcMethod::SessionOpen => pin_rpc(|| self.rpc_session_open(params)),
+            DaemonRpcMethod::SessionPrompt => pin_rpc(|| self.rpc_session_prompt(params)),
+            DaemonRpcMethod::SessionCancel => pin_rpc(|| self.rpc_session_cancel(params)),
+            DaemonRpcMethod::SessionTree => pin_rpc(|| self.rpc_session_tree(params)),
+            DaemonRpcMethod::SessionSwitchBranch => {
+                pin_rpc(|| self.rpc_session_switch_branch(params))
+            }
+            DaemonRpcMethod::SessionCompact => pin_rpc(|| self.rpc_session_compact(params)),
+            DaemonRpcMethod::SessionPromote => pin_rpc(|| self.rpc_session_promote(params)),
+            DaemonRpcMethod::SessionSetModel => pin_rpc(|| self.rpc_session_set_model(params)),
+            DaemonRpcMethod::SessionSetTools => {
+                pin_rpc(|| self.rpc_session_set_tools_alias(params))
+            }
+
+            // --- Agents & Liveness & Wait Barriers ---
+            DaemonRpcMethod::AgentList => pin_rpc(|| self.rpc_agent_list(params)),
+            DaemonRpcMethod::AgentGet => pin_rpc(|| self.rpc_agent_get(params)),
+            DaemonRpcMethod::AgentTree => pin_rpc(|| self.rpc_agent_tree(params)),
+            DaemonRpcMethod::AgentSpawn => pin_rpc(|| self.rpc_agent_spawn(params)),
+            DaemonRpcMethod::AgentSend => pin_rpc(|| self.rpc_agent_send(params)),
+            DaemonRpcMethod::AgentDigest => pin_rpc(|| self.rpc_agent_digest(params)),
+            DaemonRpcMethod::AgentKill => pin_rpc(|| self.rpc_agent_kill(params)),
+            DaemonRpcMethod::AgentArchive => pin_rpc(|| self.rpc_agent_archive(params)),
+            DaemonRpcMethod::AgentMigrate => pin_rpc(|| self.rpc_agent_migrate(params)),
+            DaemonRpcMethod::AgentModel => pin_rpc(|| self.rpc_agent_model(params)),
+            DaemonRpcMethod::AgentBranches => pin_rpc(|| self.rpc_agent_branches(params)),
+            DaemonRpcMethod::AgentSwitchBranch => pin_rpc(|| self.rpc_agent_switch_branch(params)),
+            DaemonRpcMethod::AgentCompact => pin_rpc(|| self.rpc_agent_compact(params)),
+            DaemonRpcMethod::AgentHealth
+            | DaemonRpcMethod::AgentForensics
+            | DaemonRpcMethod::AgentSnoozeGrace
+            | DaemonRpcMethod::AgentNudge
+            | DaemonRpcMethod::AgentUnstick
+            | DaemonRpcMethod::AgentSalvage => pin_rpc(|| {
+                crate::liveness::rpc::dispatch_liveness_rpc(self, method.as_method_name(), params)
+            }),
+            DaemonRpcMethod::AgentSetDisposition => {
+                pin_rpc(|| self.rpc_agent_set_disposition_rpc(params))
+            }
+            DaemonRpcMethod::WaitArm => pin_rpc(|| self.rpc_wait_arm(params)),
+            DaemonRpcMethod::WaitResume => pin_rpc(|| self.rpc_wait_resume_rpc(params)),
+            DaemonRpcMethod::WaitCancel => pin_rpc(|| self.rpc_wait_cancel_rpc(params)),
+
+            // --- Models, Tasks, Projects, UserAgent, CoS, MCP, Compute, Telemetry ---
+            DaemonRpcMethod::ModelsList => pin_rpc(|| self.rpc_models_list(params)),
+            DaemonRpcMethod::TaskList => pin_rpc(|| self.rpc_task_list(params)),
+            DaemonRpcMethod::TaskStatus => pin_rpc(|| self.rpc_task_status(params)),
+            DaemonRpcMethod::TaskInput => pin_rpc(|| self.rpc_task_input(params)),
+            DaemonRpcMethod::TaskKill => pin_rpc(|| self.rpc_task_kill(params)),
+            DaemonRpcMethod::ProjectCreate => pin_rpc(|| self.rpc_project_create(params)),
+            DaemonRpcMethod::ProjectList => pin_rpc(|| self.rpc_project_list(params)),
+            DaemonRpcMethod::ProjectGet => pin_rpc(|| self.rpc_project_get(params)),
+            DaemonRpcMethod::ProjectUpdate => pin_rpc(|| self.rpc_project_update(params)),
+            DaemonRpcMethod::ProjectDelete => pin_rpc(|| self.rpc_project_delete(params)),
+            DaemonRpcMethod::ProjectResolveSlug => {
+                pin_rpc(|| self.rpc_project_resolve_slug(params))
+            }
+            DaemonRpcMethod::UserAgentInit => pin_rpc(|| self.rpc_user_agent_init(params)),
+            DaemonRpcMethod::UserAgentStatus => pin_rpc(|| self.rpc_user_agent_status(params)),
+            DaemonRpcMethod::UserAgentMigrate => pin_rpc(|| self.rpc_user_agent_migrate(params)),
+            DaemonRpcMethod::UserAgentPrompt => pin_rpc(|| self.rpc_user_agent_prompt(params)),
+            DaemonRpcMethod::UserAgentFence => pin_rpc(|| self.rpc_user_agent_fence(params)),
+            DaemonRpcMethod::UserAgentBackupExport => {
+                pin_rpc(|| self.rpc_user_agent_backup_export(params))
+            }
+            DaemonRpcMethod::UserAgentBackupApply => {
+                pin_rpc(|| self.rpc_user_agent_backup_apply(params))
+            }
+            DaemonRpcMethod::CosList => pin_rpc(|| self.rpc_cos_list(params)),
+            DaemonRpcMethod::CosEnable => pin_rpc(|| self.rpc_cos_enable(params)),
+            DaemonRpcMethod::CosDisable => pin_rpc(|| self.rpc_cos_disable(params)),
+            DaemonRpcMethod::CosStatus => pin_rpc(|| self.rpc_cos_status(params)),
+            DaemonRpcMethod::CosDigest => pin_rpc(|| self.rpc_cos_digest(params)),
+            DaemonRpcMethod::CosPrompt => pin_rpc(|| self.rpc_cos_prompt(params)),
+            DaemonRpcMethod::CosMigrate => pin_rpc(|| self.rpc_cos_migrate(params)),
+            DaemonRpcMethod::CosFence => pin_rpc(|| self.rpc_cos_fence(params)),
+            DaemonRpcMethod::CosBackupExport => pin_rpc(|| self.rpc_cos_backup_export(params)),
+            DaemonRpcMethod::CosBackupApply => pin_rpc(|| self.rpc_cos_backup_apply(params)),
+            DaemonRpcMethod::McpServers => pin_rpc(|| self.rpc_mcp_servers(params)),
+            DaemonRpcMethod::McpTools => pin_rpc(|| self.rpc_mcp_tools(params)),
+            DaemonRpcMethod::McpCall => pin_rpc(|| self.rpc_mcp_call(params)),
+            DaemonRpcMethod::McpRestart => pin_rpc(|| self.rpc_mcp_restart(params)),
+            DaemonRpcMethod::ComputeProviders => pin_rpc(|| self.rpc_compute_providers(params)),
+            DaemonRpcMethod::ComputeProvision => pin_rpc(|| self.rpc_compute_provision(params)),
+            DaemonRpcMethod::ComputeList => pin_rpc(|| self.rpc_compute_list(params)),
+            DaemonRpcMethod::ComputeStatus => pin_rpc(|| self.rpc_compute_status(params)),
+            DaemonRpcMethod::ComputeDestroy => pin_rpc(|| self.rpc_compute_destroy(params)),
+            DaemonRpcMethod::TelemetrySessions => pin_rpc(|| self.rpc_telemetry_sessions(params)),
+            DaemonRpcMethod::TelemetryStatus => pin_rpc(|| self.rpc_telemetry_status(params)),
+
+            // --- Swarms, Board, Cards, Schedules ---
+            DaemonRpcMethod::SwarmCreate => pin_rpc(|| self.rpc_swarm_create(params)),
+            DaemonRpcMethod::SwarmList => pin_rpc(|| self.rpc_swarm_list(params)),
+            DaemonRpcMethod::SwarmStatus => pin_rpc(|| self.rpc_swarm_status(params)),
+            DaemonRpcMethod::SwarmTree => pin_rpc(|| self.rpc_swarm_tree(params)),
+            DaemonRpcMethod::SwarmAdd => pin_rpc(|| self.rpc_swarm_add(caller, params)),
+            DaemonRpcMethod::SwarmSpawn => pin_rpc(|| self.rpc_swarm_spawn(params)),
+            DaemonRpcMethod::SwarmModel | DaemonRpcMethod::SwarmSetModel => {
+                pin_rpc(|| self.rpc_swarm_model(params))
+            }
+            DaemonRpcMethod::SwarmKill => pin_rpc(|| self.rpc_swarm_kill(caller, params)),
+            DaemonRpcMethod::SwarmArchive => pin_rpc(|| self.rpc_swarm_archive(params)),
+            DaemonRpcMethod::SwarmSyncConfigure => {
+                pin_rpc(|| self.rpc_swarm_sync_configure(params))
+            }
+            DaemonRpcMethod::SwarmSyncPush => pin_rpc(|| self.rpc_swarm_sync_push(params)),
+            DaemonRpcMethod::SwarmSyncPull => pin_rpc(|| self.rpc_swarm_sync_pull(params)),
+            DaemonRpcMethod::SwarmSyncStatus => pin_rpc(|| self.rpc_swarm_sync_status(params)),
+            DaemonRpcMethod::BoardPost => pin_rpc(|| self.rpc_board_post_v2(params)),
+            DaemonRpcMethod::BoardTail => pin_rpc(|| self.rpc_board_tail(params)),
+            DaemonRpcMethod::BoardList => pin_rpc(|| self.rpc_board_list(params)),
+            DaemonRpcMethod::BoardResolve => pin_rpc(|| self.rpc_board_resolve(params)),
+            DaemonRpcMethod::BoardThreads => pin_rpc(|| self.rpc_board_threads(params)),
+            DaemonRpcMethod::CardAsk => pin_rpc(|| self.rpc_card_ask(params)),
+            DaemonRpcMethod::CardPost => pin_rpc(|| self.rpc_card_post(params)),
+            DaemonRpcMethod::CardRespond => pin_rpc(|| self.rpc_card_respond(caller, params)),
+            DaemonRpcMethod::CardResolve => pin_rpc(|| self.rpc_card_resolve(params)),
+            DaemonRpcMethod::CardCancel => pin_rpc(|| self.rpc_card_cancel(params)),
+            DaemonRpcMethod::CardTriage => pin_rpc(|| async move {
                 if params.get("swarm_id").and_then(Value::as_str).is_some()
                     || params.get("scope_id").and_then(Value::as_str).is_some()
                 {
@@ -4819,8 +4582,6 @@ impl DaemonState {
                     .and_then(Value::as_str)
                     .is_some()
                 {
-                    // Route advisory recommendation to swarm/scope board if card exists there,
-                    // otherwise fall back to `rpc_inbox_triage` (e.g. ApprovalStore-backed cards).
                     let card_id = params
                         .get("card_id")
                         .or_else(|| params.get("item_id"))
@@ -4839,84 +4600,101 @@ impl DaemonState {
                 } else {
                     Box::pin(self.rpc_inbox_triage(params)).await
                 }
+            }),
+            DaemonRpcMethod::CardList => pin_rpc(|| self.rpc_card_list(params)),
+            DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet => {
+                pin_rpc(|| self.rpc_card_show(params))
             }
-            "card.list" => self.rpc_card_list(params).await,
-            "card.show" | "card.get" => self.rpc_card_show(params).await,
-            "schedule.create" => self.rpc_schedule_create(params).await,
-            "schedule.list" => self.rpc_schedule_list(params).await,
-            "schedule.cancel" => self.rpc_schedule_cancel(params).await,
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
-        }
-    }
+            DaemonRpcMethod::CardPromote => pin_rpc(|| self.rpc_card_promote(caller, params)),
+            DaemonRpcMethod::CardCite => pin_rpc(|| self.rpc_card_cite(caller, params)),
+            DaemonRpcMethod::ScheduleCreate => pin_rpc(|| self.rpc_schedule_create(params)),
+            DaemonRpcMethod::ScheduleList => pin_rpc(|| self.rpc_schedule_list(params)),
+            DaemonRpcMethod::ScheduleCancel => pin_rpc(|| self.rpc_schedule_cancel(params)),
 
-    async fn dispatch_transport_rpc(
-        self: &Arc<Self>,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        match method {
-            "transfer.begin" => self.rpc_transfer_begin(params).await,
-            "transfer.chunk" => self.rpc_transfer_chunk(params).await,
-            "transfer.get" => self.rpc_transfer_get(params).await,
-            "transfer.abort" => self.rpc_transfer_abort(params).await,
-            "git.bundle_apply" => Box::pin(self.rpc_git_bundle_apply(params)).await,
-            "git.bundle_create" => self.rpc_git_bundle_create(params).await,
-            "git.bundle_cleanup" => self.rpc_git_bundle_cleanup(params).await,
-            "mesh.bus.id" => self.rpc_mesh_bus_id(params).await,
-            "mesh.rendezvous.configure" => {
-                Box::pin(self.rpc_mesh_rendezvous_configure(params)).await
+            // --- Artifacts, Live Files, Transfers, Git Bundles ---
+            DaemonRpcMethod::TransferBegin => {
+                pin_rpc(|| self.rpc_transfer_begin_owned(params, owner_peer, owner_project))
             }
-            "mesh.rendezvous.status" => self.rpc_mesh_rendezvous_status(params).await,
-            "mesh.rendezvous.resolve_contact" => {
-                Box::pin(self.rpc_mesh_rendezvous_resolve_contact(params)).await
+            DaemonRpcMethod::TransferChunk => pin_rpc(|| async move {
+                self.rpc_transfer_chunk_owned(params, owner_peer.as_ref())
+                    .await
+            }),
+            DaemonRpcMethod::TransferGet => pin_rpc(|| self.rpc_transfer_get(params)),
+            DaemonRpcMethod::TransferAbort => pin_rpc(|| async move {
+                self.rpc_transfer_abort_owned(params, owner_peer.as_ref())
+                    .await
+            }),
+            DaemonRpcMethod::GitBundleApply => pin_rpc(|| self.rpc_git_bundle_apply(params)),
+            DaemonRpcMethod::GitBundleCreate => pin_rpc(|| self.rpc_git_bundle_create(params)),
+            DaemonRpcMethod::GitBundleCleanup => pin_rpc(|| self.rpc_git_bundle_cleanup(params)),
+            DaemonRpcMethod::ArtifactPublish => {
+                pin_rpc(|| self.rpc_artifact_publish(caller, params))
             }
-            "mesh.rendezvous.drain_notes" => {
-                Box::pin(self.rpc_mesh_rendezvous_drain_notes(params)).await
+            DaemonRpcMethod::ArtifactPutBegin => {
+                pin_rpc(|| self.rpc_artifact_put_begin(caller, params))
             }
-            "mesh.init" => self.rpc_mesh_init(params).await,
-            "mesh.status" => self.rpc_mesh_status(params).await,
-            "mesh.invite" => self.rpc_mesh_invite(params).await,
-            "mesh.join" => self.rpc_mesh_join(params).await,
-            "mesh.pair" => Box::pin(self.rpc_mesh_pair(params)).await,
-            "mesh.pair.start" => Box::pin(self.rpc_mesh_pair_start(params)).await,
-            "mesh.pair.status" => self.rpc_mesh_pair_status(params).await,
-            "mesh.pair.confirm" => Box::pin(self.rpc_mesh_pair_confirm(params)).await,
-            "mesh.pair.cancel" => self.rpc_mesh_pair_cancel(params).await,
-            "mesh.pair.join" => Box::pin(self.rpc_mesh_pair_join(params)).await,
-            "mesh.relay.get" => self.rpc_mesh_relay_get(params).await,
-            "mesh.relay.set" => Box::pin(self.rpc_mesh_relay_set(params)).await,
-            "mesh.relay.clear" => Box::pin(self.rpc_mesh_relay_clear(params)).await,
-            "mesh.list" => self.rpc_mesh_list(params).await,
-            "mesh.revoke" => self.rpc_mesh_revoke(params).await,
-            "mesh.ca.export" => self.rpc_mesh_ca_export(params).await,
-            "mesh.gateway.proxy" => Box::pin(self.rpc_mesh_gateway_proxy(params)).await,
-            "mesh.gateway.snapshot" => Box::pin(self.rpc_mesh_gateway_snapshot(params)).await,
-            "mesh.budget.summary" => self.rpc_mesh_budget_summary(params).await,
-            "mesh.node.summary" => Box::pin(self.rpc_mesh_node_summary(params)).await,
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
-        }
-    }
+            DaemonRpcMethod::ArtifactPutChunk => {
+                pin_rpc(|| self.rpc_artifact_put_chunk(caller, params))
+            }
+            DaemonRpcMethod::ArtifactStat => pin_rpc(|| self.rpc_artifact_stat(caller, params)),
+            DaemonRpcMethod::ArtifactGet => pin_rpc(|| self.rpc_artifact_get(caller, params)),
+            DaemonRpcMethod::ArtifactRead => pin_rpc(|| self.rpc_artifact_read(caller, params)),
+            DaemonRpcMethod::ArtifactList => pin_rpc(|| self.rpc_artifact_list(caller, params)),
+            DaemonRpcMethod::ArtifactPin => pin_rpc(|| self.rpc_artifact_pin(caller, params)),
+            DaemonRpcMethod::ArtifactUnpin => pin_rpc(|| self.rpc_artifact_unpin(caller, params)),
+            DaemonRpcMethod::ArtifactGc => pin_rpc(|| self.rpc_artifact_gc(caller, params)),
+            DaemonRpcMethod::FileStat => pin_rpc(|| self.rpc_file_stat(caller, params)),
+            DaemonRpcMethod::FileRead => pin_rpc(|| self.rpc_file_read(caller, params)),
+            DaemonRpcMethod::FileDiff => pin_rpc(|| self.rpc_file_diff(caller, params)),
 
-    async fn dispatch_governance_view_rpc(
-        self: &Arc<Self>,
-        caller: &RpcCallerContext,
-        method: &str,
-        params: Value,
-    ) -> Result<Value, RpcError> {
-        match method {
-            "policy.get" => self.rpc_policy_get(params).await,
-            "policy.set" => self.rpc_policy_set(params).await,
-            "inbox.list" => Box::pin(self.rpc_inbox_list_rpc(params)).await,
-            "inbox.triage" => Box::pin(self.rpc_inbox_triage(params)).await,
-            "inbox.respond" => Box::pin(self.rpc_inbox_respond(caller, params)).await,
-            "inbox.approve" => Box::pin(self.rpc_inbox_approve(caller, params)).await,
-            "inbox.approve_signed" => {
+            // --- Mesh, Pairing, Relay, Rendezvous, Gateway ---
+            DaemonRpcMethod::MeshBusId => pin_rpc(|| self.rpc_mesh_bus_id(params)),
+            DaemonRpcMethod::MeshRendezvousConfigure => {
+                pin_rpc(|| self.rpc_mesh_rendezvous_configure(params))
+            }
+            DaemonRpcMethod::MeshRendezvousStatus => {
+                pin_rpc(|| self.rpc_mesh_rendezvous_status(params))
+            }
+            DaemonRpcMethod::MeshRendezvousResolveContact => {
+                pin_rpc(|| self.rpc_mesh_rendezvous_resolve_contact(params))
+            }
+            DaemonRpcMethod::MeshRendezvousDrainNotes => {
+                pin_rpc(|| self.rpc_mesh_rendezvous_drain_notes(params))
+            }
+            DaemonRpcMethod::MeshInit => pin_rpc(|| self.rpc_mesh_init(params)),
+            DaemonRpcMethod::MeshStatus => pin_rpc(|| self.rpc_mesh_status(params)),
+            DaemonRpcMethod::MeshInvite => pin_rpc(|| self.rpc_mesh_invite(params)),
+            DaemonRpcMethod::MeshJoin => pin_rpc(|| self.rpc_mesh_join(params)),
+            DaemonRpcMethod::MeshPair => pin_rpc(|| self.rpc_mesh_pair(params)),
+            DaemonRpcMethod::MeshPairStart => pin_rpc(|| self.rpc_mesh_pair_start(params)),
+            DaemonRpcMethod::MeshPairStatus => pin_rpc(|| self.rpc_mesh_pair_status(params)),
+            DaemonRpcMethod::MeshPairConfirm => pin_rpc(|| self.rpc_mesh_pair_confirm(params)),
+            DaemonRpcMethod::MeshPairCancel => pin_rpc(|| self.rpc_mesh_pair_cancel(params)),
+            DaemonRpcMethod::MeshPairJoin => pin_rpc(|| self.rpc_mesh_pair_join(params)),
+            DaemonRpcMethod::MeshRelayGet => pin_rpc(|| self.rpc_mesh_relay_get(params)),
+            DaemonRpcMethod::MeshRelaySet => pin_rpc(|| self.rpc_mesh_relay_set(params)),
+            DaemonRpcMethod::MeshRelayClear => pin_rpc(|| self.rpc_mesh_relay_clear(params)),
+            DaemonRpcMethod::MeshList => pin_rpc(|| self.rpc_mesh_list(params)),
+            DaemonRpcMethod::MeshRevoke => pin_rpc(|| self.rpc_mesh_revoke(params)),
+            DaemonRpcMethod::MeshCaExport => pin_rpc(|| self.rpc_mesh_ca_export(params)),
+            DaemonRpcMethod::MeshGatewayProxy => pin_rpc(|| self.rpc_mesh_gateway_proxy(params)),
+            DaemonRpcMethod::MeshGatewaySnapshot => {
+                pin_rpc(|| self.rpc_mesh_gateway_snapshot(params))
+            }
+            DaemonRpcMethod::MeshBudgetSummary => pin_rpc(|| self.rpc_mesh_budget_summary(params)),
+            DaemonRpcMethod::MeshNodeSummary => pin_rpc(|| self.rpc_mesh_node_summary(params)),
+            DaemonRpcMethod::MeshWebauthnEnroll => {
+                pin_rpc(|| self.rpc_mesh_webauthn_enroll(caller, params))
+            }
+
+            // --- Governance & Attention Inbox ---
+            DaemonRpcMethod::PolicyGet => pin_rpc(|| self.rpc_policy_get(params)),
+            DaemonRpcMethod::PolicySet => pin_rpc(|| self.rpc_policy_set(params)),
+            DaemonRpcMethod::InboxList => pin_rpc(|| self.rpc_inbox_list_rpc(params)),
+            DaemonRpcMethod::InboxTriage => pin_rpc(|| self.rpc_inbox_triage(params)),
+            DaemonRpcMethod::InboxRespond => pin_rpc(|| self.rpc_inbox_respond(caller, params)),
+            DaemonRpcMethod::InboxApprove => pin_rpc(|| self.rpc_inbox_approve(caller, params)),
+            DaemonRpcMethod::InboxApproveSigned => pin_rpc(|| async move {
                 if let RpcCallerContext::MeshPeer(peer) = caller
                     && self.is_browser_bound_peer(&peer.auth_node.peer_id).await?
                 {
@@ -4929,13 +4707,23 @@ impl DaemonState {
                     ));
                 }
                 Box::pin(self.rpc_inbox_approve_signed(params)).await
-            }
-            "inbox.pairing_uri" => self.rpc_inbox_pairing_uri(params).await,
-            "inbox.deny" => Box::pin(self.rpc_inbox_deny(caller, params)).await,
-            other => Err(RpcError::new(
-                RpcError::METHOD_NOT_FOUND,
-                format!("unknown RPC method '{other}'"),
-            )),
+            }),
+            DaemonRpcMethod::InboxPairingUri => pin_rpc(|| self.rpc_inbox_pairing_uri(params)),
+            DaemonRpcMethod::InboxDeny => pin_rpc(|| self.rpc_inbox_deny(caller, params)),
+
+            // --- Streaming-Only Methods ---
+            DaemonRpcMethod::MeshTunnelOpen => pin_rpc(|| {
+                std::future::ready(Err(RpcError::new(
+                    RpcError::INVALID_REQUEST,
+                    "mesh.tunnel.open must be invoked directly on a local streaming daemon socket",
+                )))
+            }),
+            DaemonRpcMethod::EventsSubscribe => pin_rpc(|| {
+                std::future::ready(Err(RpcError::new(
+                    RpcError::INVALID_REQUEST,
+                    "events.subscribe must be invoked over a streaming RPC connection",
+                )))
+            }),
         }
     }
 
