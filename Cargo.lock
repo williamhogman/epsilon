@@ -1096,6 +1096,7 @@ dependencies = [
  "epsilon-proto",
  "futures",
  "proc-liveness",
+ "safe-file",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1141,6 +1142,7 @@ dependencies = [
  "proc-liveness",
  "rand 0.9.5",
  "rustls",
+ "safe-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -1151,6 +1153,7 @@ dependencies = [
  "tracing",
  "url",
  "webpki-roots",
+ "worktree-env",
 ]
 
 [[package]]
@@ -1268,8 +1271,10 @@ dependencies = [
  "mesh-wire",
  "proc-liveness",
  "qr-pure",
+ "safe-file",
  "serde",
  "serde_json",
+ "worktree-env",
 ]
 
 [[package]]
@@ -1371,6 +1376,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "worktree-env",
 ]
 
 [[package]]
@@ -3729,6 +3735,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
+name = "safe-file"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "same-file"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5396,6 +5415,22 @@ dependencies = [
  "thiserror 2.0.21",
  "windows",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "worktree-env"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

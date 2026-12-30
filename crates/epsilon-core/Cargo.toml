@@ -10,6 +10,7 @@ epsilon-crypto = { workspace = true, features = ["transport"] }
 epsilon-proto = { workspace = true }
 futures = { workspace = true }
 proc-liveness = { workspace = true }
+safe-file = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

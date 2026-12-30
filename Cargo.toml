@@ -11,6 +11,8 @@ members = [
     "libs/trustless-coord",
     "libs/noise-ws-tunnel",
     "libs/proc-liveness",
+    "libs/safe-file",
+    "libs/worktree-env",
     "crates/epsilon-proto",
     "crates/epsilon-iui",
     "crates/epsilon-crypto",
@@ -49,6 +51,8 @@ iroh-mesh-bus = { path = "libs/iroh-mesh-bus" }
 trustless-coord = { path = "libs/trustless-coord" }
 noise-ws-tunnel = { path = "libs/noise-ws-tunnel" }
 proc-liveness = { path = "libs/proc-liveness" }
+safe-file = { path = "libs/safe-file" }
+worktree-env = { path = "libs/worktree-env" }
 epsilon-proto = { path = "crates/epsilon-proto" }
 epsilon-iui = { path = "crates/epsilon-iui" }
 epsilon-crypto = { path = "crates/epsilon-crypto" }

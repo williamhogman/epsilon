@@ -6,8 +6,12 @@
 //! OS or network I/O, and compiles cleanly to `wasm32-unknown-unknown`.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
+pub use safe_file::{
+    ArtifactReadSlice, MAX_ARTIFACT_FILENAME_BYTES, MAX_FILE_READ_LINE_BYTES, MAX_FILE_READ_LINES,
+    MAX_PRESENTATION_CHUNK_BYTES, MAX_PRESENTATION_PATH_DEPTH, MAX_PRESENTATION_REL_PATH_BYTES,
+    Sha256Digest, is_forbidden_bidi_or_invisible, is_valid_git_oid, validate_presentation_rel_path,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::bus::PeerId;
@@ -19,156 +23,14 @@ use crate::swarm::SwarmId;
 
 /// Bounded inline excerpt stored in [`LiveFileSnapshotHint`].
 pub const MAX_ANCHOR_EXCERPT_BYTES: usize = 4 * 1024;
-/// Maximum UTF-8 byte length for a single artifact filename.
-pub const MAX_ARTIFACT_FILENAME_BYTES: usize = 255;
 /// Maximum UTF-8 byte length for a MIME media type string.
 pub const MAX_MEDIA_TYPE_BYTES: usize = 128;
-/// Maximum raw chunk size for `artifact.read` / `file.read` / `artifact.put_chunk` (1 MiB).
-pub const MAX_PRESENTATION_CHUNK_BYTES: usize = 1024 * 1024;
 /// Maximum inline base64 payload for unary `artifact.publish` (1 MiB raw).
 pub const MAX_ARTIFACT_INLINE_BYTES: usize = 1024 * 1024;
 /// Default bounded size cap for a single L1 CAS blob (64 MiB).
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 /// Maximum number of bundled files attached to a single `CardKind::Artifact`.
 pub const MAX_PRESENTED_FILES_PER_CARD: usize = 32;
-/// Maximum byte length of a validated presentation relative path.
-pub const MAX_PRESENTATION_REL_PATH_BYTES: usize = 4096;
-/// Maximum segment depth of a validated presentation relative path.
-pub const MAX_PRESENTATION_PATH_DEPTH: usize = 64;
-/// Maximum line span returned by a single line-slice read.
-pub const MAX_FILE_READ_LINES: u32 = 1000;
-/// Maximum raw bytes returned by a single line-slice read.
-pub const MAX_FILE_READ_LINE_BYTES: usize = 512 * 1024;
-
-/// Returns `true` iff `c` is a Unicode BiDi control or invisible format character
-/// blocked to prevent Trojan Source (CVE-2021-42574) and path spoofing.
-pub const fn is_forbidden_bidi_or_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-            | '\u{FEFF}'
-            | '\u{200B}'..='\u{200D}'
-    )
-}
-
-/// Returns `true` iff `segment` (case-insensitively, ignoring any extension after the first `.`)
-/// matches a Windows reserved device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
-fn is_windows_reserved_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
-    matches!(
-        stem.to_ascii_lowercase().as_str(),
-        "con"
-            | "prn"
-            | "aux"
-            | "nul"
-            | "com1"
-            | "com2"
-            | "com3"
-            | "com4"
-            | "com5"
-            | "com6"
-            | "com7"
-            | "com8"
-            | "com9"
-            | "lpt1"
-            | "lpt2"
-            | "lpt3"
-            | "lpt4"
-            | "lpt5"
-            | "lpt6"
-            | "lpt7"
-            | "lpt8"
-            | "lpt9"
-    )
-}
-
-/// Strict fail-closed validation of a workspace-relative presentation path (`PR-08`).
-///
-/// Enforces all transfer path invariants (non-empty, relative, no `\`, no `:`, no NUL/control,
-/// no leading `/`, no empty segments, no `.`/`..`, no leading `-` on any segment) plus:
-/// - max byte length [`MAX_PRESENTATION_REL_PATH_BYTES`] (`4096`),
-/// - max segment length [`MAX_ARTIFACT_FILENAME_BYTES`] (`255`),
-/// - max segment depth [`MAX_PRESENTATION_PATH_DEPTH`] (`64`),
-/// - zero Unicode BiDi or zero-width invisible characters,
-/// - zero Windows reserved device names,
-/// - zero trailing `.` or `' '` on any segment.
-pub fn validate_presentation_rel_path(rel_path: &str) -> Result<(), String> {
-    if rel_path.is_empty() {
-        return Err("presentation rel_path must not be empty".to_owned());
-    }
-    if rel_path.len() > MAX_PRESENTATION_REL_PATH_BYTES {
-        return Err(format!(
-            "presentation rel_path exceeds max {MAX_PRESENTATION_REL_PATH_BYTES} bytes"
-        ));
-    }
-    if rel_path
-        .chars()
-        .any(|c| c == '\0' || c.is_control() || is_forbidden_bidi_or_invisible(c))
-    {
-        return Err(
-            "presentation rel_path contains NUL, control, BiDi, or invisible characters".to_owned(),
-        );
-    }
-    if rel_path.contains('\\') {
-        return Err(format!(
-            "presentation rel_path '{rel_path}' must not contain backslashes"
-        ));
-    }
-    if rel_path.contains(':') {
-        return Err(format!(
-            "presentation rel_path '{rel_path}' must not contain colons"
-        ));
-    }
-    if rel_path.starts_with('/') {
-        return Err(format!(
-            "presentation rel_path '{rel_path}' must be relative, not absolute"
-        ));
-    }
-    let mut depth = 0usize;
-    for segment in rel_path.split('/') {
-        depth += 1;
-        if depth > MAX_PRESENTATION_PATH_DEPTH {
-            return Err(format!(
-                "presentation rel_path exceeds max depth {MAX_PRESENTATION_PATH_DEPTH}"
-            ));
-        }
-        if segment.is_empty() {
-            return Err(format!(
-                "presentation rel_path '{rel_path}' contains empty path segment"
-            ));
-        }
-        if segment.len() > MAX_ARTIFACT_FILENAME_BYTES {
-            return Err(format!(
-                "presentation rel_path segment exceeds max {MAX_ARTIFACT_FILENAME_BYTES} bytes"
-            ));
-        }
-        if segment == "." || segment == ".." {
-            return Err(format!(
-                "presentation rel_path '{rel_path}' must not contain '.' or '..' segments"
-            ));
-        }
-        if segment.starts_with('-') {
-            return Err(format!(
-                "presentation rel_path segment '{segment}' must not start with '-'"
-            ));
-        }
-        if segment.ends_with('.') || segment.ends_with(' ') {
-            return Err(format!(
-                "presentation rel_path segment '{segment}' must not end with '.' or space"
-            ));
-        }
-        if is_windows_reserved_name(segment) {
-            return Err(format!(
-                "presentation rel_path segment '{segment}' is a reserved OS device name"
-            ));
-        }
-    }
-    Ok(())
-}
 
 /// Strict fail-closed validation of a single basename filename (no path separators).
 pub fn validate_artifact_filename(filename: &str) -> Result<(), String> {
@@ -219,69 +81,6 @@ pub fn validate_media_type(media_type: &str) -> Result<(), String> {
         return Err(format!("invalid media_type '{media_type}'"));
     }
     Ok(())
-}
-
-/// Returns `true` iff `raw` is a 40-char (SHA-1) or 64-char (SHA-256) lowercase hex Git OID.
-pub fn is_valid_git_oid(raw: &str) -> bool {
-    (raw.len() == 40 || raw.len() == 64)
-        && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Validated 64-char lowercase hex SHA-256 digest (`PR-01`, `PR-08`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct Sha256Digest(pub String);
-
-impl Sha256Digest {
-    pub fn is_valid(raw: &str) -> bool {
-        raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    }
-
-    pub fn parse(raw: impl Into<String>) -> Result<Self, String> {
-        let s = raw.into();
-        if !Self::is_valid(&s) {
-            return Err(format!(
-                "invalid sha256 digest '{s}': expected 64 lowercase hex chars"
-            ));
-        }
-        Ok(Self(s))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// Short 6-hex prefix used in compact UI provenance pills (`[snap · 8a3f1c]`).
-    pub fn short_prefix(&self) -> &str {
-        self.0.get(0..6).unwrap_or(&self.0)
-    }
-
-    pub fn fanout_prefix(&self) -> Result<(&str, &str), String> {
-        if !Self::is_valid(&self.0) {
-            return Err("invalid sha256 digest".to_owned());
-        }
-        Ok((&self.0[0..2], &self.0[2..4]))
-    }
-
-    pub fn validate(&self) -> Result<(), String> {
-        if !Self::is_valid(&self.0) {
-            return Err(format!(
-                "invalid sha256 digest '{}': expected 64 lowercase hex chars",
-                self.0
-            ));
-        }
-        Ok(())
-    }
-
-    pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
-        write_len_prefixed_str(buf, &self.0);
-    }
-}
-
-impl fmt::Display for Sha256Digest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
 }
 
 /// Authoritative workspace root handle resolved strictly server-side (never a raw host path).
@@ -1303,15 +1102,6 @@ pub struct ArtifactPutChunkResponse {
     pub bytes_written: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published: Option<ArtifactPublishResponse>,
-}
-
-/// Slice specifier for `artifact.read` / `artifact.get` / `file.read`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "slice_kind", rename_all = "snake_case")]
-pub enum ArtifactReadSlice {
-    Bytes { offset: u64, max_bytes: usize },
-    Lines { start_line: u32, end_line: u32 },
-    TablePreview { max_rows: u32, max_cols: u32 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
