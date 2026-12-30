@@ -177,7 +177,16 @@ pub fn is_strictly_local_command(command: Option<&Commands>) -> bool {
                 | Some(DaemonAction::UpgradeWorker(_))
                 | Some(DaemonAction::Install(_))
                 | Some(DaemonAction::Uninstall(_))
+                | Some(DaemonAction::Attach(_))
         ),
+
+        Some(Commands::Node(args)) => match &args.command {
+            crate::commands::NodeCommands::Bootstrap(_) => true,
+            crate::commands::NodeCommands::Pair(pair) => {
+                pair.cert.is_none() && pair.cert_file.is_none()
+            }
+            _ => false,
+        },
 
         Some(Commands::Mesh(args)) => match &args.command {
             MeshCommands::Bootstrap(_) => true,

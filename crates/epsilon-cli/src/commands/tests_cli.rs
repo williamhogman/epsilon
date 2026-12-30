@@ -1949,10 +1949,6 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
             "--placement",
             "gpu-box",
         ][..],
-        &[
-            "epsilon", "--node", "orcrist", "swarm", "add", "w1", "--swarm", "s1", "--node",
-            "gpu-box",
-        ][..],
     ] {
         let parsed = parse_cli_from(both_argv.iter().copied()).expect("global + worker node");
         assert_eq!(
@@ -1975,6 +1971,17 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
             other => panic!("unexpected parse for {both_argv:?}: {other:?}"),
         }
     }
+
+    // Passing `--node` twice (both target daemon and placement) now fails closed via Clap;
+    // callers use `--node <daemon>` + `--on <placement>`.
+    assert!(
+        parse_cli_from([
+            "epsilon", "--node", "orcrist", "swarm", "add", "w1", "--swarm", "s1", "--node",
+            "gpu-box",
+        ])
+        .is_err(),
+        "ambiguous duplicate --node must fail closed in favor of --node <daemon> ... --on <host>"
+    );
 
     // 5. `--delegated-by` parses on `board post` (including hyphenated prose!) and `card {ask,post,respond}`.
     let bp = parse_cli_from([
@@ -3643,40 +3650,41 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
 }
 
 #[test]
-fn top_level_help_groups_commands_promotes_cos_and_scrubs_internal_citations() {
+fn top_level_help_exposes_exact_12_verbs_helper_footer_and_zero_internal_citations() {
     use clap::CommandFactory;
 
     let mut cmd = Cli::command();
-    let help = cmd.render_long_help().to_string();
+    let visible: Vec<&str> = cmd
+        .get_subcommands()
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
+        .map(clap::Command::get_name)
+        .collect();
+    assert_eq!(
+        visible,
+        vec![
+            "send", "spawn", "tree", "agent", "inbox", "status", "web", "setup", "pair", "project",
+            "node", "daemon",
+        ],
+        "O1 top-level CLI must expose exactly 12 visible commands"
+    );
 
-    // Command groups are surfaced clearly and `cos` is the primary visible command name.
-    assert!(help.contains("Core:"), "missing Core group:\n{help}");
+    let help = cmd.render_long_help().to_string();
     assert!(
-        help.contains("Projects & Swarms:"),
-        "missing Projects & Swarms group:\n{help}"
+        help.contains("Everyday:"),
+        "missing Everyday group:\n{help}"
     );
     assert!(
-        help.contains("Mesh & Pairing:"),
-        "missing Mesh & Pairing group:\n{help}"
+        help.contains("Launch & Onboarding:"),
+        "missing Launch & Onboarding group:\n{help}"
     );
     assert!(
-        help.contains("Daemon & Models:"),
-        "missing Daemon & Models group:\n{help}"
+        help.contains("Projects, Mesh & Daemon:"),
+        "missing Projects, Mesh & Daemon group:\n{help}"
     );
     assert!(
-        help.contains("Agent Plumbing:"),
-        "missing Agent Plumbing group:\n{help}"
+        help.contains("Agent helpers (1-word CLI): read, patch, show, task, schedule, mcp"),
+        "missing crisp 1-line [D10] agent helper footer:\n{help}"
     );
-    assert!(help.contains("  cos "), "expected `cos` in help:\n{help}");
-    assert!(
-        help.contains("  setup "),
-        "expected `setup` in help:\n{help}"
-    );
-    assert!(
-        help.contains("  doctor "),
-        "expected `doctor` in help:\n{help}"
-    );
-    assert!(help.contains("  init "), "expected `init` in help:\n{help}");
 
     // Zero internal [D#], ADR NNNN, PR-##, or OPP-## citations leaked in top-level --help.
     for forbidden in ["[D", "ADR ", "PR-", "OPP-"] {
@@ -4023,39 +4031,29 @@ fn parses_epsilon_coord_subcommands() {
     .expect("coord serve parses");
     match cli.command {
         Some(Commands::Coord(args)) => match args.command {
-            super::coord::CoordCommands::Serve {
-                bind,
-                mode,
-                access_token,
-                access_token_file,
-                trust_forwarded_for,
-                state_dir,
-                max_mailbox_bytes,
-                max_pin_attempts,
-                pin_ttl_seconds,
-                max_connections,
-                relay_url,
-                ..
-            } => {
-                assert_eq!(bind.to_string(), "[::1]:7788");
-                assert_eq!(mode, super::coord::CoordModeArg::Private);
-                assert_eq!(access_token, None);
+            super::coord::CoordCommands::Serve(serve) => {
+                assert_eq!(serve.bind.to_string(), "[::1]:7788");
+                assert_eq!(serve.mode, super::coord::CoordModeArg::Private);
+                assert_eq!(serve.access_token, None);
                 assert_eq!(
-                    access_token_file.as_deref(),
+                    serve.access_token_file.as_deref(),
                     Some(std::path::Path::new(
                         "/run/credentials/epsilon-coord.service/access-token"
                     ))
                 );
-                assert!(trust_forwarded_for);
+                assert!(serve.trust_forwarded_for);
                 assert_eq!(
-                    state_dir.as_deref(),
+                    serve.state_dir.as_deref(),
                     Some(std::path::Path::new("/var/lib/epsilon-coord"))
                 );
-                assert_eq!(max_mailbox_bytes, 16_777_216);
-                assert_eq!(max_pin_attempts, 5);
-                assert_eq!(pin_ttl_seconds, 180);
-                assert_eq!(max_connections, 128);
-                assert_eq!(relay_url.as_deref(), Some("https://relay.example.test"));
+                assert_eq!(serve.max_mailbox_bytes, 16_777_216);
+                assert_eq!(serve.max_pin_attempts, 5);
+                assert_eq!(serve.pin_ttl_seconds, 180);
+                assert_eq!(serve.max_connections, 128);
+                assert_eq!(
+                    serve.relay_url.as_deref(),
+                    Some("https://relay.example.test")
+                );
             }
             other => panic!("unexpected coord subcommand: {other:?}"),
         },
@@ -4068,11 +4066,8 @@ fn parses_epsilon_coord_subcommands() {
     assert!(matches!(
         alias_cli.command,
         Some(Commands::Coord(super::coord::CoordArgs {
-            command: super::coord::CoordCommands::Serve {
-                max_mailbox_bytes: 4096,
-                ..
-            }
-        }))
+            command: super::coord::CoordCommands::Serve(ref serve)
+        })) if serve.max_mailbox_bytes == 4096
     ));
 
     let info_cli =
@@ -4085,21 +4080,171 @@ fn parses_epsilon_coord_subcommands() {
         }))
     ));
 
-    let pair_cli = Cli::try_parse_from([
-        "epsilon",
-        "coord",
-        "pair-host",
-        "--url",
-        "http://127.0.0.1:7777",
-        "--pin-format",
-        "words",
-    ])
-    .expect("coord pair-host parses");
+    // Canonical `epsilon node coord` parses `serve` (including humantime `--pin-ttl`) and `info`.
+    let node_coord = Cli::try_parse_from(["epsilon", "node", "coord", "serve", "--pin-ttl", "5m"])
+        .expect("node coord serve parses");
     assert!(matches!(
-        pair_cli.command,
-        Some(Commands::Coord(super::coord::CoordArgs {
-            command: super::coord::CoordCommands::PairHost {
-                pin_format: super::coord::CoordPinFormatArg::Words,
+        node_coord.command,
+        Some(Commands::Node(NodeArgs {
+            command: NodeCommands::Coord(super::coord::CoordArgs {
+                command: super::coord::CoordCommands::Serve(ref serve)
+            })
+        })) if serve.pin_ttl_seconds == 300
+    ));
+
+    // Retired raw wire-protocol debug subcommands fail closed.
+    for retired in [
+        "announce",
+        "discover",
+        "pair-host",
+        "pair-join",
+        "mailbox-push",
+        "mailbox-poll",
+    ] {
+        assert!(
+            Cli::try_parse_from(["epsilon", "node", "coord", retired]).is_err(),
+            "retired coord debug subcommand `{retired}` must fail closed"
+        );
+    }
+}
+
+#[test]
+fn parses_unified_node_status_daemon_and_humantime_flags() {
+    // 1. All canonical `epsilon node` subcommands parse cleanly.
+    for argv in [
+        &["epsilon", "node", "list"][..],
+        &["epsilon", "node", "status"][..],
+        &["epsilon", "node", "init"][..],
+        &[
+            "epsilon", "node", "invite", "--peer", "peer-1", "--label", "dev-1",
+        ][..],
+        &["epsilon", "node", "join", "--token", "{}"][..],
+        &["epsilon", "node", "revoke", "--peer", "peer-1"][..],
+        &["epsilon", "node", "relay", "show"][..],
+        &["epsilon", "node", "bootstrap", "--local", "--dry-run"][..],
+        &["epsilon", "node", "policy", "show"][..],
+        &["epsilon", "node", "cp", "./a", "remote:b"][..],
+        &["epsilon", "node", "sync", "push", "HEAD"][..],
+        &["epsilon", "node", "compute", "list"][..],
+        &[
+            "epsilon",
+            "node",
+            "coord",
+            "info",
+            "--url",
+            "http://127.0.0.1:7777",
+        ][..],
+    ] {
+        let parsed = Cli::try_parse_from(argv.iter().copied())
+            .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+        assert!(
+            matches!(parsed.command, Some(Commands::Node(_))),
+            "expected Commands::Node for {argv:?}"
+        );
+    }
+
+    // 2. `status --digest` and `status --doctor` parse cleanly and reject mutual conflict.
+    let s_digest = Cli::try_parse_from(["epsilon", "status", "--digest"]).expect("status --digest");
+    assert!(matches!(
+        s_digest.command,
+        Some(Commands::Status(crate::status::StatusArgs {
+            digest: true,
+            doctor: false,
+            ..
+        }))
+    ));
+    let s_doctor = Cli::try_parse_from(["epsilon", "status", "--doctor"]).expect("status --doctor");
+    assert!(matches!(
+        s_doctor.command,
+        Some(Commands::Status(crate::status::StatusArgs {
+            digest: false,
+            doctor: true,
+            ..
+        }))
+    ));
+    assert!(Cli::try_parse_from(["epsilon", "status", "--digest", "--doctor"]).is_err());
+
+    // 3. `daemon models`, `daemon gc`, and hidden `daemon _attach` parse cleanly.
+    assert!(matches!(
+        Cli::try_parse_from(["epsilon", "daemon", "models"])
+            .unwrap()
+            .command,
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Models(_)),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["epsilon", "daemon", "gc", "--dry-run"])
+            .unwrap()
+            .command,
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Gc(DaemonGcArgs { dry_run: true })),
+            ..
+        }))
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["epsilon", "daemon", "_attach", "--stdio"])
+            .unwrap()
+            .command,
+        Some(Commands::Daemon(DaemonArgs {
+            action: Some(DaemonAction::Attach(AttachArgs { stdio: true, .. })),
+            ..
+        }))
+    ));
+
+    // 4. Humantime duration flags and `--on` placement alias work uniformly.
+    let send = Cli::try_parse_from(["epsilon", "send", "/", "--timeout", "45s", "hello"])
+        .expect("send --timeout 45s");
+    assert!(matches!(
+        send.command,
+        Some(Commands::Send(crate::agent::SendArgs {
+            timeout_ms: 45_000,
+            ..
+        }))
+    ));
+    let spawn = Cli::try_parse_from([
+        "epsilon", "--node", "orcrist", "spawn", "--name", "w1", "--on", "gpu-box",
+    ])
+    .expect("spawn --on");
+    assert_eq!(spawn.node.as_deref(), Some("orcrist"));
+    assert!(matches!(
+        spawn.command,
+        Some(Commands::Spawn(crate::agent::AgentSpawnArgs { ref pin, .. })) if pin.as_deref() == Some("gpu-box")
+    ));
+    let comp = Cli::try_parse_from([
+        "epsilon",
+        "node",
+        "compute",
+        "provision",
+        "sbx-1",
+        "--provider",
+        "local",
+        "--ttl",
+        "2h",
+        "--idle-timeout",
+        "15m",
+    ])
+    .expect("node compute provision humantime");
+    assert!(matches!(
+        comp.command,
+        Some(Commands::Node(NodeArgs {
+            command: NodeCommands::Compute(ComputeArgs {
+                command: ComputeCommands::Provision {
+                    ttl_secs: Some(7200),
+                    idle_timeout_secs: Some(900),
+                    ..
+                }
+            })
+        }))
+    ));
+    let pin = Cli::try_parse_from(["epsilon", "artifact", "pin", "abc123", "--expires", "30m"])
+        .expect("artifact pin --expires 30m");
+    assert!(matches!(
+        pin.command,
+        Some(Commands::Artifact(super::show::ArtifactArgs {
+            command: super::show::ArtifactCommands::Pin {
+                expires_ms: Some(1_800_000),
                 ..
             }
         }))

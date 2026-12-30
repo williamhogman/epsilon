@@ -16,9 +16,8 @@ use epsilon_proto::{
     DaemonEvent, EventEnvelope, EventScope, SessionEntry, SessionMeta, SessionState, SwarmRoster,
 };
 use epsilon_tui::{
-    ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget, PendingRpcCall,
-    SessionSnapshot, SessionSummary as TuiSessionSummary, SwarmSnapshot, TransportError,
-    TuiSnapshot,
+    ChannelTransport, ChannelTransportHandle, ConnectionStatus, ConnectionTarget, SessionSnapshot,
+    SessionSummary as TuiSessionSummary, SwarmSnapshot, TransportError, TuiSnapshot,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -27,7 +26,8 @@ use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use crate::connect::{ConnectError, DaemonEndpoints, connect_local_daemon};
+use crate::connect::{ConnectError, DaemonEndpoints};
+use crate::transport::{DaemonTransport, DaemonTransportConnector};
 
 /// Environment variable allowing tests or users to override the system `ssh` binary.
 pub const ENV_EPSILON_SSH_BIN: &str = "EPSILON_SSH_BIN";
@@ -903,64 +903,6 @@ pub trait TransportConnector: Send + Sync + 'static {
     fn connect(&self) -> ConnectFuture<'_>;
 }
 
-/// Local Unix socket connector with optional detached daemon auto-start.
-#[derive(Debug, Clone)]
-pub struct LocalConnector {
-    pub endpoints: DaemonEndpoints,
-    pub autostart: bool,
-}
-
-impl TransportConnector for LocalConnector {
-    fn target(&self) -> ConnectionTarget {
-        ConnectionTarget::Local
-    }
-
-    fn connect(&self) -> ConnectFuture<'_> {
-        Box::pin(async move {
-            let client = connect_local_daemon(&self.endpoints, self.autostart).await?;
-            Ok(ConnectedClient::new(client))
-        })
-    }
-}
-
-/// Remote SSH connector invoking fail-closed `ssh` attached to `epsilon attach --stdio --autostart`.
-#[derive(Debug, Clone)]
-pub struct SshConnector {
-    pub host: String,
-    pub identity_key: Option<PathBuf>,
-}
-
-impl SshConnector {
-    pub fn new(host: impl Into<String>) -> SshResult<Self> {
-        Self::with_key(host, None)
-    }
-
-    pub fn with_key(host: impl Into<String>, identity_key: Option<PathBuf>) -> SshResult<Self> {
-        let host = host.into();
-        validate_ssh_host(&host)?;
-        let effective_key = resolve_ssh_key(identity_key.as_deref());
-        if let Some(ref key) = effective_key {
-            validate_ssh_key_path(key)?;
-        }
-        Ok(Self {
-            host,
-            identity_key: effective_key,
-        })
-    }
-}
-
-impl TransportConnector for SshConnector {
-    fn target(&self) -> ConnectionTarget {
-        ConnectionTarget::Ssh(self.host.clone())
-    }
-
-    fn connect(&self) -> ConnectFuture<'_> {
-        Box::pin(async move {
-            connect_ssh_client_with_key(&self.host, self.identity_key.as_deref()).await
-        })
-    }
-}
-
 /// Exponential backoff policy for [`ReconnectingTransport`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectPolicy {
@@ -1018,10 +960,10 @@ impl ReconnectingTransport {
         autostart: bool,
     ) -> SshResult<(ChannelTransport, Self)> {
         Self::connect(
-            LocalConnector {
+            DaemonTransportConnector::new(DaemonTransport::LocalSocket {
                 endpoints,
                 autostart,
-            },
+            }),
             ReconnectPolicy::default(),
         )
         .await
@@ -1037,8 +979,20 @@ impl ReconnectingTransport {
         host: impl Into<String>,
         identity_key: Option<PathBuf>,
     ) -> SshResult<(ChannelTransport, Self)> {
-        let connector = SshConnector::with_key(host, identity_key)?;
-        Self::connect(connector, ReconnectPolicy::default()).await
+        let host = host.into();
+        validate_ssh_host(&host)?;
+        let effective_key = resolve_ssh_key(identity_key.as_deref());
+        if let Some(ref key) = effective_key {
+            validate_ssh_key_path(key)?;
+        }
+        Self::connect(
+            DaemonTransportConnector::new(DaemonTransport::SshFallback {
+                host,
+                identity_key: effective_key,
+            }),
+            ReconnectPolicy::default(),
+        )
+        .await
     }
 
     /// Abort the background bridge task cleanly.
@@ -1081,50 +1035,16 @@ async fn run_reconnecting_bridge<C: TransportConnector>(
             Some(last_error.clone()),
         ));
 
-        let sleep = tokio::time::sleep(backoff);
-        tokio::pin!(sleep);
-        let mut tui_exited = false;
-        loop {
-            tokio::select! {
-                _ = &mut sleep => break,
-                maybe_call = handle.rpc_rx.recv() => {
-                    match maybe_call {
-                        Some(pending) => {
-                            let _ = pending.reply.send(Err(TransportError::Disconnected(
-                                format!("reconnecting to {target} (attempt {attempt})"),
-                            )));
-                        }
-                        None => {
-                            tui_exited = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if tui_exited {
+        if drive_reconnecting_future(tokio::time::sleep(backoff), &mut handle, &target, attempt)
+            .await
+            .is_none()
+        {
             return;
         }
 
-        let connect_fut = connector.connect();
-        tokio::pin!(connect_fut);
-        let connect_res = loop {
-            tokio::select! {
-                res = &mut connect_fut => break Some(res),
-                maybe_call = handle.rpc_rx.recv() => {
-                    match maybe_call {
-                        Some(pending) => {
-                            let _ = pending.reply.send(Err(TransportError::Disconnected(
-                                format!("reconnecting to {target} (attempt {attempt})"),
-                            )));
-                        }
-                        None => break None,
-                    }
-                }
-            }
-        };
-
-        let Some(res) = connect_res else {
+        let Some(res) =
+            drive_reconnecting_future(connector.connect(), &mut handle, &target, attempt).await
+        else {
             return;
         };
 
@@ -1259,33 +1179,14 @@ async fn dispatch_tui_rpc(
                 .call("session.switch_branch", adapted)
                 .await
                 .map_err(map_rpc_err)?;
-            // Refresh full SessionSnapshot so `epsilon-tui` rebuilds transcript + tree cleanly.
-            if let Some(session_id) = raw.get("session_id").cloned()
-                && let Ok(opened) = client
-                    .call("session.open", json!({ "session_id": session_id }))
-                    .await
-                && let Ok(snap) = daemon_open_to_tui_snapshot(&opened)
-                && let Ok(val) = serde_json::to_value(snap)
-            {
-                return Ok(val);
-            }
-            Ok(raw)
+            Ok(refresh_session_snapshot_or_fallback(client, raw).await)
         }
         "session.set_model" => {
             let raw = client
                 .call("session.set_model", params)
                 .await
                 .map_err(map_rpc_err)?;
-            if let Some(session_id) = raw.get("session_id").cloned()
-                && let Ok(opened) = client
-                    .call("session.open", json!({ "session_id": session_id }))
-                    .await
-                && let Ok(snap) = daemon_open_to_tui_snapshot(&opened)
-                && let Ok(val) = serde_json::to_value(snap)
-            {
-                return Ok(val);
-            }
-            Ok(raw)
+            Ok(refresh_session_snapshot_or_fallback(client, raw).await)
         }
         "swarm.status" => {
             let swarm_id_val = params.get("swarm_id").cloned().unwrap_or(Value::Null);
@@ -1439,30 +1340,50 @@ pub fn daemon_open_to_tui_snapshot(raw: &Value) -> Result<SessionSnapshot, Trans
     })
 }
 
+/// Poll `fut` to completion while draining TUI RPC calls with `Disconnected` errors so the UI
+/// stays responsive during reconnect backoff/dialing; returns `None` if the TUI exited.
+async fn drive_reconnecting_future<F: Future>(
+    fut: F,
+    handle: &mut ChannelTransportHandle,
+    target: &ConnectionTarget,
+    attempt: u32,
+) -> Option<F::Output> {
+    tokio::pin!(fut);
+    loop {
+        tokio::select! {
+            res = &mut fut => return Some(res),
+            maybe_call = handle.rpc_rx.recv() => match maybe_call {
+                Some(pending) => {
+                    let _ = pending.reply.send(Err(TransportError::Disconnected(
+                        format!("reconnecting to {target} (attempt {attempt})"),
+                    )));
+                }
+                None => return None,
+            }
+        }
+    }
+}
+
+async fn refresh_session_snapshot_or_fallback(client: &RpcClient, raw: Value) -> Value {
+    if let Some(session_id) = raw.get("session_id").cloned()
+        && let Ok(opened) = client
+            .call("session.open", json!({ "session_id": session_id }))
+            .await
+        && let Ok(snap) = daemon_open_to_tui_snapshot(&opened)
+        && let Ok(val) = serde_json::to_value(snap)
+    {
+        return val;
+    }
+    raw
+}
+
 fn daemon_catchup_to_tui_session_snapshot(
     raw: &Value,
     latest_seq: u64,
 ) -> Result<SessionSnapshot, TransportError> {
-    let summary_val = raw
-        .get("session")
-        .ok_or_else(|| TransportError::InvalidPayload("catch-up missing 'session'".to_owned()))?;
-    let summary: epsilon_daemon::SessionSummary = serde_json::from_value(summary_val.clone())
-        .map_err(|err| TransportError::InvalidPayload(format!("invalid session summary: {err}")))?;
-    let meta = daemon_summary_to_meta(&summary);
-    let entries: Vec<SessionEntry> = raw
-        .get("entries")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    Ok(SessionSnapshot {
-        meta,
-        state: summary.state,
-        entries: entries.clone(),
-        tree_entries: entries,
-        running_tasks: Vec::new(),
-        last_seq: latest_seq,
-        prompt_templates: Vec::new(),
-    })
+    let mut snap = daemon_open_to_tui_snapshot(raw)?;
+    snap.last_seq = latest_seq;
+    Ok(snap)
 }
 
 fn daemon_list_to_tui_summaries(raw: &Value) -> Vec<TuiSessionSummary> {
@@ -1517,10 +1438,6 @@ fn map_rpc_err(err: RpcClientError) -> TransportError {
         RpcClientError::Io(io_err) => TransportError::Io(io_err.to_string()),
     }
 }
-
-/// Helper keeping `PendingRpcCall` import active and explicitly documenting bridge dispatch.
-#[allow(dead_code)]
-fn _assert_pending_rpc_call_type(_call: &PendingRpcCall) {}
 
 #[cfg(test)]
 mod tests {

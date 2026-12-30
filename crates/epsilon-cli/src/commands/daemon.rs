@@ -28,150 +28,90 @@ use crate::connect::{
     open_private_log_file, spawn_detached_helper,
 };
 
+pub(super) fn reject_daemon_serve_flags(args: &DaemonArgs, context: &str) -> CliResult<()> {
+    for (flag, present) in [
+        ("--model", args.model.is_some()),
+        ("--iroh-relay", args.iroh_relay.is_some()),
+        ("--iroh-port", args.iroh_port.is_some()),
+        ("--direnv", args.direnv.is_some()),
+    ] {
+        if present {
+            return Err(CliError::Usage(format!(
+                "`{flag}` cannot be combined with `{context}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn merge_opt_flag<T>(
+    top: Option<T>,
+    target: &mut Option<T>,
+    flag: &str,
+    sub: &str,
+) -> CliResult<()> {
+    if let Some(val) = top {
+        if target.is_some() {
+            return Err(CliError::Usage(format!(
+                "`{flag}` was specified both before and after `{sub}`"
+            )));
+        }
+        *target = Some(val);
+    }
+    Ok(())
+}
+
 pub(super) async fn run_daemon_command(
     endpoints: &DaemonEndpoints,
     explicit_sock: Option<&Path>,
-    args: DaemonArgs,
+    mut args: DaemonArgs,
     json_out: bool,
 ) -> CliResult<()> {
-    match args.action {
+    match args.action.take() {
         Some(DaemonAction::Status(status_args)) => {
-            if args.model.is_some() {
-                return Err(CliError::Usage(
-                    "`--model` cannot be combined with `epsilon daemon status`".to_owned(),
-                ));
-            }
-            if args.iroh_relay.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-relay` cannot be combined with `epsilon daemon status`".to_owned(),
-                ));
-            }
-            if args.iroh_port.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-port` cannot be combined with `epsilon daemon status`".to_owned(),
-                ));
-            }
-            if args.direnv.is_some() {
-                return Err(CliError::Usage(
-                    "`--direnv` cannot be combined with `epsilon daemon status`".to_owned(),
-                ));
-            }
+            reject_daemon_serve_flags(&args, "epsilon daemon status")?;
             return run_daemon_status(endpoints, status_args, json_out).await;
         }
         Some(DaemonAction::Stop(stop_args)) => {
-            if args.model.is_some() {
-                return Err(CliError::Usage(
-                    "`--model` cannot be combined with `epsilon daemon stop`".to_owned(),
-                ));
-            }
-            if args.iroh_relay.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-relay` cannot be combined with `epsilon daemon stop`".to_owned(),
-                ));
-            }
-            if args.iroh_port.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-port` cannot be combined with `epsilon daemon stop`".to_owned(),
-                ));
-            }
-            if args.direnv.is_some() {
-                return Err(CliError::Usage(
-                    "`--direnv` cannot be combined with `epsilon daemon stop`".to_owned(),
-                ));
-            }
+            reject_daemon_serve_flags(&args, "epsilon daemon stop")?;
             return run_daemon_stop(endpoints, stop_args).await;
         }
         Some(DaemonAction::Upgrade(mut upgrade_args)) => {
-            if let Some(top_model) = args.model {
-                if upgrade_args.model.is_some() {
-                    return Err(CliError::Usage(
-                        "`--model` was specified both before and after `upgrade`".to_owned(),
-                    ));
-                }
-                upgrade_args.model = Some(top_model);
-            }
-            if let Some(top_relay) = args.iroh_relay {
-                if upgrade_args.iroh_relay.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-relay` was specified both before and after `upgrade`".to_owned(),
-                    ));
-                }
-                upgrade_args.iroh_relay = Some(top_relay);
-            }
-            if let Some(top_port) = args.iroh_port {
-                if upgrade_args.iroh_port.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-port` was specified both before and after `upgrade`".to_owned(),
-                    ));
-                }
-                upgrade_args.iroh_port = Some(top_port);
-            }
-            if let Some(top_direnv) = args.direnv {
-                if upgrade_args.direnv.is_some() {
-                    return Err(CliError::Usage(
-                        "`--direnv` was specified both before and after `upgrade`".to_owned(),
-                    ));
-                }
-                upgrade_args.direnv = Some(top_direnv);
-            }
+            merge_opt_flag(args.model, &mut upgrade_args.model, "--model", "upgrade")?;
+            merge_opt_flag(
+                args.iroh_relay,
+                &mut upgrade_args.iroh_relay,
+                "--iroh-relay",
+                "upgrade",
+            )?;
+            merge_opt_flag(
+                args.iroh_port,
+                &mut upgrade_args.iroh_port,
+                "--iroh-port",
+                "upgrade",
+            )?;
+            merge_opt_flag(args.direnv, &mut upgrade_args.direnv, "--direnv", "upgrade")?;
             return run_daemon_upgrade(endpoints, upgrade_args, json_out).await;
         }
         Some(DaemonAction::UpgradeWorker(worker_args)) => {
-            if args.model.is_some() {
-                return Err(CliError::Usage(
-                    "`--model` cannot be passed before `upgrade-worker`".to_owned(),
-                ));
-            }
-            if args.iroh_relay.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-relay` cannot be passed before `upgrade-worker`".to_owned(),
-                ));
-            }
-            if args.iroh_port.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-port` cannot be passed before `upgrade-worker`".to_owned(),
-                ));
-            }
-            if args.direnv.is_some() {
-                return Err(CliError::Usage(
-                    "`--direnv` cannot be passed before `upgrade-worker`".to_owned(),
-                ));
-            }
+            reject_daemon_serve_flags(&args, "epsilon daemon upgrade-worker")?;
             return run_daemon_upgrade_worker(endpoints, worker_args).await;
         }
         Some(DaemonAction::Install(mut install_args)) => {
-            if let Some(top_model) = args.model {
-                if install_args.model.is_some() {
-                    return Err(CliError::Usage(
-                        "`--model` was specified both before and after `install`".to_owned(),
-                    ));
-                }
-                install_args.model = Some(top_model);
-            }
-            if let Some(top_relay) = args.iroh_relay {
-                if install_args.iroh_relay.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-relay` was specified both before and after `install`".to_owned(),
-                    ));
-                }
-                install_args.iroh_relay = Some(top_relay);
-            }
-            if let Some(top_port) = args.iroh_port {
-                if install_args.iroh_port.is_some() {
-                    return Err(CliError::Usage(
-                        "`--iroh-port` was specified both before and after `install`".to_owned(),
-                    ));
-                }
-                install_args.iroh_port = Some(top_port);
-            }
-            if let Some(top_direnv) = args.direnv {
-                if install_args.direnv.is_some() {
-                    return Err(CliError::Usage(
-                        "`--direnv` was specified both before and after `install`".to_owned(),
-                    ));
-                }
-                install_args.direnv = Some(top_direnv);
-            }
+            merge_opt_flag(args.model, &mut install_args.model, "--model", "install")?;
+            merge_opt_flag(
+                args.iroh_relay,
+                &mut install_args.iroh_relay,
+                "--iroh-relay",
+                "install",
+            )?;
+            merge_opt_flag(
+                args.iroh_port,
+                &mut install_args.iroh_port,
+                "--iroh-port",
+                "install",
+            )?;
+            merge_opt_flag(args.direnv, &mut install_args.direnv, "--direnv", "install")?;
             return super::service::run_daemon_install(
                 endpoints,
                 explicit_sock,
@@ -181,27 +121,13 @@ pub(super) async fn run_daemon_command(
             .await;
         }
         Some(DaemonAction::Uninstall(uninstall_args)) => {
-            if args.model.is_some() {
-                return Err(CliError::Usage(
-                    "`--model` cannot be combined with `epsilon daemon uninstall`".to_owned(),
-                ));
-            }
-            if args.iroh_relay.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-relay` cannot be combined with `epsilon daemon uninstall`".to_owned(),
-                ));
-            }
-            if args.iroh_port.is_some() {
-                return Err(CliError::Usage(
-                    "`--iroh-port` cannot be combined with `epsilon daemon uninstall`".to_owned(),
-                ));
-            }
-            if args.direnv.is_some() {
-                return Err(CliError::Usage(
-                    "`--direnv` cannot be combined with `epsilon daemon uninstall`".to_owned(),
-                ));
-            }
+            reject_daemon_serve_flags(&args, "epsilon daemon uninstall")?;
             return super::service::run_daemon_uninstall(endpoints, uninstall_args, json_out).await;
+        }
+        Some(DaemonAction::Models(_))
+        | Some(DaemonAction::Gc(_))
+        | Some(DaemonAction::Attach(_)) => {
+            unreachable!("handled directly by top-level run_cli transport dispatcher")
         }
         None => {}
     }

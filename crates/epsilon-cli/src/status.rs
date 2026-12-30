@@ -24,6 +24,12 @@ pub struct StatusArgs {
     /// Refresh remote paired nodes over the Personal Mesh before rendering status.
     #[arg(long)]
     pub all_nodes: bool,
+    /// Summarize status, attention items, and memory across the agent tree (alias: `epsilon digest`).
+    #[arg(long, conflicts_with = "doctor")]
+    pub digest: bool,
+    /// Run read-only diagnostics across daemon, credentials, git worktrees, mesh, and WebUI (alias: `epsilon doctor`).
+    #[arg(long, conflicts_with_all = ["digest", "all_nodes"])]
+    pub doctor: bool,
 }
 
 /// Resolved execution target for a node selector against a [`MeshGatewaySnapshot`].

@@ -176,7 +176,12 @@ pub enum ArtifactCommands {
     /// Pin an L1 CAS blob so mark-and-sweep GC retains it.
     Pin {
         sha256: String,
-        #[arg(long, value_name = "MS")]
+        #[arg(
+            long = "expires",
+            alias = "expires-ms",
+            value_name = "DURATION",
+            value_parser = super::parse_duration_ms_arg
+        )]
         expires_ms: Option<u64>,
     },
     /// Remove an explicit pin from an L1 CAS blob.
