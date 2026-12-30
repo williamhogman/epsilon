@@ -15,11 +15,13 @@ pub mod swarm_inbox;
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, TokenUsage, TransportPath,
+    ApprovalStatus, MemberState, NodeHealthState, NodeTrustTier, PrivacyBoundary, TokenUsage,
+    TransportPath, WorkspaceMode,
 };
 use epsilon_ui_model::{
-    AgentsRosterView, IuiView, OnboardingState, OnboardingView, SidebarTreeView,
-    SurfaceCapabilities, SwarmTreeRow, UiModel, derive_onboarding_view, sanitize_human_label,
+    AgentsRosterView, IuiView, ModalView, OnboardingState, OnboardingView, SidebarTreeView,
+    SpawnAgentModalState, SurfaceCapabilities, SwarmTreeRow, UiModel, derive_onboarding_view,
+    sanitize_human_label,
 };
 
 use crate::commands::{PALETTE_MAX_ITEMS, build_palette_items, count_palette_matches};
@@ -129,7 +131,15 @@ pub fn render_model_app_html(model: &UiModel) -> String {
     let ob = model.onboarding_view();
     let sidebar_tree = model.sidebar_tree_view();
     let agents_roster = model.agents_roster_view();
-    render_app_html_with_views(model.state(), &iui, &ob, &sidebar_tree, &agents_roster)
+    let modal = model.modal_view();
+    render_app_html_with_views(
+        model.state(),
+        &iui,
+        &ob,
+        &sidebar_tree,
+        &agents_roster,
+        Some(&modal),
+    )
 }
 
 /// Render the full minimalist 2-pane WebUI application into an HTML string (`#235`, `[D72]`).
@@ -144,7 +154,7 @@ pub fn render_app_html(state: &WebUiState) -> String {
     );
     let sidebar_tree = sidebar_tree_from_state(state);
     let agents_roster = agents_roster_from_state(state);
-    render_app_html_with_views(state, &iui, &ob, &sidebar_tree, &agents_roster)
+    render_app_html_with_views(state, &iui, &ob, &sidebar_tree, &agents_roster, None)
 }
 
 fn render_app_html_with_views(
@@ -153,6 +163,7 @@ fn render_app_html_with_views(
     ob: &OnboardingView,
     sidebar_tree: &SidebarTreeView,
     agents_roster: &AgentsRosterView,
+    modal_view: Option<&ModalView>,
 ) -> String {
     let mut html = String::with_capacity(8192);
     let (theme_class, theme_attr) = match state.theme {
@@ -198,7 +209,7 @@ fn render_app_html_with_views(
     html.push_str("</div>");
 
     html.push_str(r#"<div class="eps-region-slot" data-region="modal">"#);
-    render_active_modal(state, ob, &mut html);
+    render_active_modal(state, ob, modal_view, &mut html);
     html.push_str("</div>");
 
     html.push_str("</div>");
@@ -230,12 +241,14 @@ pub fn render_model_region_html(model: &UiModel, region: u32) -> String {
         && model.state().active_view == WebView::Swarm
         && model.state().swarm_tab == SwarmTab::Agents)
         .then(|| model.agents_roster_view());
+    let modal_view = (region == REGION_MODAL).then(|| model.modal_view());
     render_region_html_with_views(
         model.state(),
         &iui,
         &ob,
         sidebar_tree.as_ref(),
         agents_roster.as_ref(),
+        modal_view.as_ref(),
         region,
     )
 }
@@ -249,7 +262,7 @@ pub fn render_region_html(state: &WebUiState, region: u32) -> String {
         SurfaceCapabilities::web(),
         &OnboardingState::default(),
     );
-    render_region_html_with_views(state, &iui, &ob, None, None, region)
+    render_region_html_with_views(state, &iui, &ob, None, None, None, region)
 }
 
 fn render_region_html_with_views(
@@ -258,6 +271,7 @@ fn render_region_html_with_views(
     ob: &OnboardingView,
     sidebar_tree: Option<&SidebarTreeView>,
     agents_roster: Option<&AgentsRosterView>,
+    modal_view: Option<&ModalView>,
     region: u32,
 ) -> String {
     let mut out = String::with_capacity(2048);
@@ -279,7 +293,7 @@ fn render_region_html_with_views(
             }
         }
         REGION_MODAL => {
-            render_active_modal(state, ob, &mut out);
+            render_active_modal(state, ob, modal_view, &mut out);
         }
         REGION_PALETTE_LIST => {
             render_palette_list_inner(state, &mut out);
@@ -398,17 +412,46 @@ fn render_sidebar_region(
     sidebar::render_sidebar_with_views(state, ob, tree, out);
 }
 
-fn render_active_modal(state: &WebUiState, ob: &OnboardingView, out: &mut String) {
+fn render_active_modal(
+    state: &WebUiState,
+    ob: &OnboardingView,
+    modal_view: Option<&ModalView>,
+    out: &mut String,
+) {
     match state.active_modal {
         ActiveModal::None => {}
         ActiveModal::CommandPalette => render_command_palette(state, out),
         ActiveModal::NewSession => render_new_session_modal(state, out),
         ActiveModal::NewSwarm => render_new_swarm_modal(state, out),
-        ActiveModal::PromoteSession => render_promote_session_modal(state, out),
+        // ADR 0028: `PromoteSession` is collapsed onto the unified `SpawnAgent` modal with
+        // lazy board creation (`new_board = true`).
+        ActiveModal::PromoteSession => {
+            let mut form = modal_view
+                .and_then(|mv| mv.spawn_agent.clone())
+                .unwrap_or_else(|| state.spawn_agent_modal.clone());
+            form.new_board = true;
+            if form.parent_id.is_none()
+                && let Some(sid) = state
+                    .promote_target_session
+                    .as_ref()
+                    .or(state.active_session_id.as_ref())
+            {
+                let nodes = state.effective_agent_nodes();
+                if let Some(node) = nodes.values().find(|n| &n.session_id == sid) {
+                    form.parent_id = Some(state.canonical_agent_path(&node.id, &nodes));
+                }
+            }
+            render_spawn_agent_modal(state, &form, out);
+        }
         ActiveModal::PairMobile => onboarding::render_pair_mobile_v3_modal(state, ob, out),
         ActiveModal::Branches => swarm_inbox::render_branches_modal(state, out),
         ActiveModal::Tasks => swarm_inbox::render_tasks_modal(state, out),
-        ActiveModal::SpawnAgent => render_spawn_agent_modal(state, out),
+        ActiveModal::SpawnAgent => {
+            let form = modal_view
+                .and_then(|mv| mv.spawn_agent.as_ref())
+                .unwrap_or(&state.spawn_agent_modal);
+            render_spawn_agent_modal(state, form, out);
+        }
         ActiveModal::ReconcileBranch => render_reconcile_branch_modal(state, out),
         ActiveModal::RegisterProject => onboarding::render_register_project_modal(state, ob, out),
         ActiveModal::Onboarding => onboarding::render_onboarding_modal(state, ob, out),
@@ -741,16 +784,19 @@ fn render_new_session_modal(state: &WebUiState, out: &mut String) {
     );
 }
 
-fn render_spawn_agent_modal(state: &WebUiState, out: &mut String) {
-    let default_ws = state
-        .session_meta
-        .as_ref()
-        .map(|m| m.workspace_path.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| state.projects.first().map(|p| p.repo_path.as_str()))
-        .unwrap_or(".");
-    let has_swarm = state.active_swarm_id.is_some();
+fn render_spawn_agent_modal(state: &WebUiState, form: &SpawnAgentModalState, out: &mut String) {
     let modal_kind = state.active_modal_slug();
+    let parent_val = form.parent_id.as_deref().unwrap_or("");
+    let name_val = form.name.as_str();
+    let selected_project = form
+        .project
+        .as_ref()
+        .or(state.modal_project_slug.as_ref())
+        .or(state.active_project_slug.as_ref());
+    let skills_val = form.skills.join(", ");
+    let model_val = form.model.as_deref().unwrap_or("");
+    let brief_val = form.brief.as_deref().unwrap_or("");
+    let nodes = state.effective_agent_nodes();
 
     let _ = write!(
         out,
@@ -762,60 +808,161 @@ fn render_spawn_agent_modal(state: &WebUiState, out: &mut String) {
     );
     let _ = write!(
         out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-spawn-agent">Spawn Agent</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
+        r#"<div class="eps-modal-head"><div class="eps-modal-head-copy"><h3 id="eps-modal-title-spawn-agent">Spawn Agent</h3><p class="eps-modal-subtitle">Create any AgentTree node with parent path, workspace mode, skills, memory, privacy boundary, and optional board.</p></div><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
         icons::CLOSE
     );
-    out.push_str(r#"<form class="eps-modal-form" data-action="spawn-agent" tabindex="0">"#);
-    let solo_sel = if has_swarm { "" } else { " selected" };
-    let member_sel = if has_swarm { " selected" } else { "" };
+    out.push_str(r#"<form class="eps-modal-form" data-action="spawn-agent-node" tabindex="0">"#);
+
+    // Parent target (supports canonical `/` path or AgentId with datalist suggestions)
     let _ = write!(
         out,
-        r#"<label class="eps-field" for="eps-spawn-kind"><span>Agent Kind</span><select id="eps-spawn-kind" name="kind" class="eps-input"><option value="solo"{solo_sel}>Solo Agent</option><option value="swarm_member"{member_sel}>Swarm Worker</option><option value="user_agent">Chief of Staff (User Agent)</option></select></label>"#
+        r#"<label class="eps-field" for="eps-spawn-parent"><span>Parent Target <em class="eps-muted">(canonical / path or empty for root)</em></span><input id="eps-spawn-parent" type="text" name="parent" list="eps-spawn-parent-options" class="eps-input" value="{}" placeholder="/ or /project/coordinator" /></label>"#,
+        escape_html_attr(parent_val)
     );
-    if !state.swarms.is_empty() {
+    if !nodes.is_empty() {
+        out.push_str(r#"<datalist id="eps-spawn-parent-options">"#);
+        for id in nodes.keys() {
+            let path = state.canonical_agent_path(id, &nodes);
+            let _ = write!(
+                out,
+                r#"<option value="{}"></option>"#,
+                escape_html_attr(&path)
+            );
+        }
+        out.push_str("</datalist>");
+    }
+
+    // Name / slug
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-spawn-name"><span>Name</span><input id="eps-spawn-name" type="text" name="name" class="eps-input" value="{}" placeholder="e.g. reviewer-1" required /></label>"#,
+        escape_html_attr(name_val)
+    );
+
+    // Project selector
+    if !state.projects.is_empty() {
         out.push_str(
-            r#"<label class="eps-field" for="eps-spawn-swarm-id"><span>Target Swarm <em class="eps-muted">(for Swarm Worker)</em></span><select id="eps-spawn-swarm-id" name="swarm_id" class="eps-input"><option value="">None</option>"#,
+            r#"<label class="eps-field" for="eps-spawn-project"><span>Project <em class="eps-muted">(optional; inherited from parent)</em></span><select id="eps-spawn-project" name="project" class="eps-input"><option value="">Inherit / None</option>"#,
         );
-        for sw in &state.swarms {
-            if sw.host_peer.is_some() {
-                continue;
-            }
-            let sid = escape_html(sw.swarm_id.as_str());
-            let selected = if state.active_swarm_id.as_ref() == Some(&sw.swarm_id) {
+        for proj in &state.projects {
+            let slug = escape_html(proj.slug.as_str());
+            let sel = if selected_project == Some(&proj.slug) {
                 " selected"
             } else {
                 ""
             };
-            let title = if sw.title.is_empty() {
-                sw.swarm_id.as_str()
-            } else {
-                sw.title.as_str()
-            };
             let _ = write!(
                 out,
-                r#"<option value="{sid}"{selected}>{} ({sid})</option>"#,
-                escape_html(title)
+                r#"<option value="{slug}"{sel}>{} ({slug})</option>"#,
+                escape_html(&proj.title)
             );
         }
         out.push_str("</select></label>");
+    } else {
+        let proj_str = selected_project.map(|p| p.as_str()).unwrap_or("");
+        let _ = write!(
+            out,
+            r#"<label class="eps-field" for="eps-spawn-project"><span>Project <em class="eps-muted">(optional)</em></span><input id="eps-spawn-project" type="text" name="project" class="eps-input" value="{}" placeholder="e.g. epsilon" /></label>"#,
+            escape_html_attr(proj_str)
+        );
     }
+
+    // Workspace mode
     out.push_str(
-        r#"<label class="eps-field" for="eps-spawn-name"><span>Name / Title <em class="eps-muted">(optional)</em></span><input id="eps-spawn-name" type="text" name="name" class="eps-input" placeholder="e.g. reviewer-1" /></label>"#,
+        r#"<label class="eps-field" for="eps-spawn-ws-mode"><span>Workspace Mode</span><select id="eps-spawn-ws-mode" name="workspace_mode" class="eps-input">"#,
     );
+    for (mode, desc) in [
+        (WorkspaceMode::Worktree, "worktree — isolated git worktree"),
+        (WorkspaceMode::Inherit, "inherit — shared workspace"),
+        (WorkspaceMode::Isolated, "isolated — non-git state dir"),
+        (WorkspaceMode::Fork, "fork — independent workspace clone"),
+        (WorkspaceMode::None, "none — no repo checkout"),
+    ] {
+        let sel = if form.workspace_mode == mode {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<option value="{}"{sel}>{desc}</option>"#,
+            mode.as_str()
+        );
+    }
+    out.push_str("</select></label>");
+
+    // Privacy boundary
+    out.push_str(
+        r#"<label class="eps-field" for="eps-spawn-privacy"><span>Privacy Boundary</span><select id="eps-spawn-privacy" name="privacy" class="eps-input">"#,
+    );
+    for (priv_tier, desc) in [
+        (
+            PrivacyBoundary::Standard,
+            "Standard — visible to ancestor agents",
+        ),
+        (
+            PrivacyBoundary::OwnerPrivate,
+            "OwnerPrivate — owner & local subtree only",
+        ),
+        (
+            PrivacyBoundary::Sealed,
+            "Sealed — strict anti-oracle isolation",
+        ),
+    ] {
+        let sel = if form.privacy == priv_tier {
+            " selected"
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"<option value="{}"{sel}>{desc}</option>"#,
+            priv_tier.as_str()
+        );
+    }
+    out.push_str("</select></label>");
+
+    // Boot skills + presets
     let _ = write!(
         out,
-        r#"<label class="eps-field" for="eps-spawn-workspace"><span>Workspace Path</span><input id="eps-spawn-workspace" type="text" name="workspace_path" class="eps-input" value="{}" placeholder="/path/to/repo" /></label>"#,
-        escape_html(default_ws)
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-spawn-ws-mode"><span>Workspace Mode</span><select id="eps-spawn-ws-mode" name="workspace_mode" class="eps-input"><option value="worktree" selected>worktree — isolated git worktree</option><option value="inherit">inherit — shared workspace</option><option value="isolated">isolated — non-git state dir</option><option value="fork">fork — independent workspace clone</option><option value="none">none — no repo checkout</option></select></label>"#,
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-spawn-skills"><span>Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input id="eps-spawn-skills" type="text" name="skills" class="eps-input" placeholder="e.g. builtin:chief-of-staff, builtin:self-reflect" /></label>"#,
+        r#"<label class="eps-field" for="eps-spawn-skills"><span>Boot Skills <em class="eps-muted">(--skill &lt;ns:name&gt;, comma-separated)</em></span><input id="eps-spawn-skills" type="text" name="skills" class="eps-input" value="{}" placeholder="e.g. builtin:chief-of-staff, builtin:self-reflect" /></label>"#,
+        escape_html_attr(&skills_val)
     );
     out.push_str(
         r#"<div class="eps-skill-presets"><span class="eps-muted">Presets:</span><button type="button" class="eps-chip-btn" data-action="append-skill" data-skill="builtin:chief-of-staff">builtin:chief-of-staff</button><button type="button" class="eps-chip-btn" data-action="append-skill" data-skill="builtin:self-reflect">builtin:self-reflect</button></div>"#,
     );
+
+    // Orthogonal toggles: Memory, Lazy New Board, Persistent
+    let mem_checked = if form.has_memory { " checked" } else { "" };
+    let board_checked = if form.new_board { " checked" } else { "" };
+    let persistent_checked = if form.persistent { " checked" } else { "" };
+    out.push_str(r#"<div class="eps-spawn-toggles">"#);
+    let _ = write!(
+        out,
+        r#"<label class="eps-checkbox-field"><input id="eps-spawn-memory" type="checkbox" name="has_memory"{mem_checked} /><span>Enable private MEMORY.md</span></label>"#
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-checkbox-field"><input id="eps-spawn-new-board" type="checkbox" name="new_board"{board_checked} /><span>Attach new Board (lazy coordination)</span></label>"#
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-checkbox-field"><input id="eps-spawn-persistent" type="checkbox" name="persistent"{persistent_checked} /><span>Persistent background agent</span></label>"#
+    );
+    out.push_str("</div>");
+
+    // Optional model & initial brief
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-spawn-model"><span>Model <em class="eps-muted">(optional)</em></span><input id="eps-spawn-model" type="text" name="model" class="eps-input" value="{}" placeholder="default model" /></label>"#,
+        escape_html_attr(model_val)
+    );
+    let _ = write!(
+        out,
+        r#"<label class="eps-field" for="eps-spawn-brief"><span>Brief <em class="eps-muted">(optional initial instructions)</em></span><textarea id="eps-spawn-brief" name="brief" class="eps-input" rows="3" placeholder="Goal, scope, and constraints...">{}</textarea></label>"#,
+        escape_html(brief_val)
+    );
+
     out.push_str(
         r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Spawn Agent</button></div></form></div></div>"#,
     );
@@ -958,70 +1105,6 @@ fn render_new_swarm_modal(state: &WebUiState, out: &mut String) {
     );
     out.push_str(
         r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Create Swarm</button></div></form></div></div>"#,
-    );
-}
-
-fn render_promote_session_modal(state: &WebUiState, out: &mut String) {
-    let default_sid = state
-        .promote_target_session
-        .as_ref()
-        .or(state.active_session_id.as_ref())
-        .map(|s| s.as_str())
-        .unwrap_or("");
-    let default_swarm_id = if default_sid.is_empty() {
-        String::new()
-    } else {
-        format!("swarm-{}", default_sid.trim_start_matches("sess-"))
-    };
-    let modal_kind = state.active_modal_slug();
-
-    let _ = write!(
-        out,
-        r#"<div class="eps-modal-backdrop" data-action="close-modal" data-modal-kind="{modal_kind}">"#
-    );
-    let _ = write!(
-        out,
-        r#"<div class="eps-modal" role="dialog" aria-modal="true" aria-labelledby="eps-modal-title-promote-session" data-modal-kind="{modal_kind}" data-stop-propagation="true">"#
-    );
-    let _ = write!(
-        out,
-        r#"<div class="eps-modal-head"><h3 id="eps-modal-title-promote-session">Promote Solo Session to Swarm</h3><button type="button" class="eps-icon-btn eps-icon-btn-xs" data-action="close-modal" aria-label="Close">{}</button></div>"#,
-        icons::CLOSE
-    );
-    out.push_str(r#"<form class="eps-modal-form" data-action="promote-session" tabindex="0">"#);
-    let _ = write!(
-        out,
-        r#"<label class="eps-field" for="eps-promote-session-id"><span>Solo session ID</span><input id="eps-promote-session-id" type="text" name="session_id" class="eps-input" value="{}" placeholder="sess-..." required /></label>"#,
-        escape_html(default_sid)
-    );
-    let _ = write!(
-        out,
-        r#"<label class="eps-field" for="eps-promote-swarm-id"><span>New Swarm ID</span><input id="eps-promote-swarm-id" type="text" name="swarm_id" class="eps-input" value="{}" placeholder="e.g. feature-swarm" required /></label>"#,
-        escape_html(&default_swarm_id)
-    );
-    out.push_str(
-        r#"<label class="eps-field" for="eps-promote-title"><span>Swarm title <em class="eps-muted">(optional)</em></span><input id="eps-promote-title" type="text" name="title" class="eps-input" placeholder="e.g. Promoted Refactor Swarm" /></label>"#,
-    );
-    if !state.projects.is_empty() {
-        out.push_str(
-            r#"<label class="eps-field" for="eps-promote-project"><span>Project <em class="eps-muted">(optional)</em></span><select id="eps-promote-project" name="project" class="eps-input"><option value="">None (standalone)</option>"#,
-        );
-        for proj in &state.projects {
-            let slug = escape_html(proj.slug.as_str());
-            let _ = write!(
-                out,
-                r#"<option value="{slug}">{} ({slug})</option>"#,
-                escape_html(&proj.title)
-            );
-        }
-        out.push_str("</select></label>");
-    } else {
-        out.push_str(
-            r#"<label class="eps-field" for="eps-promote-project"><span>Project slug <em class="eps-muted">(optional)</em></span><input id="eps-promote-project" type="text" name="project" class="eps-input" placeholder="e.g. epsilon" /></label>"#,
-        );
-    }
-    out.push_str(
-        r#"<div class="eps-modal-actions"><button type="button" class="eps-btn eps-btn-ghost" data-action="close-modal">Cancel</button><button type="submit" class="eps-btn eps-btn-primary">Promote to Swarm</button></div></form></div></div>"#,
     );
 }
 
@@ -1257,7 +1340,7 @@ mod tests {
             (ActiveModal::CommandPalette, "palette", false),
             (ActiveModal::NewSession, "new_session", false),
             (ActiveModal::NewSwarm, "new_swarm", false),
-            (ActiveModal::PromoteSession, "promote_session", false),
+            (ActiveModal::PromoteSession, "promote_session", true),
             (ActiveModal::SpawnAgent, "spawn_agent", true),
             (ActiveModal::PairMobile, "pair_mobile", true),
             (ActiveModal::ReconcileBranch, "reconcile_branch", false),

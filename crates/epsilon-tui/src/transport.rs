@@ -278,9 +278,28 @@ pub trait TuiTransport: Send {
         self.call("agent.tree", params)
     }
 
-    /// Spawn a unified Layer-2 agent via `agent.spawn` (`OPP-03`, ADR 0021).
+    /// Spawn a unified Layer-2 `AgentNode` (optionally under `parent`) via `agent.spawn`
+    /// (`OPP-03`, ADR 0021, ADR 0028).
     fn agent_spawn(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
         self.call("agent.spawn", params)
+    }
+
+    /// Send a prompt to any agent target (`/`, `/<project>`, `@sibling`, `id:<id>`) via
+    /// canonical `agent.send` (ADR 0028).
+    fn agent_send(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.send", params)
+    }
+
+    /// Request a structured status digest for an agent subtree via canonical `agent.digest`
+    /// (ADR 0028).
+    fn agent_digest(&self, params: Value) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.digest", params)
+    }
+
+    /// Query intra-session JSONL branches for any agent target via canonical `agent.branches`
+    /// (ADR 0004, ADR 0028).
+    fn agent_branches(&self, target: &str) -> BoxFuture<'_, Result<Value, TransportError>> {
+        self.call("agent.branches", json!({ "target": target }))
     }
 
     /// List causal Board Cards via `card.list` (`[D78]`, ADR 0020).

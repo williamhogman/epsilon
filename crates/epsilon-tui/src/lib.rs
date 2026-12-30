@@ -22,8 +22,8 @@ pub use runner::{
     run_suspended_external_command, run_tui, run_tui_loop, write_read_only_cache_file,
 };
 pub use state::{
-    ActiveView, AppState, ArtifactsOverlay, ArtifactsOverlayState, AssistantTurnItem,
-    BashBlockItem, ComposerState, DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel,
+    ActiveView, AgentTreeNavRow, AppState, ArtifactsOverlay, ArtifactsOverlayState,
+    AssistantTurnItem, BashBlockItem, ComposerState, DEFAULT_SNOOZE_DURATION_MS, DiscoveredModel,
     ExternalArtifactTool, ImageMarkerItem, InboxOverlayState, IuiFocusState, OnboardingFocusField,
     OnboardingOverlayState, OnboardingProviderChoice, OnboardingSection, ProjectTreeNavRow,
     PromptTemplate, RemoteInboxNodeStatus, SessionSnapshot, SessionSummary, SessionsNavigatorMode,

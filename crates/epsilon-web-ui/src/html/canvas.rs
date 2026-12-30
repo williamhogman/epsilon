@@ -4,12 +4,15 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use epsilon_proto::{MemberState, ProjectKind, ProjectSlug, PromptMode, SessionState, TaskState};
+use epsilon_proto::{
+    AgentId, MemberState, PrivacyBoundary, ProjectKind, ProjectSlug, PromptMode, SessionState,
+    TaskState,
+};
 
 use epsilon_ui_model::{
-    AgentsRosterView, DelegationHandoffPill, DelegationPillStatus, IuiBlockView, IuiTextSegment,
-    IuiView, OnboardingView, ProjectTab, ReadOnlyReason, WritabilityCheck, classify_user_message,
-    extract_delegation_pill_from_bash, extract_delegation_pill_from_notice,
+    AgentTab, AgentsRosterView, DelegationHandoffPill, DelegationPillStatus, IuiBlockView,
+    IuiTextSegment, IuiView, OnboardingView, ProjectTab, ReadOnlyReason, WritabilityCheck,
+    classify_user_message, extract_delegation_pill_from_bash, extract_delegation_pill_from_notice,
     push_dedup_delegation_pill, sanitize_human_label, split_iui_segments,
 };
 #[cfg(test)]
@@ -259,6 +262,38 @@ pub(crate) fn render_workspace_with_views(
     render_header(state, out);
     render_banners(state, ob, out);
     out.push_str("</div>");
+
+    if state.active_view != WebView::Inbox
+        && let Some(node_id) = &state.active_agent_id
+    {
+        if state.active_agent_tab == AgentTab::Board {
+            swarm_inbox::render_agent_board_canvas(state, node_id, out);
+        } else {
+            let empty_cls = if state.transcript.is_empty()
+                && !state.is_session_busy()
+                && !state.session_loading
+            {
+                " is-empty"
+            } else {
+                ""
+            };
+            let _ = write!(
+                out,
+                r#"<div class="eps-scroll-area{empty_cls}" data-scroll-key="transcript" tabindex="0">"#
+            );
+            out.push_str(r#"<main class="eps-stream" data-region="transcript">"#);
+            render_transcript_stream_inner(state, iui, ob, out);
+            out.push_str("</main></div>");
+
+            out.push_str(r#"<div data-region="composer">"#);
+            render_composer_dock_with_onboarding(state, ob, out);
+            out.push_str("</div>");
+        }
+        out.push_str("</div>");
+        artifact_drawer::render_artifact_drawer(state, out);
+        out.push_str("</div>");
+        return;
+    }
 
     match state.active_view {
         WebView::Inbox => {
@@ -604,6 +639,16 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
+    if state.active_view != WebView::Inbox
+        && let Some(node_id) = &state.active_agent_id
+    {
+        render_unified_agent_header_left(state, node_id, out);
+        out.push_str("</div>");
+        render_header_right_controls(state, out);
+        out.push_str("</header>");
+        return;
+    }
+
     let is_project_surface =
         state.active_view == WebView::Project && state.active_project_slug.is_some();
 
@@ -877,7 +922,123 @@ fn render_header(state: &WebUiState, out: &mut String) {
     }
 
     out.push_str("</div>");
+    render_header_right_controls(state, out);
+    out.push_str("</header>");
+}
 
+/// Render the unified ADR 0028 `UiRoute::Agent { node_id, tab }` header: canonical `/` path,
+/// label, disposition badge, model, workspace mode, privacy pill, memory indicator, `Chat | Board`
+/// tab switcher, and quick `+ Spawn Child` button.
+fn render_unified_agent_header_left(state: &WebUiState, node_id: &AgentId, out: &mut String) {
+    let nodes = state.effective_agent_nodes();
+    let canonical_path = state.canonical_agent_path(node_id, &nodes);
+    let path_esc = escape_html(&canonical_path);
+    let id_esc = escape_html(node_id.as_str());
+
+    out.push_str(r#"<div class="eps-breadcrumb eps-agent-header" data-agent-node-id=""#);
+    out.push_str(&id_esc);
+    out.push_str(r#"" data-agent-path=""#);
+    out.push_str(&path_esc);
+    out.push_str(r#"">"#);
+
+    if let Some(node) = nodes.get(node_id) {
+        let label_raw = if node.label.trim().is_empty() {
+            node.slug.as_str()
+        } else {
+            node.label.as_str()
+        };
+        let label_esc = escape_html(label_raw);
+        let (disp_slug, disp_label, disp_cls, dot_cls) =
+            crate::html::sidebar::disposition_badge_meta(&node.disposition);
+        let model_esc = escape_html(&node.model.model);
+        let ws_mode_esc = escape_html(node.workspace_mode.as_str());
+
+        let _ = write!(
+            out,
+            r#"<span class="eps-dot {dot_cls}" aria-hidden="true"></span><span class="eps-crumb-title">{label_esc}</span><code class="eps-agent-header-path">{path_esc}</code>"#
+        );
+        let _ = write!(
+            out,
+            r#"<span class="eps-pill eps-disposition-badge {disp_cls}" data-disposition="{disp_slug}">{disp_label}</span>"#
+        );
+        if !node.model.model.trim().is_empty() {
+            let _ = write!(
+                out,
+                r#"<span class="eps-pill eps-pill-model" title="Model">{model_esc}</span>"#
+            );
+        }
+        let _ = write!(
+            out,
+            r#"<span class="eps-pill eps-pill-workspace-mode" title="Workspace mode">{ws_mode_esc}</span>"#
+        );
+        match node.privacy {
+            PrivacyBoundary::Sealed => {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-pill eps-pill-sealed" data-privacy="sealed" title="Sealed — strict anti-oracle isolation">{}<span>Sealed</span></span>"#,
+                    icons::LOCK
+                );
+            }
+            PrivacyBoundary::OwnerPrivate => {
+                let _ = write!(
+                    out,
+                    r#"<span class="eps-pill eps-pill-owner-private" data-privacy="owner_private" title="OwnerPrivate — owner &amp; local subtree only">{}<span>OwnerPrivate</span></span>"#,
+                    icons::LOCK
+                );
+            }
+            PrivacyBoundary::Standard => {}
+        }
+        if node.has_memory {
+            out.push_str(
+                r#"<span class="eps-pill eps-pill-memory" data-indicator="memory" title="Private MEMORY.md enabled">MEM</span>"#,
+            );
+        }
+
+        let proj_attr = node
+            .project
+            .as_ref()
+            .map(|p| format!(r#" data-project-slug="{}""#, escape_html(p.as_str())))
+            .unwrap_or_default();
+        out.push_str("</div>");
+
+        // Canonical Agent tabs: Chat | Board
+        out.push_str(
+            r#"<nav class="eps-view-tabs eps-agent-tabs" role="tablist" aria-label="Agent views">"#,
+        );
+        for (tab, key, label) in [
+            (AgentTab::Chat, "chat", "Chat"),
+            (AgentTab::Board, "board", "Board"),
+        ] {
+            let is_active = state.active_agent_tab == tab;
+            let active_cls = if is_active { " is-active" } else { "" };
+            let aria_sel = if is_active { "true" } else { "false" };
+            let tabindex = if is_active { "0" } else { "-1" };
+            let _ = write!(
+                out,
+                r#"<button type="button" role="tab" aria-selected="{aria_sel}" tabindex="{tabindex}" class="eps-view-tab eps-agent-tab{active_cls}" data-action="select-agent-node" data-node-id="{id_esc}" data-tab="{key}"><span>{label}</span>"#
+            );
+            if tab == AgentTab::Board && node.board.is_some() {
+                out.push_str(r#"<span class="eps-dot dot-working" aria-hidden="true"></span>"#);
+            }
+            out.push_str("</button>");
+        }
+        out.push_str("</nav>");
+
+        // Quick + Spawn Child button
+        let _ = write!(
+            out,
+            r#"<button type="button" class="eps-btn eps-btn-ghost eps-btn-xs eps-spawn-child-btn" data-action="open-spawn-child" data-parent-id="{path_esc}"{proj_attr} title="Spawn child agent under {path_esc}">{}<span>+ Spawn Child</span></button>"#,
+            icons::PLUS
+        );
+    } else {
+        let _ = write!(
+            out,
+            r#"<span class="eps-crumb-title">{id_esc}</span><code class="eps-agent-header-path">{path_esc}</code></div>"#
+        );
+    }
+}
+
+fn render_header_right_controls(state: &WebUiState, out: &mut String) {
     // Right: restrained contextual controls (Offline branch reconciliation, running Tasks pill,
     // Trace toggle when open, and compact Nodes + Theme when sidebar is collapsed)
     out.push_str(r#"<div class="eps-header-controls">"#);
@@ -991,7 +1152,7 @@ fn render_header(state: &WebUiState, out: &mut String) {
         );
     }
 
-    out.push_str("</div></header>");
+    out.push_str("</div>");
 }
 
 fn render_banners(state: &WebUiState, ob: &OnboardingView, out: &mut String) {

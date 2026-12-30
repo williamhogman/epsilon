@@ -745,9 +745,21 @@ impl WasmHostBridge {
         &self.noise
     }
 
-    /// Feed a raw UTF-8 JSON [`UiEvent`] into [`UiModel`].
+    /// Feed a raw UTF-8 JSON [`UiEvent`] (or declarative `{"action": "..."}` DOM action payload)
+    /// into [`UiModel`].
     pub fn handle_ui_event_str(&mut self, json_str: &str) -> Result<(), i32> {
-        let event: UiEvent = serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+        let event: UiEvent = match serde_json::from_str(json_str) {
+            Ok(ev) => ev,
+            Err(_) => {
+                let raw: serde_json::Value =
+                    serde_json::from_str(json_str).map_err(|_| ABI_ERR_JSON)?;
+                let action = raw
+                    .get("action")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or(ABI_ERR_JSON)?;
+                crate::state::parse_dom_action(action, &raw).map_err(|_| ABI_ERR_JSON)?
+            }
+        };
         if matches!(event, UiEvent::DisconnectRendezvous) {
             self.rendezvous_codec = None;
             self.last_sealed.clear();
