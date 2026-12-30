@@ -164,6 +164,10 @@ pub enum ReadOnlyProxyMethod {
     AgentGet,
     #[serde(rename = "agent.tree")]
     AgentTree,
+    #[serde(rename = "agent.digest")]
+    AgentDigest,
+    #[serde(rename = "agent.branches")]
+    AgentBranches,
     #[serde(rename = "board.tail")]
     BoardTail,
     #[serde(rename = "board.list")]
@@ -216,6 +220,8 @@ impl ReadOnlyProxyMethod {
         Self::AgentList,
         Self::AgentGet,
         Self::AgentTree,
+        Self::AgentDigest,
+        Self::AgentBranches,
         Self::BoardTail,
         Self::BoardList,
         Self::BoardThreads,
@@ -248,6 +254,8 @@ impl ReadOnlyProxyMethod {
         "agent.list",
         "agent.get",
         "agent.tree",
+        "agent.digest",
+        "agent.branches",
         "board.tail",
         "board.list",
         "board.threads",
@@ -281,6 +289,8 @@ impl ReadOnlyProxyMethod {
             Self::AgentList => "agent.list",
             Self::AgentGet => "agent.get",
             Self::AgentTree => "agent.tree",
+            Self::AgentDigest => "agent.digest",
+            Self::AgentBranches => "agent.branches",
             Self::BoardTail => "board.tail",
             Self::BoardList => "board.list",
             Self::BoardThreads => "board.threads",
@@ -316,6 +326,8 @@ impl ReadOnlyProxyMethod {
             "agent.list" => Some(Self::AgentList),
             "agent.get" => Some(Self::AgentGet),
             "agent.tree" => Some(Self::AgentTree),
+            "agent.digest" => Some(Self::AgentDigest),
+            "agent.branches" => Some(Self::AgentBranches),
             "board.tail" => Some(Self::BoardTail),
             "board.list" => Some(Self::BoardList),
             "board.threads" => Some(Self::BoardThreads),
@@ -555,6 +567,8 @@ pub enum DaemonRpcMethod {
     AgentUnstick,
     #[serde(rename = "agent.salvage")]
     AgentSalvage,
+    #[serde(rename = "agent.migrate")]
+    AgentMigrate,
     #[serde(rename = "artifact.gc")]
     ArtifactGc,
     #[serde(rename = "compute.providers")]
@@ -615,6 +629,18 @@ pub enum DaemonRpcMethod {
     SessionSetTools,
     #[serde(rename = "agent.spawn")]
     AgentSpawn,
+    #[serde(rename = "agent.send")]
+    AgentSend,
+    #[serde(rename = "agent.kill")]
+    AgentKill,
+    #[serde(rename = "agent.archive")]
+    AgentArchive,
+    #[serde(rename = "agent.model")]
+    AgentModel,
+    #[serde(rename = "agent.switch_branch")]
+    AgentSwitchBranch,
+    #[serde(rename = "agent.compact")]
+    AgentCompact,
     #[serde(rename = "task.input")]
     TaskInput,
     #[serde(rename = "task.kill")]
@@ -677,6 +703,10 @@ pub enum DaemonRpcMethod {
     AgentGet,
     #[serde(rename = "agent.tree")]
     AgentTree,
+    #[serde(rename = "agent.digest")]
+    AgentDigest,
+    #[serde(rename = "agent.branches")]
+    AgentBranches,
     #[serde(rename = "board.tail")]
     BoardTail,
     #[serde(rename = "board.list")]
@@ -820,6 +850,7 @@ impl DaemonRpcMethod {
         Self::AgentNudge,
         Self::AgentUnstick,
         Self::AgentSalvage,
+        Self::AgentMigrate,
         Self::ArtifactGc,
         Self::ComputeProviders,
         Self::ComputeProvision,
@@ -850,6 +881,12 @@ impl DaemonRpcMethod {
         Self::SessionSetModel,
         Self::SessionSetTools,
         Self::AgentSpawn,
+        Self::AgentSend,
+        Self::AgentKill,
+        Self::AgentArchive,
+        Self::AgentModel,
+        Self::AgentSwitchBranch,
+        Self::AgentCompact,
         Self::TaskInput,
         Self::TaskKill,
         Self::ScheduleCreate,
@@ -881,6 +918,8 @@ impl DaemonRpcMethod {
         Self::AgentList,
         Self::AgentGet,
         Self::AgentTree,
+        Self::AgentDigest,
+        Self::AgentBranches,
         Self::BoardTail,
         Self::BoardList,
         Self::BoardThreads,
@@ -984,6 +1023,7 @@ impl DaemonRpcMethod {
             Self::AgentNudge => "agent.nudge",
             Self::AgentUnstick => "agent.unstick",
             Self::AgentSalvage => "agent.salvage",
+            Self::AgentMigrate => "agent.migrate",
             Self::ArtifactGc => "artifact.gc",
             Self::ComputeProviders => "compute.providers",
             Self::ComputeProvision => "compute.provision",
@@ -1014,6 +1054,12 @@ impl DaemonRpcMethod {
             Self::SessionSetModel => "session.set_model",
             Self::SessionSetTools => "session.set_tools",
             Self::AgentSpawn => "agent.spawn",
+            Self::AgentSend => "agent.send",
+            Self::AgentKill => "agent.kill",
+            Self::AgentArchive => "agent.archive",
+            Self::AgentModel => "agent.model",
+            Self::AgentSwitchBranch => "agent.switch_branch",
+            Self::AgentCompact => "agent.compact",
             Self::TaskInput => "task.input",
             Self::TaskKill => "task.kill",
             Self::ScheduleCreate => "schedule.create",
@@ -1045,6 +1091,8 @@ impl DaemonRpcMethod {
             Self::AgentList => "agent.list",
             Self::AgentGet => "agent.get",
             Self::AgentTree => "agent.tree",
+            Self::AgentDigest => "agent.digest",
+            Self::AgentBranches => "agent.branches",
             Self::BoardTail => "board.tail",
             Self::BoardList => "board.list",
             Self::BoardThreads => "board.threads",
@@ -1149,6 +1197,7 @@ impl DaemonRpcMethod {
             "agent.nudge" => Some(Self::AgentNudge),
             "agent.unstick" => Some(Self::AgentUnstick),
             "agent.salvage" => Some(Self::AgentSalvage),
+            "agent.migrate" => Some(Self::AgentMigrate),
             "artifact.gc" => Some(Self::ArtifactGc),
             "compute.providers" => Some(Self::ComputeProviders),
             "compute.provision" => Some(Self::ComputeProvision),
@@ -1179,6 +1228,12 @@ impl DaemonRpcMethod {
             "session.set_model" => Some(Self::SessionSetModel),
             "session.set_tools" => Some(Self::SessionSetTools),
             "agent.spawn" => Some(Self::AgentSpawn),
+            "agent.send" => Some(Self::AgentSend),
+            "agent.kill" => Some(Self::AgentKill),
+            "agent.archive" => Some(Self::AgentArchive),
+            "agent.model" => Some(Self::AgentModel),
+            "agent.switch_branch" => Some(Self::AgentSwitchBranch),
+            "agent.compact" => Some(Self::AgentCompact),
             "task.input" => Some(Self::TaskInput),
             "task.kill" => Some(Self::TaskKill),
             "schedule.create" => Some(Self::ScheduleCreate),
@@ -1210,6 +1265,8 @@ impl DaemonRpcMethod {
             "agent.list" => Some(Self::AgentList),
             "agent.get" => Some(Self::AgentGet),
             "agent.tree" => Some(Self::AgentTree),
+            "agent.digest" => Some(Self::AgentDigest),
+            "agent.branches" => Some(Self::AgentBranches),
             "board.tail" => Some(Self::BoardTail),
             "board.list" => Some(Self::BoardList),
             "board.threads" => Some(Self::BoardThreads),
@@ -1314,6 +1371,7 @@ impl DaemonRpcMethod {
             | Self::AgentNudge
             | Self::AgentUnstick
             | Self::AgentSalvage
+            | Self::AgentMigrate
             | Self::ArtifactGc
             | Self::ComputeProviders
             | Self::ComputeProvision
@@ -1344,6 +1402,12 @@ impl DaemonRpcMethod {
             | Self::SessionSetModel
             | Self::SessionSetTools
             | Self::AgentSpawn
+            | Self::AgentSend
+            | Self::AgentKill
+            | Self::AgentArchive
+            | Self::AgentModel
+            | Self::AgentSwitchBranch
+            | Self::AgentCompact
             | Self::TaskInput
             | Self::TaskKill
             | Self::ScheduleCreate
@@ -1375,6 +1439,8 @@ impl DaemonRpcMethod {
             | Self::AgentList
             | Self::AgentGet
             | Self::AgentTree
+            | Self::AgentDigest
+            | Self::AgentBranches
             | Self::BoardTail
             | Self::BoardList
             | Self::BoardThreads
@@ -1715,8 +1781,8 @@ mod tests {
 
     #[test]
     fn read_only_proxy_method_bijection_serde_and_mutating_rejection() {
-        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
-        assert_eq!(ReadOnlyProxyMethod::ALL_NAMES.len(), 28);
+        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 30);
+        assert_eq!(ReadOnlyProxyMethod::ALL_NAMES.len(), 30);
 
         let mut seen = std::collections::BTreeSet::new();
         for (idx, &method) in ReadOnlyProxyMethod::ALL.iter().enumerate() {
@@ -1782,7 +1848,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 153);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 162);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -1811,9 +1877,9 @@ mod tests {
         }
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 24);
-        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 38);
-        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 44);
-        assert_eq!(counts[&RpcAccessClass::ScopedRead], 33);
+        assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 39);
+        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 50);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 35);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 
@@ -1837,7 +1903,7 @@ mod tests {
                 cos_method
             );
         }
-        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
+        assert_eq!(ReadOnlyProxyMethod::ALL.len(), 30);
 
         // Every ReadOnlyProxyMethod must exist in DaemonRpcMethod and be non-mutating.
         for &ro in ReadOnlyProxyMethod::ALL {

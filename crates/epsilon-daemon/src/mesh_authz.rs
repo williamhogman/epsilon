@@ -22,8 +22,9 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::state::params::mesh_rpc_error;
 use crate::state::{
-    CallerIdentity, DaemonState, VERIFIED_MESH_COS_CALLER, VerifiedRemoteCosCaller, error_codes,
-    map_core_err, validate_id_slug,
+    CallerIdentity, DaemonState, VERIFIED_MESH_COS_CALLER, VERIFIED_MESH_PEER_CALLER,
+    VerifiedRemoteCosCaller, current_verified_mesh_cos_caller, current_verified_mesh_peer,
+    error_codes, map_core_err, validate_id_slug,
 };
 
 /// Maximum concurrent remote `events.subscribe` streams allowed per remote peer (`SEC-12`).
@@ -389,10 +390,13 @@ impl DaemonState {
                         format!("unknown RPC method '{method}'"),
                     )
                 })?;
-                VERIFIED_MESH_COS_CALLER
+                VERIFIED_MESH_PEER_CALLER
                     .scope(
                         None,
-                        self.dispatch_parsed_rpc_method(caller, parsed, params, None, None),
+                        VERIFIED_MESH_COS_CALLER.scope(
+                            None,
+                            self.dispatch_parsed_rpc_method(caller, parsed, params, None, None),
+                        ),
                     )
                     .await
             }
@@ -488,8 +492,11 @@ impl DaemonState {
                 };
 
                 let verified_cos_for_policy = verified_remote_cos.clone();
-                VERIFIED_MESH_COS_CALLER
-                    .scope(verified_remote_cos, async move {
+                let peer_for_scope = peer.clone();
+                VERIFIED_MESH_PEER_CALLER
+                    .scope(
+                        Some(peer_for_scope),
+                        VERIFIED_MESH_COS_CALLER.scope(verified_remote_cos, async move {
                 match parsed.access_class() {
                     // SEC-03: LocalOnly hard block for ALL remote tiers.
                     RpcAccessClass::LocalOnly => Err(mesh_rpc_error(
@@ -1053,10 +1060,120 @@ impl DaemonState {
                         Ok(value)
                     }
                 }
-                    })
+                    }),
+                    )
                     .await
             }
         }
+    }
+
+    /// Resolve target project from `self.agent_tree` for canonical ADR 0028 `agent.*` RPCs,
+    /// enforcing uniform anti-oracle `NOT_FOUND` on `Sealed` nodes and `authorize_agent_access`
+    /// fail-closed (`[D58]`, `[D86]`, `PR-08`, ADR 0028).
+    async fn resolve_agent_tree_target_project(
+        &self,
+        raw_target: &str,
+        tier: NodeTrustTier,
+        allowed: Option<&BTreeSet<ProjectSlug>>,
+        is_mutating: bool,
+    ) -> Result<ProjectSlug, RpcError> {
+        let _ = self.sync_agent_tree_snapshot().await;
+        let peer_id = current_verified_mesh_peer()
+            .map(|p| p.auth_node.peer_id)
+            .unwrap_or_else(|| PeerId::from("remote-peer"));
+        let remote_cos = current_verified_mesh_cos_caller();
+
+        // Clamp trust tier & allowed_projects when verified remote CoS provenance is present:
+        // a remote CoS MUST NEVER escalate to `OwnerDevice` bypass over `Sealed` / `single_voice`!
+        let mut effective_tier = tier;
+        let mut allowed_projects = allowed.cloned().unwrap_or_default();
+        if let Some(ref rcos) = remote_cos {
+            if effective_tier == NodeTrustTier::OwnerDevice {
+                effective_tier = NodeTrustTier::DevServer;
+            }
+            if let Some(cos_slug) = parse_project_cos_scope_id(&rcos.identity.scope_id) {
+                if !allowed_projects.is_empty() && !allowed_projects.contains(&cos_slug) {
+                    return Err(mesh_rpc_error(
+                        MeshErrorKind::AuthDenied,
+                        format!(
+                            "remote project CoS '{cos_slug}' is outside peer allowed_projects [D58]"
+                        ),
+                    ));
+                }
+                allowed_projects = BTreeSet::from([cos_slug]);
+            }
+        }
+
+        let mesh_caller = epsilon_core::AgentAccessCaller::MeshPeer {
+            peer_id,
+            trust_tier: effective_tier,
+            allowed_projects,
+        };
+        let tree = self.agent_tree.lock().await;
+        let remote_agent_caller = remote_cos.as_ref().and_then(|rcos| {
+            tree.get(&rcos.identity.scope_id)
+                .map(|n| epsilon_core::AgentAccessCaller::Agent {
+                    agent_id: n.id.clone(),
+                })
+        });
+        let target_id = tree
+            .resolve_path(raw_target, None, |node| {
+                epsilon_core::is_agent_visible_to(&mesh_caller, node, &tree)
+                    && remote_agent_caller
+                        .as_ref()
+                        .is_none_or(|ac| epsilon_core::is_agent_visible_to(ac, node, &tree))
+            })
+            .map_err(|err| match err {
+                CoreError::NotFound(msg) => RpcError::new(error_codes::NOT_FOUND, msg),
+                other => map_core_err(other),
+            })?;
+        let node = tree.get(&target_id).ok_or_else(|| {
+            RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("agent not found: '{raw_target}'"),
+            )
+        })?;
+        epsilon_core::authorize_agent_access(&mesh_caller, node, is_mutating, &tree).map_err(
+            |err| match err {
+                CoreError::NotFound(msg) => RpcError::new(error_codes::NOT_FOUND, msg),
+                other => mesh_rpc_error(MeshErrorKind::AuthDenied, other.to_string()),
+            },
+        )?;
+        if let Some(ref ac) = remote_agent_caller {
+            epsilon_core::authorize_agent_access(ac, node, is_mutating, &tree).map_err(|err| {
+                match err {
+                    CoreError::NotFound(msg) => RpcError::new(error_codes::NOT_FOUND, msg),
+                    other => mesh_rpc_error(MeshErrorKind::AuthDenied, other.to_string()),
+                }
+            })?;
+        } else if is_mutating
+            && remote_cos
+                .as_ref()
+                .is_some_and(|rcos| rcos.identity.scope_id.as_str() == USER_AGENT_SCOPE_ID)
+            && let Some(ref proj) = node.project
+        {
+            // Enforce single_voice even when Root CoS is not materialized locally in `tree`.
+            let blocked_by_sv = tree.iter().any(|(sv_id, sv_node)| {
+                sv_node.single_voice
+                    && sv_node.enabled
+                    && sv_node.project.as_ref() == Some(proj)
+                    && sv_id != &node.id
+            });
+            if blocked_by_sv {
+                return Err(mesh_rpc_error(
+                    MeshErrorKind::AuthDenied,
+                    format!(
+                        "remote global CoS cannot directly mutate project '{proj}' past single_voice boundary"
+                    ),
+                ));
+            }
+        }
+        node.project.clone().ok_or_else(|| {
+            mesh_rpc_error(
+                MeshErrorKind::AuthDenied,
+                format!("{tier} peer is not authorized for unscoped agent '{target_id}'"),
+            )
+        })
     }
 
     /// Zero-trust receiver-side verification of optional `"_mesh_cos_provenance"` on an
@@ -1808,7 +1925,26 @@ impl DaemonState {
                 }
                 Ok(())
             }
-
+            DaemonRpcMethod::AgentMigrate => {
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "agent.migrate requires string 'target'",
+                        )
+                    })?;
+                let _ = self
+                    .resolve_agent_tree_target_project(
+                        target,
+                        NodeTrustTier::OwnerDevice,
+                        Some(allowed),
+                        true,
+                    )
+                    .await?;
+                Ok(())
+            }
             // Browser peer WebAuthn enrollment is strictly self-scoped inside `rpc_mesh_webauthn_enroll`
             // (enforces `target_peer_id == caller.peer_id`, `bound_origin` match, and first-time only).
             DaemonRpcMethod::MeshWebauthnEnroll => Ok(()),
@@ -2188,7 +2324,45 @@ impl DaemonState {
                 }
                 session_project
             }
+            DaemonRpcMethod::AgentSend
+            | DaemonRpcMethod::AgentKill
+            | DaemonRpcMethod::AgentArchive
+            | DaemonRpcMethod::AgentModel
+            | DaemonRpcMethod::AgentSwitchBranch
+            | DaemonRpcMethod::AgentCompact => {
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            format!("{} requires string 'target'", method.as_method_name()),
+                        )
+                    })?;
+                self.resolve_agent_tree_target_project(target, tier, allowed, true)
+                    .await?
+            }
             DaemonRpcMethod::AgentSpawn => {
+                if let Some(parent_str) = params.get("parent").and_then(Value::as_str) {
+                    let parent_proj = self
+                        .resolve_agent_tree_target_project(parent_str, tier, allowed, true)
+                        .await?;
+                    if let Some(ws) = params.get("workspace_path").and_then(Value::as_str)
+                        && !ws.trim().is_empty()
+                    {
+                        let (ws_proj, _) =
+                            self.resolve_project_for_canonical_path(ws, allowed).await?;
+                        if ws_proj != parent_proj {
+                            return Err(mesh_rpc_error(
+                                MeshErrorKind::AuthDenied,
+                                format!(
+                                    "agent.spawn workspace_path belongs to project '{ws_proj}', not parent project '{parent_proj}'"
+                                ),
+                            ));
+                        }
+                    }
+                    return Ok(parent_proj);
+                }
                 let has_swarm_id = params.get("swarm_id").is_some_and(|v| !v.is_null());
                 let has_workspace_path = params.get("workspace_path").is_some_and(|v| !v.is_null());
                 let has_non_empty_swarm_id = params
@@ -2893,6 +3067,18 @@ impl DaemonState {
                     "non-owner peers are forbidden from reading pinned Chief of Staff agent (SEC-11)",
                 ));
             }
+            DaemonRpcMethod::AgentBranches | DaemonRpcMethod::AgentDigest => {
+                if let Some(target) = params.get("target").and_then(Value::as_str) {
+                    let _ = self
+                        .resolve_agent_tree_target_project(
+                            target,
+                            NodeTrustTier::DevServer,
+                            None,
+                            false,
+                        )
+                        .await?;
+                }
+            }
             DaemonRpcMethod::CardShow
             | DaemonRpcMethod::CardGet
             | DaemonRpcMethod::CardList
@@ -3406,6 +3592,10 @@ impl DaemonState {
                         obj.insert("count".to_owned(), Value::from(count));
                     }
                 }
+                redact_sealed_agent_tree_nodes_array(value, &sealed, &sealed_sessions);
+            }
+            DaemonRpcMethod::AgentTree | DaemonRpcMethod::AgentDigest => {
+                redact_sealed_agent_tree_nodes_array(value, &sealed, &sealed_sessions);
             }
             DaemonRpcMethod::AgentHealth => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
@@ -3492,6 +3682,12 @@ impl DaemonState {
                         obj.insert("count".to_owned(), json!(count));
                     }
                 }
+                redact_cos_and_sealed_agent_tree_nodes_array(
+                    value,
+                    &cos_sids,
+                    &sealed,
+                    &sealed_sessions,
+                );
             }
             DaemonRpcMethod::AgentTree => {
                 if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
@@ -3500,6 +3696,20 @@ impl DaemonState {
                         obj.insert("total".to_owned(), json!(total));
                     }
                 }
+                redact_cos_and_sealed_agent_tree_nodes_array(
+                    value,
+                    &cos_sids,
+                    &sealed,
+                    &sealed_sessions,
+                );
+            }
+            DaemonRpcMethod::AgentDigest => {
+                redact_cos_and_sealed_agent_tree_nodes_array(
+                    value,
+                    &cos_sids,
+                    &sealed,
+                    &sealed_sessions,
+                );
             }
             DaemonRpcMethod::AgentHealth => {
                 if let Some(arr) = value.get_mut("sessions").and_then(Value::as_array_mut) {
@@ -3770,14 +3980,45 @@ impl DaemonState {
                 }
                 Ok(())
             }
+            DaemonRpcMethod::AgentDigest => {
+                check_optional_project_param(params, method.as_method_name(), tier, allowed)?;
+                if let Some(target) = params.get("target").and_then(Value::as_str) {
+                    let _ = self
+                        .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                        .await?;
+                }
+                Ok(())
+            }
+            DaemonRpcMethod::AgentBranches => {
+                let target = params
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::new(
+                            RpcError::INVALID_PARAMS,
+                            "agent.branches requires string 'target'",
+                        )
+                    })?;
+                let _ = self
+                    .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                    .await?;
+                Ok(())
+            }
             DaemonRpcMethod::AgentGet => {
                 let req_agent_id = params.get("agent_id").and_then(Value::as_str);
                 let req_session_id = params.get("session_id").and_then(Value::as_str);
-                if req_agent_id.is_none() && req_session_id.is_none() {
+                let req_target = params.get("target").and_then(Value::as_str);
+                if req_agent_id.is_none() && req_session_id.is_none() && req_target.is_none() {
                     return Err(RpcError::new(
                         RpcError::INVALID_PARAMS,
-                        "agent.get requires string 'agent_id' or 'session_id'",
+                        "agent.get requires string 'agent_id', 'session_id', or 'target'",
                     ));
+                }
+                if let Some(target) = req_target {
+                    let _ = self
+                        .resolve_agent_tree_target_project(target, tier, Some(allowed), false)
+                        .await?;
+                    return Ok(());
                 }
                 let agents = self.collect_all_agents().await?;
                 let authorized = agents.into_iter().any(|agent| {
@@ -3984,6 +4225,7 @@ impl DaemonState {
                         obj.insert("count".to_owned(), json!(count));
                     }
                 }
+                filter_scoped_agent_tree_nodes_array(value, allowed);
             }
             DaemonRpcMethod::AgentTree => {
                 if let Some(roots) = value.get_mut("roots").and_then(Value::as_array_mut) {
@@ -3992,6 +4234,10 @@ impl DaemonState {
                         obj.insert("total".to_owned(), json!(total));
                     }
                 }
+                filter_scoped_agent_tree_nodes_array(value, allowed);
+            }
+            DaemonRpcMethod::AgentDigest => {
+                filter_scoped_agent_tree_nodes_array(value, allowed);
             }
             DaemonRpcMethod::InboxList => {
                 let allowed_swarms = self.allowed_swarm_id_strings(allowed).await;
@@ -4339,6 +4585,99 @@ fn check_optional_project_param(
         }
     }
     Ok(())
+}
+
+fn agent_tree_node_item_fields(
+    item: &Value,
+) -> (
+    &Value,
+    Option<&str>,
+    Option<&str>,
+    Option<&str>,
+    Option<&str>,
+) {
+    let inner = item.get("node").unwrap_or(item);
+    let id = inner
+        .get("id")
+        .or_else(|| inner.get("agent_id"))
+        .and_then(Value::as_str);
+    let sid = inner.get("session_id").and_then(Value::as_str);
+    let proj = inner.get("project").and_then(Value::as_str);
+    let privacy = inner.get("privacy").and_then(Value::as_str);
+    (inner, id, sid, proj, privacy)
+}
+
+fn redact_sealed_agent_tree_nodes_array(
+    value: &mut Value,
+    sealed: &BTreeSet<ProjectSlug>,
+    sealed_sessions: &BTreeSet<SessionId>,
+) {
+    let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    arr.retain(|item| {
+        let (_, _, sid, proj, privacy) = agent_tree_node_item_fields(item);
+        let is_sealed_privacy = privacy == Some("sealed");
+        let is_sealed_proj = proj
+            .and_then(|p| ProjectSlug::parse(p).ok())
+            .is_some_and(|slug| sealed.contains(&slug));
+        let is_sealed_sid = sid.is_some_and(|s| sealed_sessions.contains(&SessionId::from(s)));
+        !is_sealed_privacy && !is_sealed_proj && !is_sealed_sid
+    });
+    let total = arr.len();
+    if value.get("total_nodes").is_some()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("total_nodes".to_owned(), json!(total));
+    }
+}
+
+fn redact_cos_and_sealed_agent_tree_nodes_array(
+    value: &mut Value,
+    cos_sids: &BTreeSet<SessionId>,
+    sealed: &BTreeSet<ProjectSlug>,
+    sealed_sessions: &BTreeSet<SessionId>,
+) {
+    let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    arr.retain(|item| {
+        let (_, id, sid, proj, privacy) = agent_tree_node_item_fields(item);
+        let is_cos = id.is_some_and(|raw| {
+            raw == USER_AGENT_SCOPE_ID
+                || is_cos_agent_id(raw)
+                || ScopeId::new(raw).is_ok_and(|sc| is_cos_scope_id(&sc))
+        }) || sid.is_some_and(|s| cos_sids.contains(&SessionId::from(s)));
+        let is_private_or_sealed = matches!(privacy, Some("sealed" | "owner_private"));
+        let is_sealed_proj = proj
+            .and_then(|p| ProjectSlug::parse(p).ok())
+            .is_some_and(|slug| sealed.contains(&slug));
+        let is_sealed_sid = sid.is_some_and(|s| sealed_sessions.contains(&SessionId::from(s)));
+        !is_cos && !is_private_or_sealed && !is_sealed_proj && !is_sealed_sid
+    });
+    let total = arr.len();
+    if value.get("total_nodes").is_some()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("total_nodes".to_owned(), json!(total));
+    }
+}
+
+fn filter_scoped_agent_tree_nodes_array(value: &mut Value, allowed: &BTreeSet<ProjectSlug>) {
+    let Some(arr) = value.get_mut("nodes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    arr.retain(|item| {
+        let (_, _, _, proj, _) = agent_tree_node_item_fields(item);
+        proj.and_then(|p| ProjectSlug::parse(p).ok())
+            .is_some_and(|slug| allowed.contains(&slug))
+    });
+    let total = arr.len();
+    if value.get("total_nodes").is_some()
+        && let Some(obj) = value.as_object_mut()
+    {
+        obj.insert("total_nodes".to_owned(), json!(total));
+    }
 }
 
 fn filter_scoped_tree_nodes(nodes: &mut Vec<Value>, allowed: &BTreeSet<ProjectSlug>) -> usize {

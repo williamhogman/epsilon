@@ -265,6 +265,7 @@ impl DaemonState {
         }
 
         self.flush_swarm_events(&swarm_id).await;
+        let _ = self.sync_agent_tree_snapshot().await;
         Ok(json!({
             "roster": roster,
             "shared_cached_content": shared_cached_content,
@@ -328,7 +329,7 @@ impl DaemonState {
         Ok(json!({ "swarms": rosters }))
     }
 
-    pub(super) async fn rpc_swarm_archive(&self, mut params: Value) -> Result<Value, RpcError> {
+    pub(crate) async fn rpc_swarm_archive(&self, mut params: Value) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: SwarmArchiveParams = parse_params(params)?;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
@@ -431,6 +432,7 @@ impl DaemonState {
         }
         self.sync_swarm_stall_status(&params.swarm_id).await;
         self.flush_swarm_events(&params.swarm_id).await;
+        let _ = self.sync_agent_tree_snapshot().await;
 
         Ok(json!({
             "swarm_id": params.swarm_id,
@@ -1054,6 +1056,7 @@ impl DaemonState {
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
+        let _ = self.sync_agent_tree_snapshot().await;
         let mut response = json!({ "members": spawned });
         if !provisioned_sandboxes.is_empty() {
             response["sandboxes"] =
@@ -1151,7 +1154,7 @@ impl DaemonState {
         Ok(decisions)
     }
 
-    pub(super) async fn rpc_swarm_model(
+    pub(crate) async fn rpc_swarm_model(
         self: &Arc<Self>,
         mut params: Value,
     ) -> Result<Value, RpcError> {
@@ -1331,6 +1334,7 @@ impl DaemonState {
         drop(agent);
 
         self.flush_swarm_events(&swarm_id).await;
+        let _ = self.sync_agent_tree_snapshot().await;
         Ok(json!({ "member": updated }))
     }
 
@@ -1766,6 +1770,7 @@ impl DaemonState {
         self.flush_swarm_events(&params.swarm_id).await;
         self.notify_swarm_activity(&params.swarm_id).await;
         self.sync_swarm_stall_status(&params.swarm_id).await;
+        let _ = self.sync_agent_tree_snapshot().await;
         let mut out = json!({ "member": killed });
         if let Some(report) = salvage_report
             && let Some(obj) = out.as_object_mut()

@@ -561,6 +561,7 @@ impl DaemonState {
                 .await
                 .map_err(map_core_err)?;
         }
+        let _ = self.sync_agent_tree_snapshot().await;
         Ok(json!({ "project": record }))
     }
 
@@ -780,6 +781,7 @@ impl DaemonState {
         self.mirror_cos_to_scope_store(&cos_record)
             .await
             .map_err(map_core_err)?;
+        let _ = self.sync_agent_tree_snapshot().await;
         Ok(json!({ "user_agent": cos_record.to_user_agent_record() }))
     }
 
@@ -1240,15 +1242,18 @@ impl DaemonState {
         Ok(resp)
     }
 
-    pub(super) async fn rpc_user_agent_migrate(
+    pub(crate) async fn rpc_user_agent_migrate(
         self: &Arc<Self>,
         mut params: Value,
     ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         Self::require_human_operator_for_cos_lifecycle(&caller, "user_agent.migrate")?;
         let params: UserAgentMigrateParams = parse_params(params)?;
-        self.migrate_cos_instance(ScopeId::from(USER_AGENT_SCOPE_ID), params)
-            .await
+        let res = self
+            .migrate_cos_instance(ScopeId::from(USER_AGENT_SCOPE_ID), params)
+            .await?;
+        let _ = self.sync_agent_tree_snapshot().await;
+        Ok(res)
     }
 
     /// Build the strict fail-closed issuer public-key allowlist for [`EpochFenceNotice`] (`PR-08`):
@@ -2215,6 +2220,7 @@ impl DaemonState {
         self.mirror_cos_to_scope_store(&cos_record)
             .await
             .map_err(map_core_err)?;
+        let _ = self.sync_agent_tree_snapshot().await;
 
         Ok(json!({
             "cos": cos_record,
@@ -2280,6 +2286,7 @@ impl DaemonState {
         self.mirror_cos_to_scope_store(&cos_record)
             .await
             .map_err(map_core_err)?;
+        let _ = self.sync_agent_tree_snapshot().await;
 
         Ok(json!({
             "cos": cos_record,
@@ -2367,7 +2374,7 @@ impl DaemonState {
             .map(|d| d.as_millis() as u64)
     }
 
-    async fn resolve_local_peer_id_if_available(&self) -> Option<PeerId> {
+    pub(crate) async fn resolve_local_peer_id_if_available(&self) -> Option<PeerId> {
         let key_path = self.config.home_dir.join("bus.key");
         let _guard = self.bus_key_lock.lock().await;
         tokio::task::spawn_blocking(move || epsilon_bus::Ed25519KeyPair::load_from_file(&key_path))
@@ -3073,7 +3080,7 @@ impl DaemonState {
         Ok((target, Value::Object(map)))
     }
 
-    pub(super) async fn rpc_cos_migrate(
+    pub(crate) async fn rpc_cos_migrate(
         self: &Arc<Self>,
         mut params: Value,
     ) -> Result<Value, RpcError> {
@@ -3081,7 +3088,9 @@ impl DaemonState {
         Self::require_human_operator_for_cos_lifecycle(&caller, "cos.migrate")?;
         let (target_cos_id, inner) = Self::strip_cos_target_and_resolve(params, "cos.migrate")?;
         let params: UserAgentMigrateParams = parse_params(inner)?;
-        self.migrate_cos_instance(target_cos_id, params).await
+        let res = self.migrate_cos_instance(target_cos_id, params).await?;
+        let _ = self.sync_agent_tree_snapshot().await;
+        Ok(res)
     }
 
     pub(super) async fn rpc_cos_fence(
@@ -3662,7 +3671,7 @@ impl DaemonState {
         }
     }
 
-    pub(super) async fn check_session_project_budget(
+    pub(crate) async fn check_session_project_budget(
         &self,
         record: &SessionRecord,
     ) -> CoreResult<Option<ProjectSlug>> {

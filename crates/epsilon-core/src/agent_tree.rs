@@ -494,6 +494,281 @@ impl AgentTree {
         Ok(target_board_scope_id)
     }
 
+    /// Allocate a collision-free [`AgentId`] derived from `base` (ADR 0028).
+    pub fn allocate_unique_id(&self, base: &str) -> CoreResult<AgentId> {
+        unique_agent_id(self, base)
+    }
+
+    /// Allocate a collision-free sibling slug under `parent_id` derived from `preferred` (ADR 0028).
+    pub fn allocate_unique_slug(
+        &self,
+        parent_id: Option<&AgentId>,
+        preferred: &str,
+    ) -> CoreResult<String> {
+        let owned = parent_id.cloned();
+        unique_sibling_slug(self, &owned, preferred)
+    }
+
+    /// Update a node's durable [`AgentDisposition`], returning `true` if modified.
+    pub fn set_disposition(
+        &mut self,
+        id: &AgentId,
+        disposition: AgentDisposition,
+        now_ms: u64,
+    ) -> CoreResult<bool> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if node.disposition == disposition {
+            return Ok(false);
+        }
+        node.disposition = disposition;
+        node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Update a node's `archived` status and timestamp, returning `true` if modified.
+    pub fn set_archived(&mut self, id: &AgentId, archived: bool, now_ms: u64) -> CoreResult<bool> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if node.archived == archived {
+            return Ok(false);
+        }
+        node.archived = archived;
+        node.archived_at_ms = if archived { Some(now_ms) } else { None };
+        node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Update a node's `enabled` flag, returning `true` if modified.
+    pub fn set_enabled(&mut self, id: &AgentId, enabled: bool, now_ms: u64) -> CoreResult<bool> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if node.enabled == enabled {
+            return Ok(false);
+        }
+        node.enabled = enabled;
+        node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Update a node's [`epsilon_proto::ModelConfig`], returning `true` if modified.
+    pub fn set_model(
+        &mut self,
+        id: &AgentId,
+        model: epsilon_proto::ModelConfig,
+        now_ms: u64,
+    ) -> CoreResult<bool> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if node.model == model {
+            return Ok(false);
+        }
+        node.model = model;
+        node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Remove `id` from the tree if it has no remaining children (fail-closed if non-leaf).
+    pub fn remove_leaf_node(&mut self, id: &AgentId) -> CoreResult<AgentNode> {
+        if self
+            .children_by_parent
+            .get(&Some(id.clone()))
+            .is_some_and(|c| !c.is_empty())
+        {
+            return Err(CoreError::InvalidState(format!(
+                "cannot remove non-leaf agent '{id}' with active children"
+            )));
+        }
+        let node = self
+            .nodes
+            .remove(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if let Some(siblings) = self.children_by_parent.get_mut(&node.parent_id) {
+            siblings.remove(id);
+        }
+        self.children_by_parent.remove(&Some(id.clone()));
+        self.id_by_session_id.remove(&node.session_id);
+        Ok(node)
+    }
+
+    /// Update a node's `pinned_node` and `lease_epoch`, returning `true` if modified.
+    pub fn set_pinned_node(
+        &mut self,
+        id: &AgentId,
+        pinned_node: Option<PeerId>,
+        lease_epoch: u64,
+        now_ms: u64,
+    ) -> CoreResult<bool> {
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| CoreError::NotFound(format!("agent not found: '{id}'")))?;
+        if node.pinned_node == pinned_node && node.lease_epoch == lease_epoch {
+            return Ok(false);
+        }
+        node.pinned_node = pinned_node;
+        node.lease_epoch = lease_epoch;
+        node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        Ok(true)
+    }
+
+    /// Monotonically upgrade `root_id` and its entire subtree to [`PrivacyBoundary::Sealed`] +
+    /// [`ReplicationScope::OwnerDevicesOnly`], detaching `root_id` from any non-sealed parent so
+    /// Root CoS never parents a `Sealed` subtree (`PR-08`). Returns `true` if modified.
+    pub fn upgrade_subtree_to_sealed(&mut self, root_id: &AgentId, now_ms: u64) -> bool {
+        let Some(old_parent_id) = self.nodes.get(root_id).and_then(|n| n.parent_id.clone()) else {
+            return self.mark_subtree_sealed_flags(root_id, now_ms);
+        };
+        let mut changed = false;
+        let parent_is_sealed = self
+            .nodes
+            .get(&old_parent_id)
+            .is_some_and(|p| p.privacy == PrivacyBoundary::Sealed);
+        if !parent_is_sealed {
+            // Detach from non-sealed parent (such as Root CoS) while keeping root slugs unique.
+            let current_slug = self
+                .nodes
+                .get(root_id)
+                .map(|n| n.slug.clone())
+                .unwrap_or_default();
+            let slug_conflict = self
+                .children_by_parent
+                .get(&None)
+                .into_iter()
+                .flatten()
+                .any(|other_id| {
+                    other_id != root_id
+                        && self
+                            .nodes
+                            .get(other_id)
+                            .is_some_and(|n| n.slug == current_slug)
+                });
+            let new_slug = if slug_conflict {
+                unique_sibling_slug(self, &None, &current_slug).ok()
+            } else {
+                None
+            };
+            if let Some(siblings) = self.children_by_parent.get_mut(&Some(old_parent_id)) {
+                siblings.remove(root_id);
+            }
+            if let Some(node) = self.nodes.get_mut(root_id) {
+                node.parent_id = None;
+                if let Some(slug) = new_slug {
+                    node.slug = slug;
+                }
+                node.updated_at_ms = node.updated_at_ms.max(now_ms);
+            }
+            self.children_by_parent
+                .entry(None)
+                .or_default()
+                .insert(root_id.clone());
+            changed = true;
+        }
+        changed |= self.mark_subtree_sealed_flags(root_id, now_ms);
+        changed
+    }
+
+    fn mark_subtree_sealed_flags(&mut self, root_id: &AgentId, now_ms: u64) -> bool {
+        let ids = self.subtree_ids(root_id);
+        let mut changed = false;
+        for id in ids {
+            if let Some(node) = self.nodes.get_mut(&id)
+                && (node.privacy != PrivacyBoundary::Sealed
+                    || node.replication != ReplicationScope::OwnerDevicesOnly)
+            {
+                node.privacy = PrivacyBoundary::Sealed;
+                node.replication = ReplicationScope::OwnerDevicesOnly;
+                node.updated_at_ms = node.updated_at_ms.max(now_ms);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Synchronize live mutable runtime fields onto an existing node without disturbing structural
+    /// tree invariants (`id`, `slug`, `parent_id`, `session_id`, `board`, `privacy`, `policy`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_existing_node_runtime(
+        &mut self,
+        id: &AgentId,
+        model: Option<&epsilon_proto::ModelConfig>,
+        disposition: Option<&AgentDisposition>,
+        enabled: Option<bool>,
+        archived: Option<bool>,
+        pinned_node: Option<&Option<PeerId>>,
+        lease_epoch: Option<u64>,
+        branch: Option<&Option<String>>,
+        workspace_path: Option<&str>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(id) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(m) = model
+            && &node.model != m
+        {
+            node.model = m.clone();
+            changed = true;
+        }
+        if let Some(d) = disposition
+            && &node.disposition != d
+        {
+            node.disposition = d.clone();
+            changed = true;
+        }
+        if let Some(en) = enabled
+            && node.enabled != en
+        {
+            node.enabled = en;
+            changed = true;
+        }
+        if let Some(arch) = archived
+            && node.archived != arch
+        {
+            node.archived = arch;
+            node.archived_at_ms = if arch { Some(now_ms) } else { None };
+            changed = true;
+        }
+        if let Some(pin) = pinned_node
+            && &node.pinned_node != pin
+        {
+            node.pinned_node = pin.clone();
+            changed = true;
+        }
+        if let Some(ep) = lease_epoch
+            && node.lease_epoch != ep
+        {
+            node.lease_epoch = ep;
+            changed = true;
+        }
+        if let Some(br) = branch
+            && &node.branch != br
+        {
+            node.branch = br.clone();
+            changed = true;
+        }
+        if let Some(ws) = workspace_path
+            && !ws.is_empty()
+            && node.workspace_path != ws
+        {
+            node.workspace_path = ws.to_owned();
+            changed = true;
+        }
+        if changed {
+            node.updated_at_ms = node.updated_at_ms.max(now_ms);
+        }
+        changed
+    }
+
     /// Return `true` iff `ancestor` is a **strict** ancestor of `descendant` (`ancestor != descendant`).
     pub fn is_ancestor(&self, ancestor: &AgentId, descendant: &AgentId) -> bool {
         if ancestor == descendant {

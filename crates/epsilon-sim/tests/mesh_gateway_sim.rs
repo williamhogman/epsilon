@@ -39,6 +39,8 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "agent.list",
         "agent.get",
         "agent.tree",
+        "agent.digest",
+        "agent.branches",
         "board.tail",
         "board.list",
         "board.threads",
@@ -59,7 +61,7 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
         "file.read",
         "file.diff",
     ];
-    assert_eq!(ReadOnlyProxyMethod::ALL.len(), 28);
+    assert_eq!(ReadOnlyProxyMethod::ALL.len(), 30);
     assert_eq!(RPC_PROXY_READ_ONLY_METHODS, ReadOnlyProxyMethod::ALL_NAMES);
     assert_eq!(RPC_PROXY_READ_ONLY_METHODS, &expected_allowed);
     for &variant in ReadOnlyProxyMethod::ALL {
@@ -206,6 +208,8 @@ fn rpc_proxy_read_only_allowlist_and_signed_wire_verification() {
             | ReadOnlyProxyMethod::BoardList
             | ReadOnlyProxyMethod::BoardThreads => json!({ "swarm_id": "sw-a" }),
             ReadOnlyProxyMethod::AgentGet => json!({ "agent_id": "sw-a/coordinator" }),
+            ReadOnlyProxyMethod::AgentDigest => json!({ "project": "proj-a" }),
+            ReadOnlyProxyMethod::AgentBranches => json!({ "target": "sw-a" }),
             ReadOnlyProxyMethod::CardShow => json!({ "swarm_id": "sw-a", "card_id": "op-1" }),
             ReadOnlyProxyMethod::SessionOpen | ReadOnlyProxyMethod::SessionTree => {
                 json!({ "session_id": "sess-1" })
