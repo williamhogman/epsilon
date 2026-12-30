@@ -104,6 +104,7 @@ fn sample_info_json(ui_hosted: bool) -> Bytes {
         max_pair_attempts: 3,
         ui_hosted,
         relay_ws_path: "/v1/relay/client/ws".to_owned(),
+        push_capabilities: None,
     };
     Bytes::from(serde_json::to_vec(&info).unwrap())
 }

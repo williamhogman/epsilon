@@ -18,6 +18,7 @@ pub mod keys;
 pub mod noise_ik;
 pub mod pairing;
 pub mod peer_store;
+pub mod push;
 pub mod rendezvous_v2;
 pub mod spake2;
 #[cfg(feature = "transport")]
@@ -69,6 +70,17 @@ pub use peer_store::{
     MAX_REPLAY_ENTRIES_PER_PEER, MAX_REPLAY_REQUEST_ID_LEN, PeerStore, RpcReplayCache,
     sign_peer_endpoint_record, sign_peer_endpoint_record_with_domain,
     verify_signed_peer_endpoint_record, verify_signed_peer_endpoint_record_with_domain,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use push::seal_push_envelope;
+pub use push::{
+    MAX_PUSH_ENVELOPE_INNER_BYTES, MAX_VAPID_CLAIM_STR_LEN, OpenedPushPayload,
+    PUSH_ENVELOPE_AAD_DOMAIN, PUSH_ENVELOPE_PADDING_BUCKETS, PUSH_ENVELOPE_VERSION,
+    SealedPushEnvelope, VAPID_DEFAULT_EXP_SECS, VAPID_ES256_SIG_LEN, VAPID_MAX_EXP_SECS,
+    VAPID_UNCOMPRESSED_PUBKEY_LEN, VapidClaims, VapidKeyPair, build_vapid_authorization_header,
+    build_vapid_jwt, canonical_push_payload_sig_bytes, derive_mesh_push_secret,
+    derive_push_aead_key, derive_push_collapse_tag, derive_push_topic_id, is_strict_32_lower_hex,
+    open_push_envelope, push_envelope_aad, seal_push_envelope_with_nonce, verify_vapid_jwt,
 };
 pub use rendezvous_v2::{
     MeshRendezvousKey, contact_card_aad, contact_card_aad_with_domain, derive_contact_aead_key,

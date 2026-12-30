@@ -952,3 +952,84 @@ pub unsafe extern "C" fn epsilon_mobile_mesh_handle_free(handle: *mut EpsilonMes
         }
     }));
 }
+
+// -----------------------------------------------------------------------------
+// Zero-Runtime Synchronous iOS NSE E2EE Push Envelope Decryptor (ADR 0029 `[D89]`)
+// -----------------------------------------------------------------------------
+
+/// Pure synchronous E2EE push envelope decryptor designed for iOS Notification Service Extensions
+/// under the strict 24 MB Jetsam limit (ZERO Tokio or `iroh` runtime initialization).
+///
+/// Decrypts ChaCha20-Poly1305 AEAD, verifies both outer envelope and inner `PushAlertPlaintextV1`
+/// Ed25519 sender signatures against `known_peer_pubkeys_json`, enforces `now_ms < expires_at_ms`,
+/// and enforces fail-closed `SEC-11` redaction whenever `project_sealed == true`.
+///
+/// Free the returned JSON string with `epsilon_mobile_string_free`.
+///
+/// # Safety
+/// - `envelope_json`, `push_aead_key_hex`, and `known_peer_pubkeys_json` must be valid
+///   NUL-terminated UTF-8 C strings (NULL pointers fail closed with a JSON error envelope).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn eps_open_push_envelope(
+    envelope_json: *const c_char,
+    push_aead_key_hex: *const c_char,
+    known_peer_pubkeys_json: *const c_char,
+    now_ms: u64,
+) -> *mut c_char {
+    catch_ffi(|| {
+        // SAFETY: bounded C-string reads reject NULL pointers and enforce tight byte limits.
+        let env_str = unsafe { read_c_str_bounded(envelope_json, 16 * 1024, "envelope_json") }?;
+        let key_str = unsafe {
+            read_c_str_bounded(push_aead_key_hex, MAX_HEX_INPUT_BYTES, "push_aead_key_hex")
+        }?;
+        let pubkeys_str = unsafe {
+            read_c_str_bounded(
+                known_peer_pubkeys_json,
+                64 * 1024,
+                "known_peer_pubkeys_json",
+            )
+        }?;
+
+        let key_bytes = epsilon_crypto::encoding::decode_strict_lowercase_hex::<32>(key_str)
+            .ok_or_else(|| {
+                FfiError::InvalidHex(
+                    "push_aead_key_hex must be 64 lowercase hexadecimal characters".to_owned(),
+                )
+            })?;
+        let aead_key = zeroize::Zeroizing::new(key_bytes);
+
+        let known_pubkeys: Vec<String> = serde_json::from_str(pubkeys_str).map_err(|e| {
+            FfiError::InvalidJson(format!("invalid known_peer_pubkeys_json array: {e}"))
+        })?;
+        if known_pubkeys.is_empty() || known_pubkeys.len() > MAX_KNOWN_PEERS {
+            return Err(FfiError::InvalidInput(format!(
+                "known_peer_pubkeys_json must contain 1..={MAX_KNOWN_PEERS} hex public keys"
+            )));
+        }
+        for pk in &known_pubkeys {
+            if !epsilon_crypto::encoding::is_strict_64_lower_hex(pk) {
+                return Err(FfiError::InvalidHex(
+                    "known_peer_pubkeys_json entries must be 64 lowercase hex characters"
+                        .to_owned(),
+                ));
+            }
+        }
+
+        let envelope: epsilon_crypto::push::SealedPushEnvelope = serde_json::from_str(env_str)
+            .map_err(|e| FfiError::InvalidJson(format!("invalid push envelope JSON: {e}")))?;
+
+        let alert = epsilon_crypto::push::open_push_alert(
+            &envelope,
+            &aead_key,
+            &known_pubkeys,
+            None,
+            now_ms,
+        )
+        .map_err(|err| match err {
+            epsilon_crypto::CryptoError::Unauthorized(msg) => FfiError::VerificationFailed(msg),
+            other => FfiError::CryptoError(other.to_string()),
+        })?;
+
+        Ok(alert)
+    })
+}

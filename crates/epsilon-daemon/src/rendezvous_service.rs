@@ -15,17 +15,23 @@ use std::time::Duration;
 
 use epsilon_bus::{
     ChaCha20Poly1305Cipher, ED25519_KEY_LEN, Ed25519KeyPair, Ed25519Verifier, MeshNodeAuthorizer,
-    MeshRendezvousKey, RendezvousClient, derive_contact_slot_id, derive_contact_slot_writer_seed,
-    derive_note_mailbox_id, open_and_verify_contact_card, open_and_verify_offline_note,
-    seal_contact_card, seal_offline_note, sign_contact_card, sign_offline_note,
-    validate_http_relay_url,
+    MeshRendezvousKey, RendezvousClient, SignatureVerifier, derive_contact_slot_id,
+    derive_contact_slot_writer_seed, derive_note_mailbox_id, open_and_verify_contact_card,
+    open_and_verify_offline_note, seal_contact_card, seal_offline_note, sign_contact_card,
+    sign_offline_note, validate_http_relay_url,
 };
-use epsilon_core::{CoreError, CoreResult};
+use epsilon_coord::{
+    BlindedHeadChainVerifier, CommandAckStatus, CommandAckV1, CoordClient, StoredMailboxEnvelopeV2,
+    open_mailbox_envelope_v2,
+};
+use epsilon_core::{CoreError, CoreResult, PeerStore};
+use epsilon_crypto::{ProtocolDomain, constant_time_eq, decode_base64};
 use epsilon_proto::{
-    ApprovalRecord, ApprovalWakeupHint, CardKind, ContactCard, MAX_CONTACT_CARD_TTL_MS,
-    MAX_CONTACT_CLOCK_SKEW_MS, MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier, OfflineNote,
-    OfflineNotePayload, PeerId, PendingIntentKind, PendingIntentNote, RENDEZVOUS_V2_VERSION,
-    RpcError, RpcId, RpcOutcome, RpcRequest, SwarmId, SyncWakeupNote, SyncWakeupReason,
+    ApprovalDecisionKind, ApprovalRecord, ApprovalWakeupHint, CardKind, ContactCard,
+    MAX_CONTACT_CARD_TTL_MS, MAX_CONTACT_CLOCK_SKEW_MS, MAX_OFFLINE_NOTE_TTL_MS, NodeTrustTier,
+    OfflineNote, OfflineNotePayload, PeerId, PendingIntentKind, PendingIntentNote, ProjectSlug,
+    RENDEZVOUS_V2_VERSION, RpcError, RpcId, RpcOutcome, RpcRequest, SwarmId, SyncWakeupNote,
+    SyncWakeupReason,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,6 +39,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::mesh_dispatch::owner_cert_allows_project;
 use crate::mesh_rpc::{ensure_private_dir_created, read_private_json, write_private_json_atomic};
 use crate::state::params::{parse_optional_params, parse_params};
 use crate::state::{DaemonState, error_codes, map_core_err};
@@ -178,6 +185,12 @@ struct RendezvousCursorFile {
     /// FIFO-evicted (`PR-08`).
     #[serde(default)]
     processed_notes: BTreeMap<String, u64>,
+    /// Active processed `AgentSend` `idempotency_key -> retain_until_ms` deduplication map.
+    ///
+    /// Follows the exact same non-FIFO expiry-only pruning and `MAX_PROCESSED_NOTE_IDS` safety
+    /// cap as `processed_notes` so retried offline `epsilon send` commands never run twice on wake.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    processed_idempotency_keys: BTreeMap<String, u64>,
     #[serde(default)]
     contact_epochs: BTreeMap<PeerId, u64>,
 }
@@ -251,12 +264,47 @@ impl RendezvousCursorFile {
         true
     }
 
-    /// Prune entries ONLY once `retain_until_ms <= now_ms`. Never evicts an unexpired note ID.
+    /// Prune entries ONLY once `retain_until_ms <= now_ms`. Never evicts an unexpired note ID
+    /// or unexpired `idempotency_key`.
     fn prune_expired_note_ids(&mut self, now_ms: u64) -> usize {
         let before = self.processed_notes.len();
         self.processed_notes
             .retain(|_, retain_until_ms| *retain_until_ms > now_ms);
+        self.processed_idempotency_keys
+            .retain(|_, retain_until_ms| *retain_until_ms > now_ms);
         before - self.processed_notes.len()
+    }
+
+    fn contains_idempotency_key(&self, key: &str) -> bool {
+        self.processed_idempotency_keys.contains_key(key)
+    }
+
+    /// Record a verified, unexpired `AgentSend` `idempotency_key`.
+    ///
+    /// Returns `Ok(false)` if already processed (duplicate), `Ok(true)` if newly recorded, or
+    /// `Err` fail-closed if `MAX_PROCESSED_NOTE_IDS` active unexpired keys are already present.
+    fn try_record_idempotency_key(
+        &mut self,
+        key: String,
+        retain_until_ms: u64,
+        now_ms: u64,
+    ) -> Result<bool, String> {
+        self.prune_expired_note_ids(now_ms);
+        if retain_until_ms <= now_ms {
+            return Err(format!(
+                "refusing to record already-expired idempotency_key '{key}'"
+            ));
+        }
+        if self.processed_idempotency_keys.contains_key(&key) {
+            return Ok(false);
+        }
+        if self.processed_idempotency_keys.len() >= MAX_PROCESSED_NOTE_IDS {
+            return Err(format!(
+                "AgentSend idempotency-key table reached hard safety cap ({MAX_PROCESSED_NOTE_IDS} active unexpired entries); failing closed"
+            ));
+        }
+        self.processed_idempotency_keys.insert(key, retain_until_ms);
+        Ok(true)
     }
 
     fn contains_note_id(&self, note_id: &str) -> bool {
@@ -324,6 +372,8 @@ pub struct DrainNotesReport {
     pub duplicates: usize,
     pub rejected: usize,
     pub last_seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_acks: Vec<CommandAckV1>,
 }
 
 #[derive(Deserialize)]
@@ -1021,183 +1071,19 @@ impl DaemonState {
                 }
             };
 
-            let retain_until_ms = match validate_offline_note_freshness(&note, now_ms) {
-                Ok(deadline) => deadline,
-                Err(reason) => {
-                    warn!(
-                        "rejecting offline note seq={} failing freshness/TTL checks: {reason}",
-                        item.seq
-                    );
-                    cursor.last_seq = cursor.last_seq.max(item.seq);
-                    report.last_seq = cursor.last_seq;
-                    report.rejected += 1;
-                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                    self.save_rendezvous_cursor(&cursor)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    continue;
-                }
-            };
-
-            // Fail-closed sender authz BEFORE consuming replay-table capacity: every OfflineNote
-            // sender (SyncWakeup, SignedApprovalDecision, PendingIntent) must be an active,
-            // non-revoked enrolled mesh peer in PeerStore (`PR-08`).
-            let sender_trust_tier = peer_store
-                .get_peer(&note.sender_peer)
-                .filter(|peer_rec| {
-                    !peer_store.is_peer_revoked(&note.sender_peer)
-                        && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
-                })
-                .and_then(|peer_rec| {
-                    authz
-                        .authorize(&peer_rec.cert, &note.sender_peer, now_ms, &Ed25519Verifier)
-                        .ok()
-                        .map(|auth| auth.trust_tier)
-                });
-            let Some(sender_tier) = sender_trust_tier else {
-                warn!(
-                    "rejecting OfflineNote '{}' seq={} from unenrolled/revoked/expired peer '{}'",
-                    note.note_id, item.seq, note.sender_peer
-                );
-                cursor.last_seq = cursor.last_seq.max(item.seq);
-                report.last_seq = cursor.last_seq;
-                report.rejected += 1;
-                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                self.save_rendezvous_cursor(&cursor)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                continue;
-            };
-
-            if cursor.contains_note_id(&note.note_id) {
-                cursor.last_seq = cursor.last_seq.max(item.seq);
-                report.last_seq = cursor.last_seq;
-                report.duplicates += 1;
-                self.save_rendezvous_cursor(&cursor)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                continue;
-            }
-
-            match note.payload {
-                OfflineNotePayload::SyncWakeup(wakeup) => {
-                    if let Err(err) =
-                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
-                    {
-                        warn!(
-                            "halting drain before SyncWakeup note seq={} on local hard cap: {err}",
-                            item.seq
-                        );
-                        report.rejected += 1;
-                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        break;
-                    }
-                    cursor.last_seq = cursor.last_seq.max(item.seq);
-                    report.last_seq = cursor.last_seq;
-                    self.save_rendezvous_cursor(&cursor)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    debug!(
-                        "received rendezvous /v2 SyncWakeup {:?} from '{}'",
-                        wakeup.reason, note.sender_peer
-                    );
-                    report.applied += 1;
-                    metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
-                }
-                OfflineNotePayload::SignedApprovalDecision(decision) => {
-                    if let Err(err) =
-                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
-                    {
-                        warn!(
-                            "halting drain before SignedApprovalDecision note seq={} on local hard cap: {err}",
-                            item.seq
-                        );
-                        report.rejected += 1;
-                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        break;
-                    }
-                    cursor.last_seq = cursor.last_seq.max(item.seq);
-                    report.last_seq = cursor.last_seq;
-                    self.save_rendezvous_cursor(&cursor)
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    // Strictly NEVER post an RPC response or inbox dump back to Rendezvous.
-                    match self.apply_signed_mobile_approval(&decision, None).await {
-                        Ok(_) => {
-                            report.applied += 1;
-                            metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(err) => {
-                            warn!("rejecting offline SignedApprovalDecision: {}", err.message);
-                            report.rejected += 1;
-                            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
-                OfflineNotePayload::PendingIntent(intent) => {
-                    // Fail-closed authz: sender MUST hold an active non-revoked OwnerDevice cert!
-                    if sender_tier != NodeTrustTier::OwnerDevice {
-                        warn!(
-                            "rejecting PendingIntent '{}' from non-OwnerDevice peer '{}'",
-                            intent.intent_id, note.sender_peer
-                        );
-                        cursor.last_seq = cursor.last_seq.max(item.seq);
-                        report.last_seq = cursor.last_seq;
-                        report.rejected += 1;
-                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        self.save_rendezvous_cursor(&cursor)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        continue;
-                    }
-
-                    if let Err(reason) = self.validate_pending_intent_guards(&intent).await {
-                        warn!(
-                            "rejecting PendingIntent '{}' by action guard: {reason}",
-                            intent.intent_id
-                        );
-                        cursor.last_seq = cursor.last_seq.max(item.seq);
-                        report.last_seq = cursor.last_seq;
-                        report.rejected += 1;
-                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        self.save_rendezvous_cursor(&cursor)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        continue;
-                    }
-
-                    // Crash-safe at-most-once: persist note_id + seq BEFORE executing intent!
-                    // On local hard-cap saturation, halt without advancing `last_seq` so valid
-                    // notes can be retried cleanly once expired replay entries prune.
-                    if let Err(err) =
-                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
-                    {
-                        warn!(
-                            "halting drain before PendingIntent '{}' seq={} on local hard cap: {err}",
-                            intent.intent_id, item.seq
-                        );
-                        report.rejected += 1;
-                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        break;
-                    }
-                    cursor.last_seq = cursor.last_seq.max(item.seq);
-                    report.last_seq = cursor.last_seq;
-                    self.save_rendezvous_cursor(&cursor)
-                        .await
-                        .map_err(|e| e.to_string())?;
-
-                    match self.execute_pending_intent(intent).await {
-                        Ok(()) => {
-                            report.applied += 1;
-                            metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
-                        }
-                        Err(err) => {
-                            warn!("PendingIntent execution failed: {}", err.message);
-                            report.rejected += 1;
-                            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
-                        }
-                    }
-                }
+            let should_continue = self
+                .process_verified_offline_note(
+                    note,
+                    item.seq,
+                    &peer_store,
+                    &authz,
+                    &mut cursor,
+                    now_ms,
+                    &mut report,
+                )
+                .await?;
+            if !should_continue {
+                break;
             }
         }
 
@@ -1206,6 +1092,621 @@ impl DaemonState {
             .store(cursor.last_seq, Ordering::SeqCst);
         metrics.set_error(None);
         Ok(report)
+    }
+
+    /// Shared fail-closed offline note processor used by BOTH legacy Rendezvous `/v2` drain
+    /// and `epsilon-coord` `MailboxEnvelopeV2` `/v1/mailbox/{id}/ws` wake-drain (ADR 0029 `[D90]`).
+    ///
+    /// Returns `Ok(false)` when the local `MAX_PROCESSED_NOTE_IDS` hard cap is saturated (caller
+    /// halts without advancing `last_seq`), or `Ok(true)` to continue processing subsequent items.
+    #[allow(clippy::too_many_arguments)]
+    async fn process_verified_offline_note(
+        self: &Arc<Self>,
+        note: OfflineNote,
+        item_seq: u64,
+        peer_store: &PeerStore,
+        authz: &MeshNodeAuthorizer,
+        cursor: &mut RendezvousCursorFile,
+        now_ms: u64,
+        report: &mut DrainNotesReport,
+    ) -> Result<bool, String> {
+        let metrics = self.rendezvous_metrics();
+        cursor.migrate_legacy_note_ids(now_ms);
+        cursor.prune_expired_note_ids(now_ms);
+
+        let retain_until_ms = match validate_offline_note_freshness(&note, now_ms) {
+            Ok(deadline) => deadline,
+            Err(reason) => {
+                warn!(
+                    "rejecting offline note seq={item_seq} failing freshness/TTL checks: {reason}"
+                );
+                cursor.last_seq = cursor.last_seq.max(item_seq);
+                report.last_seq = cursor.last_seq;
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                self.save_rendezvous_cursor(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(true);
+            }
+        };
+
+        // Fail-closed sender authz BEFORE consuming replay-table capacity: every OfflineNote
+        // sender must be an active, non-revoked enrolled mesh peer in PeerStore (`SEC-07`, `PR-08`).
+        let sender_auth = peer_store
+            .get_peer(&note.sender_peer)
+            .filter(|peer_rec| {
+                !peer_store.is_peer_revoked(&note.sender_peer)
+                    && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+            })
+            .and_then(|peer_rec| {
+                authz
+                    .authorize(&peer_rec.cert, &note.sender_peer, now_ms, &Ed25519Verifier)
+                    .ok()
+                    .map(|auth| {
+                        (
+                            auth.trust_tier,
+                            peer_rec.bound_origin.is_some(),
+                            auth.allowed_projects,
+                        )
+                    })
+            });
+        let Some((sender_tier, sender_is_browser, sender_allowed_projects)) = sender_auth else {
+            warn!(
+                "rejecting OfflineNote '{}' seq={item_seq} from unenrolled/revoked/expired peer '{}'",
+                note.note_id, note.sender_peer
+            );
+            cursor.last_seq = cursor.last_seq.max(item_seq);
+            report.last_seq = cursor.last_seq;
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            self.save_rendezvous_cursor(cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        };
+
+        if cursor.contains_note_id(&note.note_id) {
+            cursor.last_seq = cursor.last_seq.max(item_seq);
+            report.last_seq = cursor.last_seq;
+            report.duplicates += 1;
+            self.save_rendezvous_cursor(cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+
+        match note.payload {
+            OfflineNotePayload::SyncWakeup(wakeup) => {
+                if let Err(err) = cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms) {
+                    warn!(
+                        "halting drain before SyncWakeup note seq={item_seq} on local hard cap: {err}"
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                cursor.last_seq = cursor.last_seq.max(item_seq);
+                report.last_seq = cursor.last_seq;
+                self.save_rendezvous_cursor(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                debug!(
+                    "received offline SyncWakeup {:?} from '{}'",
+                    wakeup.reason, note.sender_peer
+                );
+                report.applied += 1;
+                metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+            }
+            OfflineNotePayload::SignedApprovalDecision(decision) => {
+                if let Err(err) = cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms) {
+                    warn!(
+                        "halting drain before SignedApprovalDecision note seq={item_seq} on local hard cap: {err}"
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                cursor.last_seq = cursor.last_seq.max(item_seq);
+                report.last_seq = cursor.last_seq;
+                self.save_rendezvous_cursor(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                // HARD `[D90]` / `[D68]` / `[D70]` INVARIANT:
+                // 1. Offline-queued browser (`bound_origin.is_some()`) `Approve*` actions are
+                //    HARD-BLOCKED fail-closed — browser approvals require a live `Noise_IK`
+                //    tunnel plus a fresh `UV=1` WebAuthn tap!
+                // 2. Fail-safe offline `Deny` IS permitted for authenticated non-revoked
+                //    `OwnerDevice` peers (including browser-bound peers signing their own `Deny`).
+                // 3. Native hardware-key `OwnerDevice` (`bound_origin.is_none()`) offline
+                //    `Approve*` remains strictly bounded to `<= MAX_MOBILE_APPROVAL_TTL_MS` (5m)
+                //    and `now_ms < expires_at_ms` inside `apply_signed_mobile_approval`.
+                if sender_is_browser && decision.decision != ApprovalDecisionKind::Deny {
+                    warn!(
+                        "[D90] hard-blocking offline browser Approve* decision '{}' from bound_origin peer '{}'",
+                        decision.approval_id, note.sender_peer
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    return Ok(true);
+                }
+
+                let allow_browser_peer = if decision.decision == ApprovalDecisionKind::Deny
+                    && sender_is_browser
+                    && sender_tier == NodeTrustTier::OwnerDevice
+                    && decision.owner_public_key_hex == note.sender_peer.as_str()
+                {
+                    Some(&note.sender_peer)
+                } else {
+                    None
+                };
+
+                // Strictly NEVER post an RPC response or inbox dump back to Rendezvous/coord.
+                match self
+                    .apply_signed_mobile_approval(&decision, allow_browser_peer)
+                    .await
+                {
+                    Ok(_) => {
+                        report.applied += 1;
+                        metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Err(err) => {
+                        warn!("rejecting offline SignedApprovalDecision: {}", err.message);
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            OfflineNotePayload::PendingIntent(intent) => {
+                // Fail-closed authz: sender MUST hold an active non-revoked OwnerDevice cert!
+                if sender_tier != NodeTrustTier::OwnerDevice {
+                    warn!(
+                        "rejecting PendingIntent '{}' from non-OwnerDevice peer '{}'",
+                        intent.intent_id, note.sender_peer
+                    );
+                    if let PendingIntentKind::AgentSend {
+                        ref idempotency_key,
+                        ..
+                    } = intent.action
+                    {
+                        report.command_acks.push(CommandAckV1 {
+                            intent_id: intent.intent_id.clone(),
+                            idempotency_key: idempotency_key.clone(),
+                            status: CommandAckStatus::Rejected {
+                                reason: "sender does not hold an active OwnerDevice certificate"
+                                    .to_owned(),
+                            },
+                            acked_at_ms: now_ms,
+                        });
+                    }
+                    cursor.last_seq = cursor.last_seq.max(item_seq);
+                    report.last_seq = cursor.last_seq;
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    self.save_rendezvous_cursor(cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+
+                if let Err(reason) = self.validate_pending_intent_guards(&intent).await {
+                    warn!(
+                        "rejecting PendingIntent '{}' by action guard: {reason}",
+                        intent.intent_id
+                    );
+                    cursor.last_seq = cursor.last_seq.max(item_seq);
+                    report.last_seq = cursor.last_seq;
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    self.save_rendezvous_cursor(cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+
+                // For `AgentSend`, check idempotency_key deduplication BEFORE recording or running
+                // so retried offline `epsilon send` commands produce `CommandAckStatus::Duplicate`
+                // and NEVER run twice on wake!
+                let agent_send_meta = match &intent.action {
+                    PendingIntentKind::AgentSend {
+                        idempotency_key, ..
+                    } => Some((intent.intent_id.clone(), idempotency_key.clone())),
+                    _ => None,
+                };
+
+                if let Some((ref intent_id, ref idem_key)) = agent_send_meta
+                    && cursor.contains_idempotency_key(idem_key)
+                {
+                    if let Err(err) =
+                        cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms)
+                    {
+                        warn!(
+                            "halting drain before duplicate AgentSend '{}' seq={item_seq} on hard cap: {err}",
+                            intent_id
+                        );
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        return Ok(false);
+                    }
+                    cursor.last_seq = cursor.last_seq.max(item_seq);
+                    report.last_seq = cursor.last_seq;
+                    report.duplicates += 1;
+                    report.command_acks.push(CommandAckV1 {
+                        intent_id: intent_id.clone(),
+                        idempotency_key: idem_key.clone(),
+                        status: CommandAckStatus::Duplicate,
+                        acked_at_ms: now_ms,
+                    });
+                    self.save_rendezvous_cursor(cursor)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    return Ok(true);
+                }
+
+                // Crash-safe at-most-once: persist note_id (+ idempotency_key) + seq BEFORE running!
+                if let Err(err) = cursor.try_record_note_id(note.note_id, retain_until_ms, now_ms) {
+                    warn!(
+                        "halting drain before PendingIntent '{}' seq={item_seq} on local hard cap: {err}",
+                        intent.intent_id
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                if let Some((_, ref idem_key)) = agent_send_meta
+                    && let Err(err) =
+                        cursor.try_record_idempotency_key(idem_key.clone(), retain_until_ms, now_ms)
+                {
+                    warn!(
+                        "halting drain before AgentSend '{}' seq={item_seq} on idempotency hard cap: {err}",
+                        intent.intent_id
+                    );
+                    report.rejected += 1;
+                    metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                    return Ok(false);
+                }
+                cursor.last_seq = cursor.last_seq.max(item_seq);
+                report.last_seq = cursor.last_seq;
+                self.save_rendezvous_cursor(cursor)
+                    .await
+                    .map_err(|e| e.to_string())?;
+
+                match self
+                    .execute_pending_intent(intent, &sender_allowed_projects)
+                    .await
+                {
+                    Ok(()) => {
+                        report.applied += 1;
+                        metrics.notes_applied.fetch_add(1, Ordering::SeqCst);
+                        if let Some((intent_id, idem_key)) = agent_send_meta {
+                            report.command_acks.push(CommandAckV1 {
+                                intent_id,
+                                idempotency_key: idem_key,
+                                status: CommandAckStatus::Delivered,
+                                acked_at_ms: now_ms,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        warn!("PendingIntent execution failed: {}", err.message);
+                        report.rejected += 1;
+                        metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                        if let Some((intent_id, idem_key)) = agent_send_meta {
+                            report.command_acks.push(CommandAckV1 {
+                                intent_id,
+                                idempotency_key: idem_key,
+                                status: CommandAckStatus::Rejected {
+                                    reason: err.message,
+                                },
+                                acked_at_ms: now_ms,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Decrypt, anti-equivocation-verify, signature-verify, and drain one `epsilon-coord`
+    /// [`StoredMailboxEnvelopeV2`] carrying an [`OfflineNote`] (ADR 0029).
+    pub async fn drain_coord_mailbox_v2_envelope(
+        self: &Arc<Self>,
+        stored: &StoredMailboxEnvelopeV2,
+        expected_mailbox_id: &str,
+        mailbox_aead_key: &[u8; 32],
+        head_verifier: &mut BlindedHeadChainVerifier,
+    ) -> Result<DrainNotesReport, String> {
+        let _drain_guard = self.rendezvous_lock().lock().await;
+        let peer_store = self
+            .load_persisted_peer_store()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mesh PeerStore is not initialized".to_owned())?;
+        let ca_pubkey = self
+            .load_mesh_ca_public_key_hex()
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "mesh CA public key is not initialized".to_owned())?;
+        let local_peer_id = self
+            .load_or_generate_bus_identity_key()
+            .await
+            .map_err(|e| e.message)?
+            .peer_id();
+        let mut cursor = self
+            .load_rendezvous_cursor()
+            .await
+            .map_err(|e| e.to_string())?;
+        let now_ms = self.clock().now_ms();
+        let metrics = self.rendezvous_metrics();
+
+        let mut report = DrainNotesReport {
+            polled: 1,
+            last_seq: cursor.last_seq,
+            ..DrainNotesReport::default()
+        };
+
+        // Fail closed on AEAD decryption, envelope signature, recipient identity, inner OfflineNote
+        // signature, and active PeerStore enrollment BEFORE mutating `head_verifier` (`PR-08`):
+        // otherwise an unauthenticated or revoked sender could poison `causal_seq = N` or grow
+        // `head_verifier` memory unboundedly with garbage ciphertext.
+        let payload = match open_mailbox_envelope_v2(
+            &stored.envelope_v2,
+            mailbox_aead_key,
+            expected_mailbox_id,
+            None,
+            now_ms,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(
+                    "rejecting coord MailboxEnvelopeV2 seq={} on AEAD/sig error: {err}",
+                    stored.server_seq
+                );
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                return Ok(report);
+            }
+        };
+
+        let raw_body = match decode_base64(&payload.body_b64) {
+            Ok(b) => b,
+            Err(err) => {
+                warn!(
+                    "rejecting coord MailboxEnvelopeV2 seq={} invalid base64 body: {err}",
+                    stored.server_seq
+                );
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                return Ok(report);
+            }
+        };
+
+        let note: OfflineNote = match serde_json::from_slice(&raw_body) {
+            Ok(n) => n,
+            Err(err) => {
+                warn!(
+                    "rejecting coord MailboxEnvelopeV2 seq={} invalid OfflineNote JSON: {err}",
+                    stored.server_seq
+                );
+                report.rejected += 1;
+                metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+                return Ok(report);
+            }
+        };
+
+        if let Err(err) = note.validate_structure() {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={} invalid OfflineNote structure: {err}",
+                stored.server_seq
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        if !constant_time_eq(
+            note.sender_peer.as_str().as_bytes(),
+            payload.sender_node_id.as_str().as_bytes(),
+        ) {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={}: OfflineNote sender '{}' != envelope sender '{}'",
+                stored.server_seq, note.sender_peer, payload.sender_node_id
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        if !constant_time_eq(
+            note.recipient_peer.as_str().as_bytes(),
+            local_peer_id.as_str().as_bytes(),
+        ) {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={}: OfflineNote recipient '{}' != local peer '{}'",
+                stored.server_seq, note.recipient_peer, local_peer_id
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        let canonical =
+            note.canonical_bytes_with_domain(ProtocolDomain::EPSILON_DEFAULT.offline_note_domain);
+        if !Ed25519Verifier.verify(note.sender_peer.as_str(), &canonical, &note.signature_hex) {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={} invalid OfflineNote signature",
+                stored.server_seq
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        let mut authz = MeshNodeAuthorizer::new(ca_pubkey);
+        authz.revoke_certs(peer_store.revoked_cert_ids().iter().cloned());
+        authz.revoke_peers(peer_store.revoked_peers().iter().cloned());
+
+        let sender_enrolled_and_active = peer_store
+            .get_peer(&note.sender_peer)
+            .filter(|peer_rec| {
+                !peer_store.is_peer_revoked(&note.sender_peer)
+                    && !peer_store.is_cert_revoked(&peer_rec.cert.claims.cert_id)
+            })
+            .is_some_and(|peer_rec| {
+                authz
+                    .authorize(&peer_rec.cert, &note.sender_peer, now_ms, &Ed25519Verifier)
+                    .is_ok()
+            });
+        if !sender_enrolled_and_active {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={} from unenrolled/revoked/expired peer '{}'",
+                stored.server_seq, note.sender_peer
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        if let Err(err) = head_verifier.verify_and_record(&stored.envelope_v2.blinded_head) {
+            warn!(
+                "rejecting coord MailboxEnvelopeV2 seq={} on blinded head chain error: {err}",
+                stored.server_seq
+            );
+            report.rejected += 1;
+            metrics.notes_rejected.fetch_add(1, Ordering::SeqCst);
+            return Ok(report);
+        }
+
+        self.process_verified_offline_note(
+            note,
+            stored.server_seq,
+            &peer_store,
+            &authz,
+            &mut cursor,
+            now_ms,
+            &mut report,
+        )
+        .await?;
+
+        metrics
+            .last_note_seq
+            .store(cursor.last_seq, Ordering::SeqCst);
+        Ok(report)
+    }
+
+    /// Connect to `epsilon-coord` `GET /v1/mailbox/{mailbox_id}/ws?after_seq=<N>` and immediately
+    /// wake-drain up to `max_envelopes` [`StoredMailboxEnvelopeV2`] offline commands (`<100ms`
+    /// delivery latency on reconnect instead of 30s legacy polling) (ADR 0029).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn drain_coord_mailbox_ws_once(
+        self: &Arc<Self>,
+        client: &CoordClient,
+        mailbox_id: &str,
+        after_seq: u64,
+        mailbox_aead_key: &[u8; 32],
+        head_verifier: &mut BlindedHeadChainVerifier,
+        max_envelopes: usize,
+        idle_timeout: Duration,
+    ) -> Result<DrainNotesReport, String> {
+        let mut ws = client
+            .subscribe_mailbox_ws(mailbox_id, after_seq)
+            .await
+            .map_err(|e| format!("coord mailbox WS subscribe failed: {e}"))?;
+
+        let mut aggregate = DrainNotesReport {
+            last_seq: after_seq,
+            ..DrainNotesReport::default()
+        };
+
+        for _ in 0..max_envelopes {
+            match tokio::time::timeout(idle_timeout, CoordClient::next_ws_envelope_v2(&mut ws))
+                .await
+            {
+                Ok(Ok(Some(stored))) => {
+                    let one = self
+                        .drain_coord_mailbox_v2_envelope(
+                            &stored,
+                            mailbox_id,
+                            mailbox_aead_key,
+                            head_verifier,
+                        )
+                        .await?;
+                    aggregate.polled += one.polled;
+                    aggregate.applied += one.applied;
+                    aggregate.duplicates += one.duplicates;
+                    aggregate.rejected += one.rejected;
+                    aggregate.last_seq = aggregate.last_seq.max(one.last_seq);
+                    aggregate.command_acks.extend(one.command_acks);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(err)) => {
+                    return Err(format!("coord mailbox WS frame error: {err}"));
+                }
+                Err(_) => break,
+            }
+        }
+
+        let _ = ws.close(None).await;
+        Ok(aggregate)
+    }
+
+    /// Spawn a background `epsilon-coord` `/v1/mailbox/{id}/ws` offline-command wake-drain task
+    /// that streams and applies incoming [`StoredMailboxEnvelopeV2`] commands immediately on arrival
+    /// until `shutdown_rx` signals `true` (ADR 0029).
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_coord_mailbox_wake_drain(
+        self: &Arc<Self>,
+        client: CoordClient,
+        mailbox_id: String,
+        after_seq: u64,
+        mailbox_aead_key: [u8; 32],
+        mut shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut verifier = BlindedHeadChainVerifier::new();
+            let mut ws = match client.subscribe_mailbox_ws(&mailbox_id, after_seq).await {
+                Ok(ws) => ws,
+                Err(err) => {
+                    warn!("coord mailbox WS wake-drain subscribe failed: {err}");
+                    return;
+                }
+            };
+            loop {
+                tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            let _ = ws.close(None).await;
+                            break;
+                        }
+                    }
+                    next = CoordClient::next_ws_envelope_v2(&mut ws) => {
+                        match next {
+                            Ok(Some(stored)) => {
+                                if let Err(err) = state
+                                    .drain_coord_mailbox_v2_envelope(
+                                        &stored,
+                                        &mailbox_id,
+                                        &mailbox_aead_key,
+                                        &mut verifier,
+                                    )
+                                    .await
+                                {
+                                    warn!("coord mailbox WS wake-drain failed: {err}");
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(err) => {
+                                warn!("coord mailbox WS wake-drain error: {err}");
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })
     }
 
     async fn validate_pending_intent_guards(
@@ -1220,7 +1721,12 @@ impl DaemonState {
         } = &intent.action
         {
             let lower = action.trim().to_ascii_lowercase();
-            if lower.starts_with("approve") || lower == "deny" || lower.starts_with("deny_") {
+            if lower.starts_with("approve")
+                || lower == "deny"
+                || lower.starts_with("deny_")
+                || lower.starts_with("deny-")
+                || lower.starts_with("reject_approval")
+            {
                 return Err(
                     "approval actions are forbidden in PendingIntent::CardRespond; use SignedApprovalDecision"
                         .to_owned(),
@@ -1260,12 +1766,33 @@ impl DaemonState {
     async fn execute_pending_intent(
         self: &Arc<Self>,
         intent: PendingIntentNote,
+        sender_allowed_projects: &[ProjectSlug],
     ) -> Result<(), RpcError> {
+        if let Some(ref declared_project) = intent.project
+            && !owner_cert_allows_project(sender_allowed_projects, Some(declared_project.as_str()))
+        {
+            return Err(RpcError::new(
+                error_codes::SECURITY_DENIED,
+                format!(
+                    "project-scoped owner_device certificate is not authorized for project '{}'",
+                    declared_project
+                ),
+            ));
+        }
+
         let (method, params) = match intent.action {
-            PendingIntentKind::UserAgentPrompt { prompt } => (
-                "user_agent.prompt",
-                json!({ "prompt": prompt, "wait": false }),
-            ),
+            PendingIntentKind::UserAgentPrompt { prompt } => {
+                if !owner_cert_allows_project(sender_allowed_projects, None) {
+                    return Err(RpcError::new(
+                        error_codes::SECURITY_DENIED,
+                        "project-scoped owner_device certificate cannot prompt global user-agent",
+                    ));
+                }
+                (
+                    "user_agent.prompt",
+                    json!({ "prompt": prompt, "wait": false }),
+                )
+            }
             PendingIntentKind::AgentPrompt {
                 swarm_id,
                 member_name,
@@ -1301,6 +1828,21 @@ impl DaemonState {
                             )
                         })?
                 };
+                if !sender_allowed_projects.is_empty() {
+                    let target_project = self.session_project_for(&resolved_sid).await;
+                    if !owner_cert_allows_project(
+                        sender_allowed_projects,
+                        target_project.as_ref().map(ProjectSlug::as_str),
+                    ) {
+                        return Err(RpcError::new(
+                            error_codes::SECURITY_DENIED,
+                            format!(
+                                "project-scoped owner_device certificate is not authorized for session '{}'",
+                                resolved_sid
+                            ),
+                        ));
+                    }
+                }
                 (
                     "session.prompt",
                     json!({ "session_id": resolved_sid, "text": prompt, "wait": false }),
@@ -1322,6 +1864,21 @@ impl DaemonState {
                         )
                     })?,
                 };
+                if !sender_allowed_projects.is_empty() {
+                    let swarm_proj = self.swarm_project_for(&resolved_swarm).await;
+                    if !owner_cert_allows_project(
+                        sender_allowed_projects,
+                        swarm_proj.as_ref().map(ProjectSlug::as_str),
+                    ) {
+                        return Err(RpcError::new(
+                            error_codes::SECURITY_DENIED,
+                            format!(
+                                "project-scoped owner_device certificate is not authorized for swarm '{}'",
+                                resolved_swarm
+                            ),
+                        ));
+                    }
+                }
                 (
                     "card.respond",
                     build_card_respond_intent_params(
@@ -1338,10 +1895,42 @@ impl DaemonState {
                 mentions,
                 body,
                 urgent,
-            } => (
-                "board.post",
-                build_board_post_intent_params(&swarm_id, &mentions, &body, urgent),
-            ),
+            } => {
+                if !sender_allowed_projects.is_empty() {
+                    let swarm_proj = self.swarm_project_for(&swarm_id).await;
+                    if !owner_cert_allows_project(
+                        sender_allowed_projects,
+                        swarm_proj.as_ref().map(ProjectSlug::as_str),
+                    ) {
+                        return Err(RpcError::new(
+                            error_codes::SECURITY_DENIED,
+                            format!(
+                                "project-scoped owner_device certificate is not authorized for swarm '{}'",
+                                swarm_id
+                            ),
+                        ));
+                    }
+                }
+                (
+                    "board.post",
+                    build_board_post_intent_params(&swarm_id, &mentions, &body, urgent),
+                )
+            }
+            PendingIntentKind::AgentSend {
+                target_agent_path,
+                idempotency_key: _,
+                body,
+                attachment_caps,
+            } => {
+                self.resolve_agent_send_rpc(
+                    &target_agent_path,
+                    intent.project.as_ref(),
+                    sender_allowed_projects,
+                    &body,
+                    &attachment_caps,
+                )
+                .await?
+            }
         };
 
         let resp = self
@@ -1355,6 +1944,125 @@ impl DaemonState {
             RpcOutcome::Ok(_) => Ok(()),
             RpcOutcome::Err(err) => Err(err),
         }
+    }
+
+    /// Resolve a `PendingIntentKind::AgentSend` `target_agent_path` against the local daemon's
+    /// unified `ScopeStore` / `AgentTree` projection (`collect_all_agents`), returning the target
+    /// local RPC `(method, params)` fail-closed if the agent path is not hosted locally or falls
+    /// outside a project-scoped `OwnerDevice` certificate's `allowed_projects` (`SEC-07`, `SEC-11`).
+    async fn resolve_agent_send_rpc(
+        &self,
+        target_agent_path: &str,
+        project_hint: Option<&ProjectSlug>,
+        sender_allowed_projects: &[ProjectSlug],
+        body: &str,
+        attachment_caps: &[String],
+    ) -> Result<(&'static str, Value), RpcError> {
+        let normalized = target_agent_path
+            .trim()
+            .replace('\\', "/")
+            .trim_matches('/')
+            .to_owned();
+        if normalized.is_empty() || normalized.split('/').any(|s| s == "..") {
+            return Err(RpcError::new(
+                RpcError::INVALID_PARAMS,
+                format!("invalid target_agent_path '{target_agent_path}'"),
+            ));
+        }
+
+        let effective_body = if attachment_caps.is_empty() {
+            body.to_owned()
+        } else {
+            format!("{body}\n\n[attachments: {}]", attachment_caps.join(", "))
+        };
+
+        if normalized.eq_ignore_ascii_case("user-agent") || normalized.eq_ignore_ascii_case("cos") {
+            if !owner_cert_allows_project(sender_allowed_projects, None) {
+                return Err(RpcError::new(
+                    error_codes::SECURITY_DENIED,
+                    "project-scoped owner_device certificate cannot send to global user-agent",
+                ));
+            }
+            return Ok((
+                "user_agent.prompt",
+                json!({ "prompt": effective_body, "wait": false }),
+            ));
+        }
+
+        let agents = self.collect_all_agents().await?;
+
+        // 1. Exact `agent_id` or `session_id` match (covers `cos/<slug>`, `<swarm>/<member>`, solo).
+        let mut matched = agents
+            .iter()
+            .find(|a| a.agent_id == normalized || a.session_id.as_str() == normalized);
+
+        // 2. Two-segment `<project_or_swarm>/<member_name>` match.
+        let segments: Vec<&str> = normalized.split('/').filter(|s| !s.is_empty()).collect();
+        if matched.is_none() && segments.len() == 2 {
+            let (scope_seg, name_seg) = (segments[0], segments[1]);
+            matched = agents.iter().find(|a| {
+                a.name == name_seg
+                    && (a.project.as_ref().map(ProjectSlug::as_str) == Some(scope_seg)
+                        || a.swarm_id.as_ref().map(SwarmId::as_str) == Some(scope_seg))
+            });
+        }
+
+        // 3. Single-segment `<project_slug>` or `<member_name>` match (project CoS -> coordinator -> unique project agent).
+        if matched.is_none() && segments.len() == 1 {
+            let seg = segments[0];
+            let cos_id = format!("cos/{seg}");
+            matched = agents
+                .iter()
+                .find(|a| a.agent_id == cos_id)
+                .or_else(|| {
+                    agents.iter().find(|a| {
+                        a.project.as_ref().map(ProjectSlug::as_str) == Some(seg)
+                            && a.name == "coordinator"
+                    })
+                })
+                .or_else(|| {
+                    project_hint.and_then(|proj| {
+                        agents
+                            .iter()
+                            .find(|a| a.project.as_ref() == Some(proj) && a.name == seg)
+                    })
+                });
+        }
+
+        let Some(agent) = matched else {
+            return Err(RpcError::new(
+                error_codes::NOT_FOUND,
+                format!("target agent path '{target_agent_path}' not found in local AgentTree"),
+            ));
+        };
+
+        // Fail-closed project scope enforcement against ground-truth daemon project ownership
+        // (`SEC-07`, `SEC-11`, `PR-08`): never allow a project-scoped `OwnerDevice` to escape
+        // `allowed_projects` to another project, a `Sealed` project, or Global CoS.
+        if !sender_allowed_projects.is_empty() {
+            if self.is_user_agent_session(&agent.session_id).await {
+                return Err(RpcError::new(
+                    error_codes::SECURITY_DENIED,
+                    format!(
+                        "project-scoped owner_device certificate cannot send to global agent '{target_agent_path}'"
+                    ),
+                ));
+            }
+            let target_project = agent.project.as_ref().map(ProjectSlug::as_str);
+            if !owner_cert_allows_project(sender_allowed_projects, target_project) {
+                return Err(RpcError::new(
+                    error_codes::SECURITY_DENIED,
+                    format!(
+                        "project-scoped owner_device certificate is not authorized for target agent '{target_agent_path}'"
+                    ),
+                ));
+            }
+        }
+
+        Ok((
+            "session.prompt",
+            json!({ "session_id": agent.session_id, "text": effective_body, "wait": false }),
+        ))
     }
 
     async fn find_swarm_for_card(&self, card_id: &str) -> Option<SwarmId> {

@@ -36,11 +36,17 @@ use crate::directory::{
 };
 use crate::discovery::{WELL_KNOWN_EPSILON_VERSION, WellKnownEpsilonDoc};
 use crate::error::{CoordError, CoordResult};
-use crate::mailbox::{
-    MailboxStore, SealedMailboxEnvelope, StoredMailboxEnvelope, validate_mailbox_id,
-};
+use crate::mailbox::{MailboxEnvelopeInput, MailboxStore, StoredMailboxItem, validate_mailbox_id};
 use crate::pairing::{
     CreatePairSlotRequest, PairingBroker, SubmitPairAttemptRequest, SubmitPairConfirmRequest,
+};
+#[cfg(feature = "client")]
+use crate::push::HttpPushDispatcher;
+#[cfg(not(feature = "client"))]
+use crate::push::NoopPushDispatcher;
+use crate::push::{
+    DispatchOutcome, PushDispatcher, PushStore, RegisterPushTopicRequest, TriggerPlan,
+    TriggerPushRequest, TriggerPushResponse,
 };
 use crate::relay::{
     RelayAuthFrame, RelayFrame, RelayHub, RelayOp, check_relay_upgrade_headers,
@@ -62,6 +68,8 @@ struct SharedState {
     pairing: Mutex<PairingBroker>,
     mailbox: Mutex<MailboxStore>,
     snapshots: Mutex<SnapshotStore>,
+    push: Mutex<PushStore>,
+    push_dispatcher: Arc<dyn PushDispatcher>,
     relay_hub: Arc<RelayHub>,
     ui_bundle: Option<Arc<UiStaticBundle>>,
     well_known_json: Option<Bytes>,
@@ -90,6 +98,35 @@ impl CoordServerHandle {
         config: CoordServerConfig,
         clock: Arc<dyn Clock>,
         cert_verifier: Arc<dyn CertVerifier>,
+    ) -> CoordResult<Self> {
+        let dispatcher = default_push_dispatcher(&config, Arc::clone(&clock))?;
+        Self::bind_with_cert_verifier_and_push_dispatcher(config, clock, cert_verifier, dispatcher)
+            .await
+    }
+
+    /// Bind and start a coordinator server with an explicit [`PushDispatcher`] implementation.
+    pub async fn bind_with_push_dispatcher(
+        config: CoordServerConfig,
+        clock: Arc<dyn Clock>,
+        push_dispatcher: Arc<dyn PushDispatcher>,
+    ) -> CoordResult<Self> {
+        let cert_verifier: Arc<dyn CertVerifier> =
+            Arc::new(MeshCaCertVerifier::with_domain(config.brand.crypto_domain));
+        Self::bind_with_cert_verifier_and_push_dispatcher(
+            config,
+            clock,
+            cert_verifier,
+            push_dispatcher,
+        )
+        .await
+    }
+
+    /// Bind and start a coordinator server with custom [`CertVerifier`] and [`PushDispatcher`].
+    pub async fn bind_with_cert_verifier_and_push_dispatcher(
+        config: CoordServerConfig,
+        clock: Arc<dyn Clock>,
+        cert_verifier: Arc<dyn CertVerifier>,
+        push_dispatcher: Arc<dyn PushDispatcher>,
     ) -> CoordResult<Self> {
         config.validate()?;
         let well_known_coords = config.effective_well_known_coords()?;
@@ -129,12 +166,15 @@ impl CoordServerHandle {
         let max_connections = config.max_connections;
         let conn_semaphore = Arc::new(Semaphore::new(max_connections));
 
+        let push_store = PushStore::new(config.push_limits.clone(), &config.push);
         let relay_hub = Arc::new(RelayHub::new(config.relay_limits.clone()));
         let state = Arc::new(SharedState {
             directory: Mutex::new(DirectoryStore::new(config.directory_limits.clone())),
             pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
             mailbox: Mutex::new(mailbox_store),
             snapshots: Mutex::new(snapshot_store),
+            push: Mutex::new(push_store),
+            push_dispatcher,
             relay_hub: Arc::clone(&relay_hub),
             ui_bundle,
             well_known_json,
@@ -384,6 +424,24 @@ async fn read_body_limited(req: Request<Incoming>, max_bytes: usize) -> CoordRes
     Ok(collected.to_bytes())
 }
 
+fn default_push_dispatcher(
+    config: &CoordServerConfig,
+    clock: Arc<dyn Clock>,
+) -> CoordResult<Arc<dyn PushDispatcher>> {
+    #[cfg(feature = "client")]
+    {
+        Ok(Arc::new(HttpPushDispatcher::from_config(
+            &config.push,
+            clock,
+        )?))
+    }
+    #[cfg(not(feature = "client"))]
+    {
+        let _ = (config, clock);
+        Ok(Arc::new(NoopPushDispatcher))
+    }
+}
+
 fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
     let (
         pow_difficulty_bits,
@@ -412,6 +470,7 @@ fn build_server_info(cfg: &CoordServerConfig) -> CoordServerInfo {
         max_pair_attempts: cfg.pairing_limits.max_pin_attempts,
         ui_hosted: cfg.ui_serve.dir.is_some(),
         relay_ws_path: RELAY_CLIENT_WS_PATH.to_owned(),
+        push_capabilities: PushStore::capabilities(&cfg.push).ok(),
     }
 }
 
@@ -923,7 +982,7 @@ async fn dispatch_authenticated(
         }
 
         if !rest.contains('/') && method == Method::POST {
-            let env: SealedMailboxEnvelope = serde_json::from_slice(body)
+            let input: MailboxEnvelopeInput = serde_json::from_slice(body)
                 .map_err(|e| CoordError::Serialization(e.to_string()))?;
             let write_claim_hash =
                 parse_named_claim_token_header(headers, state.config.brand.header_write_claim)?;
@@ -931,9 +990,129 @@ async fn dispatch_authenticated(
                 .mailbox
                 .lock()
                 .map_err(|_| CoordError::Transport("mailbox lock poisoned".to_owned()))?;
-            let pushed =
-                mbox.push_with_context(rest, env, now_ms, Some(client_key), write_claim_hash)?;
+            let pushed = mbox.push_item_with_context(
+                rest,
+                input,
+                now_ms,
+                Some(client_key),
+                write_claim_hash,
+            )?;
             return Ok(json_response(StatusCode::CREATED, &pushed));
+        }
+    }
+
+    // 4. Tier A Blind Push Registry (ADR 0029 `[D89]`):
+    //    PUT    /v1/push/topics/{push_topic_id}
+    //    DELETE /v1/push/topics/{push_topic_id}
+    //    POST   /v1/push/topics/{push_topic_id}/trigger
+    if let Some(rest) = path.strip_prefix("/v1/push/topics/") {
+        if let Some(topic_id) = rest.strip_suffix("/trigger")
+            && !topic_id.contains('/')
+            && method == Method::POST
+        {
+            let trigger_secret = headers
+                .get(state.config.brand.header_push_trigger)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoordError::Unauthorized(format!(
+                        "missing {} header",
+                        state.config.brand.header_push_trigger
+                    ))
+                })?;
+            let req: TriggerPushRequest = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+
+            let plan = {
+                let mut push = state
+                    .push
+                    .lock()
+                    .map_err(|_| CoordError::Transport("push lock poisoned".to_owned()))?;
+                push.prepare_trigger(topic_id, trigger_secret, &req, now_ms)?
+            };
+
+            let resp = match plan {
+                TriggerPlan::Coalesced { target_count } => TriggerPushResponse {
+                    push_topic_id: topic_id.to_owned(),
+                    dispatched: 0,
+                    coalesced: target_count,
+                    purged_gone: 0,
+                    failed: 0,
+                },
+                TriggerPlan::Dispatch { targets } => {
+                    let mut dispatched = 0usize;
+                    let mut failed = 0usize;
+                    let mut gone_targets = Vec::new();
+                    for target in targets {
+                        match state
+                            .push_dispatcher
+                            .dispatch(topic_id, &target, &req)
+                            .await
+                        {
+                            DispatchOutcome::Delivered => dispatched += 1,
+                            DispatchOutcome::Gone => gone_targets.push(target),
+                            DispatchOutcome::TransientError(_) => failed += 1,
+                        }
+                    }
+                    let purged_gone = if gone_targets.is_empty() {
+                        0
+                    } else {
+                        let mut push = state
+                            .push
+                            .lock()
+                            .map_err(|_| CoordError::Transport("push lock poisoned".to_owned()))?;
+                        push.purge_gone_targets(topic_id, &gone_targets)
+                    };
+                    TriggerPushResponse {
+                        push_topic_id: topic_id.to_owned(),
+                        dispatched,
+                        coalesced: 0,
+                        purged_gone,
+                        failed,
+                    }
+                }
+            };
+            return Ok(json_response(StatusCode::OK, &resp));
+        }
+
+        if !rest.contains('/') && method == Method::PUT {
+            let claim_token = headers
+                .get(state.config.brand.header_push_claim)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoordError::Unauthorized(format!(
+                        "missing {} header",
+                        state.config.brand.header_push_claim
+                    ))
+                })?;
+            let req: RegisterPushTopicRequest = serde_json::from_slice(body)
+                .map_err(|e| CoordError::Serialization(e.to_string()))?;
+            let mut push = state
+                .push
+                .lock()
+                .map_err(|_| CoordError::Transport("push lock poisoned".to_owned()))?;
+            let registered = push.register(rest, claim_token, req, client_key, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &registered));
+        }
+
+        if !rest.contains('/') && method == Method::DELETE {
+            let claim_token = headers
+                .get(state.config.brand.header_push_claim)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| {
+                    CoordError::Unauthorized(format!(
+                        "missing {} header",
+                        state.config.brand.header_push_claim
+                    ))
+                })?;
+            let mut push = state
+                .push
+                .lock()
+                .map_err(|_| CoordError::Transport("push lock poisoned".to_owned()))?;
+            push.unregister(rest, claim_token, now_ms)?;
+            return Ok(json_response(
+                StatusCode::OK,
+                &serde_json::json!({ "deleted": true }),
+            ));
         }
     }
 
@@ -990,7 +1169,7 @@ fn handle_mailbox_ws_upgrade(
             let Ok(mut mbox) = state.mailbox.lock() else {
                 return error_response(&CoordError::Transport("mailbox lock poisoned".to_owned()));
             };
-            mbox.subscribe_ws_for_client(&mailbox_id, after_seq, now_ms, Some(&client_key))
+            mbox.subscribe_ws_items_for_client(&mailbox_id, after_seq, now_ms, Some(&client_key))
         };
         match sub_result {
             Ok(pair) => Some(pair),
@@ -1243,8 +1422,8 @@ async fn serve_mailbox_ws(
     after_seq: u64,
     client_key: String,
     pre_subscribed: Option<(
-        Vec<StoredMailboxEnvelope>,
-        broadcast::Receiver<StoredMailboxEnvelope>,
+        Vec<StoredMailboxItem>,
+        broadcast::Receiver<StoredMailboxItem>,
     )>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
@@ -1326,7 +1505,12 @@ async fn serve_mailbox_ws(
                     close_mailbox_ws_policy(&mut ws).await;
                     return;
                 };
-                mbox.subscribe_ws_for_client(&mailbox_id, after_seq, now_ms, Some(&client_key))
+                mbox.subscribe_ws_items_for_client(
+                    &mailbox_id,
+                    after_seq,
+                    now_ms,
+                    Some(&client_key),
+                )
             };
             match sub {
                 Ok(pair) => pair,
@@ -1341,7 +1525,7 @@ async fn serve_mailbox_ws(
     let mut last_sent_seq = 0u64;
 
     for item in backlog {
-        last_sent_seq = last_sent_seq.max(item.server_seq);
+        last_sent_seq = last_sent_seq.max(item.server_seq());
         if let Ok(text) = serde_json::to_string(&item)
             && ws.send(Message::Text(text.into())).await.is_err()
         {
@@ -1358,10 +1542,10 @@ async fn serve_mailbox_ws(
             recv = rx.recv() => {
                 match recv {
                     Ok(item) => {
-                        if item.server_seq <= last_sent_seq {
+                        if item.server_seq() <= last_sent_seq {
                             continue;
                         }
-                        last_sent_seq = item.server_seq;
+                        last_sent_seq = item.server_seq();
                         if let Ok(text) = serde_json::to_string(&item)
                             && ws.send(Message::Text(text.into())).await.is_err()
                         {

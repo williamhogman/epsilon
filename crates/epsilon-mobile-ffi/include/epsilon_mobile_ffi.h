@@ -801,6 +801,35 @@ int32_t epsilon_local_daemon_attach_ui_model(
     void *user_ctx
 );
 
+/* --------------------------------------------------------------------------
+ * Zero-Runtime Synchronous iOS NSE E2EE Push Decryptor (ADR 0029 `[D89]`)
+ * -------------------------------------------------------------------------- */
+
+/**
+ * Pure synchronous E2EE push envelope decryptor safe inside iOS Notification
+ * Service Extensions (ZERO Tokio or `iroh` runtime initialization; stays well
+ * within the 24 MB iOS NSE Jetsam cap).
+ *
+ * - `envelope_json`: JSON-serialized `SealedPushEnvelope` (`<= 16 KiB`).
+ * - `push_aead_key_hex`: 64-char lowercase hex scoped HKDF `k_push_aead` key
+ *   (NEVER the root Ed25519 owner seed).
+ * - `known_peer_pubkeys_json`: JSON array of pinned 64-char lowercase hex
+ *   daemon Ed25519 public keys authorized to send alerts.
+ * - `now_ms`: Current Unix epoch timestamp in milliseconds for expiry check.
+ *
+ * Returns `{"ok":true,"data":<PushAlertPlaintextV1>}` with verified Ed25519
+ * sender signature and fail-closed `SEC-11` redaction whenever
+ * `project_sealed == true`, or `{"ok":false,"error":{"code","message"}}`.
+ *
+ * Free return value with `epsilon_mobile_string_free`.
+ */
+char *eps_open_push_envelope(
+    const char *envelope_json,
+    const char *push_aead_key_hex,
+    const char *known_peer_pubkeys_json,
+    uint64_t now_ms
+);
+
 #ifdef __cplusplus
 }
 #endif

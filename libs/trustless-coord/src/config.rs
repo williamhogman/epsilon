@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 use http::HeaderMap;
 use mesh_crypto::Zeroizing;
+use mesh_crypto::encoding::decode_strict_lowercase_hex;
+use mesh_crypto::push::VapidKeyPair;
 use mesh_wire::PeerId;
 use serde::{Deserialize, Serialize};
 
@@ -451,6 +453,166 @@ impl SnapshotLimits {
     }
 }
 
+/// Public push capability advertisement returned inside [`CoordServerInfo`] (`GET /v1/info`)
+/// (ADR 0029 `[D89]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushCapabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_push_vapid_pubkey_b64url: Option<String>,
+    #[serde(default)]
+    pub apns_gateway_available: bool,
+    #[serde(default)]
+    pub webhook_relay_available: bool,
+}
+
+/// Multi-tenant bounds and rate-limit parameters for the Tier A blind push registry (ADR 0029).
+/// Operational defaults are `"TBD, measure first"`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PushLimits {
+    pub max_topics: usize,
+    pub max_topics_per_client: usize,
+    pub max_targets_per_topic: usize,
+    pub max_ttl_ms: u64,
+    pub default_ttl_ms: u64,
+    pub max_ciphertext_bytes: usize,
+    pub trigger_burst_capacity: u32,
+    pub trigger_refill_per_sec: f64,
+    pub coalesce_window_ms: u64,
+}
+
+impl Default for PushLimits {
+    fn default() -> Self {
+        Self {
+            max_topics: 4_096,
+            max_topics_per_client: 32,
+            max_targets_per_topic: 8,
+            max_ttl_ms: 30 * 24 * 60 * 60 * 1000,
+            default_ttl_ms: 7 * 24 * 60 * 60 * 1000,
+            max_ciphertext_bytes: 3 * 1024,
+            trigger_burst_capacity: 10,
+            trigger_refill_per_sec: 1.0,
+            coalesce_window_ms: 2_000,
+        }
+    }
+}
+
+impl PushLimits {
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.max_topics == 0 {
+            return Err(CoordError::InvalidInput(
+                "push max_topics must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_topics_per_client == 0 {
+            return Err(CoordError::InvalidInput(
+                "push max_topics_per_client must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_targets_per_topic == 0 {
+            return Err(CoordError::InvalidInput(
+                "push max_targets_per_topic must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_ttl_ms == 0 || self.default_ttl_ms == 0 {
+            return Err(CoordError::InvalidInput(
+                "push TTL limits must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_ciphertext_bytes == 0 || self.max_ciphertext_bytes > 3 * 1024 {
+            return Err(CoordError::InvalidInput(
+                "push max_ciphertext_bytes must be in 1..=3072".to_owned(),
+            ));
+        }
+        if self.trigger_burst_capacity == 0 {
+            return Err(CoordError::InvalidInput(
+                "push trigger_burst_capacity must be >= 1".to_owned(),
+            ));
+        }
+        if !self.trigger_refill_per_sec.is_finite() || self.trigger_refill_per_sec < 0.0 {
+            return Err(CoordError::InvalidInput(
+                "push trigger_refill_per_sec must be finite and >= 0".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Operator configuration for Tier A blind push delivery (`VAPID ES256`, `WebhookRelay` origin
+/// allowlist, and APNs capability advertisement) (ADR 0029 `[D89]`).
+#[derive(Clone, Default)]
+pub struct PushConfig {
+    /// Optional 64-char lowercase hex P-256 scalar for RFC 8292 Web Push VAPID signing.
+    pub vapid_secret_hex: Option<Zeroizing<String>>,
+    /// Operator contact URI (`mailto:...` or `https://...`) for VAPID `sub` claim.
+    pub vapid_subject: Option<String>,
+    /// Advertise direct APNs gateway availability in `/v1/info`.
+    pub apns_gateway_available: bool,
+    /// Strict operator-configured allowlist of `https://host[:port]` origins permitted for
+    /// `PushTarget::WebhookRelay` (empty = fail-closed, all `WebhookRelay` targets rejected).
+    pub allowed_webhook_relay_origins: Vec<String>,
+    /// Optional bearer token sent when forwarding to an allowlisted `WebhookRelay` gateway.
+    pub webhook_relay_bearer_token: Option<String>,
+    /// Strictly `false` in production; explicit test-only knob enabling loopback targets in
+    /// local integration tests without weakening non-loopback SSRF / allowlist checks.
+    pub allow_loopback_push_targets: bool,
+}
+
+impl fmt::Debug for PushConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PushConfig")
+            .field(
+                "vapid_secret_hex",
+                &self.vapid_secret_hex.as_ref().map(|_| "<redacted>"),
+            )
+            .field("vapid_subject", &self.vapid_subject)
+            .field("apns_gateway_available", &self.apns_gateway_available)
+            .field(
+                "allowed_webhook_relay_origins",
+                &self.allowed_webhook_relay_origins,
+            )
+            .field(
+                "webhook_relay_bearer_token",
+                &self
+                    .webhook_relay_bearer_token
+                    .as_ref()
+                    .map(|_| "<redacted>"),
+            )
+            .field(
+                "allow_loopback_push_targets",
+                &self.allow_loopback_push_targets,
+            )
+            .finish()
+    }
+}
+
+impl PushConfig {
+    pub fn load_vapid_keypair(&self) -> CoordResult<Option<VapidKeyPair>> {
+        let Some(ref hex_str) = self.vapid_secret_hex else {
+            return Ok(None);
+        };
+        let bytes = decode_strict_lowercase_hex::<32>(hex_str.as_str()).ok_or_else(|| {
+            CoordError::InvalidInput(
+                "push vapid_secret_hex must be 64 lowercase hexadecimal characters".to_owned(),
+            )
+        })?;
+        let kp = VapidKeyPair::from_secret_bytes(&bytes)?;
+        Ok(Some(kp))
+    }
+
+    pub fn validate(&self) -> CoordResult<()> {
+        let _ = self.load_vapid_keypair()?;
+        for origin in &self.allowed_webhook_relay_origins {
+            crate::http_hardening::validate_http_target_url(
+                origin,
+                self.allow_loopback_push_targets,
+                self.allow_loopback_push_targets,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 /// Complete configuration for a `trustless-coord` HTTP/WebSocket server instance.
 #[derive(Debug, Clone)]
 pub struct CoordServerConfig {
@@ -462,6 +624,8 @@ pub struct CoordServerConfig {
     pub mailbox_limits: MailboxLimits,
     pub snapshot_limits: SnapshotLimits,
     pub relay_limits: RelayStreamLimits,
+    pub push_limits: PushLimits,
+    pub push: PushConfig,
     /// Optional path for pure-Rust atomic snapshot persistence of unexpired encrypted mailbox state.
     pub storage_path: Option<PathBuf>,
     /// Optional directory for per-slot atomic `SnapshotSlot + DeltaTail` files
@@ -496,6 +660,8 @@ impl Default for CoordServerConfig {
             mailbox_limits: MailboxLimits::default(),
             snapshot_limits: SnapshotLimits::default(),
             relay_limits: RelayStreamLimits::default(),
+            push_limits: PushLimits::default(),
+            push: PushConfig::default(),
             storage_path: None,
             snapshot_storage_dir: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -558,6 +724,8 @@ impl CoordServerConfig {
         self.pairing_limits.validate()?;
         self.snapshot_limits.validate()?;
         self.relay_limits.validate()?;
+        self.push_limits.validate()?;
+        self.push.validate()?;
         self.ui_serve.validate()?;
         Ok(())
     }
@@ -675,4 +843,6 @@ pub struct CoordServerInfo {
     pub ui_hosted: bool,
     #[serde(default = "default_relay_ws_path")]
     pub relay_ws_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_capabilities: Option<PushCapabilities>,
 }

@@ -2496,4 +2496,217 @@ fn c_abi_symbol_parity_and_ios_invariants_hold_mechanically() {
         plist_xml.contains("NSLocalNetworkUsageDescription"),
         "Info.plist must declare NSLocalNetworkUsageDescription for direct LAN QUIC dials"
     );
+
+    // ADR 0029 Wave 2: verify `eps_open_push_envelope` C11 header / Rust / Swift NSE parity
+    // and strict `ownerSeedHex` vs App-Group `PushDecryptBundle` Keychain isolation.
+    assert!(
+        header.contains("char *eps_open_push_envelope("),
+        "epsilon_mobile_ffi.h must declare eps_open_push_envelope"
+    );
+    assert!(
+        lib_rs.contains("pub unsafe extern \"C\" fn eps_open_push_envelope("),
+        "src/lib.rs must export eps_open_push_envelope"
+    );
+    let nse_path = repo_root
+        .join("mobile/ios/Sources/EpsilonCompanion/Services/PushNotificationDecryptor.swift");
+    let nse_swift = std::fs::read_to_string(&nse_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", nse_path.display()));
+    assert!(
+        nse_swift.contains("eps_open_push_envelope(")
+            && nse_swift.contains("New Epsilon update")
+            && nse_swift.contains("Private item requires attention"),
+        "PushNotificationDecryptor.swift must bind eps_open_push_envelope with fail-closed fallback and SEC-11 guard"
+    );
+    assert!(
+        keychain_swift.contains("push_decrypt_bundle_v1")
+            && keychain_swift.contains("account == .pushDecryptBundle"),
+        "KeychainStore.swift must scope kSecAttrAccessGroup strictly to pushDecryptBundle only"
+    );
+}
+
+#[test]
+fn eps_open_push_envelope_c_abi_decrypts_verifies_and_enforces_sec11_redaction() {
+    use epsilon_crypto::Ed25519KeyPair;
+    use epsilon_crypto::push::{
+        PUSH_ALERT_VERSION, PushAlertAction, PushAlertKind, PushAlertPlaintextV1, SEALED_PUSH_BODY,
+        SEALED_PUSH_TITLE, derive_mesh_push_secret, derive_push_aead_key, derive_push_collapse_tag,
+        derive_push_topic_id, seal_push_alert_with_nonce, seal_push_envelope_with_nonce,
+    };
+    use epsilon_mobile_ffi::eps_open_push_envelope;
+    use epsilon_proto::{PeerId, ProjectSlug};
+
+    let daemon = Ed25519KeyPair::from_secret_bytes(&[0x61; 32]);
+    let attacker = Ed25519KeyPair::from_secret_bytes(&[0x62; 32]);
+    let push_secret = derive_mesh_push_secret(&[0x63; 32]);
+    let topic = derive_push_topic_id(&push_secret, "iphone-nse").expect("topic");
+    let aead_key = derive_push_aead_key(&push_secret, "iphone-nse", 7).expect("aead key");
+    let aead_key_hex = hex::encode(*aead_key);
+    let collapse = derive_push_collapse_tag(&push_secret, &topic, "ev-nse-1").expect("collapse");
+    let now_ms = 1_750_000_000_000u64;
+
+    let known_pubkeys_json = serde_json::to_string(&vec![daemon.public_key_hex()]).unwrap();
+    let call_open = |env_json: &str, key_hex: &str, pubkeys_json: &str, ts_ms: u64| -> Value {
+        let c_env = CString::new(env_json).unwrap();
+        let c_key = CString::new(key_hex).unwrap();
+        let c_pk = CString::new(pubkeys_json).unwrap();
+        let raw =
+            unsafe { eps_open_push_envelope(c_env.as_ptr(), c_key.as_ptr(), c_pk.as_ptr(), ts_ms) };
+        take_json(raw)
+    };
+
+    // 1. Valid non-sealed alert decrypts and verifies Ed25519 sender signature.
+    let public_alert = PushAlertPlaintextV1 {
+        v: PUSH_ALERT_VERSION,
+        event_id: "ev-nse-1".to_owned(),
+        dedup_key: "ev-nse-1".to_owned(),
+        action: PushAlertAction::Notify,
+        kind: PushAlertKind::Approval,
+        project_sealed: false,
+        project_slug: Some(ProjectSlug::from("epsilon")),
+        tree_path: Some("/epsilon/worker-1".to_owned()),
+        title: "Approval needed".to_owned(),
+        subtitle: Some("epsilon / worker-1".to_owned()),
+        body: "Run cargo test".to_owned(),
+        badge_count: 2,
+        node_peer_id: PeerId::from(daemon.public_key_hex()),
+        swarm_id: Some("sw-1".to_owned()),
+        card_id: Some("card-1".to_owned()),
+        approval_id: Some("appr-1".to_owned()),
+        snapshot_seq: 11,
+        created_at_ms: now_ms,
+        expires_at_ms: now_ms + 60_000,
+        sender_pubkey_hex: daemon.public_key_hex(),
+        sender_sig_ed25519: String::new(),
+    };
+    let sealed_set = BTreeSet::from([ProjectSlug::from("top-secret")]);
+    let env = seal_push_alert_with_nonce(
+        &public_alert,
+        &topic,
+        7,
+        &collapse,
+        &aead_key,
+        &daemon,
+        &sealed_set,
+        &[0x11; 12],
+    )
+    .expect("seal public alert");
+    let env_json = serde_json::to_string(&env).unwrap();
+
+    let ok_res = call_open(
+        &env_json,
+        &aead_key_hex,
+        &known_pubkeys_json,
+        now_ms + 1_000,
+    );
+    assert_eq!(ok_res["ok"], true);
+    assert_eq!(ok_res["data"]["title"], "Approval needed");
+    assert_eq!(ok_res["data"]["body"], "Run cargo test");
+    assert_eq!(ok_res["data"]["project_sealed"], false);
+    assert_eq!(ok_res["data"]["badge_count"], 2);
+
+    // 2. Forged signature (attacker signed with unpinned key even knowing aead_key) fails closed!
+    let forged_env = seal_push_alert_with_nonce(
+        &public_alert,
+        &topic,
+        7,
+        &collapse,
+        &aead_key,
+        &attacker,
+        &sealed_set,
+        &[0x12; 12],
+    )
+    .expect("seal forged alert");
+    let forged_res = call_open(
+        &serde_json::to_string(&forged_env).unwrap(),
+        &aead_key_hex,
+        &known_pubkeys_json,
+        now_ms + 1_000,
+    );
+    assert_eq!(forged_res["ok"], false);
+    assert_eq!(forged_res["error"]["code"], "verification_failed");
+
+    // 3. Expired alert fails closed!
+    let expired_res = call_open(
+        &env_json,
+        &aead_key_hex,
+        &known_pubkeys_json,
+        now_ms + 60_000,
+    );
+    assert_eq!(expired_res["ok"], false);
+    assert_eq!(expired_res["error"]["code"], "verification_failed");
+
+    // 4. SEC-11 redaction at seal-time: alert referencing `top-secret` is redacted before sealing.
+    let mut sealed_proj_alert = public_alert.clone();
+    sealed_proj_alert.project_slug = Some(ProjectSlug::from("top-secret"));
+    sealed_proj_alert.title = "TOP-SECRET LEAK".to_owned();
+    sealed_proj_alert.body = "Sensitive prod credentials".to_owned();
+    let sealed_env = seal_push_alert_with_nonce(
+        &sealed_proj_alert,
+        &topic,
+        7,
+        &collapse,
+        &aead_key,
+        &daemon,
+        &sealed_set,
+        &[0x13; 12],
+    )
+    .expect("seal sealed-project alert");
+    let sealed_res = call_open(
+        &serde_json::to_string(&sealed_env).unwrap(),
+        &aead_key_hex,
+        &known_pubkeys_json,
+        now_ms + 1_000,
+    );
+    assert_eq!(sealed_res["ok"], true);
+    assert_eq!(sealed_res["data"]["project_sealed"], true);
+    assert_eq!(sealed_res["data"]["title"], SEALED_PUSH_TITLE);
+    assert_eq!(sealed_res["data"]["body"], SEALED_PUSH_BODY);
+    assert!(sealed_res["data"]["subtitle"].is_null());
+
+    // 5. SEC-11 defense-in-depth redaction at decrypt-time (even if a buggy daemon failed to
+    //    blank fields before sealing an alert marked `project_sealed: true`).
+    let mut buggy_alert = public_alert.clone();
+    buggy_alert.project_sealed = true;
+    buggy_alert.title = "UNREDACTED BUGGY TITLE".to_owned();
+    buggy_alert.body = "UNREDACTED BUGGY BODY".to_owned();
+    buggy_alert.sender_sig_ed25519 = daemon.sign_bytes(&buggy_alert.canonical_bytes());
+    let buggy_env = seal_push_envelope_with_nonce(
+        &topic,
+        7,
+        buggy_alert.expires_at_ms,
+        &collapse,
+        &serde_json::to_vec(&buggy_alert).unwrap(),
+        &aead_key,
+        &daemon,
+        &[0x14; 12],
+    )
+    .expect("seal buggy unredacted envelope");
+    let buggy_res = call_open(
+        &serde_json::to_string(&buggy_env).unwrap(),
+        &aead_key_hex,
+        &known_pubkeys_json,
+        now_ms + 1_000,
+    );
+    assert_eq!(buggy_res["ok"], true);
+    assert_eq!(buggy_res["data"]["project_sealed"], true);
+    assert_eq!(buggy_res["data"]["title"], SEALED_PUSH_TITLE);
+    assert_eq!(buggy_res["data"]["body"], SEALED_PUSH_BODY);
+    assert!(buggy_res["data"]["subtitle"].is_null());
+
+    // 6. NULL pointer and malformed key fail closed without echoing secret material!
+    let null_res = take_json(unsafe {
+        eps_open_push_envelope(std::ptr::null(), std::ptr::null(), std::ptr::null(), now_ms)
+    });
+    assert_eq!(null_res["ok"], false);
+    assert_eq!(null_res["error"]["code"], "null_pointer");
+
+    let secret_bad_key = "not-valid-secret-key-material-12345";
+    let bad_key_res = call_open(
+        &env_json,
+        secret_bad_key,
+        &known_pubkeys_json,
+        now_ms + 1_000,
+    );
+    assert_eq!(bad_key_res["ok"], false);
+    assert!(!bad_key_res.to_string().contains(secret_bad_key));
 }
