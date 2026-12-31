@@ -453,6 +453,68 @@ impl SnapshotLimits {
     }
 }
 
+/// Strictly isolated bounded storage pool for ephemeral Tier A `STREAM`-chunked `/v1/blobs/*`
+/// staging (ADR 0029). Separate from [`MailboxLimits`] and [`SnapshotLimits`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobLimits {
+    pub max_chunk_bytes: usize,
+    pub max_chunks_per_blob: u32,
+    pub max_blobs_per_client: usize,
+    pub max_bytes_per_client: usize,
+    pub max_total_bytes: usize,
+    pub max_ttl_ms: u64,
+}
+
+impl Default for BlobLimits {
+    fn default() -> Self {
+        Self {
+            max_chunk_bytes: 256 * 1024 + 64,
+            max_chunks_per_blob: 64,
+            max_blobs_per_client: 64,
+            max_bytes_per_client: 32 * 1024 * 1024,
+            max_total_bytes: 256 * 1024 * 1024,
+            max_ttl_ms: 24 * 60 * 60 * 1000,
+        }
+    }
+}
+
+impl BlobLimits {
+    /// Validate blob store limits fail-closed before binding.
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.max_chunk_bytes < 64 {
+            return Err(CoordError::InvalidInput(
+                "blob max_chunk_bytes must be >= 64".to_owned(),
+            ));
+        }
+        if self.max_chunks_per_blob == 0 {
+            return Err(CoordError::InvalidInput(
+                "blob max_chunks_per_blob must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_blobs_per_client == 0 {
+            return Err(CoordError::InvalidInput(
+                "blob max_blobs_per_client must be >= 1".to_owned(),
+            ));
+        }
+        if self.max_bytes_per_client < self.max_chunk_bytes {
+            return Err(CoordError::InvalidInput(
+                "blob max_bytes_per_client must be >= max_chunk_bytes".to_owned(),
+            ));
+        }
+        if self.max_total_bytes < self.max_bytes_per_client {
+            return Err(CoordError::InvalidInput(
+                "blob max_total_bytes must be >= max_bytes_per_client".to_owned(),
+            ));
+        }
+        if self.max_ttl_ms == 0 {
+            return Err(CoordError::InvalidInput(
+                "blob max_ttl_ms must be >= 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Public push capability advertisement returned inside [`CoordServerInfo`] (`GET /v1/info`)
 /// (ADR 0029 `[D89]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -623,6 +685,7 @@ pub struct CoordServerConfig {
     pub pairing_limits: PairingLimits,
     pub mailbox_limits: MailboxLimits,
     pub snapshot_limits: SnapshotLimits,
+    pub blob_limits: BlobLimits,
     pub relay_limits: RelayStreamLimits,
     pub push_limits: PushLimits,
     pub push: PushConfig,
@@ -631,6 +694,9 @@ pub struct CoordServerConfig {
     /// Optional directory for per-slot atomic `SnapshotSlot + DeltaTail` files
     /// (`<dir>/snapshots/<slot_id>.json`).
     pub snapshot_storage_dir: Option<PathBuf>,
+    /// Optional directory for per-chunk atomic `/v1/blobs/*` files
+    /// (`<dir>/blobs/<2-hex-prefix>/<blob_slot_id>/chunk_<index>.enc`).
+    pub blob_storage_dir: Option<PathBuf>,
     pub max_body_bytes: usize,
     /// When `false` (default), ignore `X-Forwarded-For` and rate-limit strictly by TCP `peer_addr.ip()`.
     /// When `true`, extract the rightmost valid IP from `X-Forwarded-For` (resisting client-side
@@ -659,11 +725,13 @@ impl Default for CoordServerConfig {
             pairing_limits: PairingLimits::default(),
             mailbox_limits: MailboxLimits::default(),
             snapshot_limits: SnapshotLimits::default(),
+            blob_limits: BlobLimits::default(),
             relay_limits: RelayStreamLimits::default(),
             push_limits: PushLimits::default(),
             push: PushConfig::default(),
             storage_path: None,
             snapshot_storage_dir: None,
+            blob_storage_dir: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             trust_forwarded_for: false,
             max_connections: DEFAULT_MAX_CONNECTIONS,
@@ -723,6 +791,7 @@ impl CoordServerConfig {
         self.effective_well_known_coords()?;
         self.pairing_limits.validate()?;
         self.snapshot_limits.validate()?;
+        self.blob_limits.validate()?;
         self.relay_limits.validate()?;
         self.push_limits.validate()?;
         self.push.validate()?;

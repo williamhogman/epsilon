@@ -29,6 +29,7 @@ use tracing::warn;
 use crate::auth::{
     CertVerifier, MeshCaCertVerifier, RateLimiter, SpentPowCache, authorize_request_with_pow_cache,
 };
+use crate::blobs::BlobStore;
 use crate::config::OpenModeConfig;
 use crate::config::{CoordServerConfig, CoordServerInfo, HostingMode, extract_client_ip};
 use crate::directory::{
@@ -68,6 +69,7 @@ struct SharedState {
     pairing: Mutex<PairingBroker>,
     mailbox: Mutex<MailboxStore>,
     snapshots: Mutex<SnapshotStore>,
+    blobs: Mutex<BlobStore>,
     push: Mutex<PushStore>,
     push_dispatcher: Arc<dyn PushDispatcher>,
     relay_hub: Arc<RelayHub>,
@@ -160,6 +162,11 @@ impl CoordServerHandle {
             config.snapshot_storage_dir.clone(),
             now_ms,
         )?;
+        let blob_store = BlobStore::open(
+            config.blob_limits.clone(),
+            config.blob_storage_dir.clone(),
+            now_ms,
+        )?;
         let listener = TcpListener::bind(config.bind_addr).await?;
         let addr = listener.local_addr()?;
         let (shutdown_tx, _) = broadcast::channel(8);
@@ -173,6 +180,7 @@ impl CoordServerHandle {
             pairing: Mutex::new(PairingBroker::new(config.pairing_limits.clone())),
             mailbox: Mutex::new(mailbox_store),
             snapshots: Mutex::new(snapshot_store),
+            blobs: Mutex::new(blob_store),
             push: Mutex::new(push_store),
             push_dispatcher,
             relay_hub: Arc::clone(&relay_hub),
@@ -643,7 +651,16 @@ async fn handle_request(
     }
 
     // Read body (bounded) before Private mode auth so body SHA-256 can be verified.
-    let body = match read_body_limited(req, state.config.max_body_bytes).await {
+    // `PUT /v1/blobs/*` carries raw encrypted STREAM chunks bounded by `blob_limits.max_chunk_bytes`.
+    let max_body_limit = if method == Method::PUT && path.starts_with("/v1/blobs/") {
+        state
+            .config
+            .max_body_bytes
+            .max(state.config.blob_limits.max_chunk_bytes)
+    } else {
+        state.config.max_body_bytes
+    };
+    let body = match read_body_limited(req, max_body_limit).await {
         Ok(b) => b,
         Err(err) => return Ok(error_response(&err)),
     };
@@ -850,6 +867,104 @@ async fn dispatch_authenticated(
                         .expect("valid HTTP response"));
                 }
             }
+        }
+    }
+
+    // 1d. STREAM-Chunked E2EE Ephemeral Blob Staging (ADR 0029):
+    //     PUT    /v1/blobs/{blob_slot_id}/chunks/{index}?total_chunks=<N>&expires_at_ms=<T>
+    //     GET    /v1/blobs/{blob_slot_id}/chunks/{index}
+    //     DELETE /v1/blobs/{blob_slot_id}
+    if let Some(rest) = path.strip_prefix("/v1/blobs/") {
+        if let Some((blob_slot_id, index_str)) = rest.split_once("/chunks/")
+            && !blob_slot_id.contains('/')
+            && !index_str.contains('/')
+        {
+            let index: u32 = index_str.parse().map_err(|_| {
+                CoordError::InvalidInput(format!("invalid blob chunk index '{index_str}'"))
+            })?;
+            if method == Method::PUT {
+                let claim_hash =
+                    parse_named_claim_token_header(headers, state.config.brand.header_blob_claim)?
+                        .ok_or_else(|| {
+                            CoordError::Unauthorized(format!(
+                                "missing required {} header",
+                                state.config.brand.header_blob_claim
+                            ))
+                        })?;
+                let total_chunks_u64 = parse_query_u64(query, "total_chunks")
+                    .or_else(|| {
+                        headers
+                            .get("x-blob-total-chunks")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    })
+                    .ok_or_else(|| {
+                        CoordError::InvalidInput(
+                            "missing required total_chunks parameter".to_owned(),
+                        )
+                    })?;
+                let total_chunks = u32::try_from(total_chunks_u64).map_err(|_| {
+                    CoordError::InvalidInput("total_chunks out of u32 range".to_owned())
+                })?;
+                let expires_at_ms = parse_query_u64(query, "expires_at_ms")
+                    .or_else(|| {
+                        headers
+                            .get("x-blob-expires-at-ms")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    })
+                    .ok_or_else(|| {
+                        CoordError::InvalidInput(
+                            "missing required expires_at_ms parameter".to_owned(),
+                        )
+                    })?;
+                let mut blobs = state
+                    .blobs
+                    .lock()
+                    .map_err(|_| CoordError::Transport("blobs lock poisoned".to_owned()))?;
+                let resp = blobs.put_chunk(
+                    client_key,
+                    blob_slot_id,
+                    index,
+                    total_chunks,
+                    expires_at_ms,
+                    claim_hash,
+                    body,
+                    now_ms,
+                )?;
+                return Ok(json_response(StatusCode::OK, &resp));
+            }
+            if method == Method::GET {
+                let mut blobs = state
+                    .blobs
+                    .lock()
+                    .map_err(|_| CoordError::Transport("blobs lock poisoned".to_owned()))?;
+                let chunk_bytes = blobs.get_chunk(blob_slot_id, index, now_ms)?;
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .header(header::CACHE_CONTROL, "private, max-age=3600")
+                    .header("x-content-type-options", "nosniff")
+                    .body(Full::new(Bytes::from(chunk_bytes)))
+                    .expect("valid blob chunk response"));
+            }
+        }
+
+        if !rest.contains('/') && method == Method::DELETE {
+            let claim_hash =
+                parse_named_claim_token_header(headers, state.config.brand.header_blob_claim)?
+                    .ok_or_else(|| {
+                        CoordError::Unauthorized(format!(
+                            "missing required {} header",
+                            state.config.brand.header_blob_claim
+                        ))
+                    })?;
+            let mut blobs = state
+                .blobs
+                .lock()
+                .map_err(|_| CoordError::Transport("blobs lock poisoned".to_owned()))?;
+            let resp = blobs.delete_blob(rest, claim_hash, now_ms)?;
+            return Ok(json_response(StatusCode::OK, &resp));
         }
     }
 

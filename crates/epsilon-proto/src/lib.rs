@@ -97,13 +97,16 @@ pub use inbox::{
 };
 pub use mcp::{McpCallResult, McpServerHealth, McpServerInfo, McpToolInfo, McpTransportKind};
 pub use mesh::{
-    CosSummary, CrossNodeBudgetSummary, DaemonRpcMethod, GatewayNodeSnapshot, MAX_NODE_LABEL_LEN,
-    MESH_INVITE_TOKEN_VERSION, MeshErrorKind, MeshGatewaySnapshot, MeshInviteToken,
-    MeshRelaySummary, NodeCapabilities, NodeCertClaims, NodeHealthState, NodeTrustTier, PeerRecord,
-    ProjectSpendReport, RelayTunnelStatusSummary, RpcAccessClass, RpcCosPolicy, RpcHopPolicy,
-    RpcMethodSpec, RpcMultiplayerScope, RpcResponseFilter, RpcScopeExtractor, RpcUaGuard,
-    SignedNodeCert, SignedPeerEndpointRecord, StreamScope, TransportPath, TunnelOpenResponse,
-    WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
+    CosSummary, CrossNodeBudgetSummary, DEFAULT_MIGRATING_GRACE_MS, DaemonRpcMethod,
+    GatewayNodeSnapshot, IdempotentRpcIntent, MAX_IDEMPOTENT_RPCS, MAX_IN_FLIGHT_RPCS,
+    MAX_NODE_LABEL_LEN, MAX_SCOPE_WATERMARKS, MESH_INVITE_TOKEN_VERSION, MeshErrorKind,
+    MeshGatewaySnapshot, MeshInviteToken, MeshRelaySummary, MuxUiState, NodeCapabilities,
+    NodeCertClaims, NodeHealthState, NodeTrustTier, NoiseRouteMux, PeerRecord, ProjectSpendReport,
+    RelayTunnelStatusSummary, RouteKind, RouteTransitionOutcome, RpcAccessClass, RpcCosPolicy,
+    RpcHopPolicy, RpcMethodSpec, RpcMultiplayerScope, RpcResponseFilter, RpcScopeExtractor,
+    RpcUaGuard, ScopeWatermark, SignedNodeCert, SignedPeerEndpointRecord, StreamScope,
+    TransportPath, TunnelOpenResponse, WebAuthnApprovalAssertion, WebAuthnCredentialRecord,
+    is_strict_128_bit_hex,
 };
 pub use mesh_wire::is_strict_64_lower_hex;
 pub use model::{

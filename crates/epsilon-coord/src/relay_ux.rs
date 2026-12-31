@@ -4,14 +4,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use epsilon_crypto::authz::{MeshNodeAuthorizer, issue_root_node_cert};
+use epsilon_crypto::encoding::{constant_time_eq, decode_base64, is_strict_64_lower_hex};
 use epsilon_crypto::keys::{
-    CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, Ed25519KeyPair,
+    CHACHA20_POLY1305_KEY_LEN, CHACHA20_POLY1305_NONCE_LEN, Ed25519KeyPair, Ed25519Verifier,
 };
 pub use epsilon_crypto::push::{
     PUSH_ALERT_VERSION, PushAlertAction, PushAlertKind, PushAlertPlaintextV1, SEALED_PUSH_BODY,
     SEALED_PUSH_TITLE, SealedPushEnvelope,
 };
-use epsilon_proto::{PeerId, ProjectRecord, ProjectSlug};
+use epsilon_crypto::spake2::{
+    SealedSpake2Bundle, Spake2DerivedKeys, open_spake2_bundle, seal_spake2_bundle_with_nonce,
+};
+use epsilon_proto::{
+    MAX_MOBILE_APPROVAL_TTL_MS, NodeCertClaims, NodeTrustTier, PeerId, ProjectRecord, ProjectSlug,
+    SignedNodeCert,
+};
 use serde::{Deserialize, Serialize};
 use trustless_coord::directory::NodeAnnouncement;
 use trustless_coord::error::{CoordError, CoordResult};
@@ -217,6 +225,36 @@ fn normalize_tree_path_checked(path: &str) -> Option<String> {
     }
 }
 
+/// Return `true` iff `raw` (a scope ID or tree path) refers to `UserAgent` (`user-agent` /
+/// `user_agent` or any sub-path/prefix thereof) or a Chief-of-Staff scope/path (`cos`,
+/// `cos.<slug>`, `cos/<slug>`, `cos:<slug>`), after normalizing `\` -> `/` and stripping leading
+/// `/` and `./` segments (fail-closed on `..` traversal, `SEC-11`).
+fn is_user_agent_or_cos_identifier(raw: &str) -> bool {
+    let Some(norm) = normalize_tree_path_checked(raw) else {
+        // Any `..` traversal fails closed (`SEC-11`).
+        return true;
+    };
+    let trimmed = norm.trim_start_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    let first_seg = lower.split('/').next().unwrap_or("");
+    if first_seg.is_empty() {
+        return false;
+    }
+    if first_seg == "user-agent"
+        || first_seg == "user_agent"
+        || first_seg.starts_with("user-agent:")
+        || first_seg.starts_with("user-agent.")
+        || first_seg.starts_with("user_agent:")
+        || first_seg.starts_with("user_agent.")
+    {
+        return true;
+    }
+    if first_seg == "cos" || first_seg.starts_with("cos.") || first_seg.starts_with("cos:") {
+        return true;
+    }
+    false
+}
+
 /// Return `true` iff `tree_path` targets or descends from any project in `sealed_projects`,
 /// or contains any `..` traversal segment (fail-closed `SEC-11`).
 pub fn path_matches_sealed_project(
@@ -230,18 +268,56 @@ pub fn path_matches_sealed_project(
         // Any `..` path traversal fails closed so it can NEVER escape Tier A Sealed exclusion.
         return true;
     };
-    let first_seg = norm.trim_start_matches('/').split('/').next().unwrap_or("");
-    if first_seg.is_empty() {
+    let mut segs = norm
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty());
+    let Some(first_seg) = segs.next() else {
         return false;
-    }
-    sealed_projects
+    };
+    if sealed_projects
         .iter()
         .any(|s| s.as_str().eq_ignore_ascii_case(first_seg))
+    {
+        return true;
+    }
+    // Check second segment for namespace-rooted paths like `/cos/<sealed>/...`,
+    // `/project/<sealed>/...`, and `/projects/<sealed>/...`.
+    if (first_seg.eq_ignore_ascii_case("cos")
+        || first_seg.eq_ignore_ascii_case("project")
+        || first_seg.eq_ignore_ascii_case("projects"))
+        && let Some(second_seg) = segs.next()
+        && sealed_projects
+            .iter()
+            .any(|s| s.as_str().eq_ignore_ascii_case(second_seg))
+    {
+        return true;
+    }
+    false
 }
 
-/// Return `true` iff a `ScopeSyncLog` `scope_id` (e.g. `project:<slug>`, `swarm:<slug>/...`,
-/// `project:<slug>.sub`, or `/<slug>/...`) belongs to any project in `sealed_projects`
-/// (case-insensitive, normalized across `:`, `/`, `.`, and fail-closed on `..` traversal).
+fn strip_known_scope_prefix(s: &str) -> Option<&str> {
+    s.strip_prefix("project:")
+        .or_else(|| s.strip_prefix("project/"))
+        .or_else(|| s.strip_prefix("project."))
+        .or_else(|| s.strip_prefix("project-"))
+        .or_else(|| s.strip_prefix("projects/"))
+        .or_else(|| s.strip_prefix("projects:"))
+        .or_else(|| s.strip_prefix("swarm:"))
+        .or_else(|| s.strip_prefix("swarm/"))
+        .or_else(|| s.strip_prefix("swarm."))
+        .or_else(|| s.strip_prefix("swarm-"))
+        .or_else(|| s.strip_prefix("cos."))
+        .or_else(|| s.strip_prefix("cos/"))
+        .or_else(|| s.strip_prefix("cos:"))
+        .or_else(|| s.strip_prefix("session:"))
+        .or_else(|| s.strip_prefix("scope:"))
+}
+
+/// Return `true` iff a `ScopeSyncLog` `scope_id` (e.g. `project:<slug>`, `project-<slug>`,
+/// `swarm:<slug>/...`, `swarm-<slug>`, `cos.<slug>`, `cos/<slug>`, `session:<slug>`,
+/// `scope:<slug>`, or `/<slug>/...`) belongs to any project in `sealed_projects`
+/// (case-insensitive, normalized across `:`, `/`, `.`, `-`, and fail-closed on `..` traversal).
 pub fn scope_matches_sealed_project(
     scope_id: &str,
     sealed_projects: &BTreeSet<ProjectSlug>,
@@ -252,17 +328,18 @@ pub fn scope_matches_sealed_project(
     if path_matches_sealed_project(scope_id, sealed_projects) {
         return true;
     }
-    let normalized = scope_id.trim().replace('\\', "/");
-    let lower = normalized.to_ascii_lowercase();
-    // Strip optional leading namespace prefix (`project:` / `swarm:` / `project/` / `swarm/` / `project.` / `swarm.`).
-    let stripped = lower
-        .strip_prefix("project:")
-        .or_else(|| lower.strip_prefix("swarm:"))
-        .or_else(|| lower.strip_prefix("project/"))
-        .or_else(|| lower.strip_prefix("swarm/"))
-        .or_else(|| lower.strip_prefix("project."))
-        .or_else(|| lower.strip_prefix("swarm."))
-        .unwrap_or(lower.as_str());
+    let Some(norm_input) = normalize_tree_path_checked(scope_id) else {
+        return true;
+    };
+    let lower = norm_input.trim_start_matches('/').to_ascii_lowercase();
+    let mut stripped = lower.as_str();
+    for _ in 0..2 {
+        if let Some(next) = strip_known_scope_prefix(stripped) {
+            stripped = next;
+        } else {
+            break;
+        }
+    }
 
     // Fail closed if the post-prefix remainder contains any `..` traversal segment.
     let Some(norm_rest) = normalize_tree_path_checked(stripped) else {
@@ -727,4 +804,571 @@ pub struct CommandAckV1 {
     pub idempotency_key: String,
     pub status: CommandAckStatus,
     pub acked_at_ms: u64,
+}
+
+// ============================================================================
+// Universal 1-Step SPAKE2/Passkey Fleet Roster Pairing (`ADR 0029`)
+// ============================================================================
+
+/// Schema version for [`FleetRosterBundleV1`].
+pub const FLEET_ROSTER_BUNDLE_VERSION: u8 = 1;
+
+/// Domain tag for signed 1-tap `OwnerDevice` SAS confirmation decisions (`[D68]`/`[D70]`).
+const SAS_CONFIRMATION_DECISION_DOMAIN: &[u8] = b"eps-sas-confirm-decision-v1";
+
+/// Peer entry inside an AEAD-sealed [`FleetRosterBundleV1`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetPeerEntryV1 {
+    pub peer_id: PeerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub trust_tier: NodeTrustTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_static_x25519_pub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_slot_id: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+}
+
+/// Complete 1-step Fleet Roster bundle delivered strictly inside a SPAKE2 session key with AEAD
+/// AAD binding `(slot_id, sas_code, joiner_pubkey_hex)` so no coordinator ever observes any mesh
+/// directory key, push secret, issued certificate, or peer roster (`ADR 0029`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetRosterBundleV1 {
+    pub v: u8,
+    pub mesh_ca_pubkey_hex: String,
+    pub issued_node_cert: SignedNodeCert,
+    pub mesh_directory_key_hex: String,
+    pub mesh_push_secret_hex: String,
+    #[serde(default)]
+    pub peers: Vec<FleetPeerEntryV1>,
+    #[serde(default)]
+    pub coords: Vec<String>,
+    pub issued_at_ms: u64,
+    pub expires_at_ms: u64,
+}
+
+impl FleetRosterBundleV1 {
+    /// Validate bundle schema, key encodings, and expiry bounds fail-closed.
+    pub fn validate(&self, now_ms: u64) -> CoordResult<()> {
+        if self.v != FLEET_ROSTER_BUNDLE_VERSION {
+            return Err(CoordError::InvalidInput(format!(
+                "unsupported FleetRosterBundleV1 version {} (expected {FLEET_ROSTER_BUNDLE_VERSION})",
+                self.v
+            )));
+        }
+        if !is_strict_64_lower_hex(&self.mesh_ca_pubkey_hex) {
+            return Err(CoordError::InvalidInput(
+                "mesh_ca_pubkey_hex must be 64 lowercase hex".to_owned(),
+            ));
+        }
+        if !is_strict_64_lower_hex(&self.mesh_directory_key_hex) {
+            return Err(CoordError::InvalidInput(
+                "mesh_directory_key_hex must be 64 lowercase hex".to_owned(),
+            ));
+        }
+        if !is_strict_64_lower_hex(&self.mesh_push_secret_hex) {
+            return Err(CoordError::InvalidInput(
+                "mesh_push_secret_hex must be 64 lowercase hex".to_owned(),
+            ));
+        }
+        if self.expires_at_ms <= self.issued_at_ms {
+            return Err(CoordError::InvalidInput(
+                "FleetRosterBundleV1 expires_at_ms must be > issued_at_ms".to_owned(),
+            ));
+        }
+        if now_ms >= self.expires_at_ms {
+            return Err(CoordError::Expired {
+                expires_at_ms: self.expires_at_ms,
+                now_ms,
+            });
+        }
+        for coord in &self.coords {
+            if !(coord.starts_with("https://") || coord.starts_with("http://")) {
+                return Err(CoordError::InvalidInput(format!(
+                    "invalid coordinator URL '{coord}' in FleetRosterBundleV1"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Seal a [`FleetRosterBundleV1`] inside a SPAKE2 session key with AEAD AAD strictly binding
+/// `(slot_id, sas_code, joiner_pubkey_hex)`.
+pub fn seal_fleet_roster_bundle(
+    bundle: &FleetRosterBundleV1,
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    spake2_keys: &Spake2DerivedKeys,
+    nonce: [u8; CHACHA20_POLY1305_NONCE_LEN],
+    now_ms: u64,
+) -> CoordResult<SealedSpake2Bundle> {
+    bundle.validate(now_ms)?;
+    let encoded =
+        serde_json::to_vec(bundle).map_err(|e| CoordError::Serialization(e.to_string()))?;
+    seal_spake2_bundle_with_nonce(
+        slot_id,
+        sas_code,
+        joiner_pubkey_hex,
+        spake2_keys,
+        &encoded,
+        nonce,
+    )
+    .map_err(CoordError::Crypto)
+}
+
+/// Decrypt, authenticate AAD `(slot_id, sas_code, joiner_pubkey_hex)`, and validate a
+/// [`FleetRosterBundleV1`] fail-closed.
+pub fn open_fleet_roster_bundle(
+    sealed: &SealedSpake2Bundle,
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    spake2_keys: &Spake2DerivedKeys,
+    now_ms: u64,
+) -> CoordResult<FleetRosterBundleV1> {
+    let plaintext = open_spake2_bundle(slot_id, sas_code, joiner_pubkey_hex, spake2_keys, sealed)
+        .map_err(CoordError::Crypto)?;
+    let bundle: FleetRosterBundleV1 =
+        serde_json::from_slice(&plaintext).map_err(|e| CoordError::Serialization(e.to_string()))?;
+    bundle.validate(now_ms)?;
+    Ok(bundle)
+}
+
+/// 1-tap `OwnerDevice` SAS confirmation card payload routed to an existing trusted owner device
+/// (`[D68]`/`[D70]`, ADR 0029).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SasConfirmationCardPayloadV1 {
+    pub pair_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joiner_label: Option<String>,
+    pub joiner_pubkey_hex: String,
+    pub sas_code: String,
+    pub requested_trust_tier: NodeTrustTier,
+    #[serde(default)]
+    pub requested_allowed_projects: Vec<ProjectSlug>,
+    pub expires_at_ms: u64,
+}
+
+/// Explicit decision made by an existing hardware-key `OwnerDevice` on a pairing SAS card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SasConfirmationDecisionKind {
+    Approve,
+    Deny,
+}
+
+/// Hardware-key Ed25519-signed decision returned by an existing unscoped `OwnerDevice` to the
+/// local CA-holding daemon.
+///
+/// Strict Tier C invariant (`ADR 0029`): a relay NEVER mints `SignedNodeCert`s; ONLY a local
+/// CA-holding daemon verifies this signed decision and mints the joiner's certificate!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SasConfirmationDecisionV1 {
+    pub pair_session_id: String,
+    pub joiner_pubkey_hex: String,
+    pub sas_code: String,
+    pub decision: SasConfirmationDecisionKind,
+    pub approver_peer_id: PeerId,
+    pub approver_cert: SignedNodeCert,
+    pub decided_at_ms: u64,
+    pub expires_at_ms: u64,
+    pub signature_hex: String,
+}
+
+/// Outcome of local CA-holding daemon verification of a [`SasConfirmationDecisionV1`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SasMintOutcome {
+    Approved { issued_cert: Box<SignedNodeCert> },
+    Denied,
+}
+
+fn canonicalize_sas_6_digits(raw: &str) -> CoordResult<String> {
+    let digits: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CoordError::InvalidInput(
+            "sas_code must contain exactly 6 decimal digits".to_owned(),
+        ));
+    }
+    Ok(digits)
+}
+
+fn canonical_sas_decision_bytes(
+    card: &SasConfirmationCardPayloadV1,
+    sas_6: &str,
+    decision: SasConfirmationDecisionKind,
+    approver_peer_id: &PeerId,
+    decided_at_ms: u64,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(SAS_CONFIRMATION_DECISION_DOMAIN);
+    out.push(0x00);
+    let decision_str = match decision {
+        SasConfirmationDecisionKind::Approve => "approve",
+        SasConfirmationDecisionKind::Deny => "deny",
+    };
+    let tier_str = match card.requested_trust_tier {
+        NodeTrustTier::OwnerDevice => "owner_device",
+        NodeTrustTier::DevServer => "dev_server",
+        NodeTrustTier::EphemeralVm => "ephemeral_vm",
+    };
+    for field in [
+        card.pair_session_id.as_str(),
+        card.joiner_pubkey_hex.as_str(),
+        sas_6,
+        decision_str,
+        approver_peer_id.as_str(),
+        tier_str,
+    ] {
+        out.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        out.extend_from_slice(field.as_bytes());
+    }
+    out.extend_from_slice(&(card.requested_allowed_projects.len() as u32).to_be_bytes());
+    for proj in &card.requested_allowed_projects {
+        let s = proj.as_str();
+        out.extend_from_slice(&(s.len() as u32).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out.extend_from_slice(&decided_at_ms.to_be_bytes());
+    out.extend_from_slice(&expires_at_ms.to_be_bytes());
+    out
+}
+
+/// Sign a 1-tap [`SasConfirmationDecisionV1`] on an existing `OwnerDevice` using its Ed25519 key.
+pub fn sign_sas_confirmation_decision(
+    card: &SasConfirmationCardPayloadV1,
+    decision: SasConfirmationDecisionKind,
+    approver_keypair: &Ed25519KeyPair,
+    approver_cert: SignedNodeCert,
+    decided_at_ms: u64,
+    expires_at_ms: u64,
+) -> CoordResult<SasConfirmationDecisionV1> {
+    if !is_strict_64_lower_hex(&card.joiner_pubkey_hex) {
+        return Err(CoordError::InvalidInput(
+            "joiner_pubkey_hex must be 64 lowercase hex".to_owned(),
+        ));
+    }
+    let sas_6 = canonicalize_sas_6_digits(&card.sas_code)?;
+    let approver_peer_id = approver_keypair.peer_id();
+    let payload = canonical_sas_decision_bytes(
+        card,
+        &sas_6,
+        decision,
+        &approver_peer_id,
+        decided_at_ms,
+        expires_at_ms,
+    );
+    let signature_hex = approver_keypair.sign_bytes(&payload);
+    Ok(SasConfirmationDecisionV1 {
+        pair_session_id: card.pair_session_id.clone(),
+        joiner_pubkey_hex: card.joiner_pubkey_hex.clone(),
+        sas_code: sas_6,
+        decision,
+        approver_peer_id,
+        approver_cert,
+        decided_at_ms,
+        expires_at_ms,
+        signature_hex,
+    })
+}
+
+/// Verify a signed [`SasConfirmationDecisionV1`] on the **local CA-holding daemon** and mint a
+/// depth-0 [`SignedNodeCert`] strictly with the local Root CA private key (Tier C invariant:
+/// relay coordinators NEVER possess `root_ca` and NEVER mint certs!).
+///
+/// Fails closed if:
+/// - `authorizer.mesh_ca_public_key_hex()` does not match `root_ca.public_key_hex()`.
+/// - `decision.decided_at_ms >= decision.expires_at_ms` or decision TTL exceeds
+///   [`MAX_MOBILE_APPROVAL_TTL_MS`] (5 minutes, ADR 0029 `[D90]`).
+/// - `approver_cert` is invalid, expired, **revoked** (by cert ID or peer ID in `authorizer`,
+///   `SEC-07`), not signed by `root_ca`, NOT `NodeTrustTier::OwnerDevice`, or project-scoped
+///   (`!allowed_projects.is_empty()`).
+/// - `decision` does not bind `card.pair_session_id`, `card.joiner_pubkey_hex`, or `card.sas_code`
+///   (constant-time SAS comparison).
+/// - Ed25519 signature verification fails or card/decision is expired at `now_ms`.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_sas_confirmation_decision_and_mint_cert(
+    card: &SasConfirmationCardPayloadV1,
+    decision: &SasConfirmationDecisionV1,
+    authorizer: &MeshNodeAuthorizer,
+    root_ca: &Ed25519KeyPair,
+    cert_id: String,
+    cert_ttl_ms: u64,
+    now_ms: u64,
+) -> CoordResult<SasMintOutcome> {
+    let root_ca_pubkey_hex = root_ca.public_key_hex();
+    if !constant_time_eq(
+        authorizer.mesh_ca_public_key_hex().as_bytes(),
+        root_ca_pubkey_hex.as_bytes(),
+    ) {
+        return Err(CoordError::Unauthorized(
+            "authorizer CA public key does not match local root CA".to_owned(),
+        ));
+    }
+    if decision.decided_at_ms >= decision.expires_at_ms {
+        return Err(CoordError::InvalidInput(
+            "SAS confirmation decision decided_at_ms must be < expires_at_ms".to_owned(),
+        ));
+    }
+    if decision
+        .expires_at_ms
+        .saturating_sub(decision.decided_at_ms)
+        > MAX_MOBILE_APPROVAL_TTL_MS
+    {
+        return Err(CoordError::InvalidInput(format!(
+            "SAS confirmation decision TTL exceeds MAX_MOBILE_APPROVAL_TTL_MS ({MAX_MOBILE_APPROVAL_TTL_MS} ms)"
+        )));
+    }
+    if now_ms >= card.expires_at_ms {
+        return Err(CoordError::Expired {
+            expires_at_ms: card.expires_at_ms,
+            now_ms,
+        });
+    }
+    if now_ms >= decision.expires_at_ms {
+        return Err(CoordError::Expired {
+            expires_at_ms: decision.expires_at_ms,
+            now_ms,
+        });
+    }
+    if decision.pair_session_id != card.pair_session_id {
+        return Err(CoordError::IdentityMismatch {
+            expected: card.pair_session_id.clone(),
+            actual: decision.pair_session_id.clone(),
+        });
+    }
+    if !is_strict_64_lower_hex(&card.joiner_pubkey_hex)
+        || decision.joiner_pubkey_hex != card.joiner_pubkey_hex
+    {
+        return Err(CoordError::IdentityMismatch {
+            expected: card.joiner_pubkey_hex.clone(),
+            actual: decision.joiner_pubkey_hex.clone(),
+        });
+    }
+    let expected_sas = canonicalize_sas_6_digits(&card.sas_code)?;
+    let actual_sas = canonicalize_sas_6_digits(&decision.sas_code)?;
+    if !constant_time_eq(expected_sas.as_bytes(), actual_sas.as_bytes()) {
+        return Err(CoordError::Unauthorized(
+            "SAS confirmation code mismatch".to_owned(),
+        ));
+    }
+
+    // Verify approver's certificate against revocation-aware Personal Mesh authorizer (`SEC-07`).
+    let authorized = authorizer
+        .authorize(
+            &decision.approver_cert,
+            &decision.approver_peer_id,
+            now_ms,
+            &Ed25519Verifier,
+        )
+        .map_err(|e| CoordError::Unauthorized(format!("approver cert rejected: {e}")))?;
+
+    // Strict `[D68]`/`[D70]` OwnerDevice check: ONLY unscoped OwnerDevice may approve pairing!
+    if authorized.trust_tier != NodeTrustTier::OwnerDevice
+        || !authorized.allowed_projects.is_empty()
+    {
+        return Err(CoordError::Unauthorized(
+            "SAS pairing confirmation requires an unscoped OwnerDevice certificate".to_owned(),
+        ));
+    }
+
+    // Verify Ed25519 signature bound to the approver's PeerId (64-hex Ed25519 pubkey).
+    let payload = canonical_sas_decision_bytes(
+        card,
+        &expected_sas,
+        decision.decision,
+        &decision.approver_peer_id,
+        decision.decided_at_ms,
+        decision.expires_at_ms,
+    );
+    if !Ed25519Verifier::verify_strict_hex(
+        decision.approver_peer_id.as_str(),
+        &payload,
+        &decision.signature_hex,
+    ) {
+        return Err(CoordError::InvalidSignature(
+            "SAS confirmation decision Ed25519 signature invalid".to_owned(),
+        ));
+    }
+
+    if decision.decision == SasConfirmationDecisionKind::Deny {
+        return Ok(SasMintOutcome::Denied);
+    }
+
+    if cert_ttl_ms == 0 {
+        return Err(CoordError::InvalidInput(
+            "cert_ttl_ms must be >= 1".to_owned(),
+        ));
+    }
+    let joiner_peer_id = PeerId::parse(&card.joiner_pubkey_hex)
+        .map_err(|e| CoordError::InvalidInput(format!("invalid joiner peer_id: {e}")))?;
+    let label = card
+        .joiner_label
+        .clone()
+        .unwrap_or_else(|| format!("device-{}", &card.joiner_pubkey_hex[..8]));
+    let claims = NodeCertClaims {
+        cert_id,
+        peer_id: joiner_peer_id,
+        label,
+        trust_tier: card.requested_trust_tier,
+        can_enroll_ephemeral: false,
+        allowed_projects: card.requested_allowed_projects.clone(),
+        issued_at_ms: now_ms,
+        expires_at_ms: now_ms.saturating_add(cert_ttl_ms),
+        delegation_depth: 0,
+        issuer_cert_id: None,
+    };
+    let issued_cert = issue_root_node_cert(claims, root_ca).map_err(CoordError::Crypto)?;
+    Ok(SasMintOutcome::Approved {
+        issued_cert: Box::new(issued_cert),
+    })
+}
+
+// ============================================================================
+// `STREAM`-Chunked E2EE `/v1/blobs/*` Capability & `SEC-11` Exclusion (`ADR 0029`)
+// ============================================================================
+
+/// Maximum plaintext byte size for eager thumbnail auto-staging to Tier A relays (`64 KiB`, ADR 0029).
+pub const MAX_EAGER_THUMBNAIL_BYTES: usize = 64 * 1024;
+
+/// Capability descriptor allowing an authorized peer to fetch, decrypt, and verify a staged
+/// `STREAM`-chunked blob from Tier A blind relays (`ADR 0029`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedBlobCapV1 {
+    pub coord_urls: Vec<String>,
+    pub blob_slot_id: String,
+    pub blob_key_b64: String,
+    pub nonce_prefix_b64: String,
+    pub plaintext_sha256: String,
+    pub chunk_size: u32,
+    pub total_chunks: u32,
+    pub media_type: String,
+    pub expires_at_ms: u64,
+    pub is_thumbnail: bool,
+}
+
+impl StagedBlobCapV1 {
+    /// Validate capability structural invariants fail-closed.
+    pub fn validate(&self) -> CoordResult<()> {
+        if self.coord_urls.is_empty() {
+            return Err(CoordError::InvalidInput(
+                "StagedBlobCapV1 coord_urls must not be empty".to_owned(),
+            ));
+        }
+        for url in &self.coord_urls {
+            if !(url.starts_with("https://") || url.starts_with("http://")) {
+                return Err(CoordError::InvalidInput(format!(
+                    "StagedBlobCapV1 invalid coord_url '{url}'"
+                )));
+            }
+        }
+        trustless_coord::blobs::validate_blob_slot_id(&self.blob_slot_id)?;
+        let key_bytes = decode_base64(&self.blob_key_b64)
+            .map_err(|e| CoordError::InvalidInput(format!("invalid blob_key_b64: {e}")))?;
+        if key_bytes.len() != epsilon_crypto::blobs::BLOB_KEY_LEN {
+            return Err(CoordError::InvalidInput(
+                "blob_key_b64 must decode to 32 bytes".to_owned(),
+            ));
+        }
+        let nonce_bytes = decode_base64(&self.nonce_prefix_b64)
+            .map_err(|e| CoordError::InvalidInput(format!("invalid nonce_prefix_b64: {e}")))?;
+        if nonce_bytes.len() != epsilon_crypto::blobs::BLOB_NONCE_PREFIX_LEN {
+            return Err(CoordError::InvalidInput(
+                "nonce_prefix_b64 must decode to 12 bytes".to_owned(),
+            ));
+        }
+        if !is_strict_64_lower_hex(&self.plaintext_sha256) {
+            return Err(CoordError::InvalidInput(
+                "plaintext_sha256 must be 64 lowercase hex".to_owned(),
+            ));
+        }
+        if self.chunk_size == 0
+            || self.chunk_size as usize > epsilon_crypto::blobs::MAX_BLOB_CHUNK_PLAINTEXT_BYTES
+        {
+            return Err(CoordError::InvalidInput(format!(
+                "StagedBlobCapV1 chunk_size {} out of bounds",
+                self.chunk_size
+            )));
+        }
+        if self.total_chunks == 0 {
+            return Err(CoordError::InvalidInput(
+                "StagedBlobCapV1 total_chunks must be >= 1".to_owned(),
+            ));
+        }
+        if self.media_type.trim().is_empty() {
+            return Err(CoordError::InvalidInput(
+                "StagedBlobCapV1 media_type must not be empty".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Fail-closed `SEC-11` guard verifying whether an artifact belonging to `(project_slug, scope_id,
+/// tree_path, is_user_agent)` is permitted to stage onto a Tier A public relay (`ADR 0029`).
+///
+/// Rejects ANY artifact that:
+/// - belongs to `UserAgent` (`is_user_agent == true` or `scope_id == "user_agent"`), OR
+/// - targets or descends from any project in `sealed_projects` (case-insensitive, normalized
+///   across `:`, `/`, `.`, and fail-closed on `..` traversal!).
+pub fn ensure_blob_allowed_for_tier_a(
+    project_slug: Option<&ProjectSlug>,
+    scope_id: Option<&str>,
+    tree_path: Option<&str>,
+    is_user_agent: bool,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+) -> CoordResult<()> {
+    if is_user_agent {
+        return Err(CoordError::PolicyDenied(
+            "SEC-11: UserAgent artifacts MUST NEVER be staged onto Tier A public relays".to_owned(),
+        ));
+    }
+    if let Some(scope) = scope_id {
+        let trimmed = scope.trim();
+        if is_user_agent_or_cos_identifier(trimmed) {
+            return Err(CoordError::PolicyDenied(
+                "SEC-11: UserAgent/CoS scope artifacts MUST NEVER be staged onto Tier A public relays"
+                    .to_owned(),
+            ));
+        }
+        if scope_matches_sealed_project(trimmed, sealed_projects) {
+            return Err(CoordError::PolicyDenied(format!(
+                "SEC-11: Sealed scope '{trimmed}' artifacts MUST NEVER be staged onto Tier A public relays"
+            )));
+        }
+    }
+    if let Some(slug) = project_slug
+        && slug_matches_sealed(slug, sealed_projects)
+    {
+        return Err(CoordError::PolicyDenied(format!(
+            "SEC-11: Sealed project '{}' artifacts MUST NEVER be staged onto Tier A public relays",
+            slug.as_str()
+        )));
+    }
+    if let Some(path) = tree_path {
+        if is_user_agent_or_cos_identifier(path) {
+            return Err(CoordError::PolicyDenied(format!(
+                "SEC-11: UserAgent/CoS path '{path}' artifacts MUST NEVER be staged onto Tier A public relays"
+            )));
+        }
+        if path_matches_sealed_project(path, sealed_projects) {
+            return Err(CoordError::PolicyDenied(format!(
+                "SEC-11: Sealed path '{path}' artifacts MUST NEVER be staged onto Tier A public relays"
+            )));
+        }
+    }
+    Ok(())
 }

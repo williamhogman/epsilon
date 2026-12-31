@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod authz;
+pub mod blobs;
 pub mod domain;
 pub mod encoding;
 pub mod error;
@@ -32,6 +33,12 @@ pub use authz::{
     issue_delegated_ephemeral_cert, issue_delegated_ephemeral_cert_with_domain_and_scope_validator,
     issue_node_cert, issue_root_node_cert, issue_root_node_cert_with_domain_and_scope_validator,
     verify_node_cert, verify_node_cert_with_domain_and_scope_validator,
+};
+pub use blobs::{
+    BLOB_AEAD_TAG_LEN, BLOB_ID_LEN, BLOB_KEY_LEN, BLOB_NONCE_PREFIX_LEN, DEFAULT_MAX_BLOB_CHUNKS,
+    MAX_BLOB_CHUNK_PLAINTEXT_BYTES, SealedBlobStreamMeta, blob_chunk_aad, decrypt_blob_chunk,
+    derive_blob_chunk_nonce, derive_blob_slot_id, encrypt_blob_chunk, reconstruct_blob_chunks,
+    seal_blob_chunks, validate_blob_slot_id,
 };
 pub use domain::ProtocolDomain;
 pub use encoding::{
@@ -96,10 +103,14 @@ pub use rendezvous_v2::{
     verify_sealed_contact_write_signature, verify_sealed_contact_write_signature_with_domain,
 };
 pub use spake2::{
-    PairConfirmFrame, PairIdentityProof, PairRole, Spake2DerivedKeys, Spake2Host, Spake2Joiner,
-    canonicalize_pin, derive_pair_sas, derive_pair_sas_with_domain, open_pair_confirm_frame,
-    open_pair_confirm_frame_with_domain, seal_pair_confirm_frame_with_nonce,
-    seal_pair_confirm_frame_with_nonce_and_domain, validate_pake_point, validate_slot_id,
+    PairConfirmFrame, PairIdentityProof, PairRole, SHORT_PAIR_CODE_ALPHABET, SealedSpake2Bundle,
+    ShortPairCodeBinding, Spake2DerivedKeys, Spake2Host, Spake2Joiner, canonicalize_pin,
+    canonicalize_short_pair_code, derive_pair_sas, derive_pair_sas_with_domain,
+    derive_short_pair_code_binding, derive_short_pair_code_binding_with_domain,
+    open_pair_confirm_frame, open_pair_confirm_frame_with_domain, open_spake2_bundle,
+    open_spake2_bundle_with_domain, seal_pair_confirm_frame_with_nonce,
+    seal_pair_confirm_frame_with_nonce_and_domain, seal_spake2_bundle_with_nonce,
+    seal_spake2_bundle_with_nonce_and_domain, validate_pake_point, validate_slot_id,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use spake2::{seal_pair_confirm_frame, seal_pair_confirm_frame_with_domain};

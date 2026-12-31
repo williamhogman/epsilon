@@ -10,7 +10,12 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::Arc;
 
-pub use mesh_crypto::spake2::{PairConfirmFrame, PairRole, Spake2DerivedKeys};
+pub use mesh_crypto::spake2::{
+    PairConfirmFrame, PairRole, SHORT_PAIR_CODE_ALPHABET, SealedSpake2Bundle, ShortPairCodeBinding,
+    Spake2DerivedKeys, canonicalize_short_pair_code, derive_short_pair_code_binding,
+    derive_short_pair_code_binding_with_domain, open_spake2_bundle, open_spake2_bundle_with_domain,
+    seal_spake2_bundle_with_nonce, seal_spake2_bundle_with_nonce_and_domain,
+};
 use mesh_crypto::{CryptoError, Ed25519KeyPair, ProtocolDomain, Zeroize, Zeroizing, decode_base64};
 use mesh_wire::PeerId;
 use rand::RngCore;
@@ -48,9 +53,22 @@ pub enum PinFormat {
     Digits8,
     /// Two words + 3 digits formatted as `word-word-NNN`.
     WordWordDigits,
+    /// Human-typable 6-character short pair code formatted as `XXX-XXX` (e.g. `K7M-4P2`).
+    ShortCode6,
+    /// Human-typable 8-character short pair code formatted as `XXXX-XXXX` (e.g. `K7M4-P2Q9`).
+    ShortCode8,
 }
 
-/// Generate a fresh mobile-friendly short PIN from `rng`.
+fn pick_short_code_chars(count: usize, rng: &mut impl RngCore) -> String {
+    let mut s = String::with_capacity(count);
+    for _ in 0..count {
+        let idx = (rng.next_u32() as usize) % SHORT_PAIR_CODE_ALPHABET.len();
+        s.push(SHORT_PAIR_CODE_ALPHABET[idx] as char);
+    }
+    s
+}
+
+/// Generate a fresh mobile-friendly short PIN or short pair code from `rng`.
 pub fn generate_mobile_pin(format: PinFormat, rng: &mut impl RngCore) -> Zeroizing<String> {
     match format {
         PinFormat::Digits6 => {
@@ -66,6 +84,16 @@ pub fn generate_mobile_pin(format: PinFormat, rng: &mut impl RngCore) -> Zeroizi
             let w2 = PIN_WORDS[(rng.next_u32() as usize) % PIN_WORDS.len()];
             let digits = rng.next_u32() % 1000;
             Zeroizing::new(format!("{w1}-{w2}-{digits:03}"))
+        }
+        PinFormat::ShortCode6 => {
+            let left = pick_short_code_chars(3, rng);
+            let right = pick_short_code_chars(3, rng);
+            Zeroizing::new(format!("{left}-{right}"))
+        }
+        PinFormat::ShortCode8 => {
+            let left = pick_short_code_chars(4, rng);
+            let right = pick_short_code_chars(4, rng);
+            Zeroizing::new(format!("{left}-{right}"))
         }
     }
 }

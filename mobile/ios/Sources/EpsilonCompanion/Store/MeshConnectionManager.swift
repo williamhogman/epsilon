@@ -150,6 +150,8 @@ final class MeshConnectionManager {
     private(set) var nodeStatuses: [String: NodeTransportStatus] = [:]
     private(set) var nodeTelemetry: [String: PeerTelemetrySnapshot] = [:]
     private(set) var lastSeqByPeer: [String: UInt64] = [:]
+    /// Per-scope monotonic `after_seq` watermarks keyed by `[peerId: [scopeKey: seq]]` (`ADR 0029`).
+    private(set) var lastSeqByPeerScope: [String: [String: UInt64]] = [:]
     private(set) var offlineNotesCursor: UInt64 = 0
     private(set) var isRunning: Bool = false
     private(set) var lastSyncDate: Date?
@@ -236,10 +238,14 @@ final class MeshConnectionManager {
     private nonisolated(unsafe) var pathMonitor: NWPathMonitor?
     private let pathQueue = DispatchQueue(label: "dev.epsilon.companion.nwpath", qos: .utility)
     private var lastPathSignature: String?
-    private var activeScopesByPeer: [String: EventScopePayload] = [:]
+    private var activeScopesByPeer: [String: [String: EventScopePayload]] = [:]
+    /// Silent migration grace window start timestamp per peer (`ADR 0029`, 2.5s).
+    private var migratingSinceByPeer: [String: Date] = [:]
 
     /// Debounce interval for `NWPathMonitor` network interface changes (300ms).
     private static let networkChangeDebounceNs: UInt64 = 300_000_000
+    /// Silent migration grace interval suppressing transient `Disconnected` UI flicker (2.5s).
+    private static let migratingGraceInterval: TimeInterval = 2.5
 
     init(keychain: KeychainStore = KeychainStore(), isPreviewMode: Bool = false) {
         self.keychain = keychain
@@ -397,6 +403,8 @@ final class MeshConnectionManager {
     func unpair() async {
         activeScopesByPeer.removeAll()
         lastSeqByPeer.removeAll()
+        lastSeqByPeerScope.removeAll()
+        migratingSinceByPeer.removeAll()
         nodeTelemetry.removeAll()
         nodeStatuses.removeAll()
         identitySummary = nil
@@ -548,9 +556,13 @@ final class MeshConnectionManager {
             _ = try await client.resume()
             isRunning = true
         }
-        nodeStatuses[peerId] = .connecting(phase: "dialing")
+        let hadLiveRoute = nodeStatuses[peerId]?.isLiveQuic ?? false
+        if !hadLiveRoute && !isWithinMigratingGrace(peerId: peerId) {
+            nodeStatuses[peerId] = .connecting(phase: "dialing")
+        }
         do {
             let info = try await client.connectPeer(peerId)
+            migratingSinceByPeer.removeValue(forKey: peerId)
             applyConnectionInfo(info)
             lastSyncDate = Date()
             if let telemetry = try? await client.peerTelemetry(peerId) {
@@ -558,6 +570,7 @@ final class MeshConnectionManager {
             }
             return info
         } catch let err as EpsilonFFIError {
+            migratingSinceByPeer.removeValue(forKey: peerId)
             if err.isRevokedError {
                 nodeStatuses[peerId] = .revoked(reason: err.localizedDescription)
             } else {
@@ -568,13 +581,53 @@ final class MeshConnectionManager {
         }
     }
 
+    /// Make-before-break direct route promotion (`ADR 0029`):
+    /// refreshes ContactCard and dials/promotes the new path FIRST under silent `Migrating` grace
+    /// without calling `disconnectPeer` beforehand, then resubscribes ALL active scopes using
+    /// their exact per-scope `lastSeqByPeerScope` watermarks! The superseded route is torn down
+    /// strictly inside `MobileIrohPeer` AFTER the promoted stream finishes handshake.
     func reconnectDirect(peerId: String) async {
-        guard let client = mesh else { return }
-        _ = try? await client.disconnectPeer(peerId)
-        _ = try? await client.refreshContactCard(peerId: peerId)
-        _ = try? await connectPeer(peerId)
-        if let scope = activeScopesByPeer[peerId] {
-            _ = try? await subscribeEvents(peerId: peerId, scope: scope)
+        if case .revoked = nodeStatuses[peerId] {
+            migratingSinceByPeer.removeValue(forKey: peerId)
+            return
+        }
+        guard mesh != nil || testHooks?.dialPeer != nil else { return }
+        let priorStatus = nodeStatuses[peerId]
+        migratingSinceByPeer[peerId] = Date()
+
+        if let client = mesh {
+            _ = try? await client.refreshContactCard(peerId: peerId)
+        }
+
+        do {
+            let info = try await connectPeer(peerId)
+            migratingSinceByPeer.removeValue(forKey: peerId)
+            if case .revoked = nodeStatuses[peerId] {
+                return
+            }
+            applyConnectionInfo(info)
+            if let scopes = activeScopesByPeer[peerId], !scopes.isEmpty {
+                for (_, scope) in scopes.sorted(by: { $0.key < $1.key }) {
+                    _ = try? await subscribeEvents(peerId: peerId, scope: scope)
+                }
+            }
+        } catch {
+            migratingSinceByPeer.removeValue(forKey: peerId)
+            // Never overwrite terminal `.revoked` status (`SEC-07`).
+            if (error as? EpsilonFFIError)?.isRevokedError == true {
+                if case .revoked = nodeStatuses[peerId] {
+                    return
+                }
+                nodeStatuses[peerId] = .revoked(reason: error.localizedDescription)
+                return
+            }
+            if case .revoked = nodeStatuses[peerId] {
+                return
+            }
+            // Preserve prior live route status if promotion failed within grace without tearing down.
+            if let priorStatus, priorStatus.isLiveQuic {
+                nodeStatuses[peerId] = priorStatus
+            }
         }
     }
 
@@ -632,8 +685,16 @@ final class MeshConnectionManager {
         scope: EventScopePayload,
         afterSeq: Int64? = nil
     ) async throws -> JSONValue {
-        activeScopesByPeer[peerId] = scope
-        let effectiveAfterSeq: Int64 = afterSeq ?? lastSeqByPeer[peerId].map { Int64(bitPattern: $0) } ?? -1
+        let scopeKey = scope.scopeKey
+        var peerScopes = activeScopesByPeer[peerId] ?? [:]
+        peerScopes[scopeKey] = scope
+        activeScopesByPeer[peerId] = peerScopes
+        let scopedWatermark = lastSeqByPeerScope[peerId]?[scopeKey]
+        let effectiveAfterSeq: Int64 =
+            afterSeq
+            ?? scopedWatermark.map { Int64(bitPattern: $0) }
+            ?? lastSeqByPeer[peerId].map { Int64(bitPattern: $0) }
+            ?? -1
         if let hook = testHooks?.subscribeEvents {
             return try await hook(peerId, scope, effectiveAfterSeq)
         }
@@ -655,6 +716,28 @@ final class MeshConnectionManager {
         }
         guard let client = mesh else { return }
         _ = try? await client.unsubscribeEvents(peerId: peerId)
+    }
+
+    private func isWithinMigratingGrace(peerId: String) -> Bool {
+        guard let since = migratingSinceByPeer[peerId] else { return false }
+        return Date().timeIntervalSince(since) < Self.migratingGraceInterval
+    }
+
+    private static func extractEventScopeKey(from eventJson: String) -> String? {
+        guard let data = eventJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let scope = obj["scope"] as? [String: Any],
+              let kind = scope["kind"] as? String
+        else {
+            return nil
+        }
+        if kind == "global" {
+            return "global"
+        }
+        if let id = scope["id"] as? String, !id.isEmpty {
+            return "\(kind):\(id)"
+        }
+        return nil
     }
 
     func refreshTelemetry(for peerId: String) async {
@@ -732,7 +815,9 @@ final class MeshConnectionManager {
         self.nodeStatuses = statuses
         self.nodeTelemetry = telemetry
         self.lastSeqByPeer = [:]
+        self.lastSeqByPeerScope = [:]
         self.activeScopesByPeer = [:]
+        self.migratingSinceByPeer = [:]
         self.offlineNotesCursor = 0
         self.lastError = nil
         self.isRunning = isRunning
@@ -780,9 +865,16 @@ final class MeshConnectionManager {
                 error: error
             )
 
-        case .daemonEvent(let peerId, let seq, _, _, _):
+        case .daemonEvent(let peerId, let seq, _, let eventJson, _):
             if seq > (lastSeqByPeer[peerId] ?? 0) {
                 lastSeqByPeer[peerId] = seq
+            }
+            if let scopeKey = Self.extractEventScopeKey(from: eventJson) {
+                var byScope = lastSeqByPeerScope[peerId] ?? [:]
+                if seq > (byScope[scopeKey] ?? 0) {
+                    byScope[scopeKey] = seq
+                    lastSeqByPeerScope[peerId] = byScope
+                }
             }
             lastSyncDate = Date()
 
@@ -848,16 +940,21 @@ final class MeshConnectionManager {
         guard !peerId.isEmpty else { return }
         switch state {
         case "revoked":
+            migratingSinceByPeer.removeValue(forKey: peerId)
             nodeStatuses[peerId] = .revoked(reason: error)
         case "connected":
+            migratingSinceByPeer.removeValue(forKey: peerId)
             if transportPath == "direct_quic" || transportPath == "local" {
                 nodeStatuses[peerId] = .directQuic(rttMs: rttMs)
             } else {
                 nodeStatuses[peerId] = .relayQuic(rttMs: rttMs)
             }
         case "connecting":
-            nodeStatuses[peerId] = .connecting(phase: phase ?? "dialing")
+            if !isWithinMigratingGrace(peerId: peerId) {
+                nodeStatuses[peerId] = .connecting(phase: phase ?? "dialing")
+            }
         case "offline_note":
+            migratingSinceByPeer.removeValue(forKey: peerId)
             nodeStatuses[peerId] = .offlineNote(
                 rendezvousReachable: identitySummary?.rendezvousConfigured ?? false
             )
@@ -865,7 +962,10 @@ final class MeshConnectionManager {
             if case .revoked = nodeStatuses[peerId] {
                 return
             }
-            nodeStatuses[peerId] = .disconnected
+            // Suppress transient `Disconnected` UI flicker during active make-before-break grace.
+            if !isWithinMigratingGrace(peerId: peerId) {
+                nodeStatuses[peerId] = .disconnected
+            }
         }
 
         if let existing = nodeTelemetry[peerId] {

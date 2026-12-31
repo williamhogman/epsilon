@@ -2087,3 +2087,258 @@ fn extract_artifact_ref_from_card(
         "artifact card has no CAS snapshot (live-only reference)",
     ))
 }
+
+// ============================================================================
+// Tier A `STREAM`-Chunked E2EE `/v1/blobs/*` Staging (`ADR 0029`, `SEC-11`)
+// ============================================================================
+
+/// Input describing an artifact being prepared for Tier A blind relay staging (`ADR 0029`).
+#[derive(Debug)]
+pub struct TierABlobStageInput<'a> {
+    pub provenance: &'a ArtifactProvenance,
+    pub tree_path: Option<&'a str>,
+    pub is_user_agent: bool,
+    /// Active Chief-of-Staff / UserAgent session IDs resolved by the daemon so any artifact whose
+    /// `provenance.session_id` belongs to a CoS session fails closed (`SEC-11`).
+    pub cos_session_ids: &'a BTreeSet<SessionId>,
+    pub media_type: &'a str,
+    pub plaintext: &'a [u8],
+    pub coord_urls: Vec<String>,
+    pub chunk_size: usize,
+    pub expires_at_ms: u64,
+    pub is_thumbnail: bool,
+}
+
+/// Encrypted STREAM chunk bundle + capability + pinned ownership claim token ready to upload
+/// to Tier A `/v1/blobs/*` coordinators.
+pub struct StagedArtifactPackage {
+    pub cap: epsilon_coord::relay_ux::StagedBlobCapV1,
+    pub claim_token: epsilon_crypto::Zeroizing<String>,
+    pub encrypted_chunks: Vec<Vec<u8>>,
+}
+
+/// Result of attempting to fetch and decrypt a staged blob from Tier A blind relays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedBlobFetchOutcome {
+    /// All chunks fetched, AEAD-authenticated, and plaintext SHA-256 verified.
+    Recovered(Vec<u8>),
+    /// Staged blob expired or was evicted (`404`/`410`): caller should fall back to live
+    /// `artifact.read` over the Noise / iroh tunnel.
+    ExpiredFallbackToLiveArtifactRead,
+}
+
+/// Fail-closed Tier A relay staging gate (`ADR 0029`, `SEC-11`):
+/// 1. Enforces **`SEC-11` `Sealed` project & `UserAgent` exclusion** using normalized
+///    case/`..`/delimiter matching — NEVER auto-stages `Sealed` or `UserAgent` blobs to untrusted
+///    Tier A public relays.
+/// 2. Runs Tier-2 secret scanner (`scan_content_for_secrets`) — fails closed on
+///    `SECRET_CONTENT_DETECTED`.
+/// 3. Enforces size-bounded eager thumbnail limit (`<= 64 KiB`) when `is_thumbnail == true`.
+/// 4. Encrypts using non-convergent random `blob_key` (32B) + `nonce_prefix` (12B) + `blob_id`
+///    (16B) via `epsilon_crypto::blobs::seal_blob_chunks`.
+pub fn stage_artifact_for_tier_a_relay(
+    input: &TierABlobStageInput<'_>,
+    sealed_projects: &BTreeSet<ProjectSlug>,
+    rng: &mut impl rand::RngCore,
+) -> Result<StagedArtifactPackage, RpcError> {
+    let scope_str = input.provenance.scope_id.as_ref().map(|s| s.as_str());
+    let is_cos_or_user_agent = input.is_user_agent
+        || input.provenance.is_user_agent
+        || input
+            .provenance
+            .scope_id
+            .as_ref()
+            .is_some_and(epsilon_core::is_cos_scope_id)
+        || scope_str.is_some_and(|s| s.eq_ignore_ascii_case(USER_AGENT_SCOPE_ID))
+        || input
+            .provenance
+            .creator_agent
+            .as_deref()
+            .is_some_and(epsilon_core::is_cos_agent_id)
+        || input
+            .provenance
+            .session_id
+            .as_ref()
+            .is_some_and(|sid| input.cos_session_ids.contains(sid));
+
+    let map_sec11_err = |msg: String| {
+        RpcError::new(error_codes::SECURITY_DENIED, msg).with_data(json!({
+            "error_code": "SEC11_SEALED_BLOB_FORBIDDEN",
+            "security_denial": true,
+        }))
+    };
+
+    // 1. Strict `SEC-11` `Sealed`, `UserAgent`, and CoS exclusion across project, scope, swarm,
+    //    creator_agent, session_id, and tree_path.
+    epsilon_coord::relay_ux::ensure_blob_allowed_for_tier_a(
+        input.provenance.project.as_ref(),
+        scope_str,
+        input.tree_path,
+        is_cos_or_user_agent,
+        sealed_projects,
+    )
+    .map_err(|err| map_sec11_err(err.to_string()))?;
+
+    if let Some(ref swarm_id) = input.provenance.swarm_id {
+        epsilon_coord::relay_ux::ensure_blob_allowed_for_tier_a(
+            None,
+            Some(swarm_id.as_str()),
+            None,
+            false,
+            sealed_projects,
+        )
+        .map_err(|err| map_sec11_err(err.to_string()))?;
+    }
+
+    // 2. Tier-2 secret content scan fail-closed (`SECRET_CONTENT_DETECTED`).
+    scan_content_for_secrets(input.plaintext).map_err(map_safe_file_err)?;
+
+    // 3. Eager thumbnail size bound (`<= 64 KiB`).
+    if input.is_thumbnail
+        && input.plaintext.len() > epsilon_coord::relay_ux::MAX_EAGER_THUMBNAIL_BYTES
+    {
+        return Err(RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!(
+                "eager thumbnail {} bytes exceeds max {} bytes",
+                input.plaintext.len(),
+                epsilon_coord::relay_ux::MAX_EAGER_THUMBNAIL_BYTES
+            ),
+        ));
+    }
+
+    validate_media_type(input.media_type).map_err(|err| {
+        RpcError::new(
+            RpcError::INVALID_PARAMS,
+            format!("invalid media_type: {err}"),
+        )
+    })?;
+
+    // 4. Fresh non-convergent random keys & nonce prefix per staged blob.
+    let mut raw_key = [0u8; epsilon_crypto::blobs::BLOB_KEY_LEN];
+    rng.fill_bytes(&mut raw_key);
+    let blob_key = epsilon_crypto::Zeroizing::new(raw_key);
+
+    let mut nonce_prefix = [0u8; epsilon_crypto::blobs::BLOB_NONCE_PREFIX_LEN];
+    rng.fill_bytes(&mut nonce_prefix);
+
+    let mut blob_id = [0u8; epsilon_crypto::blobs::BLOB_ID_LEN];
+    rng.fill_bytes(&mut blob_id);
+
+    let mut claim_raw = [0u8; 32];
+    rng.fill_bytes(&mut claim_raw);
+    let claim_token = epsilon_crypto::Zeroizing::new(hex::encode(claim_raw));
+
+    let (meta, encrypted_chunks) = epsilon_crypto::blobs::seal_blob_chunks(
+        &blob_key,
+        &nonce_prefix,
+        &blob_id,
+        input.chunk_size,
+        input.expires_at_ms,
+        input.plaintext,
+    )
+    .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err.to_string()))?;
+
+    let cap = epsilon_coord::relay_ux::StagedBlobCapV1 {
+        coord_urls: input.coord_urls.clone(),
+        blob_slot_id: meta.blob_slot_id,
+        blob_key_b64: BASE64_STANDARD.encode(&blob_key[..]),
+        nonce_prefix_b64: BASE64_STANDARD.encode(nonce_prefix),
+        plaintext_sha256: meta.plaintext_sha256,
+        chunk_size: meta.chunk_size,
+        total_chunks: meta.total_chunks,
+        media_type: input.media_type.to_owned(),
+        expires_at_ms: meta.expires_at_ms,
+        is_thumbnail: input.is_thumbnail,
+    };
+    cap.validate()
+        .map_err(|err| RpcError::new(RpcError::INVALID_PARAMS, err.to_string()))?;
+
+    Ok(StagedArtifactPackage {
+        cap,
+        claim_token,
+        encrypted_chunks,
+    })
+}
+
+/// Upload every encrypted STREAM chunk of a [`StagedArtifactPackage`] to Tier A coordinators via
+/// `MultiCoordClient::put_blob_chunk` with its pinned claim token.
+pub async fn upload_staged_artifact_to_tier_a_relay(
+    client: &epsilon_coord::client::MultiCoordClient,
+    pkg: &StagedArtifactPackage,
+) -> Result<epsilon_coord::relay_ux::StagedBlobCapV1, RpcError> {
+    pkg.cap
+        .validate()
+        .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+    for (idx, chunk) in pkg.encrypted_chunks.iter().enumerate() {
+        client
+            .put_blob_chunk(
+                &pkg.cap.blob_slot_id,
+                idx as u32,
+                pkg.cap.total_chunks,
+                pkg.cap.expires_at_ms,
+                pkg.claim_token.as_str(),
+                chunk,
+            )
+            .await
+            .map_err(|err| RpcError::new(error_codes::IO_ERROR, err.to_string()))?;
+    }
+    Ok(pkg.cap.clone())
+}
+
+/// Fetch and reconstruct a staged blob from Tier A blind relays, returning
+/// [`StagedBlobFetchOutcome::ExpiredFallbackToLiveArtifactRead`] on `404`/`410` expiry so
+/// clients seamlessly fall back to live `artifact.read`.
+pub async fn fetch_staged_blob_or_fallback(
+    client: &epsilon_coord::client::MultiCoordClient,
+    cap: &epsilon_coord::relay_ux::StagedBlobCapV1,
+) -> Result<StagedBlobFetchOutcome, RpcError> {
+    cap.validate()
+        .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+    let key_vec = BASE64_STANDARD
+        .decode(&cap.blob_key_b64)
+        .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+    let key_arr: [u8; epsilon_crypto::blobs::BLOB_KEY_LEN] = key_vec
+        .try_into()
+        .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "blob_key must be 32 bytes"))?;
+    let blob_key = epsilon_crypto::Zeroizing::new(key_arr);
+
+    let nonce_vec = BASE64_STANDARD
+        .decode(&cap.nonce_prefix_b64)
+        .map_err(|e| RpcError::new(RpcError::INVALID_PARAMS, e.to_string()))?;
+    let nonce_prefix: [u8; epsilon_crypto::blobs::BLOB_NONCE_PREFIX_LEN] = nonce_vec
+        .try_into()
+        .map_err(|_| RpcError::new(RpcError::INVALID_PARAMS, "nonce_prefix must be 12 bytes"))?;
+
+    let mut chunks = Vec::with_capacity(cap.total_chunks as usize);
+    for idx in 0..cap.total_chunks {
+        match client.get_blob_chunk(&cap.blob_slot_id, idx).await {
+            Ok(bytes) => chunks.push(bytes),
+            Err(
+                epsilon_coord::error::CoordError::NotFound
+                | epsilon_coord::error::CoordError::SlotExpired
+                | epsilon_coord::error::CoordError::HttpStatus {
+                    status: 404 | 410, ..
+                },
+            ) => {
+                return Ok(StagedBlobFetchOutcome::ExpiredFallbackToLiveArtifactRead);
+            }
+            Err(err) => {
+                return Err(RpcError::new(error_codes::IO_ERROR, err.to_string()));
+            }
+        }
+    }
+
+    let plaintext = epsilon_crypto::blobs::reconstruct_blob_chunks(
+        &blob_key,
+        &nonce_prefix,
+        &cap.blob_slot_id,
+        cap.total_chunks,
+        cap.expires_at_ms,
+        &cap.plaintext_sha256,
+        &chunks,
+    )
+    .map_err(|err| RpcError::new(error_codes::SECURITY_DENIED, err.to_string()))?;
+
+    Ok(StagedBlobFetchOutcome::Recovered(plaintext))
+}

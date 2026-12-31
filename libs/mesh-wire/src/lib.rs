@@ -13,6 +13,7 @@ pub mod cert;
 pub mod identity;
 pub mod pairing;
 pub mod rendezvous;
+pub mod route_mux;
 pub mod rpc;
 
 pub use cert::{
@@ -47,5 +48,10 @@ pub use rendezvous::{
     is_strict_128_lower_hex, sha256_bytes, validate_bounded_text, validate_contact_relay_url,
     validate_direct_socket_addr, validate_id, validate_no_ws_token, write_len_prefixed_str,
     write_opt_str, write_opt_u64,
+};
+pub use route_mux::{
+    DEFAULT_MIGRATING_GRACE_MS, IdempotentRpcIntent, MAX_IDEMPOTENT_RPCS, MAX_IN_FLIGHT_RPCS,
+    MAX_SCOPE_WATERMARKS, MuxUiState, NoiseRouteMux, RouteKind, RouteTransitionOutcome,
+    ScopeWatermark, is_strict_128_bit_hex,
 };
 pub use rpc::{RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse};

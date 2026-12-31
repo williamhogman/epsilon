@@ -9,6 +9,7 @@
 
 pub mod approval;
 pub mod authz;
+pub mod blobs;
 pub mod encoding;
 pub mod error;
 pub mod keys;
@@ -32,6 +33,12 @@ pub use authz::{
     AuthorizedNode, JoinCertAuthorizer, MeshNodeAuthorizer, MultiScopeAuthorizer,
     canonical_join_cert_payload, canonical_node_cert_payload, issue_delegated_ephemeral_cert,
     issue_join_cert, issue_node_cert, issue_root_node_cert, verify_join_cert, verify_node_cert,
+};
+pub use blobs::{
+    BLOB_AEAD_TAG_LEN, BLOB_ID_LEN, BLOB_KEY_LEN, BLOB_NONCE_PREFIX_LEN, DEFAULT_MAX_BLOB_CHUNKS,
+    MAX_BLOB_CHUNK_PLAINTEXT_BYTES, SealedBlobStreamMeta, blob_chunk_aad, decrypt_blob_chunk,
+    derive_blob_chunk_nonce, derive_blob_slot_id, encrypt_blob_chunk, reconstruct_blob_chunks,
+    seal_blob_chunks, validate_blob_slot_id,
 };
 pub use encoding::{constant_time_eq, decode_base64, encode_base64, sha256, sha256_hex};
 pub use error::{CryptoError, CryptoResult};
