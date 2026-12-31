@@ -1,51 +1,63 @@
 # Swarms, worktrees, and Gemini engine
 
-Status: Draft v1 (2026-12-12). Shared swarm board, CLI-over-socket control,
-reactive wake-ups, direct `hyperrepo` backend with git fallback, native
-direct Gemini client, default Gemini model, and local gcloud Vertex AI auth
-are Decided `[D5]`, `[D12]`, `[D19]`, `[D21]`, `[D22]`, `[D23]`, `[D27]`,
-`[D29]`, `[D33]`, `[D34]`, `[D35]`, `[D37]`, `[D38]` (ADR 0007, ADR 0008,
-ADR 0009). Concrete CLI flags and request struct layouts are Proposed.
-Scope: multi-agent swarm model, reactive wake-ups, `WorkspaceBackend` contract,
-and native Gemini REST/SSE provider design.
+Status: Draft v2 (2026-12-30). Unified `AgentTree` / `epsilon send`, durable
+boards, wake-ups, `hyperrepo`/git worktrees, and native Gemini engine are
+Decided `[D5]`..`[D38]`, `[D86]`..`[D88]` (ADRs 0007..0009, 0028).
+Scope: unified `AgentTree`, reactive wake-ups, `WorkspaceBackend`, and Gemini.
 Sources: [founding interview](../interviews/2026-12-11-founding-interview.md),
 [design interview](../interviews/2026-12-11-design-interview.md),
+[agent tree unification interview](../interviews/2026-12-26-agent-tree-unification-interview.md),
 [hyperrepo digest](../research/2026-12-11-hyperrepo-worktrees.md),
 [ADR 0007](../adr/0007-swarm-board-cli-and-reactive-wakeups.md),
 [ADR 0008](../adr/0008-hyperrepo-worktree-backend.md),
-[ADR 0009](../adr/0009-native-gemini-full-api-client.md).
+[ADR 0009](../adr/0009-native-gemini-full-api-client.md),
+[ADR 0028](../adr/0028-unified-agent-tree-primitive.md).
 
-## Swarm state model (ADR 0007)
+## Unified AgentTree state model (ADR 0007, ADR 0028)
 
-Each swarm has a unique ID, title, base repository path, durable JSONL message
-board (`~/.epsilon/swarms/<swarm-id>/board.jsonl`), and persistent roster
-metadata (`roster.json`):
+Decided `[D86]` (ADR 0028): all five legacy agent concepts (Root CoS, Project
+CoS, Swarm Coordinator, Swarm Worker, and Solo Session) collapse onto one
+recursive `AgentNode` / `AgentTree` primitive (`AgentId == ScopeId`). Each node
+carries `parent_id`, `slug`, `session_id`, orthogonal `(project, privacy,
+replication, single_voice, policy, workspace_mode, has_memory, boot_skills,
+disposition, pinned_node, lease_epoch)`, and optional lazy `board:
+Option<BoardBinding>`:
 
-- **Members**: one `coordinator` plus zero or more named workers (lowercase
-  slugs; sharded spawns create `<name>-1` .. `<name>-<n>` `[D35]`). Workers may
-  spawn helper workers and kill only helpers they added; the coordinator may
-  manage any worker.
-- **Lifecycle states**:
-  - `working`: actively streaming a Gemini turn or executing a foreground tool.
-  - `waiting`: asleep on the board consuming zero LLM calls until woken.
-  - `stopped`: persisted on disk (for example after a daemon restart); an
-    `@mention` revives it cleanly from its JSONL session log.
-  - `killed`: permanently terminated; its isolated worktree is cleaned up.
-- **Spawning modes**:
-  - Fresh worker: starts a new session with the posted brief as its assignment.
-  - Forked worker (`--fork <member>`): forks a branch of an existing member's
-    JSONL session tree `[D15]` `[D21]` so the new worker inherits prior context.
+- **Monotonic narrowing and `Sealed` anti-oracle (`[D86]`, `PR-08`)**:
+  `(project, privacy, replication, ScopePolicy)` narrow strictly downward down
+  every subtree; `Sealed` nodes return uniform `NOT_FOUND` across local and
+  mesh reads; private memory lives outside repos at
+  `<home>/scopes/<id>/memory/MEMORY.md` (`[D59]` `[D80]` `[D85]`).
+- **Dispositions and lifecycle**:
+  - `Working`: actively streaming a model turn or executing a foreground tool.
+  - `Waiting`: asleep consuming zero LLM calls until woken by a Board post,
+    schedule, background task exit, or downward `agent.send`.
+  - `Blocked` / `Faulted`: awaiting owner approval or surfacing a structured
+    fault without silent swallowing.
+  - `Stopped` / `Killed`: persisted or permanently terminated; dirty isolated
+    worktrees remain protected unless `--force` is passed (`PR-09`).
+- **Spawning modes (`[D15]` `[D21]` `[D35]` `[D86]`)**:
+  - Tree child (`epsilon spawn --parent <TARGET> --name <SLUG>`): inherits
+    parent boundary and optional shared Board, or attaches `--new-board`.
+  - Sharded (`--shard <n>`) and forked (`--fork <member>`) workers fork a
+    member's intra-session JSONL `branches` cleanly.
 
-## Durable message board and wake-ups (ADR 0007)
+## Unified CLI, durable boards, and wake-ups (ADR 0007, ADR 0028)
 
-Agents interact with the swarm exclusively via `epsilon` CLI subcommands inside
-`bash` using `$EPSILON_SOCK` and `$EPSILON_AGENT` `[D22]`:
-- `epsilon swarm status`
-- `epsilon swarm add <name> [--workspace inherit|worktree|fork] [--fork <member>] [--model <id>] [--shard <n>] --brief-file -`
-- `epsilon swarm model <name> <model>`
-- `epsilon swarm kill <name> [--force]`
-- `epsilon board post [--to @name] --file -` (public post on shared board)
-- `epsilon board tail [--since <seq>]`
+Agents interact with the tree via canonical `epsilon` CLI verbs inside `bash`
+using `$EPSILON_SOCK`, `$EPSILON_AGENT`, and `$EPSILON_SESSION` `[D22]` `[D87]`
+`[D88]` (legacy `cos`, `swarm`, and `session` aliases and `session.promote` are
+retired `[D88]`):
+- `epsilon send <TARGET> [MESSAGE...] [--no-wait]` (path addressing `/`,
+  `/<project>`, `..`, `./<child>`, `@<sibling>`, `id:<id>`; strictly downward
+  direct `agent.send`, Board-routed upward/peer wake-ups forming an anti-loop
+  causal DAG, `PR-06`)
+- `epsilon tree [TARGET]` and `epsilon digest [TARGET]`
+- `epsilon spawn [--parent <TARGET>] --name <SLUG> [--workspace none|isolated|inherit|worktree|fork] [--fork <member>] [--model <id>] [--shard <n>]`
+- `epsilon wait [--swarm <id>] [--members <names>] [--any]` (reactive
+  `events.subscribe`, zero busy-polling)
+- `epsilon agent {list,get,open,tools,init,enable,disable,create,status,model,kill,archive,migrate,branches,switch-branch,compact}`
+- `epsilon board post [--to @name] --file -` and `epsilon board tail [--since <seq>]`
 
 Wake-up rules:
 1. Posting `@<name>` (or `@all`) appends one durable board entry with a global
@@ -84,9 +96,9 @@ Workers select a workspace mode:
    overlayfs code inside `epsilon`.
 2. **`GitWorktreeBackend`**: portable fallback running stock
    `git worktree add` and `git worktree remove` on macOS and non-hyperrepo VMs.
-3. **Uncommitted-work guard (`[D35]`)**: `epsilon swarm kill <name>` calls
-   `is_dirty` before removing a worker's worktree. If uncommitted files or
-   unmerged commits exist, removal fails closed unless `--force` is passed.
+3. **Uncommitted-work guard (`[D35]`, `PR-09`)**: `epsilon agent kill <target>`
+   calls `is_dirty` before removing a worker's worktree. If uncommitted files
+   or unmerged commits exist, removal fails closed unless `--force` is passed.
 
 ## Native Gemini engine (ADR 0009)
 

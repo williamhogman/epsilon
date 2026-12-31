@@ -1143,7 +1143,7 @@ pub(super) async fn run_setup_command(
 
     println!("\nNext steps:");
     println!("  epsilon                  # launch the interactive TUI");
-    println!("  epsilon cos status       # inspect Chief of Staff");
+    println!("  epsilon digest           # inspect agent tree digest");
     println!("  epsilon doctor           # run read-only diagnostics");
     Ok(())
 }
@@ -1759,7 +1759,7 @@ pub(super) async fn run_init_command(
             println!("  epsilon project add      # register this repository with the daemon");
         }
         println!("  epsilon                  # launch the interactive TUI");
-        println!("  epsilon swarm create     # spin up a parallel worktree swarm");
+        println!("  epsilon agent create     # spin up a parallel worktree coordinator");
     }
     Ok(())
 }

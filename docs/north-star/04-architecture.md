@@ -1,14 +1,15 @@
 # Architecture
 
-Status: Draft v2 (2026-12-15). Five-layer orthogonal architecture, five
-consolidated primitives, and the 15-crate downward-only workspace DAG reflect
-Decided `[D1]`..`[D85]` and Accepted ADRs `0003`..`0021`.
-Scope: five-layer topology, 15-crate workspace walls, pure determinism seams,
-and trust boundaries.
+Status: Draft v3 (2026-12-30). Five-layer orthogonal architecture, unified
+`AgentNode` / `AgentTree` primitive, and downward-only workspace DAG reflect
+Decided `[D1]`..`[D88]` and Accepted ADRs `0003`..`0028`.
+Scope: five-layer topology, workspace walls, pure determinism seams, and trust
+boundaries.
 Sources: [ADR index](../adr/README.md), [03-semantics.md](03-semantics.md),
 [05-tools-and-sessions.md](05-tools-and-sessions.md),
 [06-rpc-ssh-and-mcp.md](06-rpc-ssh-and-mcp.md),
 [07-swarms-and-gemini.md](07-swarms-and-gemini.md),
+[ADR 0028](../adr/0028-unified-agent-tree-primitive.md),
 [architecture guide](../guides/architecture.md).
 
 ## Five-layer topology and consolidated primitives
@@ -21,15 +22,15 @@ orthogonal layers and five consolidated primitives:
   ChaCha20-Poly1305 AEAD envelopes, Unix socket and SSH stdio JSON-RPC
   (ADR 0005), always-compiled `iroh` QUIC (`epsilon-bus`, ADR 0016, ADR 0019),
   zero-knowledge HTTP rendezvous, `epsilon cp`, and `epsilon git-sync`.
-- **L2 Execution**: unified `Agent` (`Solo`, `SwarmMember`, and persistent
-  Chief of Staff) running strictly `bash` + `view_image` (ADR 0003), lossless
-  JSONL session trees with compaction and dual queues (ADR 0004), `ScopeNode`
-  (`Mesh -> Project -> Swarm -> Agent`) with five-value `WorkspaceMode`
-  (`none|isolated|inherit|worktree|fork`, ADR 0008, ADR 0014, ADR 0021),
-  declarative `SKILL.md` / `AGENTS.md` / `memory/MEMORY.md` discovery and MCP
-  CLI pool (ADR 0006), multi-provider `ModelClient` routing across native
-  Gemini and OpenAI Responses APIs (ADR 0009, ADR 0013), and local fail-closed
-  `TokenBudget` caps (ADR 0018).
+- **L2 Execution**: unified `AgentNode` / `AgentTree` (`AgentId == ScopeId`,
+  monotonic narrowing of `(project, privacy, replication, ScopePolicy)`,
+  `[D86]`, ADR 0028) running strictly `bash` + `view_image` (ADR 0003),
+  lossless intra-session JSONL `branches` with compaction and dual queues
+  (ADR 0004), five-value `WorkspaceMode` (`none|isolated|inherit|worktree|fork`,
+  ADR 0008, ADR 0021), declarative `SKILL.md` / `AGENTS.md` / outside-repo
+  `memory/MEMORY.md` discovery and MCP CLI pool (ADR 0006), multi-provider
+  `ModelClient` routing across native Gemini and OpenAI Responses APIs
+  (ADR 0009, ADR 0013), and local fail-closed `TokenBudget` caps (ADR 0018).
 - **L3 Coordination**: `ScopeSyncLog` causal replication (`BoardEntry`,
   `SessionAppend`, hash-checked `MemoryWrite`, `CardTriage`, monotonic
   `LeaseGrant`, `RevokeCert`), five-kind threaded `Board` (`Message`, `Card`,
@@ -42,8 +43,10 @@ orthogonal layers and five consolidated primitives:
   compile-time `ReadOnlyProxyMethod` allowlists (ADR 0019, ADR 0021).
 - **L5 Thin Stateless Views**: `ratatui` TUI (ADR 0010), Rust/WASM WebUI
   (ADR 0017), native SwiftUI iOS companion over `epsilon-mobile-ffi` `[D81]`,
-  and headless/interactive CLI projecting one canonical `InboxProjection`
-  across all surfaces (`[D83]`, ADR 0021).
+  and headless/interactive CLI (`epsilon send`, `tree`, `spawn`, `digest`,
+  `wait`, `agent`, `[D87]` `[D88]`) projecting one canonical two-route
+  (`Inbox | Agent`) `epsilon-ui-model` and `InboxProjection` across all
+  surfaces (`[D83]` `[D87]`, ADR 0021, ADR 0025, ADR 0028).
 
 ```text
 L5 Surfaces:   epsilon-tui   epsilon-web   epsilon-web-ui   epsilon-mobile-ffi
@@ -84,7 +87,7 @@ layer walls (ADR 0021), the workspace enforces strict crate boundaries:
 | `epsilon-web` | L5 Surface | `proto` | None | Localhost `127.0.0.1` HTTP/WS bridge with 256-bit capability tokens and strict `Origin` CSWSH checks (ADR 0017) |
 | `epsilon-web-ui` | L5 Surface | `proto`, `crypto` | `forbid` | Rust/WASM client (`wasm32-unknown-unknown`) behind `WebTransport`, `EnvelopeCodec`, and `NonceProvider` (ADR 0017) |
 | `epsilon-mobile-ffi` | L5 Surface | `proto`, `crypto` | None | Panic-safe C ABI (21 `extern "C"` functions) for SwiftUI iOS companion with zero `iroh`/`tokio` runtime `[D81]` |
-| `epsilon-cli` | L5 Surface | `proto`, `core`, `bus`, `daemon`, `tui`, `web` | None | Single `epsilon` binary (`daemon`, `ssh`, `run`, `swarm`, `board`, `card`, `inbox`, `mesh`, `bus`, `mcp`, `web`, `patch`) |
+| `epsilon-cli` | L5 Surface | `proto`, `core`, `bus`, `daemon`, `tui`, `web` | None | Single `epsilon` binary (`send`, `tree`, `spawn`, `digest`, `wait`, `agent`, `daemon`, `ssh`, `run`, `board`, `card`, `inbox`, `mesh`, `mcp`, `web`, `patch`; ADR 0028) |
 | `epsilon-sim` | Verification | `proto`, `core` | `forbid` | Deterministic simulation harness (`VirtualClock`, `SeededRng`, fake seams) and 11 seeded test suites `[D6]` |
 
 ## Core seams

@@ -287,7 +287,7 @@ pub(super) fn should_run_inline_setup_from_read(read_bytes: usize, response: &st
 pub(super) fn check_tui_tty_available(stdin_tty: bool, stdout_tty: bool) -> CliResult<()> {
     if !stdin_tty || !stdout_tty {
         return Err(CliError::Usage(
-            "interactive TUI requires a terminal (stdin and stdout must be TTYs); try `epsilon status`, `epsilon doctor`, `epsilon run \"...\"`, or `epsilon cos ask \"...\"` instead"
+            "interactive TUI requires a terminal (stdin and stdout must be TTYs); try `epsilon status`, `epsilon doctor`, `epsilon run \"...\"`, or `epsilon send / \"...\"` instead"
                 .to_owned(),
         ));
     }

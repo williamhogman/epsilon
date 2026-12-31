@@ -3,7 +3,8 @@ use epsilon_proto::{BlockReason, PeerId, WaitReason};
 use serde_json::from_value;
 
 use super::*;
-use crate::commands::{Cli, Commands, SwarmCommands};
+use crate::agent::AgentCommands;
+use crate::commands::{Cli, Commands};
 
 fn roster() -> SwarmRoster {
     from_value(json!({
@@ -49,15 +50,15 @@ fn health() -> HealthRow {
 #[test]
 fn activity_is_opt_in() {
     for enabled in [false, true] {
-        let mut args = vec!["epsilon", "swarm", "status", "--swarm", "sw", "--json"];
+        let mut args = vec!["epsilon", "agent", "status", "--swarm", "sw", "--json"];
         if enabled {
             args.push("--activity");
         }
-        let Some(Commands::Swarm(swarm)) = Cli::try_parse_from(args).unwrap().command else {
-            panic!("expected swarm");
+        let Some(Commands::Agent(agent)) = Cli::try_parse_from(args).unwrap().command else {
+            panic!("expected agent");
         };
         assert!(
-            matches!(swarm.command, SwarmCommands::Status { activity, .. } if activity == enabled)
+            matches!(agent.command, AgentCommands::Status { activity, .. } if activity == enabled)
         );
     }
 }
@@ -135,8 +136,7 @@ fn no_join_across_swarms_members_or_peers() {
 #[test]
 fn direct_swarm_wait_is_visible_without_revealing_arguments_or_overriding_health() {
     let mut wait = task("a");
-    wait.command =
-        "epsilon swarm wait --swarm sw --members private-name --timeout-ms 1234\n".into();
+    wait.command = "epsilon wait --swarm sw --members private-name --timeout-ms 1234\n".into();
     let mut finished = wait.clone();
     finished.id = "done".into();
     finished.state = TaskState::Exited { exit_code: 0 };
@@ -156,17 +156,19 @@ fn direct_swarm_wait_is_visible_without_revealing_arguments_or_overriding_health
     let text = render(row, MemberState::Working);
     assert!(text.contains("swarm_wait_tasks=1"));
     assert!(text.contains("last_health_sample=stuck"));
+    assert!(is_swarm_wait("epsilon wait --members=a,b --any --json"));
     assert!(is_swarm_wait(
-        "epsilon swarm wait --members=a,b --any --json"
+        "epsilon agent wait --members=a,b --any --json"
     ));
     for other in [
-        "echo epsilon swarm wait",
-        "epsilon swarm wait; echo more",
-        "epsilon swarm wait --members $NAME",
-        "epsilon swarm wait\necho more",
-        "epsilon swarm wait --help",
-        "epsilon swarm wait --invalid",
-        "epsilon swarm waiting",
+        "echo epsilon wait",
+        "epsilon wait; echo more",
+        "epsilon wait --members $NAME",
+        "epsilon wait\necho more",
+        "epsilon wait --help",
+        "epsilon wait --invalid",
+        "epsilon waiting",
+        "epsilon swarm wait --members=a",
     ] {
         assert!(!is_swarm_wait(other), "{other}");
     }

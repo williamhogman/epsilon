@@ -574,12 +574,12 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
         .expect("join blocking cli")
     };
 
-    // 1. `epsilon swarm spawn` alias with `--ephemeral --json`
+    // 1. `epsilon spawn` with `--ephemeral --json`
     let spawn_out = run_cli(
         socket_path.clone(),
         vec![
-            "swarm".to_owned(),
             "spawn".to_owned(),
+            "--name".to_owned(),
             "eph-cli".to_owned(),
             "--swarm".to_owned(),
             "sw-cli".to_owned(),
@@ -592,22 +592,20 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     .await;
     assert!(
         spawn_out.status.success(),
-        "swarm spawn failed: {}",
+        "spawn failed: {}",
         String::from_utf8_lossy(&spawn_out.stderr)
     );
-    let spawn_json: Value =
-        serde_json::from_slice(&spawn_out.stdout).expect("parse swarm spawn json");
+    let spawn_json: Value = serde_json::from_slice(&spawn_out.stdout).expect("parse spawn json");
     assert_eq!(spawn_json["members"][0]["name"], json!("eph-cli"));
     assert_eq!(spawn_json["members"][0]["ephemeral"], json!(true));
 
     eph_gate.wait_entered().await;
     eph_gate.release();
 
-    // 2. `epsilon swarm wait --members eph-cli --json` settles cleanly with state == killed
+    // 2. `epsilon wait --members eph-cli --json` settles cleanly with state == killed
     let wait_out = run_cli(
         socket_path.clone(),
         vec![
-            "swarm".to_owned(),
             "wait".to_owned(),
             "--swarm".to_owned(),
             "sw-cli".to_owned(),
@@ -650,7 +648,6 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     let timeout_out = run_cli(
         socket_path.clone(),
         vec![
-            "swarm".to_owned(),
             "wait".to_owned(),
             "--swarm".to_owned(),
             "sw-cli".to_owned(),
@@ -664,7 +661,7 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     .await;
     assert!(
         !timeout_out.status.success(),
-        "swarm wait must exit non-zero on timeout"
+        "wait must exit non-zero on timeout"
     );
     let timeout_json: Value =
         serde_json::from_slice(&timeout_out.stdout).expect("parse timeout json");
@@ -672,11 +669,11 @@ async fn cli_binary_swarm_spawn_ephemeral_and_swarm_wait_json_and_timeout_exit_c
     assert_eq!(timeout_json["timed_out"], json!(true));
     assert_eq!(timeout_json["members"][0]["state"], json!("working"));
 
-    // 4. `epsilon swarm wait --members nonexistent` exits non-zero fail-closed
+    // 4. `epsilon agent wait --members nonexistent` exits non-zero fail-closed
     let unknown_out = run_cli(
         socket_path.clone(),
         vec![
-            "swarm".to_owned(),
+            "agent".to_owned(),
             "wait".to_owned(),
             "--swarm".to_owned(),
             "sw-cli".to_owned(),
@@ -727,7 +724,7 @@ async fn swarm_wait_timeout_keeps_combined_json_parseable_and_human_errors_visib
             .arg(temp.path().join("home"))
             .arg("--sock")
             .arg(&socket)
-            .args(["swarm", "wait", "--swarm", "output", "--members", member])
+            .args(["wait", "--swarm", "output", "--members", member])
             .args(["--timeout-ms", "50"]);
         if json {
             cmd.arg("--json");

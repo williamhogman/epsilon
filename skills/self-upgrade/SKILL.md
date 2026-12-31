@@ -29,7 +29,7 @@ tools/verify full
    tasks are interrupted:
 
 ```bash
-epsilon swarm status
+epsilon tree
 ```
 
 ## 2. Build the Release Binary

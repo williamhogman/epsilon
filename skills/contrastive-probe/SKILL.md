@@ -72,10 +72,10 @@ and uncommitted edits stay protected:
 
 ```bash
 # Independent git worktree per candidate arm
-epsilon swarm add arm-candidate-a --swarm <SWARM_ID> --workspace worktree
+epsilon spawn --name arm-candidate-a --swarm <SWARM_ID> --workspace worktree
 
 # Or fork from an existing member session/workspace
-epsilon swarm add arm-candidate-b --swarm <SWARM_ID> --workspace fork --fork arm-baseline
+epsilon spawn --name arm-candidate-b --swarm <SWARM_ID> --workspace fork --fork arm-baseline
 ```
 
 ## 2. Run Identical Offline Primary Probes and Mandatory Controls

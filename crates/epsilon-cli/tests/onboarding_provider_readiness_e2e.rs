@@ -102,7 +102,7 @@ async fn unconfigured_home_fails_closed_on_swarm_create_surfaces_status_and_dedu
         .arg(&eps_home)
         .arg("--sock")
         .arg(&sock)
-        .args(["swarm", "create", "t", "--model", "gpt-6.3-astra", "--repo"])
+        .args(["agent", "create", "t", "--model", "gpt-6.3-astra", "--repo"])
         .arg(&ws)
         .output()
         .await
@@ -131,7 +131,7 @@ async fn unconfigured_home_fails_closed_on_swarm_create_surfaces_status_and_dedu
         .arg(&eps_home)
         .arg("--sock")
         .arg(&sock)
-        .args(["swarm", "list", "--json"])
+        .args(["agent", "list", "--include-archived", "--json"])
         .output()
         .await
         .expect("run swarm list");
@@ -229,7 +229,7 @@ async fn cross_swarm_model_command_resolves_cos_requester_to_coordinator_e2e() {
         .arg("--sock")
         .arg(&sock)
         .args([
-            "swarm",
+            "agent",
             "create",
             "Target Swarm",
             "--id",
@@ -254,7 +254,7 @@ async fn cross_swarm_model_command_resolves_cos_requester_to_coordinator_e2e() {
         .arg("--sock")
         .arg(&sock)
         .args([
-            "swarm",
+            "agent",
             "model",
             "--swarm",
             "sw-target",
@@ -281,7 +281,7 @@ async fn cross_swarm_model_command_resolves_cos_requester_to_coordinator_e2e() {
         .arg("--sock")
         .arg(&sock)
         .args([
-            "swarm",
+            "agent",
             "model",
             "--swarm",
             "sw-target",

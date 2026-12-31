@@ -1,4 +1,4 @@
-//! Read-only, node-local observations for `swarm status --activity` (proposed).
+//! Read-only, node-local observations for `epsilon agent status --activity` (proposed).
 //! Each list is sampled separately. Never infer roster transitions from these reads.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,7 +40,9 @@ fn is_swarm_wait(command: &str) -> bool {
 
     let command = command.trim_matches([' ', '\t', '\r', '\n']);
     let words = command.split_ascii_whitespace();
-    words.clone().take(3).eq(["epsilon", "swarm", "wait"])
+    let is_canonical_wait = words.clone().take(2).eq(["epsilon", "wait"])
+        || words.clone().take(3).eq(["epsilon", "agent", "wait"]);
+    is_canonical_wait
         && command
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_,. =\t".contains(&b))
@@ -53,7 +55,7 @@ fn rows<T: DeserializeOwned>(mut response: Value, key: &str) -> CliResult<Vec<T>
     Ok(serde_json::from_value(rows)?)
 }
 
-pub(super) async fn collect(client: &RpcClient, roster: &SwarmRoster) -> CliResult<Value> {
+pub(crate) async fn collect(client: &RpcClient, roster: &SwarmRoster) -> CliResult<Value> {
     let sessions = rows(client.call("session.list", json!({})).await?, "sessions")?;
     let tasks = rows(client.call("task.list", json!({})).await?, "tasks")?;
     // A single-session health lookup can synthesize an idle snapshot. Only use
@@ -173,7 +175,7 @@ fn timestamp(ms: u64) -> String {
         .unwrap_or_else(|| format!("{ms}ms"))
 }
 
-pub(super) fn render(row: &Value, state: MemberState) -> String {
+pub(crate) fn render(row: &Value, state: MemberState) -> String {
     let mut parts = Vec::new();
     if let Some(wait) = row["waiting_for"]["wait_kind"].as_str() {
         parts.push(format!("waiting_for={wait}"));

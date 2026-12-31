@@ -17,14 +17,14 @@ use epsilon_proto::{
 use serde_json::{Value, json};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct ResolvedCliBoardSender {
-    pub(super) from: String,
-    pub(super) from_swarm: Option<SwarmId>,
+pub(crate) struct ResolvedCliBoardSender {
+    pub(crate) from: String,
+    pub(crate) from_swarm: Option<SwarmId>,
 }
 
 /// Deterministically resolve CLI board sender identity (`from` + optional originating
 /// `from_swarm`) without ever silently rewriting solo or agent identities (`PR-08`).
-pub(super) fn resolve_cli_board_sender(
+pub(crate) fn resolve_cli_board_sender(
     target_swarm: &SwarmId,
     cli_from: Option<String>,
     env_agent: Option<String>,

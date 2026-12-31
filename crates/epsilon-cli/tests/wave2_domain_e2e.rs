@@ -229,12 +229,12 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     assert!(show_text.contains("project mesh-core (Mesh Core)"));
     assert!(show_text.contains("token_budget:"));
 
-    // 2. Swarm create/list with --project + hierarchical tree + recursive kill.
+    // 2. Agent create/list with --project + hierarchical tree + recursive kill.
     let sw_out = run_epsilon(
         &home,
         &sock,
         &[
-            "swarm",
+            "agent",
             "create",
             "Wave 2 Swarm",
             "--repo",
@@ -249,7 +249,7 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     .await;
     assert!(
         sw_out.status.success(),
-        "swarm create failed: {}",
+        "agent create failed: {}",
         String::from_utf8_lossy(&sw_out.stderr)
     );
     let sw_json: Value = serde_json::from_slice(&sw_out.stdout).unwrap();
@@ -258,17 +258,24 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     let sw_list = run_epsilon(
         &home,
         &sock,
-        &["swarm", "list", "--project", "mesh-core", "--json"],
+        &["agent", "list", "--project", "mesh-core", "--json"],
     )
     .await;
     assert!(sw_list.status.success());
     let sw_list_json: Value = serde_json::from_slice(&sw_list.stdout).unwrap();
-    assert_eq!(sw_list_json["swarms"].as_array().unwrap().len(), 1);
+    assert!(!sw_list_json["agents"].as_array().unwrap().is_empty());
 
     let add_a = run_epsilon(
         &home,
         &sock,
-        &["swarm", "add", "worker-a", "--swarm", "sw-w2", "--no-start"],
+        &[
+            "spawn",
+            "--name",
+            "worker-a",
+            "--swarm",
+            "sw-w2",
+            "--no-start",
+        ],
     )
     .await;
     assert!(
@@ -281,8 +288,8 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
         &home,
         &sock,
         &[
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "helper-1",
             "--swarm",
             "sw-w2",
@@ -298,23 +305,22 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
         String::from_utf8_lossy(&add_h.stderr)
     );
 
-    let tree_out = run_epsilon(&home, &sock, &["swarm", "tree", "--swarm", "sw-w2"]).await;
+    let tree_out = run_epsilon(&home, &sock, &["tree", "--swarm", "sw-w2"]).await;
     assert!(
         tree_out.status.success(),
-        "swarm tree failed: {}",
+        "tree failed: {}",
         String::from_utf8_lossy(&tree_out.stderr)
     );
     let tree_text = String::from_utf8_lossy(&tree_out.stdout);
     assert!(tree_text.contains("coordinator"));
     assert!(tree_text.contains("worker-a"));
     assert!(tree_text.contains("helper-1"));
-    assert!(tree_text.contains("depth=2"));
 
     let kill_out = run_epsilon(
         &home,
         &sock,
         &[
-            "swarm",
+            "agent",
             "kill",
             "worker-a",
             "--swarm",
@@ -326,7 +332,7 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     .await;
     assert!(
         kill_out.status.success(),
-        "swarm kill --recursive failed: {}",
+        "agent kill --recursive failed: {}",
         String::from_utf8_lossy(&kill_out.stderr)
     );
     let kill_json: Value = serde_json::from_slice(&kill_out.stdout).unwrap();
@@ -335,22 +341,22 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     assert_eq!(killed_members[0]["name"], "helper-1");
     assert_eq!(killed_members[1]["name"], "worker-a");
 
-    // 3. User Agent CLI workflow: init -> status -> migrate -> ask (with epoch fence).
+    // 3. Root CoS CLI workflow: init -> status -> migrate -> send (with epoch fence).
     let ua_init = run_epsilon(
         &home,
         &sock,
-        &["user-agent", "init", "--server", "home-1", "--json"],
+        &["agent", "init", "--server", "home-1", "--json"],
     )
     .await;
     assert!(
         ua_init.status.success(),
-        "user-agent init failed: {}",
+        "agent init failed: {}",
         String::from_utf8_lossy(&ua_init.stderr)
     );
     let ua_init_json: Value = serde_json::from_slice(&ua_init.stdout).unwrap();
     assert_eq!(ua_init_json["user_agent"]["epoch"], 1);
 
-    let ua_status = run_epsilon(&home, &sock, &["user-agent", "status", "--json"]).await;
+    let ua_status = run_epsilon(&home, &sock, &["agent", "status", "--json"]).await;
     assert!(ua_status.status.success());
     let ua_status_json: Value = serde_json::from_slice(&ua_status.stdout).unwrap();
     assert_eq!(ua_status_json["initialized"], true);
@@ -359,9 +365,10 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
         &home,
         &sock,
         &[
-            "user-agent",
+            "agent",
             "migrate",
-            "--server",
+            "/",
+            "--pin",
             "home-2",
             "--expected-epoch",
             "1",
@@ -371,38 +378,31 @@ async fn wave2_cli_project_swarm_tree_recursive_kill_and_user_agent_e2e() {
     .await;
     assert!(
         ua_mig.status.success(),
-        "user-agent migrate failed: {}",
+        "agent migrate failed: {}",
         String::from_utf8_lossy(&ua_mig.stderr)
     );
     let ua_mig_json: Value = serde_json::from_slice(&ua_mig.stdout).unwrap();
-    assert_eq!(ua_mig_json["user_agent"]["epoch"], 2);
+    assert_eq!(ua_mig_json["lease_epoch"], 2);
 
-    // Stale epoch ask MUST fail closed with non-zero exit!
+    // Stale epoch send MUST fail closed with non-zero exit!
     let stale_ask = run_epsilon(
         &home,
         &sock,
-        &[
-            "user-agent",
-            "ask",
-            "--expected-epoch",
-            "1",
-            "Stale",
-            "question",
-        ],
+        &["send", "/", "--expected-epoch", "1", "Stale", "question"],
     )
     .await;
     assert!(
         !stale_ask.status.success(),
-        "stale epoch ask must fail closed"
+        "stale epoch send must fail closed"
     );
 
-    // Current epoch ask succeeds and prints the assistant reply.
+    // Current epoch send succeeds and prints the assistant reply.
     let ok_ask = run_epsilon(
         &home,
         &sock,
         &[
-            "user-agent",
-            "ask",
+            "send",
+            "/",
             "--expected-epoch",
             "2",
             "What",
@@ -486,7 +486,7 @@ async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
     );
     let bare_err = String::from_utf8_lossy(&bare.stderr);
     assert!(
-        bare_err.contains("epsilon doctor") && bare_err.contains("epsilon cos"),
+        bare_err.contains("epsilon doctor") && bare_err.contains("epsilon send /"),
         "expected actionable non-TTY hint, got: {bare_err}"
     );
 
@@ -691,12 +691,13 @@ async fn onboarding_init_doctor_non_tty_cos_and_project_add_update_e2e() {
         json!(["skills", "ops/skills"])
     );
 
-    // 7. `epsilon cos` primary command and `epsilon user-agent` alias both work identically!
-    let cos_status = run_epsilon(&home, &sock, &["cos", "status", "--json"]).await;
-    let ua_status = run_epsilon(&home, &sock, &["user-agent", "status", "--json"]).await;
-    assert!(cos_status.status.success());
-    assert!(ua_status.status.success());
-    assert_eq!(cos_status.stdout, ua_status.stdout);
+    // 7. Canonical `epsilon agent status` works cleanly and retired `cos`/`user-agent` fail closed.
+    let st = run_epsilon(&home, &sock, &["agent", "status", "--json"]).await;
+    assert!(st.status.success());
+    let retired_cos = run_epsilon(&home, &sock, &["cos", "status", "--json"]).await;
+    let retired_ua = run_epsilon(&home, &sock, &["user-agent", "status", "--json"]).await;
+    assert!(!retired_cos.status.success());
+    assert!(!retired_ua.status.success());
 
     let _ = daemon_child.kill().await;
     let _ = daemon_child.wait().await;

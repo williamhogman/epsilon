@@ -1199,7 +1199,7 @@ impl<F: WorkspaceFs + ?Sized> CosInstanceStore<F> {
         self.status().await?.ok_or_else(|| {
             if self.is_mesh_cos() {
                 CoreError::NotFound(
-                    "user agent is not initialized (run `epsilon user-agent init --server <id>`)"
+                    "user agent is not initialized (run `epsilon agent init --server <id>`)"
                         .to_owned(),
                 )
             } else {
@@ -2122,204 +2122,6 @@ impl<F: WorkspaceFs + ?Sized> CosRegistryStore<F> {
     }
 }
 
-/// Zero-break wrapper over [`CosInstanceStore`] for the singleton Mesh User Agent
-/// (`<home>/user-agent/meta.json`, `PR-02`, ADR 0014).
-pub struct UserAgentStore<F: WorkspaceFs + ?Sized> {
-    inner: CosInstanceStore<F>,
-}
-
-/// Alias emphasizing orchestration semantics alongside persistence.
-pub type UserAgentManager<F = dyn WorkspaceFs> = UserAgentStore<F>;
-
-impl<F: WorkspaceFs + ?Sized> Clone for UserAgentStore<F> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-        }
-    }
-}
-
-impl<F: WorkspaceFs + ?Sized> UserAgentStore<F> {
-    pub fn new(
-        home_dir: impl Into<String>,
-        fs: Arc<F>,
-        clock: Arc<dyn Clock>,
-        rng: Arc<dyn RngSource>,
-    ) -> Self {
-        Self {
-            inner: CosInstanceStore::mesh(home_dir, fs, clock, rng),
-        }
-    }
-
-    pub fn as_cos_store(&self) -> &CosInstanceStore<F> {
-        &self.inner
-    }
-
-    pub fn user_agent_dir(&self) -> String {
-        self.inner.cos_dir().to_owned()
-    }
-
-    pub fn meta_path(&self) -> String {
-        self.inner.meta_path()
-    }
-
-    pub fn session_path(&self) -> String {
-        self.inner.session_path()
-    }
-
-    pub fn backup_session_path(&self) -> String {
-        self.inner.backup_session_path()
-    }
-
-    pub fn fence_path(&self) -> String {
-        self.inner.fence_path()
-    }
-
-    pub fn pending_fence_path(&self) -> String {
-        self.inner.pending_fence_path()
-    }
-
-    pub fn scope_store_path(&self) -> String {
-        self.inner.scope_store_path()
-    }
-
-    pub async fn status(&self) -> CoreResult<Option<UserAgentRecord>> {
-        Ok(self.inner.status().await?.map(|r| r.to_user_agent_record()))
-    }
-
-    pub async fn require_record(&self) -> CoreResult<UserAgentRecord> {
-        Ok(self.inner.require_record().await?.to_user_agent_record())
-    }
-
-    pub async fn update_model(&self, model: ModelConfig) -> CoreResult<UserAgentRecord> {
-        Ok(self.inner.update_model(model).await?.to_user_agent_record())
-    }
-
-    pub async fn reconcile_model_from_session(&self) -> CoreResult<Option<UserAgentRecord>> {
-        Ok(self
-            .inner
-            .reconcile_model_from_session()
-            .await?
-            .map(|r| r.to_user_agent_record()))
-    }
-
-    pub async fn init_pinned(
-        &self,
-        server_id: impl Into<String>,
-        model: ModelConfig,
-    ) -> CoreResult<UserAgentRecord> {
-        let rec = self
-            .inner
-            .init_pinned_cos(
-                "Persistent User Agent",
-                server_id,
-                model,
-                CosBoundaryPolicy::Standard,
-                ReplicationScope::MeshWide,
-            )
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn assert_epoch(&self, expected_epoch: u64) -> CoreResult<UserAgentRecord> {
-        Ok(self
-            .inner
-            .assert_epoch(expected_epoch)
-            .await?
-            .to_user_agent_record())
-    }
-
-    pub async fn write_fenced_epoch_transition(
-        &self,
-        expected_epoch: u64,
-        next: UserAgentRecord,
-    ) -> CoreResult<UserAgentRecord> {
-        let current = self.inner.assert_epoch(expected_epoch).await?;
-        let merged = CosRecord {
-            session_id: next.session_id,
-            placement: next.placement,
-            epoch: next.epoch,
-            home_dir: next.home_dir,
-            model: next.model,
-            created_at_ms: next.created_at_ms,
-            updated_at_ms: next.updated_at_ms,
-            ..current
-        };
-        let rec = self
-            .inner
-            .write_fenced_epoch_transition(expected_epoch, merged)
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn migrate_home(
-        &self,
-        expected_epoch: u64,
-        new_server_id: impl Into<String>,
-    ) -> CoreResult<UserAgentRecord> {
-        let rec = self
-            .inner
-            .migrate_home(expected_epoch, new_server_id)
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn load_session_tree(&self) -> CoreResult<SessionTree> {
-        self.inner.load_session_tree().await
-    }
-
-    pub async fn append_entry_fenced(
-        &self,
-        expected_epoch: u64,
-        entry: SessionEntry,
-    ) -> CoreResult<UserAgentRecord> {
-        let rec = self
-            .inner
-            .append_entry_fenced(expected_epoch, entry)
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn apply_epoch_fence(
-        &mut self,
-        notice: &EpochFenceNotice,
-        local_peer: Option<&str>,
-        verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<UserAgentRecord> {
-        let rec = self
-            .inner
-            .apply_epoch_fence(notice, local_peer, verifier)
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn apply_epoch_fence_with_allowlist(
-        &mut self,
-        notice: &EpochFenceNotice,
-        local_peer: Option<&str>,
-        allowed_issuers: Option<&BTreeSet<String>>,
-        verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<UserAgentRecord> {
-        let rec = self
-            .inner
-            .apply_epoch_fence_with_allowlist(notice, local_peer, allowed_issuers, verifier)
-            .await?;
-        Ok(rec.to_user_agent_record())
-    }
-
-    pub async fn assert_active_home_writer(&self, local_server_id: &str) -> CoreResult<()> {
-        self.inner.assert_active_home_writer(local_server_id).await
-    }
-
-    pub async fn apply_backup_snapshot(
-        &mut self,
-        snapshot: &UserAgentBackupSnapshot,
-        verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<u64> {
-        self.inner.apply_backup_snapshot(snapshot, verifier).await
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2463,8 +2265,8 @@ mod tests {
         std::iter::repeat_n(byte_char, 64).collect()
     }
 
-    fn make_store(fs: Arc<FaultInjectingFs>) -> UserAgentStore<FaultInjectingFs> {
-        UserAgentStore::new(
+    fn make_store(fs: Arc<FaultInjectingFs>) -> CosInstanceStore<FaultInjectingFs> {
+        CosInstanceStore::mesh(
             "/home/test/.epsilon",
             fs,
             Arc::new(TestClock(std::sync::atomic::AtomicU64::new(1_000))),
@@ -2472,15 +2274,34 @@ mod tests {
         )
     }
 
+    async fn init_mesh_pinned(
+        store: &CosInstanceStore<FaultInjectingFs>,
+        server_id: impl Into<String>,
+        model: ModelConfig,
+    ) -> CoreResult<CosRecord> {
+        store
+            .init_pinned_cos(
+                "Persistent User Agent",
+                server_id,
+                model,
+                CosBoundaryPolicy::Standard,
+                ReplicationScope::MeshWide,
+            )
+            .await
+    }
+
     #[test]
     fn epoch_fence_fails_closed_for_non_64_hex_server_id_when_allowlist_is_none() {
         futures::executor::block_on(async {
             let fs = Arc::new(FaultInjectingFs::default());
             let mut store = make_store(Arc::clone(&fs));
-            let rec = store
-                .init_pinned("home-label-1", ModelConfig::new("gemini-3.1-pro-preview"))
-                .await
-                .expect("init with label server_id");
+            let rec = init_mesh_pinned(
+                &store,
+                "home-label-1",
+                ModelConfig::new("gemini-3.1-pro-preview"),
+            )
+            .await
+            .expect("init with label server_id");
 
             let peer_b = hex_peer('b');
             let rogue_key = hex_peer('f');
@@ -2575,10 +2396,13 @@ mod tests {
             let peer_c = hex_peer('c');
             let rogue = hex_peer('e');
 
-            let rec = store
-                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-3.1-pro-preview"))
-                .await
-                .expect("init with 64-hex peer_a");
+            let rec = init_mesh_pinned(
+                &store,
+                peer_a.clone(),
+                ModelConfig::new("gemini-3.1-pro-preview"),
+            )
+            .await
+            .expect("init with 64-hex peer_a");
 
             // Unrelated 64-hex rogue key fails closed.
             let rogue_notice = sign_epoch_fence(
@@ -2638,10 +2462,13 @@ mod tests {
             let peer_b = hex_peer('b');
             let signer_a = TestSigner(peer_a.clone());
 
-            let rec = store
-                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-3.1-pro-preview"))
-                .await
-                .expect("init pinned");
+            let rec = init_mesh_pinned(
+                &store,
+                peer_a.clone(),
+                ModelConfig::new("gemini-3.1-pro-preview"),
+            )
+            .await
+            .expect("init pinned");
             let orig_session = fs
                 .read_to_string(&store.session_path())
                 .await
@@ -3506,36 +3333,6 @@ mod tests {
                 .expect("whitespace-only title falls back cleanly without poisoning meta.json");
             let cold_rec = cold_gamma.status().await.unwrap().unwrap();
             assert_eq!(cold_rec.label, "gamma CoS");
-
-            // UserAgentStore::write_fenced_epoch_transition preserves CosRecord-only fields (`enabled`, `label`).
-            let fs_ua = Arc::new(FaultInjectingFs::default());
-            let ua_store = UserAgentStore::new(
-                "/home/ua/.epsilon",
-                fs_ua,
-                Arc::new(TestClock(std::sync::atomic::AtomicU64::new(6_000))),
-                Arc::new(TestRng(std::sync::atomic::AtomicU64::new(60))),
-            );
-            let ua_rec = ua_store
-                .init_pinned(peer_a.clone(), ModelConfig::new("gpt-5"))
-                .await
-                .unwrap();
-            ua_store.as_cos_store().set_enabled(false).await.unwrap();
-            let next_ua = UserAgentRecord {
-                epoch: 2,
-                placement: UserAgentPlacement::Pinned {
-                    server_id: peer_b.clone(),
-                },
-                updated_at_ms: 6_500,
-                ..ua_rec
-            };
-            ua_store
-                .write_fenced_epoch_transition(1, next_ua)
-                .await
-                .unwrap();
-            let preserved = ua_store.as_cos_store().status().await.unwrap().unwrap();
-            assert_eq!(preserved.epoch, 2);
-            assert!(!preserved.enabled);
-            assert_eq!(preserved.label, "Persistent User Agent");
         });
     }
 
@@ -3544,15 +3341,14 @@ mod tests {
         futures::executor::block_on(async {
             let fs = Arc::new(FaultInjectingFs::default());
             let store = make_store(fs.clone());
-            let init = store
-                .init_pinned("local", ModelConfig::new("gemini-4-neon"))
+            let init = init_mesh_pinned(&store, "local", ModelConfig::new("gemini-4-neon"))
                 .await
                 .unwrap();
             assert_eq!(init.epoch, 1);
             assert_eq!(init.model.model, "gemini-4-neon");
 
             // Preserve CosRecord-only fields (`enabled`) and `epoch` across `update_model`.
-            store.as_cos_store().set_enabled(false).await.unwrap();
+            store.set_enabled(false).await.unwrap();
             let mut switched = ModelConfig::new("gpt-6.3-astra");
             switched.thinking_level = epsilon_proto::ThinkingLevel::Max;
             switched.persistent_mode = true;
@@ -3563,7 +3359,7 @@ mod tests {
             );
             assert_eq!(updated.model, switched);
 
-            let cos_after = store.as_cos_store().status().await.unwrap().unwrap();
+            let cos_after = store.status().await.unwrap().unwrap();
             assert!(!cos_after.enabled, "CosRecord.enabled must be preserved");
             assert_eq!(cos_after.model, switched);
 
@@ -3621,10 +3417,13 @@ mod tests {
             let signer_a = TestSigner(peer_a.clone());
             let fs_home = Arc::new(FaultInjectingFs::default());
             let home_store = make_store(fs_home.clone());
-            let home_rec = home_store
-                .init_pinned(peer_a.clone(), ModelConfig::new("gemini-4-neon"))
-                .await
-                .unwrap();
+            let home_rec = init_mesh_pinned(
+                &home_store,
+                peer_a.clone(),
+                ModelConfig::new("gemini-4-neon"),
+            )
+            .await
+            .unwrap();
             let home_tree = home_store.load_session_tree().await.unwrap();
             let root_id = home_tree.head_id().cloned();
             home_store

@@ -34,7 +34,7 @@ async fn exchange(args: &[&str], result: Value) -> (Value, Output) {
         .arg(home.path())
         .arg("--sock")
         .arg(&socket)
-        .arg("session")
+        .arg("agent")
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -167,7 +167,7 @@ fn session_open_rejects_ambiguous_or_empty_pages_before_connecting() {
     ] {
         assert!(
             Cli::try_parse_from(
-                ["epsilon", "session", "open", "sess-demo"]
+                ["epsilon", "agent", "open", "sess-demo"]
                     .into_iter()
                     .chain(args.iter().copied())
             )
@@ -310,9 +310,9 @@ async fn cli_session_open_over_16mib_supports_summary_default_json_and_lossless_
         }
     };
 
-    // 1. Lightweight summary (`session open <id>`): succeeds without downloading transcript.
+    // 1. Lightweight summary (`agent open <id>`): succeeds without downloading transcript.
     let summary_stdout = run_cli(vec![
-        "session".to_owned(),
+        "agent".to_owned(),
         "open".to_owned(),
         sid.as_str().to_owned(),
     ])
@@ -326,9 +326,9 @@ async fn cli_session_open_over_16mib_supports_summary_default_json_and_lossless_
         )
     );
 
-    // 2. Default JSON (`session open <id> --json`): byte-bounded tail, no silent truncation.
+    // 2. Default JSON (`agent open <id> --json`): byte-bounded tail, no silent truncation.
     let default_json_stdout = run_cli(vec![
-        "session".to_owned(),
+        "agent".to_owned(),
         "open".to_owned(),
         sid.as_str().to_owned(),
         "--json".to_owned(),
@@ -365,7 +365,7 @@ async fn cli_session_open_over_16mib_supports_summary_default_json_and_lossless_
 
     loop {
         let mut args = vec![
-            "session".to_owned(),
+            "agent".to_owned(),
             "open".to_owned(),
             sid.as_str().to_owned(),
             "--tail-limit".to_owned(),

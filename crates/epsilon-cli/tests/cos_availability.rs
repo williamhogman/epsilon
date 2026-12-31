@@ -73,57 +73,35 @@ fn failure(output: Output) -> String {
 async fn missing_method_names_the_actual_call_and_scope_without_request_values() {
     for (args, method, scope) in [
         (
-            "cos status --project private-slug --json",
+            "agent status --project private-slug --json",
             "cos.status",
             "Project CoS",
         ),
-        ("user-agent status", "user_agent.status", "Global CoS"),
+        ("agent status", "user_agent.status", "Global CoS"),
         (
-            "user-agent digest --project private-slug --no-memory",
-            "cos.digest",
-            "Project CoS",
+            "agent list --include-disabled",
+            "cos.list",
+            "Global and Project CoS",
         ),
-        ("cos digest", "cos.digest", "the digest across Projects"),
-        ("cos list", "cos.list", "Global and Project CoS"),
         (
-            "cos init --project private-slug",
+            "agent init --project private-slug",
             "cos.enable",
             "Project CoS",
         ),
         (
-            "cos init --server private-server",
+            "agent init --server private-server",
             "user_agent.init",
             "Global CoS",
         ),
         (
-            "cos enable --project private-slug",
+            "agent enable --project private-slug",
             "cos.enable",
             "Project CoS",
         ),
         (
-            "cos disable --project private-slug",
+            "agent disable --project private-slug",
             "cos.disable",
             "Project CoS",
-        ),
-        (
-            "cos migrate --server private-server --expected-epoch 1 --project private-slug",
-            "cos.migrate",
-            "Project CoS",
-        ),
-        (
-            "cos migrate --server private-server --expected-epoch 1",
-            "user_agent.migrate",
-            "Global CoS",
-        ),
-        (
-            "cos ask --project private-slug private-prompt",
-            "cos.prompt",
-            "Project CoS",
-        ),
-        (
-            "user-agent ask private-prompt",
-            "user_agent.prompt",
-            "Global CoS",
         ),
     ] {
         let error = RpcError::new(RpcError::METHOD_NOT_FOUND, "no such operation")
@@ -150,7 +128,7 @@ async fn other_codes_and_unrelated_methods_keep_the_original_error() {
     ] {
         let stderr = failure(
             exchange(
-                "cos status --project alpha",
+                "agent status --project alpha",
                 "cos.status",
                 Err(RpcError::new(code, message)),
             )
@@ -165,8 +143,8 @@ async fn other_codes_and_unrelated_methods_keep_the_original_error() {
 
 #[tokio::test]
 async fn successful_digest_keeps_json_and_emits_no_hint() {
-    let reply = json!({"projects": [], "extra": "preserved"});
-    let output = exchange("cos digest --json", "cos.digest", Ok(reply.clone())).await;
+    let reply = json!({"target": "/", "total_nodes": 0, "nodes": [], "extra": "preserved"});
+    let output = exchange("digest --json", "agent.digest", Ok(reply.clone())).await;
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(

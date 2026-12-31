@@ -179,11 +179,11 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
     let state_c = Arc::clone(&state);
 
     tokio::task::spawn_blocking(move || {
-        // 1. `epsilon cos init --server local --json` initializes Global CoS.
+        // 1. `epsilon agent init --server local --json` initializes Root CoS (`/`).
         let init_val = run_cli_json(
             &home_c,
             &sock_c,
-            &["cos", "init", "--server", "local", "--json"],
+            &["agent", "init", "--server", "local", "--json"],
             &[],
         );
         let ua_sid = init_val["user_agent"]["session_id"]
@@ -191,12 +191,12 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
             .expect("ua session_id")
             .to_owned();
 
-        // 2. `epsilon cos enable --project alpha --json` enables Project CoS.
+        // 2. `epsilon agent enable --project alpha --json` enables Project CoS (`/alpha`).
         let en_val = run_cli_json(
             &home_c,
             &sock_c,
             &[
-                "cos",
+                "agent",
                 "enable",
                 "--project",
                 "alpha",
@@ -212,81 +212,69 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
             .to_owned();
         assert_eq!(en_val["cos"]["cos_id"], json!("cos.alpha"));
 
-        // 3. `epsilon cos list --json` & `epsilon cos status --project alpha --json`.
-        let list_val = run_cli_json(&home_c, &sock_c, &["cos", "list", "--json"], &[]);
-        let ids: Vec<&str> = list_val["cos_agents"]
+        // 3. `epsilon agent list --json` & `epsilon agent status --project alpha --json`.
+        let list_val = run_cli_json(&home_c, &sock_c, &["agent", "list", "--json"], &[]);
+        let ids: Vec<&str> = list_val["agents"]
             .as_array()
             .unwrap()
             .iter()
-            .filter_map(|c| c["cos_id"].as_str())
+            .filter_map(|c| c["agent_id"].as_str())
             .collect();
         assert!(ids.contains(&"user-agent"));
-        assert!(ids.contains(&"cos.alpha"));
+        assert!(ids.contains(&"cos/alpha"), "ids={ids:?}");
 
         let st_val = run_cli_json(
             &home_c,
             &sock_c,
-            &["cos", "status", "--project", "alpha", "--json"],
+            &["agent", "status", "--project", "alpha", "--json"],
             &[],
         );
         assert_eq!(st_val["cos_id"], json!("cos.alpha"));
         assert_eq!(st_val["initialized"], json!(true));
 
-        // 4. `epsilon cos digest --json`.
-        let dig_val = run_cli_json(&home_c, &sock_c, &["cos", "digest", "--json"], &[]);
-        assert_eq!(dig_val["projects"][0]["slug"], json!("alpha"));
-        assert_eq!(dig_val["projects"][0]["cos_enabled"], json!(true));
+        // 4. `epsilon digest --json`.
+        let dig_val = run_cli_json(&home_c, &sock_c, &["digest", "--json"], &[]);
+        assert!(
+            dig_val["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["project"] == json!("alpha")),
+            "expected alpha node in digest: {dig_val}"
+        );
 
-        // 5. `epsilon cos ask --project alpha --json` + `--no-wait`.
+        // 5. `epsilon send /alpha --json` + `--no-wait`.
         let ask_val = run_cli_json(
             &home_c,
             &sock_c,
-            &[
-                "cos",
-                "ask",
-                "--project",
-                "alpha",
-                "--json",
-                "Status",
-                "check",
-            ],
+            &["send", "/alpha", "--json", "Status", "check"],
             &[],
         );
-        assert_eq!(ask_val["cos_id"], json!("cos.alpha"));
-        assert_eq!(ask_val["project"], json!("alpha"));
+        assert_eq!(ask_val["path"], json!("/alpha"));
         assert_eq!(ask_val["status"], json!("completed"));
         assert_eq!(ask_val["reply"], json!("CLI CoS reply"));
-        assert!(ask_val["end_entry_id"].as_str().is_some());
 
         let queued_val = run_cli_json(
             &home_c,
             &sock_c,
-            &[
-                "cos",
-                "ask",
-                "--project",
-                "alpha",
-                "--no-wait",
-                "--json",
-                "Async brief",
-            ],
+            &["send", "/alpha", "--no-wait", "--json", "Async brief"],
             &[],
         );
         assert_eq!(queued_val["status"], json!("queued"));
 
-        // 6. Legacy `epsilon user-agent status --json` and `epsilon user-agent ask --json` (PR-02).
-        let legacy_st = run_cli_json(&home_c, &sock_c, &["user-agent", "status", "--json"], &[]);
-        assert_eq!(legacy_st["initialized"], json!(true));
-        let legacy_ask = run_cli_json(
+        // 6. Canonical `epsilon agent status --json` and `epsilon send / --json`.
+        let root_st = run_cli_json(&home_c, &sock_c, &["agent", "status", "--json"], &[]);
+        assert_eq!(root_st["initialized"], json!(true));
+        let root_ask = run_cli_json(
             &home_c,
             &sock_c,
-            &["user-agent", "ask", "--json", "hello", "legacy"],
+            &["send", "/", "--json", "hello", "root"],
             &[],
         );
-        assert_eq!(legacy_ask["reply"], json!("CLI CoS reply"));
+        assert_eq!(root_ask["reply"], json!("CLI CoS reply"));
 
         // 7. Auto-forwarding `$EPSILON_CALLER_TOKEN`:
-        // - Global CoS calling `epsilon cos ask --project alpha --json` succeeds with chained provenance!
+        // - Global CoS calling `epsilon send /alpha --json` succeeds downward!
         let global_tok = state_c.mint_caller_token(CallerIdentity {
             session_id: SessionId::from(ua_sid.as_str()),
             scope_id: ScopeId::from(USER_AGENT_SCOPE_ID),
@@ -297,21 +285,11 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
         let delegated_ask = run_cli_json(
             &home_c,
             &sock_c,
-            &[
-                "cos",
-                "ask",
-                "--project",
-                "alpha",
-                "--json",
-                "Cascaded brief",
-            ],
+            &["send", "/alpha", "--json", "Cascaded brief"],
             &[("EPSILON_CALLER_TOKEN", &global_tok)],
         );
         assert_eq!(delegated_ask["status"], json!("completed"));
-        assert_eq!(
-            delegated_ask["provenance_chain"],
-            json!("user->chief-of-staff")
-        );
+        assert_eq!(delegated_ask["reply"], json!("CLI CoS reply"));
 
         // - Global CoS trying to bypass `cos.alpha` via `epsilon board post` fails closed!
         let bypass_out = run_cli(
@@ -376,25 +354,25 @@ async fn cos_cli_lifecycle_ask_digest_triage_caller_token_and_legacy_user_agent(
             json!("Approve — all tests green.")
         );
 
-        // 8. `epsilon cos disable --project alpha --json` & `cos list --include-disabled --json`.
+        // 8. `epsilon agent disable --project alpha --json` & `agent list --include-disabled --json`.
         run_cli_json(
             &home_c,
             &sock_c,
-            &["cos", "disable", "--project", "alpha", "--json"],
+            &["agent", "disable", "--project", "alpha", "--json"],
             &[],
         );
-        let active_list = run_cli_json(&home_c, &sock_c, &["cos", "list", "--json"], &[]);
+        let active_list = run_cli_json(&home_c, &sock_c, &["agent", "list", "--json"], &[]);
         assert!(
-            !active_list["cos_agents"]
+            !active_list["agents"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|c| c["cos_id"] == json!("cos.alpha"))
+                .any(|c| c["agent_id"] == json!("cos/alpha"))
         );
         let all_list = run_cli_json(
             &home_c,
             &sock_c,
-            &["cos", "list", "--include-disabled", "--json"],
+            &["agent", "list", "--include-disabled", "--json"],
             &[],
         );
         assert!(

@@ -1048,7 +1048,7 @@ mod tests {
     use clap::Parser;
 
     use super::*;
-    use crate::commands::{Cli, Commands, SwarmCommands};
+    use crate::commands::{Cli, Commands};
 
     #[test]
     fn cli_parses_unified_o1_inbox_subcommands() {
@@ -1168,31 +1168,23 @@ mod tests {
 
         let c4 = Cli::try_parse_from([
             "epsilon",
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "worker-1",
             "--swarm",
             "sw-1",
             "--workspace",
             "worktree",
-            "--node",
+            "--on",
             "laptop",
         ])
-        .expect("swarm add --node");
+        .expect("spawn --on");
         match c4.command {
-            Some(Commands::Swarm(sw)) => match sw.command {
-                SwarmCommands::Add {
-                    name,
-                    node,
-                    node_selector,
-                    ..
-                } => {
-                    assert_eq!(name, "worker-1");
-                    assert_eq!(node.as_deref(), Some("laptop"));
-                    assert!(node_selector.is_none());
-                }
-                other => panic!("unexpected swarm subcommand: {other:?}"),
-            },
+            Some(Commands::Spawn(sp)) => {
+                assert_eq!(sp.name.as_deref(), Some("worker-1"));
+                assert_eq!(sp.pin.as_deref(), Some("laptop"));
+                assert!(sp.node_selector.is_none());
+            }
             other => panic!("unexpected: {other:?}"),
         }
     }

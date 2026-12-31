@@ -148,7 +148,7 @@ pub struct TrajectoryPrompt {
     /// Submission mode: "normal" (default) or "steer".
     #[serde(default)]
     pub mode: Option<String>,
-    /// If true, run `epsilon session compact` immediately after this turn completes.
+    /// If true, run `epsilon agent compact` immediately after this turn completes.
     #[serde(default)]
     pub compact_after: bool,
     /// If true, submit this prompt asynchronously with a short delay while previous turn runs.

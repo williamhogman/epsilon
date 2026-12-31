@@ -302,7 +302,7 @@ async fn solo_agent_spawn_skill_boot_isolated_inherit_none_fail_closed_and_swarm
         &sock,
         Some(repo.path()),
         &[
-            "swarm",
+            "agent",
             "create",
             "Control Swarm",
             "--id",

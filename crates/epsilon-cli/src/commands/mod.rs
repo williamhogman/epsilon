@@ -1,22 +1,23 @@
 //! Full CLI argument parser and command dispatcher for `epsilon` (ADRs 0003..0010, 0014, 0016, 0017).
 
+pub(crate) mod activity;
 mod args;
-
-mod board_v2;
-mod compute;
+pub(crate) mod board_v2;
+pub(crate) mod compute;
 pub mod coord;
 mod daemon;
 mod models;
+pub(crate) mod ops;
 pub mod pair;
 mod patch;
+mod project;
 mod release;
 pub mod service;
-mod session;
 mod setup;
 pub mod show;
-mod swarm;
 mod transfer;
 mod tui_web;
+pub(crate) mod wait;
 
 #[cfg(test)]
 mod tests_cli;
@@ -24,7 +25,7 @@ mod tests_cli;
 mod tests_runtime;
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 
 use epsilon_proto::{DirenvMode, SessionId, SwarmId};
@@ -33,10 +34,11 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 pub use self::args::*;
-pub use self::swarm::{
-    DEFAULT_SWARM_WAIT_TIMEOUT_MS, SwarmWaitMemberStatus, SwarmWaitResult, await_swarm_members,
-    format_swarm_tree, format_swarm_wait_result,
+pub use self::wait::{
+    DEFAULT_SWARM_WAIT_TIMEOUT_MS, SwarmWaitMemberStatus, SwarmWaitResult, WaitArgs,
+    await_swarm_members, format_swarm_wait_result,
 };
+pub use crate::agent::format_swarm_tree;
 pub use crate::connect::{
     ENV_EPSILON_AGENT, ENV_EPSILON_DIRENV, ENV_EPSILON_IROH_PORT, ENV_EPSILON_IROH_RELAY,
     ENV_EPSILON_NODE, ENV_EPSILON_SESSION, ENV_EPSILON_SWARM,
@@ -47,17 +49,18 @@ use self::compute::run_compute_command;
 use self::coord::run_coord_command;
 use self::daemon::run_daemon_command;
 use self::models::run_models_command;
+use self::ops::{run_mcp_command, run_schedule_command, run_task_command};
 use self::pair::run_pair_command;
 use self::patch::run_patch_command;
+use self::project::run_project_command;
 use self::release::run_release_command;
-use self::session::{run_mcp_command, run_schedule_command, run_session_command, run_task_command};
 use self::setup::{run_doctor_command, run_init_command, run_setup_command};
 use self::show::{run_artifact_command, run_show_command};
-use self::swarm::{run_project_command, run_swarm_command, run_user_agent_command};
 use self::transfer::{run_cp_command, run_git_sync_command};
 use self::tui_web::{
     run_attach_command, run_prompt_command, run_ssh_tui_command, run_tui_command, run_web_command,
 };
+use self::wait::run_wait_command;
 use crate::connect::{ConnectError, DaemonEndpoints};
 use crate::patch::PatchError;
 use crate::read::ReadError;
@@ -310,34 +313,15 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
             let conn = transport.connect().await?;
             crate::agent::run_digest_command(conn.client(), args, json_out).await
         }
+        Some(Commands::Wait(args)) => {
+            let conn = transport.connect().await?;
+            run_wait_command(conn.client(), args, json_out).await
+        }
         Some(Commands::Agent(args)) => {
-            let conn = transport.connect().await?;
-            crate::agent::run_agent_command(conn.client(), conn.is_remote(), args, json_out).await
-        }
-        Some(Commands::Session(args)) => {
-            let conn = transport.connect().await?;
-            let res = run_session_command(conn.client(), args, json_out).await;
-            if res.is_ok() {
-                emit_deprecated_alias_note(
-                    "session",
-                    "epsilon agent {list,get,branches,compact}",
-                    json_out,
-                );
-            }
-            res
-        }
-        Some(Commands::Project(ProjectArgs {
-            command: ProjectCommands::Init(init_args),
-        })) => run_init_command(&endpoints, autostart, init_args, json_out).await,
-        Some(Commands::Project(args)) => {
-            let conn = transport.connect().await?;
-            run_project_command(conn.client(), conn.is_remote(), args, json_out).await
-        }
-        Some(Commands::Swarm(args)) => {
             if transport.is_remote_target()
                 && matches!(
                     args.command,
-                    SwarmCommands::Create {
+                    crate::agent::AgentCommands::Create {
                         repo: None,
                         project: None,
                         ..
@@ -345,32 +329,19 @@ pub async fn run_cli(cli: Cli) -> CliResult<()> {
                 )
             {
                 return Err(CliError::Usage(
-                    "remote `swarm create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
+                    "remote `agent create` requires an explicit remote `--repo <path>` (or `--project <slug>`)"
                         .to_owned(),
                 ));
             }
             let conn = transport.connect().await?;
-            let res = run_swarm_command(conn.client(), conn.is_remote(), args, json_out).await;
-            if res.is_ok() {
-                emit_deprecated_alias_note(
-                    "swarm",
-                    "epsilon tree | epsilon spawn --parent | epsilon send",
-                    json_out,
-                );
-            }
-            res
+            crate::agent::run_agent_command(conn.client(), conn.is_remote(), args, json_out).await
         }
-        Some(Commands::UserAgent(args)) => {
+        Some(Commands::Project(ProjectArgs {
+            command: ProjectCommands::Init(init_args),
+        })) => run_init_command(&endpoints, autostart, init_args, json_out).await,
+        Some(Commands::Project(args)) => {
             let conn = transport.connect().await?;
-            let res = run_user_agent_command(conn.client(), args, json_out).await;
-            if res.is_ok() {
-                emit_deprecated_alias_note(
-                    "cos",
-                    "epsilon send / | epsilon digest | epsilon agent",
-                    json_out,
-                );
-            }
-            res
+            run_project_command(conn.client(), conn.is_remote(), args, json_out).await
         }
         Some(Commands::Board(args)) => {
             let conn = transport.connect().await?;
@@ -649,7 +620,7 @@ pub fn parse_duration_ms(raw: &str) -> CliResult<u64> {
     Ok(total_ms)
 }
 
-fn bool_toggle_pair(enable: bool, disable: bool) -> Option<bool> {
+pub(crate) fn bool_toggle_pair(enable: bool, disable: bool) -> Option<bool> {
     if enable {
         Some(true)
     } else if disable {
@@ -663,7 +634,7 @@ fn bool_toggle_pair(enable: bool, disable: bool) -> Option<bool> {
 // Shared CLI helpers
 // -----------------------------------------------------------------------------
 
-fn resolve_local_workspace(path: Option<&Path>) -> CliResult<String> {
+pub(crate) fn resolve_local_workspace(path: Option<&Path>) -> CliResult<String> {
     let candidate = match path {
         Some(p) if p.is_absolute() => p.to_path_buf(),
         Some(p) => std::env::current_dir()?.join(p),
@@ -698,7 +669,7 @@ pub(crate) fn resolve_swarm_id(cli_swarm: Option<String>) -> CliResult<SwarmId> 
         })
 }
 
-fn resolve_session_id(cli_session: Option<String>) -> CliResult<SessionId> {
+pub(crate) fn resolve_session_id(cli_session: Option<String>) -> CliResult<SessionId> {
     cli_session
         .or_else(|| non_empty_env_string(ENV_EPSILON_SESSION))
         .map(SessionId::from)
@@ -731,7 +702,7 @@ pub(crate) fn resolve_requester_for_swarm(
     epsilon_core::COORDINATOR_NAME.to_owned()
 }
 
-fn resolve_requester(cli_requester: Option<String>, target_swarm: &SwarmId) -> String {
+pub(crate) fn resolve_requester(cli_requester: Option<String>, target_swarm: &SwarmId) -> String {
     resolve_requester_for_swarm(
         cli_requester,
         target_swarm,
@@ -899,11 +870,10 @@ pub(crate) fn non_empty_env_string(var: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Environment variable suppressing deprecation notices for compatibility aliases (`cos`, `swarm`,
-/// `session`).
+/// Environment variable suppressing deprecation notices for hidden compatibility aliases.
 pub const ENV_EPSILON_SUPPRESS_DEPRECATION: &str = "EPSILON_SUPPRESS_DEPRECATION";
 
-/// Format a bounded deprecation notice for compatibility aliases (`[D88]`, ADR 0028).
+/// Format a bounded deprecation notice for compatibility aliases.
 pub(crate) fn format_deprecated_alias_note(old_cmd: &str, replacement: &str) -> String {
     format!(
         "note: `epsilon {old_cmd}` is a compatibility alias; prefer `{replacement}` (set {ENV_EPSILON_SUPPRESS_DEPRECATION}=1 to silence)"
@@ -913,6 +883,7 @@ pub(crate) fn format_deprecated_alias_note(old_cmd: &str, replacement: &str) -> 
 /// Emit a single concise deprecation line to `stderr` when running a compatibility alias in human
 /// mode (suppressed under `--json` or when `EPSILON_SUPPRESS_DEPRECATION` is set).
 pub(crate) fn emit_deprecated_alias_note(old_cmd: &str, replacement: &str, json_out: bool) {
+    use std::io::Write as _;
     if json_out || std::env::var_os(ENV_EPSILON_SUPPRESS_DEPRECATION).is_some() {
         return;
     }

@@ -10,8 +10,9 @@ use super::daemon::{
     build_upgrade_worker_args, format_revive_prompt, format_utc_timestamp,
     is_synchronous_self_daemon_target_from, resolve_revive_session_from,
 };
-use super::session::format_task_command_preview;
+use super::ops::format_task_command_preview;
 use super::*;
+use crate::agent::AgentCommands;
 
 #[test]
 fn daemon_cli_parses_foreground_and_stop_subcommand() {
@@ -411,7 +412,7 @@ fn server_tool_cli_flags_and_subcommands_parse_cleanly() {
     assert!(
         Cli::try_parse_from([
             "epsilon",
-            "session",
+            "agent",
             "tools",
             "--session",
             "sess-1",
@@ -763,12 +764,12 @@ fn schedule_cancel_remains_distinct_from_task_kill() {
 }
 
 #[test]
-fn swarm_add_rejects_conflicting_persistence_flags() {
-    for (command, first, second) in [
-        ("add", "--persistent", "--no-persistent"),
-        ("spawn", "--no-persistent", "--persistent"),
+fn spawn_rejects_conflicting_persistence_flags() {
+    for (first, second) in [
+        ("--persistent", "--no-persistent"),
+        ("--no-persistent", "--persistent"),
     ] {
-        let err = parse_cli_from(["epsilon", "swarm", command, "worker", first, second])
+        let err = parse_cli_from(["epsilon", "spawn", "--name", "worker", first, second])
             .expect_err("conflicting persistence flags");
         assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
@@ -780,22 +781,16 @@ async fn swarm_add_forwards_only_explicit_persistent_mode() {
     use epsilon_proto::{RpcRequest, RpcResponse, ServerFrame};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    let cases: [(&str, &[&str], Value); _] = [
-        ("add", &[], json!({})),
-        ("add", &["--persistent"], json!({"persistent_mode": true})),
+    let cases: [(&[&str], Value); _] = [
+        (&[], json!({})),
+        (&["--persistent"], json!({"persistent_mode": true})),
+        (&["--no-persistent"], json!({"persistent_mode": false})),
+        (&["--ephemeral"], json!({"ephemeral": true})),
         (
-            "add",
-            &["--no-persistent"],
-            json!({"persistent_mode": false}),
-        ),
-        ("add", &["--ephemeral"], json!({"ephemeral": true})),
-        (
-            "spawn",
             &["--ephemeral", "--no-persistent"],
             json!({"ephemeral": true, "persistent_mode": false}),
         ),
         (
-            "add",
             &[
                 "--no-persistent",
                 "--model=gemini-4-neon",
@@ -808,19 +803,18 @@ async fn swarm_add_forwards_only_explicit_persistent_mode() {
             }),
         ),
     ];
-    for (command, flags, mut expected) in cases {
+    for (flags, mut expected) in cases {
         let prefix = [
             "epsilon",
-            "swarm",
-            command,
-            "worker",
+            "spawn",
+            "--name=worker",
             "--swarm=sw-1",
             "--requester=coordinator",
             "--workspace=worktree",
         ];
         let cli = parse_cli_from(prefix.into_iter().chain(flags.iter().copied())).unwrap();
-        let Some(Commands::Swarm(args)) = cli.command else {
-            panic!("expected swarm command");
+        let Some(Commands::Spawn(args)) = cli.command else {
+            panic!("expected spawn command");
         };
         expected["swarm_id"] = json!("sw-1");
         expected["requester"] = json!("coordinator");
@@ -832,14 +826,14 @@ async fn swarm_add_forwards_only_explicit_persistent_mode() {
         let (reader, writer) = tokio::io::split(client);
         let rpc = RpcClient::connect_io(reader, writer);
         let (result, ()) = tokio::join!(
-            async move { run_swarm_command(&rpc, false, args, false).await },
+            async move { crate::agent::run_spawn_command(&rpc, false, args, false).await },
             async move {
                 let (reader, mut writer) = tokio::io::split(server);
                 let mut lines = BufReader::new(reader).lines();
                 let line = lines.next_line().await.unwrap().expect("missing request");
                 let request: RpcRequest = serde_json::from_str(&line).unwrap();
                 assert_eq!(request.method, "swarm.add");
-                assert_eq!(request.params, expected, "{command} {flags:?}");
+                assert_eq!(request.params, expected, "{flags:?}");
                 let reply = RpcResponse::ok(request.id, json!({"members": []}));
                 let mut wire = serde_json::to_vec(&ServerFrame::response(reply)).unwrap();
                 wire.push(b'\n');
@@ -874,32 +868,29 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
         other => panic!("expected Ssh, got {other:?}"),
     }
 
-    let sw_create = Cli::try_parse_from(["epsilon", "swarm", "create", "My Swarm", "--persistent"])
-        .expect("parse swarm create --persistent");
+    let sw_create = Cli::try_parse_from(["epsilon", "agent", "create", "My Swarm", "--persistent"])
+        .expect("parse agent create --persistent");
     match sw_create.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Create { persistent, .. } => assert!(persistent),
-            other => panic!("expected SwarmCommands::Create, got {other:?}"),
+        Some(Commands::Agent(args)) => match args.command {
+            AgentCommands::Create { persistent, .. } => assert!(persistent),
+            other => panic!("expected AgentCommands::Create, got {other:?}"),
         },
-        other => panic!("expected Swarm, got {other:?}"),
+        other => panic!("expected Agent, got {other:?}"),
     }
 
-    let sw_add = Cli::try_parse_from(["epsilon", "swarm", "add", "worker-1", "--persistent"])
-        .expect("parse swarm add --persistent");
+    let sw_add = Cli::try_parse_from(["epsilon", "spawn", "--name", "worker-1", "--persistent"])
+        .expect("parse spawn --persistent");
     match sw_add.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Add { persistent, .. } => assert!(persistent),
-            other => panic!("expected SwarmCommands::Add, got {other:?}"),
-        },
-        other => panic!("expected Swarm, got {other:?}"),
+        Some(Commands::Spawn(args)) => assert!(args.persistent),
+        other => panic!("expected Spawn, got {other:?}"),
     }
 
     let sw_model_on =
-        Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--persistent"])
-            .expect("parse swarm model --persistent");
+        Cli::try_parse_from(["epsilon", "agent", "model", "worker-1", "--persistent"])
+            .expect("parse agent model --persistent");
     match sw_model_on.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Model {
+        Some(Commands::Agent(args)) => match args.command {
+            AgentCommands::Model {
                 persistent,
                 no_persistent,
                 ..
@@ -907,17 +898,17 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
                 assert!(persistent);
                 assert!(!no_persistent);
             }
-            other => panic!("expected SwarmCommands::Model, got {other:?}"),
+            other => panic!("expected AgentCommands::Model, got {other:?}"),
         },
-        other => panic!("expected Swarm, got {other:?}"),
+        other => panic!("expected Agent, got {other:?}"),
     }
 
     let sw_model_off =
-        Cli::try_parse_from(["epsilon", "swarm", "model", "worker-1", "--no-persistent"])
-            .expect("parse swarm model --no-persistent");
+        Cli::try_parse_from(["epsilon", "agent", "model", "worker-1", "--no-persistent"])
+            .expect("parse agent model --no-persistent");
     match sw_model_off.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Model {
+        Some(Commands::Agent(args)) => match args.command {
+            AgentCommands::Model {
                 persistent,
                 no_persistent,
                 ..
@@ -925,16 +916,16 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
                 assert!(!persistent);
                 assert!(no_persistent);
             }
-            other => panic!("expected SwarmCommands::Model, got {other:?}"),
+            other => panic!("expected AgentCommands::Model, got {other:?}"),
         },
-        other => panic!("expected Swarm, got {other:?}"),
+        other => panic!("expected Agent, got {other:?}"),
     }
 
     // Conflicting `--persistent` and `--no-persistent` fail closed.
     assert!(
         Cli::try_parse_from([
             "epsilon",
-            "swarm",
+            "agent",
             "model",
             "worker-1",
             "--persistent",
@@ -945,7 +936,7 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
     assert!(
         Cli::try_parse_from([
             "epsilon",
-            "session",
+            "agent",
             "tools",
             "--session",
             "sess-1",
@@ -957,16 +948,16 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
 
     let sess_tools = Cli::try_parse_from([
         "epsilon",
-        "session",
+        "agent",
         "tools",
         "--session",
         "sess-1",
         "--no-persistent",
     ])
-    .expect("parse session tools --no-persistent");
+    .expect("parse agent tools --no-persistent");
     match sess_tools.command {
-        Some(Commands::Session(args)) => match args.command {
-            SessionCommands::Tools {
+        Some(Commands::Agent(args)) => match args.command {
+            AgentCommands::Tools {
                 persistent,
                 no_persistent,
                 ..
@@ -974,9 +965,9 @@ fn persistent_flag_parses_across_all_session_and_swarm_commands() {
                 assert!(!persistent);
                 assert!(no_persistent);
             }
-            other => panic!("expected SessionCommands::Tools, got {other:?}"),
+            other => panic!("expected AgentCommands::Tools, got {other:?}"),
         },
-        other => panic!("expected Session, got {other:?}"),
+        other => panic!("expected Agent, got {other:?}"),
     }
 }
 #[test]
@@ -1008,19 +999,17 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
         })) if slug == "my-proj"
     ));
 
-    let cli_tree = parse_cli_from(["epsilon", "swarm", "tree", "--swarm", "sw-1", "--json"])
-        .expect("swarm tree parses");
+    let cli_tree =
+        parse_cli_from(["epsilon", "tree", "--swarm", "sw-1", "--json"]).expect("tree parses");
     assert!(cli_tree.json);
     assert!(matches!(
         cli_tree.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Tree { swarm: Some(ref s) },
-        })) if s == "sw-1"
+        Some(Commands::Tree(ref args)) if args.swarm.as_deref() == Some("sw-1")
     ));
 
     let cli_kill = parse_cli_from([
         "epsilon",
-        "swarm",
+        "agent",
         "kill",
         "worker-a",
         "--swarm",
@@ -1028,81 +1017,69 @@ fn parse_wave2_project_swarm_and_user_agent_cli_commands() {
         "--recursive",
         "--force",
     ])
-    .expect("swarm kill --recursive parses");
+    .expect("agent kill --recursive parses");
     assert!(matches!(
         cli_kill.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Kill {
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::Kill {
                 recursive: true,
                 force: true,
                 salvage: false,
                 ..
             },
-            ..
         }))
     ));
 
     let cli_kill_salvage = parse_cli_from([
         "epsilon",
-        "swarm",
+        "agent",
         "kill",
         "worker-a",
         "--swarm",
         "sw-1",
         "--salvage",
     ])
-    .expect("swarm kill --salvage parses");
+    .expect("agent kill --salvage parses");
     assert!(matches!(
         cli_kill_salvage.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Kill {
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::Kill {
                 salvage: true,
                 force: false,
                 recursive: false,
                 ..
             },
-            ..
         }))
     ));
 
     let cli_ua = parse_cli_from([
         "epsilon",
-        "user-agent",
+        "agent",
         "migrate",
-        "--server",
+        "/",
+        "--pin",
         "box-2",
         "--expected-epoch",
         "3",
     ])
-    .expect("user-agent migrate parses");
+    .expect("agent migrate parses");
     assert!(matches!(
         cli_ua.command,
-        Some(Commands::UserAgent(UserAgentArgs {
-            command: UserAgentCommands::Migrate {
-                project: None,
-                ref server,
-                expected_epoch: 3,
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::Migrate {
+                ref target,
+                ref pin,
+                expected_epoch: Some(3),
             },
-            ..
-        })) if server == "box-2"
+        })) if target == "/" && pin == "box-2"
     ));
 
-    let cli_ask = parse_cli_from([
-        "epsilon",
-        "user-agent",
-        "ask",
-        "How",
-        "are",
-        "all",
-        "projects?",
-    ])
-    .expect("user-agent ask parses");
+    let cli_ask = parse_cli_from(["epsilon", "send", "/", "How", "are", "all", "projects?"])
+        .expect("send / parses");
     assert!(matches!(
         cli_ask.command,
-        Some(Commands::UserAgent(UserAgentArgs {
-            command: UserAgentCommands::Ask { ref prompt, .. },
-            ..
-        })) if prompt == &["How", "are", "all", "projects?"]
+        Some(Commands::Send(ref args))
+            if args.target == "/" && args.message == ["How", "are", "all", "projects?"]
     ));
 }
 #[test]
@@ -1203,51 +1180,49 @@ fn swarm_create_prompt_flags_and_top_level_swarm_tui_attach_parse_cleanly() {
 
     let with_prompt = parse_cli_from([
         "epsilon",
-        "swarm",
+        "agent",
         "create",
         "Demo Swarm",
         "--prompt",
         "Audit the test suite",
     ])
-    .expect("swarm create --prompt parses");
+    .expect("agent create --prompt parses");
     assert!(matches!(
         with_prompt.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Create {
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::Create {
                 ref title,
                 prompt: Some(ref p),
                 prompt_file: None,
                 ..
             },
-            ..
         })) if title == "Demo Swarm" && p == "Audit the test suite"
     ));
 
     let with_file = parse_cli_from([
         "epsilon",
-        "swarm",
+        "agent",
         "create",
         "Demo Swarm",
         "--prompt-file",
         "/tmp/task.md",
     ])
-    .expect("swarm create --prompt-file parses");
+    .expect("agent create --prompt-file parses");
     assert!(matches!(
         with_file.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Create {
+        Some(Commands::Agent(crate::agent::AgentArgs {
+            command: AgentCommands::Create {
                 prompt: None,
                 prompt_file: Some(ref f),
                 ..
             },
-            ..
         })) if f == "/tmp/task.md"
     ));
 
     assert!(
         parse_cli_from([
             "epsilon",
-            "swarm",
+            "agent",
             "create",
             "Demo Swarm",
             "--prompt",
@@ -1289,8 +1264,8 @@ fn swarm_create_prompt_flags_and_top_level_swarm_tui_attach_parse_cleanly() {
     );
 
     // Subcommand --swarm flags must remain unaffected by non-global root --swarm.
-    let sub_status = parse_cli_from(["epsilon", "swarm", "status", "--swarm", "sw-demo"])
-        .expect("swarm status --swarm parses");
+    let sub_status = parse_cli_from(["epsilon", "agent", "status", "--swarm", "sw-demo"])
+        .expect("agent status --swarm parses");
     assert!(sub_status.swarm.is_none());
     let sub_post = parse_cli_from(["epsilon", "board", "post", "--swarm", "sw-demo", "hi"])
         .expect("board post --swarm parses");
@@ -1299,7 +1274,7 @@ fn swarm_create_prompt_flags_and_top_level_swarm_tui_attach_parse_cleanly() {
 
 #[test]
 fn resolve_initial_swarm_prompt_validates_inline_file_and_empty_inputs() {
-    use super::swarm::resolve_initial_swarm_prompt;
+    use crate::agent::resolve_initial_swarm_prompt;
 
     assert_eq!(resolve_initial_swarm_prompt(None, None).unwrap(), None);
     assert_eq!(
@@ -1644,37 +1619,31 @@ fn parses_daemon_status_and_hidden_swarm_aliases() {
     }
 
     for alias in ["rm", "remove", "retire"] {
-        let kill_cli = parse_cli_from(["epsilon", "swarm", alias, "worker-1"])
-            .unwrap_or_else(|e| panic!("swarm {alias} failed: {e}"));
+        let kill_cli = parse_cli_from(["epsilon", "agent", alias, "worker-1"])
+            .unwrap_or_else(|e| panic!("agent {alias} failed: {e}"));
         match kill_cli.command {
-            Some(Commands::Swarm(SwarmArgs {
-                command: SwarmCommands::Kill { name, .. },
-                ..
-            })) => assert_eq!(name, "worker-1"),
-            other => panic!("unexpected parse for swarm {alias}: {other:?}"),
+            Some(Commands::Agent(crate::agent::AgentArgs {
+                command: AgentCommands::Kill { target, .. },
+            })) => assert_eq!(target, "worker-1"),
+            other => panic!("unexpected parse for agent {alias}: {other:?}"),
         }
     }
 
     let spawn_cli = parse_cli_from([
         "epsilon",
-        "swarm",
         "spawn",
+        "--name",
         "maker-1",
         "--workspace",
         "worktree",
     ])
-    .expect("swarm spawn");
+    .expect("spawn");
     match spawn_cli.command {
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Add {
-                name, workspace, ..
-            },
-            ..
-        })) => {
-            assert_eq!(name, "maker-1");
-            assert_eq!(workspace, CliWorkspaceMode::Worktree);
+        Some(Commands::Spawn(sp)) => {
+            assert_eq!(sp.name.as_deref(), Some("maker-1"));
+            assert_eq!(sp.workspace, Some(CliWorkspaceMode::Worktree));
         }
-        other => panic!("unexpected parse for swarm spawn: {other:?}"),
+        other => panic!("unexpected parse for spawn: {other:?}"),
     }
 
     let rendered = super::daemon::format_daemon_status_human(&serde_json::json!({
@@ -1782,13 +1751,11 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
 
     // 2. Global `--node` resolves cleanly to `IrohMesh` across BOTH read AND mutating commands (ADR 0024).
     for argv in [
-        &["epsilon", "--node", "gpu", "swarm", "list"][..],
+        &["epsilon", "--node", "gpu", "agent", "list"][..],
         &[
-            "epsilon", "--node", "gpu", "swarm", "status", "--swarm", "sw-1",
+            "epsilon", "--node", "gpu", "agent", "status", "--swarm", "sw-1",
         ][..],
-        &[
-            "epsilon", "--node", "gpu", "swarm", "tree", "--swarm", "sw-1",
-        ][..],
+        &["epsilon", "--node", "gpu", "tree", "--swarm", "sw-1"][..],
         &[
             "epsilon", "--node", "gpu", "board", "tail", "--swarm", "sw-1",
         ][..],
@@ -1833,15 +1800,15 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
         &[
             "epsilon", "--node", "gpu", "card", "cancel", "op-1", "--swarm", "sw-1",
         ][..],
-        &["epsilon", "--node", "gpu", "swarm", "create", "Demo"][..],
+        &["epsilon", "--node", "gpu", "agent", "create", "Demo"][..],
         &[
-            "epsilon", "--node", "gpu", "swarm", "kill", "worker-1", "--swarm", "sw-1",
+            "epsilon", "--node", "gpu", "agent", "kill", "worker-1", "--swarm", "sw-1",
         ][..],
         &[
             "epsilon",
             "--node",
             "gpu",
-            "swarm",
+            "agent",
             "model",
             "worker-1",
             "gemini-3.1-pro-preview",
@@ -1849,11 +1816,11 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
             "sw-1",
         ][..],
         &[
-            "epsilon", "--node", "gpu", "swarm", "add", "worker-1", "--swarm", "sw-1",
+            "epsilon", "--node", "gpu", "spawn", "--name", "worker-1", "--swarm", "sw-1",
         ][..],
         &["epsilon", "--node", "gpu", "tui"][..],
         &["epsilon", "--node", "gpu", "web"][..],
-        &["epsilon", "--node", "gpu", "user-agent", "status"][..],
+        &["epsilon", "--node", "gpu", "agent", "status"][..],
     ] {
         let cli = parse_cli_from(argv.iter().copied()).expect("command with --node");
         assert_eq!(cli.node.as_deref(), Some("gpu"), "argv={argv:?}");
@@ -1895,54 +1862,19 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
         .expect("parses before validation");
     assert!(DaemonTransport::resolve_from(&local_conflict, None, ep.clone(), true).is_err());
 
-    // 4. `swarm add` worker placement works via `--on`, `--placement`, AND legacy `--node`
+    // 4. `spawn` worker placement works via `--on` and `--placement`
     //    WITHOUT clobbering global `--node`!
-    let add_legacy = parse_cli_from([
-        "epsilon",
-        "swarm",
-        "add",
-        "--node",
-        "gpu-box",
-        "worker-1",
-        "--swarm",
-        "sw-1",
-        "--workspace",
-        "worktree",
-    ])
-    .expect("swarm add --node");
-    assert!(
-        add_legacy.node.is_none(),
-        "swarm add --node must bind to SwarmCommands::Add.node, not global Cli.node"
-    );
-    match add_legacy.command {
-        Some(Commands::Swarm(SwarmArgs {
-            command:
-                SwarmCommands::Add {
-                    name,
-                    node,
-                    node_selector,
-                    ..
-                },
-            ..
-        })) => {
-            assert_eq!(name, "worker-1");
-            assert_eq!(node.as_deref(), Some("gpu-box"));
-            assert!(node_selector.is_none());
-        }
-        other => panic!("unexpected swarm add parse: {other:?}"),
-    }
-
     for both_argv in [
         &[
-            "epsilon", "--node", "orcrist", "swarm", "add", "w1", "--swarm", "s1", "--on",
+            "epsilon", "--node", "orcrist", "spawn", "--name", "w1", "--swarm", "s1", "--on",
             "gpu-box",
         ][..],
         &[
             "epsilon",
             "--node",
             "orcrist",
-            "swarm",
-            "add",
+            "spawn",
+            "--name",
             "w1",
             "--swarm",
             "s1",
@@ -1957,13 +1889,10 @@ fn parses_status_global_node_mesh_first_routing_and_delegated_by_flags() {
             "global --node must be preserved for {both_argv:?}"
         );
         match parsed.command {
-            Some(Commands::Swarm(SwarmArgs {
-                command: SwarmCommands::Add { name, node, .. },
-                ..
-            })) => {
-                assert_eq!(name, "w1");
+            Some(Commands::Spawn(sp)) => {
+                assert_eq!(sp.name.as_deref(), Some("w1"));
                 assert_eq!(
-                    node.as_deref(),
+                    sp.pin.as_deref(),
                     Some("gpu-box"),
                     "worker placement must be preserved for {both_argv:?}"
                 );
@@ -2198,27 +2127,20 @@ fn parses_agent_spawn_with_skills_five_workspace_modes_and_pin() {
         assert!(build_agent_spawn_params(&spawn).is_err());
     }
 
-    // PR-02 compatibility: `swarm spawn --workspace isolated|none` also parses cleanly.
     let sw = parse_cli_from([
         "epsilon",
-        "swarm",
         "spawn",
+        "--name",
         "reflector",
         "--swarm",
         "sw-1",
         "--workspace",
         "isolated",
     ])
-    .expect("swarm spawn --workspace isolated");
+    .expect("spawn --workspace isolated");
     assert!(matches!(
         sw.command,
-        Some(Commands::Swarm(SwarmArgs {
-            command: SwarmCommands::Add {
-                workspace: CliWorkspaceMode::Isolated,
-                ..
-            },
-            ..
-        }))
+        Some(Commands::Spawn(ref sp)) if sp.workspace == Some(CliWorkspaceMode::Isolated)
     ));
 }
 
@@ -2386,7 +2308,7 @@ fn mesh_first_transport_allows_mutating_commands_enforces_policy_d68_and_env_pre
             "epsilon",
             "--node",
             "gpu",
-            "session",
+            "agent",
             "compact",
             "--session",
             "s1",
@@ -2395,7 +2317,7 @@ fn mesh_first_transport_allows_mutating_commands_enforces_policy_d68_and_env_pre
             "epsilon",
             "--node",
             "gpu",
-            "session",
+            "agent",
             "tools",
             "--session",
             "s1",
@@ -2447,14 +2369,14 @@ fn mesh_first_transport_allows_mutating_commands_enforces_policy_d68_and_env_pre
 
     // 3. `--local` and `--ssh` both cleanly override `$EPSILON_NODE`.
     let local_override =
-        parse_cli_from(["epsilon", "--local", "swarm", "list"]).expect("parse --local");
+        parse_cli_from(["epsilon", "--local", "agent", "list"]).expect("parse --local");
     assert!(matches!(
         DaemonTransport::resolve_from(&local_override, Some("orcrist"), ep.clone(), true).unwrap(),
         DaemonTransport::LocalSocket { .. }
     ));
 
     let ssh_override =
-        parse_cli_from(["epsilon", "--ssh", "backup-vm", "swarm", "list"]).expect("parse --ssh");
+        parse_cli_from(["epsilon", "--ssh", "backup-vm", "agent", "list"]).expect("parse --ssh");
     assert!(matches!(
         DaemonTransport::resolve_from(&ssh_override, Some("orcrist"), ep.clone(), true).unwrap(),
         DaemonTransport::SshFallback { ref host, .. } if host == "backup-vm"
@@ -2806,88 +2728,96 @@ fn cli_rejects_retired_inbox_mobile_bridge_and_pair_mobile() {
 }
 
 #[test]
-fn cli_parses_swarm_archive_list_include_archived_and_session_list_include_system() {
-    let cli = parse_cli_from(["epsilon", "swarm", "archive", "sw-old", "--json"])
-        .expect("parse swarm archive");
+fn cli_parses_agent_archive_and_list_include_flags() {
+    let cli = parse_cli_from(["epsilon", "agent", "archive", "sw-old", "--json"])
+        .expect("parse agent archive");
     assert!(cli.json);
     match cli.command {
-        Some(Commands::Swarm(sw)) => match sw.command {
-            SwarmCommands::Archive {
-                swarm_id,
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::Archive {
+                target,
                 unarchive,
                 force,
             } => {
-                assert_eq!(swarm_id, "sw-old");
+                assert_eq!(target, "sw-old");
                 assert!(!unarchive);
                 assert!(!force);
             }
-            other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+            other => panic!("expected AgentCommands::Archive, got {other:?}"),
         },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 
     let cli = parse_cli_from([
         "epsilon",
-        "swarm",
+        "agent",
         "archive",
         "sw-old",
         "--unarchive",
         "--force",
     ])
-    .expect("parse swarm archive --unarchive --force");
+    .expect("parse agent archive --unarchive --force");
     match cli.command {
-        Some(Commands::Swarm(sw)) => match sw.command {
-            SwarmCommands::Archive {
-                swarm_id,
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::Archive {
+                target,
                 unarchive,
                 force,
             } => {
-                assert_eq!(swarm_id, "sw-old");
+                assert_eq!(target, "sw-old");
                 assert!(unarchive);
                 assert!(force);
             }
-            other => panic!("expected SwarmCommands::Archive, got {other:?}"),
+            other => panic!("expected AgentCommands::Archive, got {other:?}"),
         },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 
-    let cli = parse_cli_from(["epsilon", "swarm", "list", "--include-archived"])
-        .expect("parse swarm list --include-archived");
+    let cli = parse_cli_from(["epsilon", "agent", "list", "--include-archived"])
+        .expect("parse agent list --include-archived");
     match cli.command {
-        Some(Commands::Swarm(sw)) => match sw.command {
-            SwarmCommands::List {
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::List {
                 project,
                 include_archived,
+                ..
             } => {
                 assert!(project.is_none());
                 assert!(include_archived);
             }
-            other => panic!("expected SwarmCommands::List, got {other:?}"),
+            other => panic!("expected AgentCommands::List, got {other:?}"),
         },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 
-    let cli = parse_cli_from(["epsilon", "session", "list", "--include-system"])
-        .expect("parse session list --include-system");
+    let cli = parse_cli_from(["epsilon", "agent", "list", "--include-system"])
+        .expect("parse agent list --include-system");
     match cli.command {
-        Some(Commands::Session(s)) => match s.command {
-            SessionCommands::List { include_system } => {
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::List { include_system, .. } => {
                 assert!(include_system);
             }
-            other => panic!("expected SessionCommands::List, got {other:?}"),
+            other => panic!("expected AgentCommands::List, got {other:?}"),
         },
-        other => panic!("expected Commands::Session, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 
-    let cli = parse_cli_from(["epsilon", "session", "list"]).expect("parse session list default");
+    let cli = parse_cli_from(["epsilon", "agent", "list"]).expect("parse agent list default");
     match cli.command {
-        Some(Commands::Session(s)) => match s.command {
-            SessionCommands::List { include_system } => {
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::List {
+                include_system,
+                include_disabled,
+                include_archived,
+                ..
+            } => {
                 assert!(!include_system);
+                assert!(!include_disabled);
+                assert!(!include_archived);
             }
-            other => panic!("expected SessionCommands::List, got {other:?}"),
+            other => panic!("expected AgentCommands::List, got {other:?}"),
         },
-        other => panic!("expected Commands::Session, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 }
 
@@ -3312,19 +3242,19 @@ fn cli_parses_direnv_and_iroh_port_flags_and_fails_closed_on_invalid_values() {
         "--direnv and --clear-direnv must conflict"
     );
 
-    // 6. `epsilon swarm create`.
-    let swarm_create = parse_cli_from(["epsilon", "swarm", "create", "My Swarm", "--direnv", "on"])
-        .expect("parse swarm create");
-    match swarm_create.command {
-        Some(Commands::Swarm(s)) => match s.command {
-            SwarmCommands::Create { direnv, .. } => assert_eq!(direnv, Some(DirenvMode::On)),
-            other => panic!("expected SwarmCommands::Create, got {other:?}"),
+    // 6. `epsilon agent create`.
+    let agent_create = parse_cli_from(["epsilon", "agent", "create", "My Swarm", "--direnv", "on"])
+        .expect("parse agent create");
+    match agent_create.command {
+        Some(Commands::Agent(a)) => match a.command {
+            AgentCommands::Create { direnv, .. } => assert_eq!(direnv, Some(DirenvMode::On)),
+            other => panic!("expected AgentCommands::Create, got {other:?}"),
         },
-        other => panic!("expected Swarm, got {other:?}"),
+        other => panic!("expected Agent, got {other:?}"),
     }
     assert!(
         parse_cli_from([
-            "epsilon", "swarm", "create", "My Swarm", "--direnv", "invalid"
+            "epsilon", "agent", "create", "My Swarm", "--direnv", "invalid"
         ])
         .is_err()
     );
@@ -3500,12 +3430,12 @@ fn read_cli_parses_all_flags_short_forms_and_tail_range() {
 }
 
 #[test]
-fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
-    // 1. `epsilon swarm spawn ...` aliases `SwarmCommands::Add`
+fn cli_parses_canonical_spawn_ephemeral_and_wait_flags() {
+    // 1. `epsilon spawn --name ... --ephemeral`
     let spawned = Cli::try_parse_from([
         "epsilon",
-        "swarm",
         "spawn",
+        "--name",
         "worker-1",
         "--swarm",
         "sw-1",
@@ -3513,53 +3443,23 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
         "--brief",
         "run checks",
     ])
-    .expect("parse swarm spawn --ephemeral");
+    .expect("parse spawn --ephemeral");
     match spawned.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Add {
-                name,
-                swarm,
-                ephemeral,
-                persistent,
-                brief,
-                ..
-            } => {
-                assert_eq!(name, "worker-1");
-                assert_eq!(swarm.as_deref(), Some("sw-1"));
-                assert!(ephemeral);
-                assert!(!persistent);
-                assert_eq!(brief.as_deref(), Some("run checks"));
-            }
-            other => panic!("expected SwarmCommands::Add, got {other:?}"),
-        },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        Some(Commands::Spawn(args)) => {
+            assert_eq!(args.name.as_deref(), Some("worker-1"));
+            assert_eq!(args.swarm.as_deref(), Some("sw-1"));
+            assert!(args.ephemeral);
+            assert!(!args.persistent);
+            assert_eq!(args.brief.as_deref(), Some("run checks"));
+        }
+        other => panic!("expected Commands::Spawn, got {other:?}"),
     }
 
-    // 2. `epsilon swarm add --ephemeral` parses cleanly
-    let add_eph = Cli::try_parse_from(["epsilon", "swarm", "add", "researcher", "--ephemeral"])
-        .expect("parse swarm add --ephemeral");
-    match add_eph.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Add {
-                name,
-                ephemeral,
-                persistent,
-                ..
-            } => {
-                assert_eq!(name, "researcher");
-                assert!(ephemeral);
-                assert!(!persistent);
-            }
-            other => panic!("expected SwarmCommands::Add, got {other:?}"),
-        },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
-    }
-
-    // 3. `--ephemeral` and `--persistent` are mutually exclusive in clap
+    // 2. `--ephemeral` and `--persistent` are mutually exclusive in clap
     let conflict = Cli::try_parse_from([
         "epsilon",
-        "swarm",
-        "add",
+        "spawn",
+        "--name",
         "worker-conflict",
         "--ephemeral",
         "--persistent",
@@ -3569,10 +3469,9 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
         "`--ephemeral` and `--persistent` must conflict in CLI parsing"
     );
 
-    // 4. `epsilon swarm wait --swarm sw-1 --members a,b --timeout-ms 5000 --any --json`
+    // 3. `epsilon wait --swarm sw-1 --members a,b --timeout-ms 5000 --any --json`
     let wait_cli = Cli::try_parse_from([
         "epsilon",
-        "swarm",
         "wait",
         "--swarm",
         "sw-1",
@@ -3583,55 +3482,42 @@ fn cli_parses_swarm_spawn_alias_ephemeral_and_wait_flags() {
         "--any",
         "--json",
     ])
-    .expect("parse swarm wait");
+    .expect("parse wait");
     assert!(wait_cli.json);
     match wait_cli.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Wait {
-                swarm,
-                members,
-                timeout_ms,
-                any,
-            } => {
-                assert_eq!(swarm.as_deref(), Some("sw-1"));
-                assert_eq!(members, vec!["a".to_owned(), "b".to_owned()]);
-                assert_eq!(timeout_ms, Some(5000));
-                assert!(any);
-            }
-            other => panic!("expected SwarmCommands::Wait, got {other:?}"),
-        },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        Some(Commands::Wait(args)) => {
+            assert_eq!(args.swarm.as_deref(), Some("sw-1"));
+            assert_eq!(args.members, vec!["a".to_owned(), "b".to_owned()]);
+            assert_eq!(args.timeout_ms, Some(5000));
+            assert!(args.any);
+        }
+        other => panic!("expected Commands::Wait, got {other:?}"),
     }
 
-    // 5. Repeated `--members` flags also accumulate cleanly
+    // 4. `epsilon agent wait` repeated `--members` flags also accumulate cleanly
     let wait_rep = Cli::try_parse_from([
         "epsilon",
-        "swarm",
+        "agent",
         "wait",
         "--members",
         "w1",
         "--members",
         "w2,w3",
     ])
-    .expect("parse swarm wait repeated --members");
+    .expect("parse agent wait repeated --members");
     match wait_rep.command {
-        Some(Commands::Swarm(args)) => match args.command {
-            SwarmCommands::Wait {
-                members,
-                timeout_ms,
-                any,
-                ..
-            } => {
+        Some(Commands::Agent(args)) => match args.command {
+            AgentCommands::Wait(w) => {
                 assert_eq!(
-                    members,
+                    w.members,
                     vec!["w1".to_owned(), "w2".to_owned(), "w3".to_owned()]
                 );
-                assert_eq!(timeout_ms, None);
-                assert!(!any);
+                assert_eq!(w.timeout_ms, None);
+                assert!(!w.any);
             }
-            other => panic!("expected SwarmCommands::Wait, got {other:?}"),
+            other => panic!("expected AgentCommands::Wait, got {other:?}"),
         },
-        other => panic!("expected Commands::Swarm, got {other:?}"),
+        other => panic!("expected Commands::Agent, got {other:?}"),
     }
 }
 
@@ -3657,7 +3543,8 @@ fn top_level_help_exposes_exact_12_verbs_helper_footer_and_zero_internal_citatio
     let help = cmd.render_long_help().to_string();
     assert!(
         help.contains("Everyday:"),
-        "missing Everyday group:\n{help}"
+        "missing Everyday group:
+{help}"
     );
     assert!(
         help.contains("Launch & Onboarding:"),
@@ -3671,38 +3558,78 @@ fn top_level_help_exposes_exact_12_verbs_helper_footer_and_zero_internal_citatio
         help.contains("Agent helpers (1-word CLI): read, patch, show, task, schedule, mcp"),
         "missing crisp 1-line [D10] agent helper footer:\n{help}"
     );
-
-    // Zero internal [D#], ADR NNNN, PR-##, or OPP-## citations leaked in top-level --help.
-    for forbidden in ["[D", "ADR ", "PR-", "OPP-"] {
+    for expected in [
+        "  send ",
+        "  spawn ",
+        "  tree ",
+        "  agent ",
+        "  inbox ",
+        "  status ",
+        "  web ",
+        "  setup ",
+        "  pair ",
+        "  project ",
+        "  node ",
+        "  daemon ",
+    ] {
         assert!(
-            !help.contains(forbidden),
-            "top-level --help leaked internal citation '{forbidden}':\n{help}"
+            help.contains(expected),
+            "expected `{expected}` in help:\n{help}"
         );
+    }
+    for retired in ["  cos ", "  user-agent ", "  swarm ", "  session "] {
+        assert!(
+            !help.contains(retired),
+            "retired alias `{retired}` must not appear in top-level --help:\n{help}"
+        );
+    }
+
+    // Zero internal [D#], ADR NNNN, PR-##, or OPP-## citations leaked in --help.
+    for sub in [
+        None,
+        Some("send"),
+        Some("tree"),
+        Some("spawn"),
+        Some("digest"),
+        Some("wait"),
+        Some("agent"),
+    ] {
+        let rendered = match sub {
+            None => help.clone(),
+            Some(name) => Cli::command()
+                .find_subcommand_mut(name)
+                .expect("subcommand")
+                .render_long_help()
+                .to_string(),
+        };
+        for forbidden in ["[D", "ADR ", "PR-", "OPP-"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "--help for {sub:?} leaked internal citation '{forbidden}':\n{rendered}"
+            );
+        }
     }
 }
 
 #[test]
-fn cos_primary_and_user_agent_alias_both_parse_identically() {
-    let via_cos =
-        Cli::try_parse_from(["epsilon", "cos", "ask", "check", "inbox"]).expect("cos ask");
-    let via_alias = Cli::try_parse_from(["epsilon", "user-agent", "ask", "check", "inbox"])
-        .expect("user-agent ask");
-
-    match (via_cos.command, via_alias.command) {
-        (
-            Some(Commands::UserAgent(UserAgentArgs {
-                command: UserAgentCommands::Ask { prompt: p1, .. },
-                ..
-            })),
-            Some(Commands::UserAgent(UserAgentArgs {
-                command: UserAgentCommands::Ask { prompt: p2, .. },
-                ..
-            })),
-        ) => {
-            assert_eq!(p1, vec!["check", "inbox"]);
-            assert_eq!(p1, p2);
-        }
-        other => panic!("unexpected parse result: {other:?}"),
+fn retired_legacy_cli_aliases_fail_closed() {
+    for legacy_argv in [
+        &["epsilon", "cos", "status"][..],
+        &["epsilon", "cos", "ask", "hello"][..],
+        &["epsilon", "user-agent", "status"][..],
+        &["epsilon", "user-agent", "init", "--server", "local"][..],
+        &["epsilon", "swarm", "list"][..],
+        &["epsilon", "swarm", "create", "Demo"][..],
+        &["epsilon", "swarm", "wait"][..],
+        &["epsilon", "session", "list"][..],
+        &["epsilon", "session", "open", "sess-1"][..],
+        &["epsilon", "session", "promote", "sess-1", "--swarm", "sw-1"][..],
+        &["epsilon", "agent", "promote", "sess-1"][..],
+    ] {
+        assert!(
+            parse_cli_from(legacy_argv.iter().copied()).is_err(),
+            "retired alias must fail closed: {legacy_argv:?}"
+        );
     }
 }
 
@@ -3815,7 +3742,7 @@ fn non_tty_tui_guard_and_daemon_not_running_error_are_actionable_without_phantom
     let msg = err.to_string();
     assert!(msg.contains("epsilon status"), "msg={msg}");
     assert!(msg.contains("epsilon doctor"), "msg={msg}");
-    assert!(msg.contains("epsilon cos"), "msg={msg}");
+    assert!(msg.contains("epsilon send /"), "msg={msg}");
     super::tui_web::check_tui_tty_available(true, true).expect("TTY allowed");
 
     let connect_err = crate::connect::ConnectError::DaemonNotRunning {
@@ -3978,12 +3905,12 @@ fn dirty_git_tree_detector_flags_uncommitted_changes_for_swarm_add_inherit() {
             .success()
     );
     assert!(
-        !super::swarm::is_git_working_tree_dirty(dir),
+        !crate::agent::is_git_working_tree_dirty(dir),
         "empty git repo should be clean"
     );
     std::fs::write(dir.join("dirty.txt"), "uncommitted\n").expect("write dirty file");
     assert!(
-        super::swarm::is_git_working_tree_dirty(dir),
+        crate::agent::is_git_working_tree_dirty(dir),
         "untracked/modified file must be reported dirty"
     );
 }
