@@ -5,7 +5,7 @@
 //! Covers all 5 verification suites from the ADR 0021 deterministic verification plan:
 //! 1. Causal convergence under partition + lease violation (`MEMORY.conflict-<node>.md`
 //!    materialization, reconciliation Card metadata, multi-head `BranchSummary` fail-closed pause,
-//!    and `OfflineSwarmSync` equivocation defense).
+//!    and `ScopeSyncLog` equivocation defense).
 //! 2. Heartbeat-renewed monotonic active-writer lease + sleep-gap `killpg` + post-boot
 //!    `SyncPending` hold (candidate defaults 10s heartbeat / 60s TTL / 15s pre-expiry margin,
 //!    `"TBD, measure first"`).
@@ -33,19 +33,19 @@ use epsilon_core::{
     ActiveWriterLease as CoreActiveWriterLease, ActiveWriterLeasePolicy, BusTransport, Clock,
     CoreError, CoreResult, DEFAULT_LEASE_HEARTBEAT_MS, DEFAULT_LEASE_PRE_EXPIRY_KILLPG_MARGIN_MS,
     DEFAULT_LEASE_TTL_MS, DiscoveryBundle, DiscoveryConfig, JoinCertAuthorizer, LeaseGuardDecision,
-    OfflineSwarmSync, RngSource, ScopeCapability, ScopeStore as CoreScopeStore, ScopeSyncEnvelope,
-    ScopeSyncLog, ScopeSyncOpKind, SessionTree, SignatureSigner, SignatureVerifier,
-    SystemPromptInput, WorkspaceFs, build_system_prompt, discover_context,
-    enforce_active_writer_lease, issue_join_cert, parse_jsonl_bytes_with_tail_quarantine,
+    RngSource, ScopeCapability, ScopeStore as CoreScopeStore, ScopeSyncEnvelope, ScopeSyncLog,
+    ScopeSyncOpKind, SessionTree, SignatureSigner, SignatureVerifier, SystemPromptInput,
+    WorkspaceFs, build_system_prompt, discover_context, enforce_active_writer_lease,
+    issue_join_cert, parse_jsonl_bytes_with_tail_quarantine,
     repair_unmatched_tool_calls as core_repair_unmatched_tool_calls,
     resolve_boot_skills_with_options, sha256_hex, validate_spawn_provenance,
 };
 use epsilon_proto::{
-    ALPN_SWARM_SYNC, AlertSeverity, AssistantPart, BoardEntryKind, BootSkillSnapshot, CardKind,
-    CardPayload, CardTriageOp, CausalClock, CausalProvenance, CoreTool, EntryId, EntryKind,
-    JoinCertClaims, ModelConfig, PeerId, PeerRole, ProjectSlug, PromptMode, ScopeId, ScopeKind,
-    ScopeNode, ScopePolicy, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SkillRef,
-    SwarmId, SyncEnvelope, SyncOpKind, ToolCall, ToolResult, TransportLayer, WorkspaceMode,
+    ALPN_SWARM_SYNC, AlertSeverity, AssistantPart, BootSkillSnapshot, CardKind, CardPayload,
+    CardTriageOp, CausalClock, CausalProvenance, CoreTool, EntryId, EntryKind, JoinCertClaims,
+    ModelConfig, PeerId, PeerRole, ProjectSlug, PromptMode, ScopeId, ScopeKind, ScopeNode,
+    ScopePolicy, SessionEntry, SessionId, SessionMeta, SignedJoinCert, SkillRef, SwarmId, ToolCall,
+    ToolResult, TransportLayer, WorkspaceMode,
 };
 use epsilon_sim::{
     FakeBusNetwork, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier, FakeFs,
@@ -97,13 +97,13 @@ fn issue_test_cert(
 }
 
 /// Simulation harness adapters backed directly by production `epsilon-core` ADR 0021 primitives
-/// (`ScopeSyncLog`, `OfflineSwarmSync`, `ActiveWriterLease`, `ScopeStore`,
+/// (`ScopeSyncLog`, `ScopeSyncLog`, `ActiveWriterLease`, `ScopeStore`,
 /// `parse_jsonl_bytes_with_tail_quarantine`, `repair_unmatched_tool_calls`,
 /// `resolve_boot_skills_with_options`, `validate_spawn_provenance`).
 mod adr0021_adapter {
     use super::*;
 
-    /// Structured ADR 0021 causal persistence payload carried over `PR-02` `SyncEnvelope` shims
+    /// Structured ADR 0021 causal persistence payload carried over `PR-02` `ScopeSyncEnvelope` shims
     /// (tested alongside native [`ScopeSyncLog`] / [`ScopeSyncEnvelope`] in the suites below).
     #[derive(Debug, Clone, PartialEq)]
     pub enum ScopeSyncPayload {
@@ -286,12 +286,12 @@ mod adr0021_adapter {
         pub content: String,
     }
 
-    /// `PR-02` wire-shim replica exercising `OfflineSwarmSync` causal transport + equivocation
+    /// `PR-02` wire-shim replica exercising `ScopeSyncLog` causal transport + equivocation
     /// checks alongside native `ScopeSyncLog` suites below.
     #[derive(Debug)]
     pub struct ScopeSyncReplica {
         pub scope_id: ScopeId,
-        pub inner: OfflineSwarmSync,
+        pub inner: ScopeSyncLog,
         pub root_ca_pubkey_hex: String,
         /// Tombstoned certs block FUTURE ops while preserving historical DAG ancestors (`PR-02`).
         pub tombstoned_certs: BTreeSet<String>,
@@ -315,7 +315,7 @@ mod adr0021_adapter {
         ) -> Self {
             Self {
                 scope_id,
-                inner: OfflineSwarmSync::new(swarm_id),
+                inner: ScopeSyncLog::new(ScopeId::new(swarm_id.as_str()).unwrap()),
                 root_ca_pubkey_hex,
                 tombstoned_certs: BTreeSet::new(),
                 historical_entries: BTreeMap::new(),
@@ -337,20 +337,18 @@ mod adr0021_adapter {
             author_signer: &FakeEd25519Signer,
             from_label: &str,
             payload: &ScopeSyncPayload,
-        ) -> SyncEnvelope {
+        ) -> ScopeSyncEnvelope {
             let body = payload.to_json_string();
             self.inner.create_signed_envelope(
                 op_id,
                 author_signer.peer_id(),
                 now_ms,
-                SyncOpKind::BoardPostV2 {
+                ScopeSyncOpKind::Message {
                     from: from_label.to_owned(),
                     mentions: Vec::new(),
                     body,
-                    entry_kind: BoardEntryKind::Message,
                     thread_id: Some(self.scope_id.as_str().to_owned()),
                     reply_to: None,
-                    payload: None,
                     delegated_by: None,
                 },
                 author_signer,
@@ -363,7 +361,7 @@ mod adr0021_adapter {
         ///   `purge_ops_for_cert` which orphaned descendant `parent_id` pointers).
         pub fn apply_envelope(
             &mut self,
-            env: SyncEnvelope,
+            env: ScopeSyncEnvelope,
             cert: &SignedJoinCert,
             now_ms: u64,
             authz: &JoinCertAuthorizer,
@@ -379,7 +377,7 @@ mod adr0021_adapter {
 
             // If this is a RevokeCert, authorize admin role and record tombstone WITHOUT purging
             // historical SessionEntry DAG ancestors.
-            if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
+            if let ScopeSyncOpKind::RevokeCert { ref cert_id } = env.kind {
                 let role = authz.authorize(cert, &env.author_peer, now_ms, verifier)?;
                 if !role.can_admin_swarm() {
                     return Err(CoreError::InvalidState(format!(
@@ -442,7 +440,7 @@ mod adr0021_adapter {
                 }
             }
 
-            // Commit through real `OfflineSwarmSync::apply` (verifies JoinCert, Ed25519 signature,
+            // Commit through real `ScopeSyncLog::apply` (verifies JoinCert, Ed25519 signature,
             // op_id digest equivocation, and (author_peer, author_seq) equivocation).
             let applied = self
                 .inner
@@ -457,9 +455,9 @@ mod adr0021_adapter {
             Ok(true)
         }
 
-        fn decode_payload(env: &SyncEnvelope) -> CoreResult<Option<ScopeSyncPayload>> {
+        fn decode_payload(env: &ScopeSyncEnvelope) -> CoreResult<Option<ScopeSyncPayload>> {
             match &env.kind {
-                SyncOpKind::BoardPostV2 { body, .. } if body.contains("\"adr0021_op\"") => {
+                ScopeSyncOpKind::Message { body, .. } if body.contains("\"adr0021_op\"") => {
                     let payload = ScopeSyncPayload::from_json_str(body)?;
                     Ok(Some(payload))
                 }
@@ -469,7 +467,7 @@ mod adr0021_adapter {
 
         fn project_payload(
             &mut self,
-            env: &SyncEnvelope,
+            env: &ScopeSyncEnvelope,
             payload: ScopeSyncPayload,
         ) -> CoreResult<()> {
             match payload {
@@ -1021,7 +1019,7 @@ use adr0021_adapter::{
 
 #[derive(Debug, Clone)]
 struct WireEnvelopeFrame {
-    env: SyncEnvelope,
+    env: ScopeSyncEnvelope,
     cert: SignedJoinCert,
 }
 
@@ -1033,8 +1031,8 @@ impl WireEnvelopeFrame {
 
     fn from_bytes(bytes: &[u8]) -> Self {
         let v: Value = serde_json::from_slice(bytes).expect("decode wire frame json");
-        let env: SyncEnvelope =
-            serde_json::from_value(v["env"].clone()).expect("decode SyncEnvelope");
+        let env: ScopeSyncEnvelope =
+            serde_json::from_value(v["env"].clone()).expect("decode ScopeSyncEnvelope");
         let cert: SignedJoinCert =
             serde_json::from_value(v["cert"].clone()).expect("decode SignedJoinCert");
         Self { env, cert }
@@ -1345,7 +1343,7 @@ async fn run_suite1_convergence_scenario(seed: u64) -> (String, Vec<String>, usi
         cert: cert_ws.clone(),
     });
 
-    // Verify equivocation defense on OfflineSwarmSync: same (author_peer, author_seq) under a
+    // Verify equivocation defense on ScopeSyncLog: same (author_peer, author_seq) under a
     // different op_id MUST fail closed (`PR-08`).
     let mut equivocating = all_frames[0].env.clone();
     equivocating.op_id = "op-equivocating-hijack".to_owned();
@@ -2285,7 +2283,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
             "op-tombstone-dead-cert".to_owned(),
             laptop.peer_id(),
             clock.advance(20),
-            SyncOpKind::RevokeCert {
+            ScopeSyncOpKind::RevokeCert {
                 cert_id: "cert-dev-dead".to_owned(),
             },
             &laptop,
@@ -2381,7 +2379,7 @@ async fn suite4_vm_destruction_break_glass_takeover_and_tombstone_revocation() {
         );
 
         // (5b) Restored backup reusing dead_vm key with stale `author_seq` under a new `op_id`
-        // fails closed on `OfflineSwarmSync` equivocation check (`PR-08`).
+        // fails closed on `ScopeSyncLog` equivocation check (`PR-08`).
         let mut stale_seq_env = dead_envelopes[1].clone();
         stale_seq_env.op_id = format!("op-zombie-reused-seq-{seed}");
         stale_seq_env.signature_hex = dead_vm.sign(&stale_seq_env.canonical_bytes());

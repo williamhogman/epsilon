@@ -19,6 +19,13 @@ use crate::swarm::WorkspaceMode;
 /// Maximum length in bytes for a validated [`ScopeId`] (`PR-08`).
 pub const MAX_SCOPE_ID_LEN: usize = 128;
 
+/// Reserved strictly-local, non-replicated scope identifier storing receiver-attested
+/// `CardKind::Approval` entries in `<home>/scopes/__local_approvals/sync.jsonl` (`[D68]`, `[D70]`).
+///
+/// Intentionally starts with `"__"` so [`ScopeId::is_valid`] and [`ScopeId::new`] fail closed
+/// on any external/user/remote attempt to target or replicate this scope (`PR-08`).
+pub const LOCAL_APPROVALS_SCOPE_ID: &str = "__local_approvals";
+
 /// Validated lowercase ASCII identifier for a recursive [`ScopeNode`] (`OPP-03`, ADR 0021).
 ///
 /// Must match `^[a-z0-9][a-z0-9._-]{0,127}$` and must never contain `".."`, so scope state
@@ -28,7 +35,19 @@ pub const MAX_SCOPE_ID_LEN: usize = 128;
 pub struct ScopeId(pub String);
 
 impl ScopeId {
-    /// Return `true` iff `raw` is a valid path-safe lowercase ASCII scope identifier.
+    /// Construct the reserved strictly-local, non-replicated approval scope (`__local_approvals`).
+    pub fn local_approvals() -> Self {
+        Self(LOCAL_APPROVALS_SCOPE_ID.to_owned())
+    }
+
+    /// Return `true` iff this scope is the reserved strictly-local `__local_approvals` scope.
+    pub fn is_local_approvals(&self) -> bool {
+        self.0 == LOCAL_APPROVALS_SCOPE_ID
+    }
+
+    /// Return `true` iff `raw` is a valid path-safe lowercase ASCII user/replicated scope identifier.
+    ///
+    /// Rejects reserved internal scopes such as [`LOCAL_APPROVALS_SCOPE_ID`] fail-closed (`PR-08`).
     pub fn is_valid(raw: &str) -> bool {
         let bytes = raw.as_bytes();
         if bytes.is_empty() || bytes.len() > MAX_SCOPE_ID_LEN {
@@ -43,6 +62,11 @@ impl ScopeId {
         bytes.iter().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(*b, b'.' | b'_' | b'-')
         })
+    }
+
+    /// Return `true` iff `raw` is either a valid user [`ScopeId`] or [`LOCAL_APPROVALS_SCOPE_ID`].
+    pub fn is_valid_including_internal(raw: &str) -> bool {
+        raw == LOCAL_APPROVALS_SCOPE_ID || Self::is_valid(raw)
     }
 
     /// Validate and construct a [`ScopeId`], failing closed on invalid characters or length.

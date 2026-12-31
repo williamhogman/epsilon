@@ -16,12 +16,11 @@ use epsilon_bus::{
     ChaCha20Poly1305Cipher, Ed25519KeyPair, Ed25519Verifier, RendezvousClient, SwarmKey,
 };
 use epsilon_core::{
-    ApprovalQueueStore, BusTransport, CardTriageStore, CoreError, CoreResult, DispatchDedupLog,
-    InboundDecision, InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo,
-    InboxProjectionInput, MeshNodeAuthorizer, PeerStore, decode_base64, encode_base64,
-    hash_swarm_id, merge_inbox_snapshots, open_rendezvous_envelope, project_inbox,
-    sign_dispatch_ack, validate_policy_config, verify_dispatch_ack,
-    verify_mobile_approval_decision,
+    BusTransport, CoreError, CoreResult, DispatchDedupLog, InboundDecision, InboundEvalContext,
+    InboundPolicyEngine, InboundRequesterInfo, InboxProjectionInput, LocalApprovalScope,
+    MeshNodeAuthorizer, PeerStore, decode_base64, encode_base64, hash_swarm_id,
+    merge_inbox_snapshots, open_rendezvous_envelope, project_inbox, sign_dispatch_ack,
+    validate_policy_config, verify_dispatch_ack, verify_mobile_approval_decision,
 };
 use epsilon_proto::is_strict_64_lower_hex;
 use epsilon_proto::{
@@ -354,15 +353,19 @@ impl DaemonState {
     }
 
     fn approvals_jsonl_path(&self) -> PathBuf {
+        self.config()
+            .home_dir
+            .join("scopes")
+            .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+            .join("sync.jsonl")
+    }
+
+    fn legacy_approvals_jsonl_path(&self) -> PathBuf {
         self.mesh_dir().join("approvals.jsonl")
     }
 
     fn dispatch_dedup_jsonl_path(&self) -> PathBuf {
         self.mesh_dir().join("dispatch_dedup.jsonl")
-    }
-
-    fn card_triage_jsonl_path(&self) -> PathBuf {
-        self.mesh_dir().join("card_triage.jsonl")
     }
 
     /// Resolve this node's local [`NodeTrustTier`] from `<home>/mesh/node.cert.json`,
@@ -458,11 +461,13 @@ impl DaemonState {
         .map_err(|err| CoreError::Io(format!("mesh jsonl chmod panicked: {err}")))?
     }
 
-    pub(crate) async fn load_approval_store(&self) -> CoreResult<ApprovalQueueStore> {
+    pub(crate) async fn load_approval_store(&self) -> CoreResult<LocalApprovalScope> {
         let path = self.approvals_jsonl_path();
         self.ensure_private_jsonl_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
-        ApprovalQueueStore::load(self.fs().as_ref(), path_str).await
+        let legacy_path = self.legacy_approvals_jsonl_path();
+        let legacy_str = legacy_path.to_string_lossy().into_owned();
+        LocalApprovalScope::load_with_legacy(self.fs().as_ref(), path_str, Some(&legacy_str)).await
     }
 
     async fn load_dispatch_dedup_log(&self) -> CoreResult<DispatchDedupLog> {
@@ -470,13 +475,6 @@ impl DaemonState {
         self.ensure_private_jsonl_file(&path).await?;
         let path_str = path.to_string_lossy().into_owned();
         DispatchDedupLog::load(self.fs().as_ref(), path_str).await
-    }
-
-    pub(crate) async fn load_card_triage_store(&self) -> CoreResult<CardTriageStore> {
-        let path = self.card_triage_jsonl_path();
-        self.ensure_private_jsonl_file(&path).await?;
-        let path_str = path.to_string_lossy().into_owned();
-        CardTriageStore::load(self.fs().as_ref(), path_str).await
     }
 
     async fn local_inbox_identity(&self) -> (Option<PeerId>, String) {
@@ -728,10 +726,9 @@ impl DaemonState {
 
         // Acquire `dispatch_lock` in a tight scope and release it BEFORE acquiring `swarms_map`
         // locks to guarantee a strict lock order with zero inversion risk.
-        let (approvals, all_approvals, pending_count, mut triage_ops) = {
+        let (approvals, all_approvals, pending_count, mut triage_ops, mut triage_states) = {
             let _guard = self.dispatch_lock().lock().await;
             let store = self.load_approval_store().await.map_err(map_core_err)?;
-            let triage_store = self.load_card_triage_store().await.map_err(map_core_err)?;
             let now_ms = self.clock().now_ms();
             let mut approvals = store.list(pending_only, now_ms);
             let mut all_approvals = store.list(false, now_ms);
@@ -743,11 +740,24 @@ impl DaemonState {
                 .iter()
                 .filter(|r| r.status == ApprovalStatus::Pending)
                 .count();
+            // Only seed causal `triage_states` from `__local_approvals` for actual approval
+            // records owned by `__local_approvals`; remote-only overrides stay in `triage_ops`
+            // so `apply_triage_to_item` still runs `updated_at_ms > triage.updated_at_ms` wakes.
+            let local_approval_ids: BTreeSet<String> = all_approvals
+                .iter()
+                .flat_map(|r| [r.approval_id.clone(), r.dispatch_id.clone()])
+                .collect();
+            let local_triage_states: BTreeMap<String, epsilon_core::CardTriageState> = store
+                .project_triage(now_ms)
+                .into_iter()
+                .filter(|(cid, _)| local_approval_ids.contains(cid))
+                .collect();
             (
                 approvals,
                 all_approvals,
                 pending_count,
-                triage_store.latest_ops(),
+                store.latest_triage_ops(),
+                local_triage_states,
             )
         };
 
@@ -795,9 +805,18 @@ impl DaemonState {
             open_alerts.extend(swarm.open_system_alerts());
 
             let swarm_cards = swarm.project_cards(now_ms);
+            triage_ops.extend(swarm.card_triage_ops());
+            for (cid, state) in swarm.project_card_triage_map(now_ms) {
+                let replace = triage_states
+                    .get(&cid)
+                    .is_none_or(|prev| state.updated_at_ms >= prev.updated_at_ms);
+                if replace {
+                    triage_states.insert(cid, state);
+                }
+            }
             // Record causal activity timestamps for wake-on-activity from child cards,
             // direct board replies (`reply_to`), and thread activity (`thread_id`), while
-            // replaying durable `CARD_TRIAGE_TYPE_TAG` ops (snooze + CoS recommendations)
+            // replaying durable `CardTriage` ops (snooze + CoS recommendations)
             // without counting triage ops as causal wake activity.
             let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
             for entry in swarm.board_entries(0) {
@@ -881,16 +900,26 @@ impl DaemonState {
             if let Some(slug) = scope_proj {
                 scope_projects.insert(sc.clone(), slug);
             }
-            let Ok(entries) = self.load_scope_board_entries(&sc).await else {
+            let Ok(log) = self.load_scope_sync_log(&sc).await else {
                 continue;
             };
-            let (sc_cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
-            let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
-            for entry in &entries {
-                if let Some(op) = epsilon_core::extract_card_triage(entry) {
-                    triage_ops.push(op);
-                    continue;
+            let proj = epsilon_core::project_scope_stream(&log, now_ms);
+            for env in log.ops().values() {
+                if let epsilon_core::ScopeSyncOpKind::CardTriage(op) = &env.kind {
+                    triage_ops.push(op.clone());
                 }
+            }
+            for (cid, state) in proj.triage {
+                let replace = triage_states
+                    .get(&cid)
+                    .is_none_or(|prev| state.updated_at_ms >= prev.updated_at_ms);
+                if replace {
+                    triage_states.insert(cid, state);
+                }
+            }
+            let sc_cards = proj.cards;
+            let mut thread_latest_ts: BTreeMap<String, u64> = BTreeMap::new();
+            for entry in &proj.entries {
                 if let Some(ref reply_to) = entry.reply_to {
                     activity_timestamps
                         .entry(reply_to.clone())
@@ -954,6 +983,7 @@ impl DaemonState {
             open_decisions: open_decisions.clone(),
             open_alerts: open_alerts.clone(),
             triage_ops: triage_ops.clone(),
+            triage_states,
             swarm_projects: swarm_projects.clone(),
             scope_projects,
             sealed_projects: sealed_slugs,
@@ -985,7 +1015,26 @@ impl DaemonState {
             .cloned()
             .collect();
 
-        let mut items = build_unified_inbox_items(&approvals, &open_decisions, &open_alerts);
+        let open_card_ids: BTreeSet<&str> = open_cards.iter().map(|c| c.card_id.as_str()).collect();
+        let dedup_decisions: Vec<BoardEntry> = open_decisions
+            .iter()
+            .filter(|e| {
+                e.op_id
+                    .as_deref()
+                    .is_none_or(|id| !open_card_ids.contains(id))
+            })
+            .cloned()
+            .collect();
+        let dedup_alerts: Vec<BoardEntry> = open_alerts
+            .iter()
+            .filter(|e| {
+                e.op_id
+                    .as_deref()
+                    .is_none_or(|id| !open_card_ids.contains(id))
+            })
+            .cloned()
+            .collect();
+        let mut items = build_unified_inbox_items(&approvals, &dedup_decisions, &dedup_alerts);
         for card in &open_cards {
             items.push(project_open_card_inbox_item(card));
         }
@@ -1477,21 +1526,88 @@ impl DaemonState {
         op.validate()
             .map_err(|msg| RpcError::new(RpcError::INVALID_PARAMS, msg))?;
 
-        let recorded = {
-            let _guard = self.dispatch_lock().lock().await;
-            let path = self.card_triage_jsonl_path();
-            self.ensure_private_jsonl_file(&path)
-                .await
-                .map_err(map_core_err)?;
-            let mut store =
-                CardTriageStore::load(self.fs().as_ref(), path.to_string_lossy().into_owned())
+        // Route local swarm / non-swarm scope card triage directly into that card's own
+        // `ScopeSyncLog` (`[Q-INBOX-ORDERED-WAKES]`, `CARD-05`) so causal activity on the card
+        // automatically wakes snoozed items and `card.triage` <-> `inbox.triage` stay unified.
+        // Reserve `__local_approvals/sync.jsonl` for `__local_approvals` records & remote overrides.
+        let local_card_scope = if matches!(target_node, InboxTargetNode::Local) {
+            let (bare_cid, inferred_sc) = crate::card_rpc::parse_qualified_card_id(&op.card_id);
+            let candidate = if let Some(sc) = inferred_sc
+                && sc != epsilon_proto::ScopeId::local_approvals()
+                && self
+                    .find_card_in_scopes(&bare_cid, Some(&sc))
                     .await
-                    .map_err(map_core_err)?;
+                    .ok()
+                    .flatten()
+                    .is_some()
+            {
+                Some(sc)
+            } else {
+                self.find_local_scope_for_card(&bare_cid)
+                    .await
+                    .ok()
+                    .filter(|sc| sc != &epsilon_proto::ScopeId::local_approvals())
+            };
+            candidate.map(|sc| (sc, bare_cid))
+        } else {
+            None
+        };
+
+        let recorded = if let Some((owning_scope, bare_cid)) = local_card_scope {
+            let mut scoped_op = op;
+            scoped_op.card_id = bare_cid;
+            let candidate_swarm_id = SwarmId::from(owning_scope.as_str());
+            let existing_swarm = self
+                .swarms_map()
+                .lock()
+                .await
+                .get(&candidate_swarm_id)
+                .cloned();
+            if let Some(swarm_arc) = existing_swarm {
+                let bus_kp = self.load_or_generate_bus_identity_key().await?;
+                let author_peer = bus_kp.peer_id();
+                {
+                    let mut swarm = swarm_arc.lock().await;
+                    let _ = swarm
+                        .triage_card_signed(
+                            scoped_op.clone(),
+                            None,
+                            author_peer,
+                            &bus_kp,
+                            &Ed25519Verifier,
+                        )
+                        .await
+                        .map_err(map_core_err)?;
+                }
+                self.flush_swarm_events(&candidate_swarm_id).await;
+                scoped_op
+            } else {
+                let _lock = self.scope_board_lock().lock().await;
+                let now_ms = self.clock().now_ms();
+                let mut log = self.load_scope_sync_log(&owning_scope).await?;
+                let op_id = self.rng().next_id("tri");
+                let _ = self
+                    .append_scope_sync_op_unlocked(
+                        &owning_scope,
+                        &mut log,
+                        op_id,
+                        epsilon_core::ScopeSyncOpKind::CardTriage(scoped_op.clone()),
+                        now_ms,
+                    )
+                    .await?;
+                scoped_op
+            }
+        } else {
+            let _guard = self.dispatch_lock().lock().await;
+            let now_ms = self.clock().now_ms();
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let local_peer = bus_kp.peer_id();
+            let mut store = self.load_approval_store().await.map_err(map_core_err)?;
             let recorded = store
-                .record(self.fs().as_ref(), op)
+                .triage(self.fs().as_ref(), op, now_ms, &local_peer, &bus_kp)
                 .await
                 .map_err(map_core_err)?;
-            self.tighten_private_jsonl_mode(&path)
+            self.tighten_private_jsonl_mode(&self.approvals_jsonl_path())
                 .await
                 .map_err(map_core_err)?;
             recorded
@@ -1956,6 +2072,8 @@ impl DaemonState {
                 }
             }
 
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let local_peer = bus_kp.peer_id();
             let decided = approvals
                 .decide(
                     self.fs().as_ref(),
@@ -1963,6 +2081,8 @@ impl DaemonState {
                     decision,
                     "local-owner",
                     now_ms,
+                    &local_peer,
+                    &bus_kp,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -2073,6 +2193,8 @@ impl DaemonState {
             let mut approvals = self.load_approval_store().await.map_err(map_core_err)?;
             let mut dedup = self.load_dispatch_dedup_log().await.map_err(map_core_err)?;
 
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let local_peer = bus_kp.peer_id();
             let decided = approvals
                 .decide(
                     self.fs().as_ref(),
@@ -2080,6 +2202,8 @@ impl DaemonState {
                     ApprovalDecisionKind::Deny,
                     "local-owner",
                     now_ms,
+                    &local_peer,
+                    &bus_kp,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -2549,6 +2673,8 @@ impl DaemonState {
                 }
             }
 
+            let bus_kp = self.load_or_generate_bus_identity_key().await?;
+            let local_peer = bus_kp.peer_id();
             let decided_by = format!("mobile-owner:{}", &decision.owner_public_key_hex[..12]);
             let decided = approvals
                 .decide(
@@ -2557,6 +2683,8 @@ impl DaemonState {
                     decision.decision,
                     decided_by,
                     now_ms,
+                    &local_peer,
+                    &bus_kp,
                 )
                 .await
                 .map_err(map_core_err)?;
@@ -2988,6 +3116,8 @@ impl DaemonState {
             }
             InboundDecision::Ask => {
                 let approval_id = self.rng().next_id("appr");
+                let bus_kp = self.load_or_generate_bus_identity_key().await?;
+                let local_peer = bus_kp.peer_id();
                 let rec: ApprovalRecord = approvals
                     .enqueue_pending(
                         self.fs().as_ref(),
@@ -2996,6 +3126,8 @@ impl DaemonState {
                         peer_rec.cert.claims.trust_tier,
                         req.clone(),
                         now_ms,
+                        &local_peer,
+                        &bus_kp,
                     )
                     .await
                     .map_err(map_core_err)?;
@@ -4451,12 +4583,11 @@ impl DaemonState {
             {
                 continue;
             }
-            if let Ok(entries) = self.load_scope_board_entries(&sc).await {
-                let (cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
-                if cards.iter().any(|c| c.card_id == bare_card_id) {
-                    let proj = self.scope_owning_project_including_cos(&sc).await;
-                    return Ok(Some(proj));
-                }
+            if let Ok(proj) = self.project_scope_stream_for_id(&sc, now_ms).await
+                && proj.card(&bare_card_id).is_some()
+            {
+                let proj = self.scope_owning_project_including_cos(&sc).await;
+                return Ok(Some(proj));
             }
         }
 
@@ -4839,6 +4970,7 @@ fn parse_remote_inbox_response(
                 open_decisions: Vec::new(),
                 open_alerts: Vec::new(),
                 triage_ops: Vec::new(),
+                triage_states: BTreeMap::new(),
                 swarm_projects: BTreeMap::new(),
                 scope_projects: BTreeMap::new(),
                 sealed_projects: BTreeSet::new(),
@@ -4913,6 +5045,7 @@ fn parse_remote_card_list_fallback(
         open_decisions: Vec::new(),
         open_alerts: Vec::new(),
         triage_ops: Vec::new(),
+        triage_states: BTreeMap::new(),
         swarm_projects: BTreeMap::new(),
         scope_projects: BTreeMap::new(),
         sealed_projects: BTreeSet::new(),
@@ -5753,17 +5886,15 @@ mod tests {
         .await;
         assert_eq!(triaged["snoozed"], json!(true));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let triage_path = home_dir.join("mesh/card_triage.jsonl");
-            let mode = fs::metadata(&triage_path)
-                .expect("card_triage.jsonl exists")
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o600, "card_triage.jsonl must be mode 0600");
-        }
+        // Local swarm card triage routes into the owning swarm's ScopeSyncLog (`swarms/<id>/sync.jsonl`),
+        // NOT `__local_approvals/sync.jsonl` (`[Q-INBOX-ORDERED-WAKES]`, `CARD-05`).
+        let swarm_sync_path = home_dir.join("swarms").join("sw-inbox").join("sync.jsonl");
+        let swarm_sync_raw =
+            fs::read_to_string(&swarm_sync_path).expect("owning swarm sync.jsonl exists");
+        assert!(
+            swarm_sync_raw.contains(&q_card_id) && swarm_sync_raw.contains("card_triage"),
+            "card triage op must be durably persisted on the owning swarm ScopeSyncLog"
+        );
 
         // Verify empty card_id fails closed on `inbox.triage`.
         assert!(
@@ -6505,6 +6636,11 @@ mod tests {
             req.payload_sha256_hex = epsilon_core::compute_dispatch_payload_sha256_hex(&req);
             let approval_id = approval_id.to_owned();
             async move {
+                let bus_kp = state
+                    .load_or_generate_bus_identity_key()
+                    .await
+                    .expect("bus identity");
+                let local_peer = bus_kp.peer_id();
                 let mut store = state.load_approval_store().await.expect("load approvals");
                 store
                     .enqueue_pending(
@@ -6514,6 +6650,8 @@ mod tests {
                         NodeTrustTier::DevServer,
                         req,
                         now_ms,
+                        &local_peer,
+                        &bus_kp,
                     )
                     .await
                     .expect("enqueue pending approval")
@@ -6663,8 +6801,10 @@ mod tests {
         unscoped_rec.project = ProjectSlug::from("");
         unscoped_rec.request.project = ProjectSlug::from("");
 
-        let approvals_path = home_dir.join("mesh").join("approvals.jsonl");
-        let mut raw = fs::read_to_string(&approvals_path).expect("read approvals.jsonl");
+        // Legacy corrupt approval records in `mesh/approvals.jsonl` are imported by
+        // `LocalApprovalScope::load_with_legacy` and must still be rejected fail-closed!
+        let legacy_approvals_path = home_dir.join("mesh").join("approvals.jsonl");
+        let mut raw = String::new();
         for corrupt in [&mismatch_rec, &unscoped_rec] {
             let mut val = serde_json::to_value(corrupt).expect("corrupt approval to value");
             val.as_object_mut()
@@ -6674,7 +6814,7 @@ mod tests {
             raw.push_str(&line);
             raw.push('\n');
         }
-        fs::write(&approvals_path, raw).expect("write corrupt entries");
+        fs::write(&legacy_approvals_path, raw).expect("write corrupt entries");
 
         let mismatch_err = state
             .apply_signed_mobile_approval(

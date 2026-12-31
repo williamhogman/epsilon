@@ -2578,21 +2578,20 @@ impl DaemonState {
                 candidate_scopes.push(cos_sc);
             }
             for sc in candidate_scopes {
-                let Ok(entries) = self.load_scope_board_entries(&sc).await else {
+                let Ok(proj) = self.project_scope_stream_for_id(&sc, now_ms).await else {
                     continue;
                 };
-                if entries.is_empty() {
+                if proj.entries.is_empty() {
                     continue;
                 }
                 let m = metrics_by_slug.entry(slug.clone()).or_default();
-                for entry in &entries {
+                for entry in &proj.entries {
                     m.latest_activity_ms = Some(
                         m.latest_activity_ms
                             .map_or(entry.ts_ms, |prev| prev.max(entry.ts_ms)),
                     );
                 }
-                let (cards, _) = crate::card_rpc::project_scope_cards(&sc, &entries, now_ms);
-                for card in cards {
+                for card in proj.cards {
                     m.latest_activity_ms = Some(
                         m.latest_activity_ms
                             .map_or(card.created_at_ms, |prev| prev.max(card.created_at_ms)),

@@ -566,7 +566,7 @@ async fn run_swarm_scenario(seed: u64) -> (String, String, String, Vec<Scheduler
         .await
         .unwrap();
     let board_jsonl = fs
-        .read_to_string("/state/swarms/s1/board.jsonl")
+        .read_to_string("/state/swarms/s1/sync.jsonl")
         .await
         .unwrap();
     let checker_jsonl = fs
@@ -3450,7 +3450,7 @@ async fn run_board_filtering_scenario(
         .await
         .unwrap();
     let board_jsonl = fs
-        .read_to_string("/state/swarms/p21/board.jsonl")
+        .read_to_string("/state/swarms/p21/sync.jsonl")
         .await
         .unwrap();
     (roster_json, board_jsonl, all_wakes)
@@ -3627,7 +3627,7 @@ async fn run_post_board_preserves_sender_unread_scenario(
         .await
         .unwrap();
     let board_jsonl = fs
-        .read_to_string("/state/swarms/129/board.jsonl")
+        .read_to_string("/state/swarms/129/sync.jsonl")
         .await
         .unwrap();
     (roster_json, board_jsonl, all_wakes)

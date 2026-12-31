@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use epsilon_core::{ApprovalQueueStore, Clock};
+use epsilon_core::{Clock, LocalApprovalScope};
 use epsilon_daemon::layers_rpc::{
     ArchitectureLayer, LAYER_NAMESPACE_MAP, canonical_rpc_alias, rpc_architecture_layer,
 };
@@ -267,7 +267,7 @@ async fn inbox_list_returns_backwards_compatible_and_additive_unified_fields() {
     fs::create_dir_all(&mesh_dir).expect("create mesh dir");
     let approvals_path = mesh_dir.join("approvals.jsonl");
     let fs_seam = OsWorkspaceFs::new();
-    let mut store = ApprovalQueueStore::new(approvals_path.to_string_lossy().into_owned());
+    let mut store = LocalApprovalScope::new(approvals_path.to_string_lossy().into_owned());
     let requester_peer = PeerId::from("a".repeat(64));
     let target_peer = PeerId::from("b".repeat(64));
     let swarm_id = SwarmId::from("sw-inbox");
@@ -301,6 +301,8 @@ async fn inbox_list_returns_backwards_compatible_and_additive_unified_fields() {
             NodeTrustTier::DevServer,
             request,
             1_700_000_100_000,
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue pending approval");
@@ -467,4 +469,14 @@ async fn session_set_tools_alias_routes_to_set_model_and_records_shim_counters()
     );
 
     daemon.shutdown().await;
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

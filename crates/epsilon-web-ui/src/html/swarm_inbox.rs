@@ -10,8 +10,8 @@
 use std::fmt::Write as _;
 
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, BoardEntryKind, BoardMessage, InboxItemKind,
-    InboxProjectionItem, InboxTier, MemberState, PeerId, ProjectSlug, TaskInfo, TaskState,
+    ApprovalRecord, ApprovalStatus, BoardEntry, BoardEntryKind, InboxItemKind, InboxProjectionItem,
+    InboxTier, MemberState, PeerId, ProjectSlug, TaskInfo, TaskState,
 };
 
 use epsilon_ui_model::{
@@ -170,7 +170,7 @@ fn highlight_mentions_in_html(html: &str, remaining: &mut Vec<&str>, out: &mut S
     }
 }
 
-fn render_board_message_body(msg: &BoardMessage, out: &mut String) {
+fn render_board_message_body(msg: &BoardEntry, out: &mut String) {
     let mut remaining = msg
         .mentions
         .iter()
@@ -1337,7 +1337,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 .collect();
 
             enum BoardStreamItem<'a> {
-                Message(&'a BoardMessage, u64),
+                Message(&'a BoardEntry, u64),
                 Card(&'a WebCardView, u64),
             }
             impl<'a> BoardStreamItem<'a> {
@@ -1400,7 +1400,7 @@ pub(crate) fn render_swarm_board_canvas(state: &WebUiState, out: &mut String) {
                 out.push_str(
                     r#"<ol class="eps-board-list eps-board-list-wide" role="log" aria-live="polite" aria-label="Swarm board messages">"#,
                 );
-                let mut previous_card_post: Option<&BoardMessage> = None;
+                let mut previous_card_post: Option<&BoardEntry> = None;
                 for entry in visible_items {
                     match entry {
                         BoardStreamItem::Message(msg, ts_ms) => {
@@ -2936,7 +2936,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use epsilon_proto::{
-        ApprovalRecord, ApprovalStatus, BoardMessage, EntryId, EntryKind, InboxProjectionItem,
+        ApprovalRecord, ApprovalStatus, BoardEntry, EntryId, EntryKind, InboxProjectionItem,
         InboxProjectionSnapshot, InboxTier, MemberState, ModelConfig, NodeTrustTier, PeerId,
         ProjectSlug, RemoteDispatchOp, RemoteDispatchRequest, SessionEntry, SessionId, SwarmId,
         SwarmMember, SwarmRoster, WorkspaceMode,
@@ -3033,7 +3033,7 @@ mod tests {
             archived: false,
             archived_at_ms: None,
         };
-        let board = vec![BoardMessage {
+        let board = vec![BoardEntry {
             seq: 1,
             ts_ms: 10,
             swarm_id: SwarmId::from("sw-ui"),
@@ -3044,6 +3044,12 @@ mod tests {
             op_id: None,
             origin_peer: None,
             lamport_ts: Some(0),
+            kind: epsilon_proto::BoardEntryKind::Message,
+            thread_id: None,
+            reply_to: None,
+            payload: None,
+            resolves_op_id: None,
+            resolution: None,
         }];
         state.hydrate_swarm(roster, board, 1);
         state
@@ -3136,7 +3142,7 @@ mod tests {
         };
         let mut board = Vec::new();
         for seq in 1..=55u64 {
-            board.push(BoardMessage {
+            board.push(BoardEntry {
                 seq,
                 ts_ms: 1_750_000_000_000 + seq * 1_000,
                 swarm_id: SwarmId::from("self-host"),
@@ -3151,6 +3157,12 @@ mod tests {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: Some(seq),
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             });
         }
         state.hydrate_swarm(roster, board, 55);
@@ -3610,7 +3622,7 @@ mod tests {
             archived_at_ms: None,
         };
         let board = vec![
-            BoardMessage {
+            BoardEntry {
                 seq: 1,
                 ts_ms: 1_750_000_010_000,
                 swarm_id: SwarmId::from("sw-art"),
@@ -3621,8 +3633,14 @@ mod tests {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: Some(1),
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
-            BoardMessage {
+            BoardEntry {
                 seq: 2,
                 ts_ms: 1_750_000_030_000,
                 swarm_id: SwarmId::from("sw-art"),
@@ -3633,6 +3651,12 @@ mod tests {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: Some(2),
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
         ];
         state.hydrate_swarm(roster, board, 2);

@@ -7,9 +7,10 @@ pub use epsilon_crypto::{
     sha256_hex, verify_join_cert,
 };
 use epsilon_proto::{
-    AlertSeverity, BoardPayload, CardKind, CardPayload, CardTriageOp, CausalClock, EntryId,
-    EntryKind, FileTransferChunk, FileTransferHeader, PeerId, ScopeId, SessionEntry, SessionId,
-    SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind,
+    AlertSeverity, ApprovalRecord, BoardResolution, CardAnswerDeliveryStatus, CardKind,
+    CardPayload, CardResponsePayload, CardTriageOp, CausalClock, EntryId, EntryKind,
+    FileTransferChunk, FileTransferHeader, MemberState, PeerId, ScopeId, SessionEntry, SessionId,
+    SignedJoinCert, SwarmId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -46,491 +47,6 @@ impl RevocationCutoff {
             && author_seq <= self.clock.get(author_peer)
             && op_lamport_ts < self.rev_lamport_ts
             && op_clock.get(&self.rev_author_peer) < self.rev_author_seq
-    }
-}
-
-/// Deterministic offline multi-master causal/CRDT sync log (`[D40]`, `PR-01`, `PR-08`, ADR 0016).
-///
-/// Operations are keyed by total deterministic order `(lamport_ts, author_peer, op_id)` so all
-/// peers converge to byte-identical board logs and causal clocks regardless of arrival order or
-/// duplicate retries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OfflineSwarmSync {
-    swarm_id: SwarmId,
-    ops: BTreeMap<(u64, PeerId, String), SyncEnvelope>,
-    seen_op_ids: BTreeSet<String>,
-    op_digests: BTreeMap<String, [u8; 32]>,
-    op_certs: BTreeMap<String, String>,
-    author_seqs: BTreeMap<PeerId, BTreeMap<u64, String>>,
-    clock: CausalClock,
-    revoked_certs: BTreeSet<String>,
-    revocation_cutoffs: BTreeMap<String, BTreeMap<(u64, PeerId, String), RevocationCutoff>>,
-    max_lamport_ts: u64,
-}
-
-impl OfflineSwarmSync {
-    pub fn new(swarm_id: SwarmId) -> Self {
-        Self {
-            swarm_id,
-            ops: BTreeMap::new(),
-            seen_op_ids: BTreeSet::new(),
-            op_digests: BTreeMap::new(),
-            op_certs: BTreeMap::new(),
-            author_seqs: BTreeMap::new(),
-            clock: CausalClock::new(),
-            revoked_certs: BTreeSet::new(),
-            revocation_cutoffs: BTreeMap::new(),
-            max_lamport_ts: 0,
-        }
-    }
-
-    pub fn swarm_id(&self) -> &SwarmId {
-        &self.swarm_id
-    }
-
-    pub fn clock(&self) -> &CausalClock {
-        &self.clock
-    }
-
-    pub fn seen_op_ids(&self) -> &BTreeSet<String> {
-        &self.seen_op_ids
-    }
-
-    pub fn op_digests(&self) -> &BTreeMap<String, [u8; 32]> {
-        &self.op_digests
-    }
-
-    pub fn op_certs(&self) -> &BTreeMap<String, String> {
-        &self.op_certs
-    }
-
-    pub fn revoked_certs(&self) -> &BTreeSet<String> {
-        &self.revoked_certs
-    }
-
-    fn is_historical_under_revocation(
-        &self,
-        cert_id: &str,
-        author_peer: &PeerId,
-        author_seq: u64,
-        op_lamport_ts: u64,
-        op_clock: &CausalClock,
-    ) -> bool {
-        self.revocation_cutoffs.get(cert_id).is_some_and(|cutoffs| {
-            !cutoffs.is_empty()
-                && cutoffs.values().all(|c| {
-                    c.op_strictly_precedes(author_peer, author_seq, op_lamport_ts, op_clock)
-                })
-        })
-    }
-
-    pub fn ops(&self) -> &BTreeMap<(u64, PeerId, String), SyncEnvelope> {
-        &self.ops
-    }
-
-    pub fn max_lamport_ts(&self) -> u64 {
-        self.max_lamport_ts
-    }
-
-    pub fn next_lamport_ts(&self) -> u64 {
-        self.max_lamport_ts.saturating_add(1)
-    }
-
-    /// Propagate all revocations recorded in this sync log into `authz`.
-    pub fn sync_revocations_to(&self, authz: &mut JoinCertAuthorizer) {
-        for cert_id in &self.revoked_certs {
-            authz.revoke_cert(cert_id.clone());
-        }
-    }
-
-    /// Construct and sign a new [`SyncEnvelope`] advancing this peer's logical Lamport timestamp
-    /// and causal clock without mutating `self`; callers should feed the result to [`Self::apply`].
-    pub fn create_signed_envelope(
-        &self,
-        op_id: impl Into<String>,
-        author_peer: PeerId,
-        created_at_ms: u64,
-        kind: SyncOpKind,
-        signer: &dyn SignatureSigner,
-    ) -> SyncEnvelope {
-        let mut next_clock = self.clock.clone();
-        next_clock.tick(&author_peer);
-        let mut env = SyncEnvelope {
-            op_id: op_id.into(),
-            swarm_id: self.swarm_id.clone(),
-            author_peer,
-            lamport_ts: self.next_lamport_ts(),
-            clock: next_clock,
-            created_at_ms,
-            kind,
-            signature_hex: String::new(),
-        };
-        let payload = env.canonical_bytes();
-        env.signature_hex = signer.sign(&payload);
-        env
-    }
-
-    /// Verify, authorize, deduplicate, and apply one signed [`SyncEnvelope`].
-    ///
-    /// Returns `Ok(true)` if newly applied, `Ok(false)` if an already-seen `op_id` was
-    /// idempotently ignored, or `Err(_)` fail-closed on any auth, signature, role, or schema error.
-    pub fn apply(
-        &mut self,
-        env: SyncEnvelope,
-        cert: &SignedJoinCert,
-        now_ms: u64,
-        authz: &JoinCertAuthorizer,
-        verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<bool> {
-        validate_non_empty_id("op_id", &env.op_id)?;
-        PeerId::parse(env.author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
-        if env.swarm_id != self.swarm_id {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope swarm_id '{}' does not match local swarm '{}'",
-                env.swarm_id, self.swarm_id
-            )));
-        }
-        if env.signature_hex.is_empty() {
-            return Err(CoreError::InvalidState(
-                "sync envelope missing signature".to_owned(),
-            ));
-        }
-        for peer in env.clock.entries.keys() {
-            PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
-        }
-        let author_seq = env.clock.get(&env.author_peer);
-        if author_seq == 0 {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' must have author_seq > 0 for author '{}'",
-                env.op_id, env.author_peer
-            )));
-        }
-        validate_sync_op_kind(&env.kind)?;
-
-        // Causal-watermark tombstone revocation (ADR 0021, PR-01, PR-08):
-        // Historical ops causally preceding a RevokeCert watermark remain valid even when
-        // delivered out of order during anti-entropy; any op exceeding the watermark fails closed.
-        let role = if self.revoked_certs.contains(&cert.claims.cert_id) {
-            if !self.is_historical_under_revocation(
-                &cert.claims.cert_id,
-                &env.author_peer,
-                author_seq,
-                env.lamport_ts,
-                &env.clock,
-            ) {
-                return Err(CoreError::InvalidState(format!(
-                    "join cert '{}' is revoked in swarm sync state",
-                    cert.claims.cert_id
-                )));
-            }
-            let historical_authz = JoinCertAuthorizer::new(
-                authz.ca_public_key_hex(),
-                authz.swarm_id().clone(),
-                authz.project().cloned(),
-            );
-            historical_authz.authorize(cert, &env.author_peer, now_ms, verifier)?
-        } else {
-            authz.authorize(cert, &env.author_peer, now_ms, verifier)?
-        };
-        if cert.claims.swarm_id != self.swarm_id {
-            return Err(CoreError::InvalidState(format!(
-                "join cert swarm_id '{}' does not match sync swarm '{}'",
-                cert.claims.swarm_id, self.swarm_id
-            )));
-        }
-
-        // Verify envelope signature against the author peer's Ed25519 identity.
-        let payload = env.canonical_bytes();
-        if !verifier.verify(env.author_peer.as_str(), &payload, &env.signature_hex) {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' failed author peer signature verification",
-                env.op_id
-            )));
-        }
-
-        // Enforce role capabilities per operation kind.
-        match &env.kind {
-            SyncOpKind::BoardPost { .. }
-            | SyncOpKind::BoardPostV2 { .. }
-            | SyncOpKind::BoardResolve { .. }
-            | SyncOpKind::MemberStateUpdate { .. } => {
-                if !role.can_post_board() {
-                    return Err(CoreError::InvalidState(format!(
-                        "peer role '{role:?}' is not authorized to post swarm operations"
-                    )));
-                }
-            }
-            SyncOpKind::RevokeCert { .. } => {
-                if !role.can_admin_swarm() {
-                    return Err(CoreError::InvalidState(format!(
-                        "peer role '{role:?}' is not authorized to revoke certificates"
-                    )));
-                }
-            }
-        }
-
-        self.dedup_and_commit_envelope(env, &payload, author_seq, Some(cert.claims.cert_id.clone()))
-    }
-
-    /// Verify, deduplicate, and apply a peer-signed [`SyncEnvelope`] when swarm membership is
-    /// already authenticated by an outer layer (e.g. local signed post or AEAD `SwarmKey`
-    /// rendezvous channel) without an explicit `JoinCertAuthorizer` (`[D40]`, `[D71]`, `PR-08`).
-    ///
-    /// Still strictly enforces structural validation, swarm scope match, author Ed25519 signature
-    /// verification, canonical digest equivocation protection, and `(author_peer, author_seq)`
-    /// equivocation protection fail-closed.
-    pub fn apply_peer_signed(
-        &mut self,
-        env: SyncEnvelope,
-        verifier: &dyn SignatureVerifier,
-    ) -> CoreResult<bool> {
-        if matches!(env.kind, SyncOpKind::RevokeCert { .. }) {
-            return Err(CoreError::InvalidState(
-                "SyncOpKind::RevokeCert requires authorized JoinCertAuthorizer admin role via OfflineSwarmSync::apply"
-                    .to_owned(),
-            ));
-        }
-        let author_seq = self.validate_envelope_structure(&env)?;
-        let payload = env.canonical_bytes();
-        if !verifier.verify(env.author_peer.as_str(), &payload, &env.signature_hex) {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' failed author peer signature verification",
-                env.op_id
-            )));
-        }
-        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
-    }
-
-    /// Replay a previously verified [`SyncEnvelope`] from durable local `<swarm_dir>/sync_log.jsonl`
-    /// during daemon restart recovery without failing on expired historical join certs (`PR-01`,
-    /// `PR-08`). Still enforces structural validation, swarm scope, and equivocation invariants.
-    pub fn reload_persisted_envelope(&mut self, env: SyncEnvelope) -> CoreResult<bool> {
-        let author_seq = self.validate_envelope_structure(&env)?;
-        let payload = env.canonical_bytes();
-        self.dedup_and_commit_envelope(env, &payload, author_seq, None)
-    }
-
-    fn validate_envelope_structure(&self, env: &SyncEnvelope) -> CoreResult<u64> {
-        validate_non_empty_id("op_id", &env.op_id)?;
-        PeerId::parse(env.author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
-        if env.swarm_id != self.swarm_id {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope swarm_id '{}' does not match local swarm '{}'",
-                env.swarm_id, self.swarm_id
-            )));
-        }
-        if env.signature_hex.is_empty() {
-            return Err(CoreError::InvalidState(
-                "sync envelope missing signature".to_owned(),
-            ));
-        }
-        for peer in env.clock.entries.keys() {
-            PeerId::parse(peer.as_str()).map_err(CoreError::InvalidEntry)?;
-        }
-        let author_seq = env.clock.get(&env.author_peer);
-        if author_seq == 0 {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' must have author_seq > 0 for author '{}'",
-                env.op_id, env.author_peer
-            )));
-        }
-        validate_sync_op_kind(&env.kind)?;
-        Ok(author_seq)
-    }
-
-    fn dedup_and_commit_envelope(
-        &mut self,
-        env: SyncEnvelope,
-        payload: &[u8],
-        author_seq: u64,
-        cert_id: Option<String>,
-    ) -> CoreResult<bool> {
-        // Idempotent deduplication by op_id with canonical digest check (rejects same-peer
-        // equivocation and cross-peer op_id hijacking fail-closed).
-        let incoming_digest = sha256(payload);
-        if let Some(existing_digest) = self.op_digests.get(&env.op_id) {
-            if constant_time_eq(existing_digest, &incoming_digest) {
-                return Ok(false);
-            }
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' conflicts with existing operation digest (equivocation or op_id hijacking)",
-                env.op_id
-            )));
-        }
-
-        // Reject duplicate author_seq equivocation (different op_id claiming the same author sequence).
-        if let Some(existing_op_id) = self
-            .author_seqs
-            .get(&env.author_peer)
-            .and_then(|seqs| seqs.get(&author_seq))
-            && existing_op_id != &env.op_id
-        {
-            return Err(CoreError::InvalidState(format!(
-                "sync envelope '{}' equivocates on author '{}' sequence {} (already bound to '{}')",
-                env.op_id, env.author_peer, author_seq, existing_op_id
-            )));
-        }
-
-        // Commit atomically using causal-watermark tombstone cert revocation (ADR 0021, PR-01, PR-08):
-        // Historical ops causally observed at or before `env.clock` are NEVER deleted; only ops
-        // strictly exceeding the revocation watermark are excluded so out-of-order peers converge
-        // 100% byte-identically.
-        let newly_revoked_cert = if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
-            self.revoked_certs.insert(cert_id.clone());
-            self.revocation_cutoffs
-                .entry(cert_id.clone())
-                .or_default()
-                .insert(
-                    (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
-                    RevocationCutoff {
-                        rev_lamport_ts: env.lamport_ts,
-                        rev_author_peer: env.author_peer.clone(),
-                        rev_author_seq: author_seq,
-                        clock: env.clock.clone(),
-                    },
-                );
-            Some(cert_id.clone())
-        } else {
-            None
-        };
-
-        self.seen_op_ids.insert(env.op_id.clone());
-        self.op_digests.insert(env.op_id.clone(), incoming_digest);
-        if let Some(cid) = cert_id {
-            self.op_certs.insert(env.op_id.clone(), cid);
-        }
-
-        let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
-        seqs.insert(author_seq, env.op_id.clone());
-        let prefix = contiguous_prefix(seqs);
-        if prefix > 0 {
-            self.clock.entries.insert(env.author_peer.clone(), prefix);
-        } else {
-            self.clock.entries.remove(&env.author_peer);
-        }
-
-        self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
-        let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
-        self.ops.insert(key, env);
-        if newly_revoked_cert.is_some() {
-            self.exclude_post_revocation_ops_fixpoint();
-        }
-        Ok(true)
-    }
-
-    /// Rebuild `revoked_certs` and `revocation_cutoffs` from surviving `ops` and exclude any
-    /// non-historical ops signed by currently revoked certs until reaching fixpoint (`PR-01`,
-    /// `PR-08`, ADR 0021). Iterating to fixpoint ensures an excluded `RevokeCert` authored by a
-    /// revoked admin can never leave ghost revocations behind, while preserving all causally-
-    /// preceding historical ancestors intact.
-    fn exclude_post_revocation_ops_fixpoint(&mut self) {
-        let mut any_excluded = false;
-        loop {
-            self.revoked_certs.clear();
-            self.revocation_cutoffs.clear();
-            for env in self.ops.values() {
-                if let SyncOpKind::RevokeCert { ref cert_id } = env.kind {
-                    let rev_seq = env.clock.get(&env.author_peer);
-                    self.revoked_certs.insert(cert_id.clone());
-                    self.revocation_cutoffs
-                        .entry(cert_id.clone())
-                        .or_default()
-                        .insert(
-                            (env.lamport_ts, env.author_peer.clone(), env.op_id.clone()),
-                            RevocationCutoff {
-                                rev_lamport_ts: env.lamport_ts,
-                                rev_author_peer: env.author_peer.clone(),
-                                rev_author_seq: rev_seq,
-                                clock: env.clock.clone(),
-                            },
-                        );
-                }
-            }
-
-            let mut excluded_op_ids = BTreeSet::new();
-            for env in self.ops.values() {
-                if let Some(cid) = self.op_certs.get(&env.op_id)
-                    && self.revoked_certs.contains(cid)
-                    && !self.is_historical_under_revocation(
-                        cid,
-                        &env.author_peer,
-                        env.clock.get(&env.author_peer),
-                        env.lamport_ts,
-                        &env.clock,
-                    )
-                {
-                    excluded_op_ids.insert(env.op_id.clone());
-                }
-            }
-            if excluded_op_ids.is_empty() {
-                break;
-            }
-            any_excluded = true;
-            self.ops
-                .retain(|_, env| !excluded_op_ids.contains(&env.op_id));
-            for op_id in &excluded_op_ids {
-                self.seen_op_ids.remove(op_id);
-                self.op_digests.remove(op_id);
-                self.op_certs.remove(op_id);
-            }
-        }
-
-        if !any_excluded {
-            return;
-        }
-        self.author_seqs.clear();
-        self.clock = CausalClock::new();
-        self.max_lamport_ts = 0;
-        for env in self.ops.values() {
-            let seq = env.clock.get(&env.author_peer);
-            let seqs = self.author_seqs.entry(env.author_peer.clone()).or_default();
-            seqs.insert(seq, env.op_id.clone());
-            self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
-        }
-        for (peer, seqs) in &self.author_seqs {
-            let prefix = contiguous_prefix(seqs);
-            if prefix > 0 {
-                self.clock.entries.insert(peer.clone(), prefix);
-            }
-        }
-    }
-
-    /// Compute the exact missing operations that `remote_clock` has not yet observed, returned
-    /// in deterministic total order `(lamport_ts, author_peer, op_id)`.
-    pub fn diff_since(&self, remote_clock: &CausalClock) -> Vec<SyncEnvelope> {
-        self.ops
-            .values()
-            .filter(|env| env.clock.get(&env.author_peer) > remote_clock.get(&env.author_peer))
-            .cloned()
-            .collect()
-    }
-
-    /// Compute exact missing operations against a remote peer's `seen_op_ids` set (useful for
-    /// anti-entropy catch-up when transient packet drops create non-contiguous gaps).
-    pub fn diff_missing_ops(&self, remote_seen_op_ids: &BTreeSet<String>) -> Vec<SyncEnvelope> {
-        self.ops
-            .values()
-            .filter(|env| !remote_seen_op_ids.contains(&env.op_id))
-            .cloned()
-            .collect()
-    }
-
-    /// Return all board posts as a 1-indexed deterministic sequence guaranteed byte-identical
-    /// across peers holding the same op set, regardless of arrival order (`PR-01`).
-    pub fn ordered_board_posts(&self) -> Vec<(u64, &SyncEnvelope)> {
-        self.ops
-            .values()
-            .filter(|env| {
-                matches!(
-                    env.kind,
-                    SyncOpKind::BoardPost { .. }
-                        | SyncOpKind::BoardPostV2 { .. }
-                        | SyncOpKind::BoardResolve { .. }
-                )
-            })
-            .enumerate()
-            .map(|(idx, env)| ((idx as u64) + 1, env))
-            .collect()
     }
 }
 
@@ -985,69 +501,16 @@ pub fn validate_delegated_by(from: &str, delegated_by: Option<&str>) -> CoreResu
     Ok(Some(chain.to_canonical_string()))
 }
 
-fn validate_sync_op_kind(kind: &SyncOpKind) -> CoreResult<()> {
-    match kind {
-        SyncOpKind::BoardPost { from, .. } => {
-            if from.trim().is_empty() {
-                return Err(CoreError::InvalidEntry(
-                    "board post 'from' must not be empty".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        SyncOpKind::BoardPostV2 {
-            from,
-            entry_kind,
-            payload,
-            delegated_by,
-            ..
-        } => {
-            if from.trim().is_empty() {
-                return Err(CoreError::InvalidEntry(
-                    "board post 'from' must not be empty".to_owned(),
-                ));
-            }
-            validate_delegated_by(from, delegated_by.as_deref())?;
-            if let Some(p) = payload {
-                if p.kind() != *entry_kind {
-                    return Err(CoreError::InvalidEntry(format!(
-                        "board post v2 payload kind '{}' does not match entry kind '{}'",
-                        p.kind(),
-                        entry_kind
-                    )));
-                }
-                match p {
-                    BoardPayload::Card(card) => {
-                        card.validate().map_err(CoreError::InvalidEntry)?;
-                    }
-                    BoardPayload::CardResponse(resp) => {
-                        resp.validate().map_err(CoreError::InvalidEntry)?;
-                    }
-                    _ => {}
-                }
-            }
-            Ok(())
-        }
-        SyncOpKind::BoardResolve {
-            from, target_op_id, ..
-        } => {
-            if from.trim().is_empty() {
-                return Err(CoreError::InvalidEntry(
-                    "board resolve 'from' must not be empty".to_owned(),
-                ));
-            }
-            validate_non_empty_id("target_op_id", target_op_id)
-        }
-        SyncOpKind::MemberStateUpdate { member, .. } => {
-            if member.trim().is_empty() {
-                return Err(CoreError::InvalidEntry(
-                    "member state update 'member' must not be empty".to_owned(),
-                ));
-            }
-            Ok(())
-        }
-        SyncOpKind::RevokeCert { cert_id } => validate_non_empty_id("cert_id", cert_id),
-    }
+/// Lightweight daemon/system delivery-confirmation record folded onto an existing `CardResponse`
+/// during deterministic Board/Card/Inbox projection (`PR-02` additive, never re-signs owner entry).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CardDeliveryConfirmOp {
+    pub card_id: String,
+    pub response_id: String,
+    pub delivery_status: CardAnswerDeliveryStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resumed_targets: Vec<String>,
+    pub confirmed_at_ms: u64,
 }
 
 // ============================================================================
@@ -1385,11 +848,71 @@ impl ActiveWriterLease {
 }
 
 /// Operation kinds replicated inside a causal [`ScopeSyncLog`] (`ADR 0021`, `OPP-11`, `PR-02`).
+///
+/// Unifies all 5 canonical Board kinds (`Message`, `Card`, `CardResponse`, `BoardEvent`,
+/// `Resolve`) alongside native `CardTriage`, `CardDeliveryConfirm`, `MemberStateUpdate`,
+/// `SessionAppend`, `MemoryWrite`, `LeaseGrant`, `RevokeCert`, `SubscriptionOp`, and `BubbleOp`
+/// with zero `OfflineSwarmSync`/`SyncOpKind` duplication and zero `Custom` meta-card smuggling.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ScopeSyncOpKind {
-    /// Bridges all legacy `OfflineSwarmSync` Board / MemberStateUpdate / RevokeCert operations (`PR-02`).
-    BoardEntry(SyncOpKind),
+    /// Canonical Board `Message` entry.
+    Message {
+        from: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
+    },
+    /// Canonical Board `Card` entry (Question, Approval, Handoff, Review, Artifact, Alert, Custom, Interactive).
+    Card {
+        from: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        payload: CardPayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
+        /// Strictly local receiver-attested dispatch metadata persisted ONLY in the
+        /// non-replicated `__local_approvals` scope (`[D68]`, `[D70]`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_approval_meta: Option<Box<ApprovalRecord>>,
+    },
+    /// Canonical Board `CardResponse` entry.
+    CardResponse {
+        from: String,
+        #[serde(default)]
+        mentions: Vec<String>,
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+        payload: CardResponsePayload,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
+    },
+    /// Canonical Board `Resolve` entry.
+    Resolve {
+        from: String,
+        target_op_id: String,
+        resolution: BoardResolution,
+        #[serde(default)]
+        body: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegated_by: Option<String>,
+    },
+    /// Replicated swarm member runtime state update.
+    MemberStateUpdate { member: String, state: MemberState },
     /// Append-only causal replication of a single [`SessionEntry`] into a session DAG.
     SessionAppend {
         session_id: SessionId,
@@ -1405,8 +928,12 @@ pub enum ScopeSyncOpKind {
         content_utf8: String,
         content_sha256: String,
     },
-    /// Durable Card snooze / triage operation with wake-on-activity (`OPP-06`, `[D83]`, `[D85]`).
+    /// Durable Card snooze / triage / advisory recommendation operation with wake-on-activity
+    /// (`OPP-06`, `[D83]`, `[D85]`).
     CardTriage(CardTriageOp),
+    /// Native daemon/system delivery-confirmation folded onto an existing `CardResponse` during
+    /// projection (retires `CardKind::Custom` `"epsilon.card_delivery_confirm"` smuggling).
+    CardDeliveryConfirm(CardDeliveryConfirmOp),
     /// Monotonic active-writer lease grant or Personal Mesh Root-CA break-glass fresh-key takeover.
     LeaseGrant {
         epoch: u64,
@@ -1418,7 +945,7 @@ pub enum ScopeSyncOpKind {
     /// Tombstone certificate revocation: rejects all future ops signed by `cert_id` while
     /// preserving all already-committed historical DAG ancestors (`PR-02`, `PR-08`, ADR 0021).
     RevokeCert { cert_id: String },
-    /// Typed causal Board Event with optional semantic cross-peer `dedup_key` folded at
+    /// Canonical Board `Event` with optional semantic cross-peer `dedup_key` folded at
     /// projection time (`#7 §1.1`, `F2-C1`; NEVER placed in `envelope.op_id`!).
     BoardEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1442,15 +969,22 @@ pub enum ScopeSyncOpKind {
 }
 
 impl ScopeSyncOpKind {
+    /// Returns `true` iff this operation materializes as a visible [`epsilon_proto::BoardEntry`]
+    /// in the scope stream (`Message`, `Card`, `CardResponse`, `BoardEvent`, or `Resolve`).
+    pub fn is_board_visible(&self) -> bool {
+        matches!(
+            self,
+            Self::Message { .. }
+                | Self::Card { .. }
+                | Self::CardResponse { .. }
+                | Self::Resolve { .. }
+                | Self::BoardEvent { .. }
+        )
+    }
+
     /// Deterministic, domain-separated, length-prefixed canonical encoding for Ed25519 signing (`PR-01`).
     pub fn write_canonical_into(&self, buf: &mut Vec<u8>) {
         match self {
-            Self::BoardEntry(inner) => {
-                buf.push(1);
-                let inner_bytes = canonical_json_bytes_from_serializable(inner);
-                buf.extend_from_slice(&(inner_bytes.len() as u64).to_be_bytes());
-                buf.extend_from_slice(&inner_bytes);
-            }
             Self::SessionAppend { session_id, entry } => {
                 buf.push(2);
                 write_len_prefixed_str(buf, session_id.as_str());
@@ -1511,6 +1045,107 @@ impl ScopeSyncOpKind {
                 buf.extend_from_slice(&(op_bytes.len() as u64).to_be_bytes());
                 buf.extend_from_slice(&op_bytes);
             }
+            Self::Message {
+                from,
+                mentions,
+                body,
+                thread_id,
+                reply_to,
+                delegated_by,
+            } => {
+                buf.push(10);
+                write_len_prefixed_str(buf, from);
+                buf.extend_from_slice(&(mentions.len() as u64).to_be_bytes());
+                for m in mentions {
+                    write_len_prefixed_str(buf, m);
+                }
+                write_len_prefixed_str(buf, body);
+                write_opt_str(buf, thread_id.as_deref());
+                write_opt_str(buf, reply_to.as_deref());
+                write_opt_str(buf, delegated_by.as_deref());
+            }
+            Self::Card {
+                from,
+                mentions,
+                body,
+                thread_id,
+                reply_to,
+                payload,
+                delegated_by,
+                local_approval_meta,
+            } => {
+                buf.push(11);
+                write_len_prefixed_str(buf, from);
+                buf.extend_from_slice(&(mentions.len() as u64).to_be_bytes());
+                for m in mentions {
+                    write_len_prefixed_str(buf, m);
+                }
+                write_len_prefixed_str(buf, body);
+                write_opt_str(buf, thread_id.as_deref());
+                write_opt_str(buf, reply_to.as_deref());
+                payload.write_canonical_into(buf);
+                write_opt_str(buf, delegated_by.as_deref());
+                match local_approval_meta {
+                    Some(meta) => {
+                        buf.push(1);
+                        let meta_bytes = canonical_json_bytes_from_serializable(meta);
+                        buf.extend_from_slice(&(meta_bytes.len() as u64).to_be_bytes());
+                        buf.extend_from_slice(&meta_bytes);
+                    }
+                    None => buf.push(0),
+                }
+            }
+            Self::CardResponse {
+                from,
+                mentions,
+                body,
+                thread_id,
+                reply_to,
+                payload,
+                delegated_by,
+            } => {
+                buf.push(12);
+                write_len_prefixed_str(buf, from);
+                buf.extend_from_slice(&(mentions.len() as u64).to_be_bytes());
+                for m in mentions {
+                    write_len_prefixed_str(buf, m);
+                }
+                write_len_prefixed_str(buf, body);
+                write_opt_str(buf, thread_id.as_deref());
+                write_opt_str(buf, reply_to.as_deref());
+                payload.write_canonical_into(buf);
+                write_opt_str(buf, delegated_by.as_deref());
+            }
+            Self::Resolve {
+                from,
+                target_op_id,
+                resolution,
+                body,
+                delegated_by,
+            } => {
+                buf.push(13);
+                write_len_prefixed_str(buf, from);
+                write_len_prefixed_str(buf, target_op_id);
+                resolution.write_canonical_into(buf);
+                write_len_prefixed_str(buf, body);
+                write_opt_str(buf, delegated_by.as_deref());
+            }
+            Self::MemberStateUpdate { member, state } => {
+                buf.push(14);
+                write_len_prefixed_str(buf, member);
+                buf.push(match state {
+                    MemberState::Working => 1,
+                    MemberState::Waiting => 2,
+                    MemberState::Stopped => 3,
+                    MemberState::Killed => 4,
+                });
+            }
+            Self::CardDeliveryConfirm(confirm) => {
+                buf.push(15);
+                let confirm_bytes = canonical_json_bytes_from_serializable(confirm);
+                buf.extend_from_slice(&(confirm_bytes.len() as u64).to_be_bytes());
+                buf.extend_from_slice(&confirm_bytes);
+            }
         }
     }
 }
@@ -1520,7 +1155,7 @@ impl ScopeSyncOpKind {
 pub struct ScopeSyncEnvelope {
     pub op_id: String,
     pub scope_id: ScopeId,
-    /// Optional `PR-02` backwards-compatible `swarm_id` shim when bridged from [`SyncEnvelope`].
+    /// Optional `PR-02` backwards-compatible `swarm_id` shim.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_id: Option<SwarmId>,
     pub author_peer: PeerId,
@@ -1542,30 +1177,10 @@ impl ScopeSyncEnvelope {
         write_opt_str(&mut buf, self.swarm_id.as_ref().map(SwarmId::as_str));
         write_len_prefixed_str(&mut buf, self.author_peer.as_str());
         buf.extend_from_slice(&self.lamport_ts.to_be_bytes());
-        write_causal_clock_canonical(&self.clock, &mut buf);
+        self.clock.write_canonical_into(&mut buf);
         buf.extend_from_slice(&self.created_at_ms.to_be_bytes());
         self.kind.write_canonical_into(&mut buf);
         buf
-    }
-
-    /// Bridge a legacy `PR-02` [`SyncEnvelope`] into a [`ScopeSyncEnvelope`] preserving `swarm_id`.
-    ///
-    /// Note: legacy `SyncEnvelope` signatures were produced over `SyncEnvelope::canonical_bytes()`.
-    /// Callers bridging into a new `ScopeSyncLog` envelope stream should re-sign or apply via
-    /// `OfflineSwarmSync` when verifying legacy v1 signatures.
-    pub fn from_sync_envelope(env: SyncEnvelope) -> CoreResult<Self> {
-        let scope_id = ScopeId::new(env.swarm_id.as_str()).map_err(CoreError::InvalidEntry)?;
-        Ok(Self {
-            op_id: env.op_id,
-            scope_id,
-            swarm_id: Some(env.swarm_id),
-            author_peer: env.author_peer,
-            lamport_ts: env.lamport_ts,
-            clock: env.clock,
-            created_at_ms: env.created_at_ms,
-            kind: ScopeSyncOpKind::BoardEntry(env.kind),
-            signature_hex: env.signature_hex,
-        })
     }
 }
 
@@ -1665,18 +1280,28 @@ pub struct SessionDagProjection {
     pub autonomous_turns_paused: bool,
 }
 
-/// Deterministic Card snooze/triage projection with wake-on-activity (`OPP-06`, ADR 0021).
+/// Canonical projected durable snooze/unsnooze triage state for a Board [`epsilon_proto::Card`]
+/// (`OPP-06`, `[D83]`, `[D85]`, `PR-01`, ADR 0021).
+///
+/// Projected deterministically in canonical `(lamport_ts, author_peer, op_id)` causal total
+/// order by [`crate::project_scope_stream`], structurally eliminating out-of-order wake races
+/// (`[Q-INBOX-ORDERED-WAKES]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardTriageState {
     pub card_id: String,
+    pub actor: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snoozed_until_ms: Option<u64>,
+    #[serde(default)]
     pub wake_on_activity: bool,
+    pub updated_at_ms: u64,
+    /// `true` iff the card currently has an active unexpired snooze that has not been woken.
     pub is_snoozed: bool,
+    /// `true` iff the latest snooze was cleared automatically by causal activity on the card.
+    #[serde(default)]
+    pub woken_by_activity: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_actor: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at_ms: Option<u64>,
+    pub woken_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub woken_by_op_id: Option<String>,
 }
@@ -1700,7 +1325,7 @@ pub struct LeaseGrantRecord {
 /// `CardTriage` snooze ops, monotonic `LeaseGrant`s (including Personal Mesh Root-CA break-glass
 /// fresh-key takeovers), and tombstone `RevokeCert` ops while preserving historical DAG ancestors
 /// and guaranteeing byte-identical replay regardless of delivery order or duplicates.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ScopeSyncLog {
     scope_id: ScopeId,
     ops: BTreeMap<(u64, PeerId, String), ScopeSyncEnvelope>,
@@ -1708,6 +1333,10 @@ pub struct ScopeSyncLog {
     op_digests: BTreeMap<String, [u8; 32]>,
     op_certs: BTreeMap<String, String>,
     author_seqs: BTreeMap<PeerId, BTreeMap<u64, String>>,
+    /// Monotonic local arrival `seq` for board-visible ops (used by incremental `since_seq`
+    /// cursors while canonical projection always replays `ops` in `(lamport_ts, author_peer, op_id)`).
+    append_seq_by_op_id: BTreeMap<String, u64>,
+    next_append_seq: u64,
     clock: CausalClock,
     revoked_certs: BTreeSet<String>,
     revocation_cutoffs: BTreeMap<String, BTreeMap<(u64, PeerId, String), RevocationCutoff>>,
@@ -1715,6 +1344,24 @@ pub struct ScopeSyncLog {
     retired_peers: BTreeSet<PeerId>,
     lease_grants_by_epoch: BTreeMap<u64, LeaseGrantRecord>,
     max_lamport_ts: u64,
+}
+
+impl PartialEq for ScopeSyncLog {
+    fn eq(&self, other: &Self) -> bool {
+        self.scope_id == other.scope_id
+            && self.ops == other.ops
+            && self.seen_op_ids == other.seen_op_ids
+            && self.op_digests == other.op_digests
+            && self.op_certs == other.op_certs
+            && self.author_seqs == other.author_seqs
+            && self.clock == other.clock
+            && self.revoked_certs == other.revoked_certs
+            && self.revocation_cutoffs == other.revocation_cutoffs
+            && self.root_ca_issuers == other.root_ca_issuers
+            && self.retired_peers == other.retired_peers
+            && self.lease_grants_by_epoch == other.lease_grants_by_epoch
+            && self.max_lamport_ts == other.max_lamport_ts
+    }
 }
 
 impl ScopeSyncLog {
@@ -1726,6 +1373,8 @@ impl ScopeSyncLog {
             op_digests: BTreeMap::new(),
             op_certs: BTreeMap::new(),
             author_seqs: BTreeMap::new(),
+            append_seq_by_op_id: BTreeMap::new(),
+            next_append_seq: 1,
             clock: CausalClock::new(),
             revoked_certs: BTreeSet::new(),
             revocation_cutoffs: BTreeMap::new(),
@@ -1733,6 +1382,26 @@ impl ScopeSyncLog {
             retired_peers: BTreeSet::new(),
             lease_grants_by_epoch: BTreeMap::new(),
             max_lamport_ts: 0,
+        }
+    }
+
+    /// Return the local monotonic append sequence number for a committed `op_id`, if board-visible.
+    pub fn append_seq(&self, op_id: &str) -> Option<u64> {
+        self.append_seq_by_op_id.get(op_id).copied()
+    }
+
+    /// Highest assigned local board `seq` (0 when empty).
+    pub fn last_board_seq(&self) -> u64 {
+        self.next_append_seq.saturating_sub(1)
+    }
+
+    /// Preserve an explicit legacy `seq` when loading pre-W1-3 `board.jsonl` entries (`PR-02`).
+    pub(crate) fn set_legacy_append_seq(&mut self, op_id: &str, seq: u64) {
+        if seq > 0 {
+            self.append_seq_by_op_id.insert(op_id.to_owned(), seq);
+            if seq >= self.next_append_seq {
+                self.next_append_seq = seq.saturating_add(1);
+            }
         }
     }
 
@@ -2014,6 +1683,12 @@ impl ScopeSyncLog {
         authz: &JoinCertAuthorizer,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<bool> {
+        if self.scope_id.is_local_approvals() {
+            return Err(CoreError::InvalidState(
+                "strictly-local scope '__local_approvals' rejects remote replicated envelopes"
+                    .to_owned(),
+            ));
+        }
         let author_seq = self.validate_envelope_structure(&env)?;
         self.check_live_peer_and_break_glass(&env)?;
 
@@ -2058,8 +1733,7 @@ impl ScopeSyncLog {
         }
 
         match &env.kind {
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { .. })
-            | ScopeSyncOpKind::RevokeCert { .. } => {
+            ScopeSyncOpKind::RevokeCert { .. } => {
                 if !role.can_admin_swarm() {
                     return Err(CoreError::InvalidState(format!(
                         "peer role '{role:?}' is not authorized to revoke certificates"
@@ -2082,10 +1756,15 @@ impl ScopeSyncLog {
             } => {
                 // Already enforced in check_live_peer_and_break_glass (author must be in root_ca_issuers).
             }
-            ScopeSyncOpKind::BoardEntry(_)
+            ScopeSyncOpKind::Message { .. }
+            | ScopeSyncOpKind::Card { .. }
+            | ScopeSyncOpKind::CardResponse { .. }
+            | ScopeSyncOpKind::Resolve { .. }
+            | ScopeSyncOpKind::MemberStateUpdate { .. }
             | ScopeSyncOpKind::SessionAppend { .. }
             | ScopeSyncOpKind::MemoryWrite { .. }
             | ScopeSyncOpKind::CardTriage(_)
+            | ScopeSyncOpKind::CardDeliveryConfirm(_)
             | ScopeSyncOpKind::BoardEvent { .. }
             | ScopeSyncOpKind::SubscriptionOp { .. }
             | ScopeSyncOpKind::BubbleOp { .. } => {
@@ -2112,11 +1791,13 @@ impl ScopeSyncLog {
         env: ScopeSyncEnvelope,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<bool> {
-        if matches!(
-            env.kind,
-            ScopeSyncOpKind::RevokeCert { .. }
-                | ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { .. })
-        ) {
+        if self.scope_id.is_local_approvals() {
+            return Err(CoreError::InvalidState(
+                "strictly-local scope '__local_approvals' rejects remote peer-signed envelopes"
+                    .to_owned(),
+            ));
+        }
+        if matches!(env.kind, ScopeSyncOpKind::RevokeCert { .. }) {
             return Err(CoreError::InvalidState(
                 "RevokeCert requires authorized JoinCertAuthorizer admin role via ScopeSyncLog::apply"
                     .to_owned(),
@@ -2155,6 +1836,12 @@ impl ScopeSyncLog {
         env: ScopeSyncEnvelope,
         verifier: &dyn SignatureVerifier,
     ) -> CoreResult<bool> {
+        if self.scope_id.is_local_approvals() {
+            return Err(CoreError::InvalidState(
+                "strictly-local scope '__local_approvals' rejects break-glass lease envelopes"
+                    .to_owned(),
+            ));
+        }
         if !matches!(
             env.kind,
             ScopeSyncOpKind::LeaseGrant {
@@ -2185,7 +1872,7 @@ impl ScopeSyncLog {
     /// restart recovery without failing on expired historical join certs or later-retired peers
     /// (`PR-01`, `PR-08`). Still enforces structural validation and equivocation invariants.
     pub fn reload_persisted_envelope(&mut self, env: ScopeSyncEnvelope) -> CoreResult<bool> {
-        let author_seq = self.validate_envelope_structure(&env)?;
+        let author_seq = self.validate_envelope_structure_inner(&env, true)?;
         let payload = env.canonical_bytes();
         self.dedup_and_commit_envelope(env, &payload, author_seq, None)
     }
@@ -2219,8 +1906,25 @@ impl ScopeSyncLog {
     }
 
     fn validate_envelope_structure(&self, env: &ScopeSyncEnvelope) -> CoreResult<u64> {
+        self.validate_envelope_structure_inner(env, false)
+    }
+
+    fn validate_envelope_structure_inner(
+        &self,
+        env: &ScopeSyncEnvelope,
+        is_legacy_reload: bool,
+    ) -> CoreResult<u64> {
         validate_non_empty_id("op_id", &env.op_id)?;
-        ScopeId::new(env.scope_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        if self.scope_id.is_local_approvals() {
+            if !ScopeId::is_valid_including_internal(env.scope_id.as_str()) {
+                return Err(CoreError::InvalidEntry(format!(
+                    "invalid internal scope id '{}'",
+                    env.scope_id
+                )));
+            }
+        } else {
+            ScopeId::new(env.scope_id.as_str()).map_err(CoreError::InvalidEntry)?;
+        }
         PeerId::parse(env.author_peer.as_str()).map_err(CoreError::InvalidEntry)?;
         if env.scope_id != self.scope_id {
             return Err(CoreError::InvalidState(format!(
@@ -2251,7 +1955,11 @@ impl ScopeSyncLog {
                 env.op_id, env.author_peer
             )));
         }
-        validate_scope_sync_op_kind(&env.kind)?;
+        validate_scope_sync_op_kind(
+            &env.kind,
+            self.scope_id.is_local_approvals(),
+            is_legacy_reload,
+        )?;
         Ok(author_seq)
     }
 
@@ -2323,8 +2031,7 @@ impl ScopeSyncLog {
         // and causal watermark to block all future ops signed by that cert while NEVER deleting
         // causally-preceding historical DAG ancestors.
         let newly_revoked_cert = match &env.kind {
-            ScopeSyncOpKind::RevokeCert { cert_id }
-            | ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { cert_id }) => {
+            ScopeSyncOpKind::RevokeCert { cert_id } => {
                 self.revoked_certs.insert(cert_id.clone());
                 self.revocation_cutoffs
                     .entry(cert_id.clone())
@@ -2358,6 +2065,12 @@ impl ScopeSyncLog {
             self.clock.entries.remove(&env.author_peer);
         }
 
+        if env.kind.is_board_visible() && !self.append_seq_by_op_id.contains_key(&env.op_id) {
+            let assigned = self.next_append_seq;
+            self.next_append_seq = self.next_append_seq.saturating_add(1);
+            self.append_seq_by_op_id.insert(env.op_id.clone(), assigned);
+        }
+
         self.max_lamport_ts = self.max_lamport_ts.max(env.lamport_ts);
         let key = (env.lamport_ts, env.author_peer.clone(), env.op_id.clone());
         self.ops.insert(key, env);
@@ -2379,10 +2092,7 @@ impl ScopeSyncLog {
             self.revocation_cutoffs.clear();
             for env in self.ops.values() {
                 let rev_cert = match &env.kind {
-                    ScopeSyncOpKind::RevokeCert { cert_id }
-                    | ScopeSyncOpKind::BoardEntry(SyncOpKind::RevokeCert { cert_id }) => {
-                        Some(cert_id)
-                    }
+                    ScopeSyncOpKind::RevokeCert { cert_id } => Some(cert_id),
                     _ => None,
                 };
                 if let Some(cert_id) = rev_cert {
@@ -2428,6 +2138,7 @@ impl ScopeSyncLog {
                 self.seen_op_ids.remove(op_id);
                 self.op_digests.remove(op_id);
                 self.op_certs.remove(op_id);
+                self.append_seq_by_op_id.remove(op_id);
             }
         }
 
@@ -2474,7 +2185,12 @@ impl ScopeSyncLog {
 
     /// Compute missing operations that `remote_clock` has not yet observed, returned in
     /// deterministic total order `(lamport_ts, author_peer, op_id)`.
+    ///
+    /// Strictly-local `__local_approvals` scopes NEVER replicate outward (`[D68]`, `[D70]`).
     pub fn diff_since(&self, remote_clock: &CausalClock) -> Vec<ScopeSyncEnvelope> {
+        if self.scope_id.is_local_approvals() {
+            return Vec::new();
+        }
         self.ops
             .values()
             .filter(|env| env.clock.get(&env.author_peer) > remote_clock.get(&env.author_peer))
@@ -2483,10 +2199,15 @@ impl ScopeSyncLog {
     }
 
     /// Compute missing operations against a remote peer's `seen_op_ids` set.
+    ///
+    /// Strictly-local `__local_approvals` scopes NEVER replicate outward (`[D68]`, `[D70]`).
     pub fn diff_missing_ops(
         &self,
         remote_seen_op_ids: &BTreeSet<String>,
     ) -> Vec<ScopeSyncEnvelope> {
+        if self.scope_id.is_local_approvals() {
+            return Vec::new();
+        }
         self.ops
             .values()
             .filter(|env| !remote_seen_op_ids.contains(&env.op_id))
@@ -2494,20 +2215,11 @@ impl ScopeSyncLog {
             .collect()
     }
 
-    /// Return all board entries in 1-indexed deterministic replay order (`PR-01`).
+    /// Return all board-visible entries in 1-indexed deterministic causal replay order (`PR-01`).
     pub fn ordered_board_entries(&self) -> Vec<(u64, &ScopeSyncEnvelope)> {
         self.ops
             .values()
-            .filter(|env| {
-                matches!(
-                    env.kind,
-                    ScopeSyncOpKind::BoardEntry(
-                        SyncOpKind::BoardPost { .. }
-                            | SyncOpKind::BoardPostV2 { .. }
-                            | SyncOpKind::BoardResolve { .. }
-                    )
-                )
-            })
+            .filter(|env| env.kind.is_board_visible())
             .enumerate()
             .map(|(idx, env)| ((idx as u64) + 1, env))
             .collect()
@@ -2673,64 +2385,23 @@ impl ScopeSyncLog {
     }
 
     /// Deterministically project durable `CardTriage` snooze state for `card_id` at `now_ms`,
-    /// honoring `wake_on_activity` whenever causal Board responses/replies/resolves target the card.
+    /// delegating to the single canonical [`crate::scope_stream::project_scope_stream`] engine
+    /// (`OPP-06`, `[Q-INBOX-ORDERED-WAKES]`).
     pub fn project_card_triage(&self, card_id: &str, now_ms: u64) -> CardTriageState {
-        let mut snoozed_until_ms: Option<u64> = None;
-        let mut wake_on_activity = false;
-        let mut last_actor: Option<String> = None;
-        let mut updated_at_ms: Option<u64> = None;
-        let mut woken_by_op_id: Option<String> = None;
-
-        for env in self.ops.values() {
-            match &env.kind {
-                ScopeSyncOpKind::CardTriage(op) if op.card_id == card_id => {
-                    if !op.is_recommend() {
-                        snoozed_until_ms = op.snoozed_until_ms;
-                        wake_on_activity = op.wake_on_activity;
-                        last_actor = Some(op.actor.clone());
-                        updated_at_ms = Some(op.updated_at_ms);
-                        woken_by_op_id = None;
-                    }
-                }
-                ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPostV2 {
-                    thread_id,
-                    reply_to,
-                    payload,
-                    ..
-                }) if wake_on_activity && snoozed_until_ms.is_some() => {
-                    let targets_card = reply_to.as_deref() == Some(card_id)
-                        || thread_id.as_deref() == Some(card_id)
-                        || matches!(
-                            payload,
-                            Some(BoardPayload::CardResponse(resp)) if resp.card_id == card_id
-                        );
-                    if targets_card {
-                        snoozed_until_ms = None;
-                        woken_by_op_id = Some(env.op_id.clone());
-                    }
-                }
-                ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardResolve { target_op_id, .. })
-                    if wake_on_activity
-                        && snoozed_until_ms.is_some()
-                        && target_op_id == card_id =>
-                {
-                    snoozed_until_ms = None;
-                    woken_by_op_id = Some(env.op_id.clone());
-                }
-                _ => {}
-            }
-        }
-
-        let is_snoozed = snoozed_until_ms.is_some_and(|until| now_ms < until);
-        CardTriageState {
-            card_id: card_id.to_owned(),
-            snoozed_until_ms,
-            wake_on_activity,
-            is_snoozed,
-            last_actor,
-            updated_at_ms,
-            woken_by_op_id,
-        }
+        crate::scope_stream::project_scope_stream(self, now_ms)
+            .triage
+            .remove(card_id)
+            .unwrap_or_else(|| CardTriageState {
+                card_id: card_id.to_owned(),
+                actor: String::new(),
+                snoozed_until_ms: None,
+                wake_on_activity: false,
+                updated_at_ms: 0,
+                is_snoozed: false,
+                woken_by_activity: false,
+                woken_at_ms: None,
+                woken_by_op_id: None,
+            })
     }
 }
 
@@ -2783,9 +2454,108 @@ fn build_unique_conflict_path(
     format_conflict_path(rel_path, &format!("{safe_node}-{safe_op}"))
 }
 
-fn validate_scope_sync_op_kind(kind: &ScopeSyncOpKind) -> CoreResult<()> {
+fn validate_scope_sync_op_kind(
+    kind: &ScopeSyncOpKind,
+    is_local_approvals_scope: bool,
+    is_legacy_reload: bool,
+) -> CoreResult<()> {
     match kind {
-        ScopeSyncOpKind::BoardEntry(inner) => validate_sync_op_kind(inner),
+        ScopeSyncOpKind::Message {
+            from, delegated_by, ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board message 'from' must not be empty".to_owned(),
+                ));
+            }
+            validate_delegated_by(from, delegated_by.as_deref())?;
+            Ok(())
+        }
+        ScopeSyncOpKind::Card {
+            from,
+            payload,
+            delegated_by,
+            local_approval_meta,
+            ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board card 'from' must not be empty".to_owned(),
+                ));
+            }
+            validate_delegated_by(from, delegated_by.as_deref())?;
+            payload.validate().map_err(CoreError::InvalidEntry)?;
+            if let Some(meta) = local_approval_meta {
+                if !is_local_approvals_scope {
+                    return Err(CoreError::InvalidState(
+                        "local_approval_meta is strictly permitted only in '__local_approvals' scope"
+                            .to_owned(),
+                    ));
+                }
+                match &payload.kind {
+                    CardKind::Approval {
+                        approval_id,
+                        dispatch_id,
+                        payload_sha256,
+                        expires_at_ms,
+                        ..
+                    } if approval_id == &meta.approval_id
+                        && dispatch_id == &meta.dispatch_id
+                        && payload_sha256.eq_ignore_ascii_case(&meta.payload_sha256_hex)
+                        && *expires_at_ms == meta.expires_at_ms => {}
+                    _ => {
+                        return Err(CoreError::InvalidEntry(
+                            "local_approval_meta must match CardKind::Approval (approval_id, dispatch_id, payload_sha256, expires_at_ms)"
+                                .to_owned(),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+        ScopeSyncOpKind::CardResponse {
+            from,
+            payload,
+            delegated_by,
+            ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board card_response 'from' must not be empty".to_owned(),
+                ));
+            }
+            validate_delegated_by(from, delegated_by.as_deref())?;
+            if !is_legacy_reload {
+                payload.validate().map_err(CoreError::InvalidEntry)?;
+            }
+            Ok(())
+        }
+        ScopeSyncOpKind::Resolve {
+            from,
+            target_op_id,
+            delegated_by,
+            ..
+        } => {
+            if from.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "board resolve 'from' must not be empty".to_owned(),
+                ));
+            }
+            validate_delegated_by(from, delegated_by.as_deref())?;
+            validate_non_empty_id("target_op_id", target_op_id)
+        }
+        ScopeSyncOpKind::MemberStateUpdate { member, .. } => {
+            if member.trim().is_empty() {
+                return Err(CoreError::InvalidEntry(
+                    "member state update 'member' must not be empty".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        ScopeSyncOpKind::CardDeliveryConfirm(confirm) => {
+            validate_non_empty_id("card_id", &confirm.card_id)?;
+            validate_non_empty_id("response_id", &confirm.response_id)
+        }
         ScopeSyncOpKind::SessionAppend { session_id, entry } => {
             validate_non_empty_id("session_id", session_id.as_str())?;
             validate_non_empty_id("entry.id", entry.id.as_str())?;
@@ -2868,14 +2638,6 @@ fn validate_scope_sync_op_kind(kind: &ScopeSyncOpKind) -> CoreResult<()> {
             }
             Ok(())
         }
-    }
-}
-
-fn write_causal_clock_canonical(clock: &CausalClock, buf: &mut Vec<u8>) {
-    buf.extend_from_slice(&(clock.entries.len() as u64).to_be_bytes());
-    for (peer, seq) in &clock.entries {
-        write_len_prefixed_str(buf, peer.as_str());
-        buf.extend_from_slice(&seq.to_be_bytes());
     }
 }
 
@@ -3521,16 +3283,14 @@ mod tests {
             "op-resp",
             peer_a,
             6_000,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPostV2 {
+            ScopeSyncOpKind::Message {
                 from: "worker".to_owned(),
                 mentions: vec![],
                 body: "answered".to_owned(),
-                entry_kind: epsilon_proto::BoardEntryKind::CardResponse,
                 thread_id: None,
                 reply_to: Some("card-7".to_owned()),
-                payload: None,
                 delegated_by: None,
-            }),
+            },
             &signer_a,
         );
         log.apply_peer_signed(resp_env, &verifier).unwrap();
@@ -3584,58 +3344,6 @@ mod tests {
         )
         .unwrap();
         let authz = JoinCertAuthorizer::new("ca-root", swarm_id.clone(), None);
-
-        // 1. OfflineSwarmSync tombstone revocation keeps historical board posts intact.
-        let mut legacy = OfflineSwarmSync::new(swarm_id);
-        let w_post1 = legacy.create_signed_envelope(
-            "op-w1",
-            worker.clone(),
-            100,
-            SyncOpKind::BoardPost {
-                from: "worker".to_owned(),
-                mentions: vec![],
-                body: "historical post".to_owned(),
-            },
-            &worker_signer,
-        );
-        legacy
-            .apply(w_post1, &worker_cert, 100, &authz, &verifier)
-            .unwrap();
-        assert_eq!(legacy.ordered_board_posts().len(), 1);
-
-        let rev_legacy = legacy.create_signed_envelope(
-            "op-rev",
-            owner.clone(),
-            200,
-            SyncOpKind::RevokeCert {
-                cert_id: "cert-worker".to_owned(),
-            },
-            &owner_signer,
-        );
-        legacy
-            .apply(rev_legacy, &owner_cert, 200, &authz, &verifier)
-            .unwrap();
-        // Historical post MUST remain intact (no destructive purge!).
-        assert_eq!(legacy.ordered_board_posts().len(), 1);
-        assert!(legacy.revoked_certs().contains("cert-worker"));
-
-        // Future op signed by revoked cert fails closed.
-        let w_post2 = legacy.create_signed_envelope(
-            "op-w2",
-            worker.clone(),
-            300,
-            SyncOpKind::BoardPost {
-                from: "worker".to_owned(),
-                mentions: vec![],
-                body: "post after revocation".to_owned(),
-            },
-            &worker_signer,
-        );
-        assert!(
-            legacy
-                .apply(w_post2, &worker_cert, 300, &authz, &verifier)
-                .is_err()
-        );
 
         // 2. ScopeSyncLog tombstone revocation preserves SessionEntry.parent_id chains!
         let sess_id = SessionId::from("sess-tomb");
@@ -3780,11 +3488,15 @@ mod tests {
             "op-old-1",
             dead_peer.clone(),
             110,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "vm-old".to_owned(),
                 mentions: vec![],
                 body: "before vm death".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &dead_signer,
         );
         log.apply_peer_signed(old_op, &verifier).unwrap();
@@ -3852,11 +3564,15 @@ mod tests {
             "op-old-resurrected",
             dead_peer.clone(),
             210,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "vm-old".to_owned(),
                 mentions: vec![],
                 body: "resurrected key".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &dead_signer,
         );
         assert!(log.apply_peer_signed(resurrected, &verifier).is_err());
@@ -3866,11 +3582,15 @@ mod tests {
             "op-fresh-1",
             fresh_peer.clone(),
             220,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "vm-new".to_owned(),
                 mentions: vec![],
                 body: "fresh continuation".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &fresh_signer,
         );
         let equiv_clock = fresh_op.clock.clone();
@@ -3884,11 +3604,15 @@ mod tests {
             lamport_ts: log.next_lamport_ts(),
             clock: equiv_clock,
             created_at_ms: 230,
-            kind: ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            kind: ScopeSyncOpKind::Message {
                 from: "vm-new".to_owned(),
                 mentions: vec![],
                 body: "equivocation".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             signature_hex: String::new(),
         };
         equiv.signature_hex = fresh_signer.sign(&equiv.canonical_bytes());
@@ -4089,11 +3813,15 @@ mod tests {
             "op-w1",
             worker.clone(),
             10,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "worker".to_owned(),
                 mentions: vec![],
                 body: "one".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &signer_w,
         );
         src.apply(w1.clone(), &cert_w, 10, &authz, &verifier)
@@ -4102,11 +3830,15 @@ mod tests {
             "op-w2",
             worker,
             20,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "worker".to_owned(),
                 mentions: vec![],
                 body: "two".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &signer_w,
         );
         src.apply(w2.clone(), &cert_w, 20, &authz, &verifier)
@@ -4244,11 +3976,15 @@ mod tests {
             "op-worker-ok",
             worker,
             30,
-            ScopeSyncOpKind::BoardEntry(SyncOpKind::BoardPost {
+            ScopeSyncOpKind::Message {
                 from: "worker".to_owned(),
                 mentions: vec![],
                 body: "still authorized".to_owned(),
-            }),
+
+                thread_id: None,
+                reply_to: None,
+                delegated_by: None,
+            },
             &signer_w,
         );
 
@@ -4283,38 +4019,5 @@ mod tests {
             .apply(worker_post, &cert_w, 50, &authz, &verifier)
             .unwrap();
         assert_eq!(peer_x, peer_y);
-
-        // Verify OfflineSwarmSync fixpoint matches identically.
-        let mut leg_x = OfflineSwarmSync::new(swarm_id.clone());
-        let leg_c = leg_x.create_signed_envelope(
-            "op-leg-c",
-            cert_c.claims.peer_id.clone(),
-            10,
-            SyncOpKind::RevokeCert {
-                cert_id: "cert-worker".to_owned(),
-            },
-            &signer_c,
-        );
-        let leg_o = OfflineSwarmSync::new(swarm_id.clone()).create_signed_envelope(
-            "op-leg-o",
-            cert_o.claims.peer_id.clone(),
-            20,
-            SyncOpKind::RevokeCert {
-                cert_id: "cert-coord".to_owned(),
-            },
-            &signer_o,
-        );
-        leg_x
-            .apply(leg_c.clone(), &cert_c, 50, &authz, &verifier)
-            .unwrap();
-        leg_x
-            .apply(leg_o.clone(), &cert_o, 50, &authz, &verifier)
-            .unwrap();
-        assert!(!leg_x.revoked_certs().contains("cert-worker"));
-
-        let mut leg_y = OfflineSwarmSync::new(swarm_id);
-        leg_y.apply(leg_o, &cert_o, 50, &authz, &verifier).unwrap();
-        assert!(leg_y.apply(leg_c, &cert_c, 50, &authz, &verifier).is_err());
-        assert_eq!(leg_x, leg_y);
     }
 }

@@ -968,3 +968,157 @@ async fn board_tail_by_human_or_other_member_does_not_affect_target_inbox_or_cur
     drop(client);
     running.shutdown().await.expect("shutdown");
 }
+
+#[tokio::test]
+async fn board_read_single_entries_array_and_4mib_frame_guard_preserves_cursor() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let repo_dir = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).expect("mkdir repo");
+    init_git_repo(&repo_dir);
+
+    let model = Arc::new(GatedModelClient::new("__never_gate__"));
+    let cfg = DaemonConfig::for_home_dir(&home_dir)
+        .with_model(model.clone())
+        .with_enable_iroh_inbound_supervisor(false);
+    let server = DaemonServer::bind(cfg).await.expect("bind daemon");
+    let state = server.state();
+    let socket_path = home_dir.join("daemon.sock");
+    let running = server.spawn();
+
+    let client = RpcClient::connect_unix(&socket_path)
+        .await
+        .expect("connect");
+
+    client
+        .call(
+            "swarm.create",
+            json!({
+                "swarm_id": "frame-guard",
+                "title": "Frame Guard Test",
+                "base_repo_path": repo_dir.to_string_lossy(),
+            }),
+        )
+        .await
+        .expect("swarm.create");
+
+    client
+        .call(
+            "swarm.add",
+            json!({
+                "swarm_id": "frame-guard",
+                "name": "worker-a",
+                "workspace_mode": "inherit",
+                "start": false,
+            }),
+        )
+        .await
+        .expect("swarm.add");
+    let st_init = client
+        .call("swarm.status", json!({ "swarm_id": "frame-guard" }))
+        .await
+        .expect("swarm.status");
+    let worker_sid = member_session_id(&st_init, "worker-a");
+    let worker_token = state.mint_caller_token(CallerIdentity {
+        session_id: SessionId::from(worker_sid.as_str()),
+        scope_id: ScopeId::from("frame-guard"),
+        swarm_id: Some(SwarmId::from("frame-guard")),
+        member_name: Some("worker-a".to_owned()),
+        role_or_skill: "worker-a".to_owned(),
+    });
+
+    // Post 75 entries (~60 KiB each => ~4.5 MiB total) to exceed MAX_BOARD_READ_FRAME_BYTES.
+    let big_body = "x".repeat(60 * 1024);
+    for idx in 1..=75 {
+        client
+            .call(
+                "board.post",
+                json!({
+                    "swarm_id": "frame-guard",
+                    "from": "coordinator",
+                    "kind": "message",
+                    "thread_id": "thr-big",
+                    "body": format!("chunk-{idx}:{big_body}"),
+                }),
+            )
+            .await
+            .expect("board.post big");
+    }
+
+    // 1. Oversized `board.read` fails closed BEFORE mutating worker-a's board_cursor!
+    let read_err = client
+        .call(
+            "board.read",
+            json!({
+                "swarm_id": "frame-guard",
+                "since_seq": 0,
+                "caller_token": worker_token,
+            }),
+        )
+        .await
+        .expect_err("oversized board.read must fail closed");
+    assert!(
+        read_err
+            .to_string()
+            .contains("exceeded maximum frame budget"),
+        "expected frame budget error, got: {read_err}"
+    );
+
+    // 2. Oversized `board.tail` ALSO fails closed BEFORE mutating worker-a's board_cursor!
+    let tail_err = client
+        .call(
+            "board.tail",
+            json!({
+                "swarm_id": "frame-guard",
+                "since_seq": 0,
+                "caller_token": worker_token,
+            }),
+        )
+        .await
+        .expect_err("oversized board.tail must fail closed");
+    assert!(
+        tail_err
+            .to_string()
+            .contains("exceeded maximum frame budget"),
+        "expected frame budget error, got: {tail_err}"
+    );
+
+    // Verify worker-a's last_board_seq cursor is STILL 0 (unmutated after rejected oversized reads!).
+    let st_before = client
+        .call("swarm.status", json!({ "swarm_id": "frame-guard" }))
+        .await
+        .expect("swarm.status");
+    assert_eq!(
+        member_last_board_seq(&st_before, "worker-a"),
+        0,
+        "oversized board.read / board.tail MUST NOT advance member last_board_seq"
+    );
+
+    // 3. Narrowed `board.read` with `limit: 1` succeeds, returns a SINGLE `entries` array
+    //    (ZERO duplicated `messages` array) with full causal fields (`thread_id`, `op_id`),
+    //    and advances worker-a's cursor cleanly.
+    let read_ok = client
+        .call(
+            "board.read",
+            json!({
+                "swarm_id": "frame-guard",
+                "since_seq": 74,
+                "limit": 1,
+                "caller_token": worker_token,
+            }),
+        )
+        .await
+        .expect("narrowed board.read");
+    assert!(
+        read_ok.get("messages").is_none(),
+        "board.read must not serialize duplicate `messages` array"
+    );
+    let entries = read_ok["entries"].as_array().expect("entries array");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["seq"], json!(75));
+    assert_eq!(entries[0]["thread_id"], json!("thr-big"));
+    assert!(entries[0]["op_id"].is_string());
+
+    drop(client);
+    running.shutdown().await.expect("shutdown");
+}

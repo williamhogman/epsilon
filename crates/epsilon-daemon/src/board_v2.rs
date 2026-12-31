@@ -71,6 +71,8 @@ struct BoardListParams {
     open_only: Option<bool>,
     #[serde(default)]
     include_resolutions: Option<bool>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -399,18 +401,39 @@ impl DaemonState {
         }))
     }
 
-    pub(crate) async fn rpc_board_list(&self, mut params: Value) -> Result<Value, RpcError> {
+    /// Unified `board.read` returning a SINGLE `"entries"` array with full causal fields
+    /// (`reply_to`, `thread_id`, `resolves_op_id`, `payload`, `is_resolved`, `resolution`) and
+    /// enforcing the bounded `<= 4 MiB` (`MAX_BOARD_READ_FRAME_BYTES`) response frame guard
+    /// BEFORE committing any member cursor mutation (`[Q-BOARD-TAIL-CAUSAL-FRAME]`).
+    pub(crate) async fn rpc_board_read(&self, params: Value) -> Result<Value, RpcError> {
+        self.read_board_inner(params, false).await
+    }
+
+    pub(crate) async fn rpc_board_list(&self, params: Value) -> Result<Value, RpcError> {
+        self.read_board_inner(params, true).await
+    }
+
+    async fn read_board_inner(
+        &self,
+        mut params: Value,
+        include_legacy_messages_array: bool,
+    ) -> Result<Value, RpcError> {
         let caller = self.extract_caller_kind_from_params(&mut params)?;
         let params: BoardListParams = parse_params(params)?;
+        let limit = params.limit;
         validate_id_slug("swarm_id", params.swarm_id.as_str())?;
-        let _ = self.get_swarm(&params.swarm_id).await?;
+        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
         let target_project = self.swarm_owning_project(&params.swarm_id).await;
         let not_found_msg = format!("swarm '{}' not found", params.swarm_id);
         self.enforce_single_voice_and_project_boundary(
             &caller,
             target_project.as_ref(),
             false,
-            "board.list",
+            if include_legacy_messages_array {
+                "board.list"
+            } else {
+                "board.read"
+            },
             Some(&not_found_msg),
         )
         .await?;
@@ -423,9 +446,6 @@ impl DaemonState {
             None => None,
         };
 
-        let swarm_arc = self.get_swarm(&params.swarm_id).await?;
-        let swarm = swarm_arc.lock().await;
-
         let since_seq = params.since_seq.unwrap_or(0);
         let canonical = params.canonical.unwrap_or(false);
         let open_only = params.open_only.unwrap_or(false);
@@ -434,60 +454,166 @@ impl DaemonState {
             .include_resolutions
             .unwrap_or(!open_only || canonical_kind_filter == Some(CanonicalBoardKind::Resolve));
 
-        let all_resolved = swarm.resolved_board_entries(canonical);
-        let filtered_resolved: Vec<ResolvedBoardEntry> = all_resolved
-            .into_iter()
-            .filter(|resolved| {
-                let entry = &resolved.entry;
-                if entry.seq <= since_seq {
-                    return false;
-                }
-                if !include_resolutions && entry.is_resolution_op() {
-                    return false;
-                }
-                if open_only && (resolved.is_resolved || entry.is_resolution_op()) {
-                    return false;
-                }
-                if let Some(ck_filter) = canonical_kind_filter
-                    && canonical_board_kind(entry) != ck_filter
-                {
-                    return false;
-                }
-                if let Some(kind_filter) = params.kind {
-                    if entry.kind != kind_filter {
+        let (payload, caller_cursor_update) = {
+            let mut swarm = swarm_arc.lock().await;
+            let last_seq = swarm.last_board_seq();
+            let mut filtered_resolved: Vec<ResolvedBoardEntry> = swarm
+                .resolved_board_entries(canonical)
+                .into_iter()
+                .filter(|resolved| {
+                    let entry = &resolved.entry;
+                    if entry.seq <= since_seq {
                         return false;
                     }
-                    if entry.is_resolution_op() && params.include_resolutions != Some(true) {
+                    if !include_resolutions && entry.is_resolution_op() {
                         return false;
                     }
-                }
-                if let Some(ref tid) = filter_thread {
-                    let assigned = swarm.entry_thread_id(entry);
-                    if assigned.as_deref() != Some(tid.as_str()) {
+                    if open_only && (resolved.is_resolved || entry.is_resolution_op()) {
                         return false;
                     }
-                }
-                true
-            })
-            .map(|mut resolved| {
-                if upcast {
-                    resolved.entry = upcast_board_entry(&resolved.entry);
-                }
-                resolved
-            })
-            .collect();
+                    if let Some(ck_filter) = canonical_kind_filter
+                        && canonical_board_kind(entry) != ck_filter
+                    {
+                        return false;
+                    }
+                    if let Some(kind_filter) = params.kind {
+                        if entry.kind != kind_filter {
+                            return false;
+                        }
+                        if entry.is_resolution_op() && params.include_resolutions != Some(true) {
+                            return false;
+                        }
+                    }
+                    if let Some(ref tid) = filter_thread {
+                        let assigned = swarm.entry_thread_id(entry);
+                        if assigned.as_deref() != Some(tid.as_str()) {
+                            return false;
+                        }
+                    }
+                    true
+                })
+                .map(|mut resolved| {
+                    if upcast {
+                        resolved.entry = upcast_board_entry(&resolved.entry);
+                    }
+                    resolved
+                })
+                .collect();
 
-        let filtered_entries: Vec<BoardEntry> =
-            filtered_resolved.iter().map(|r| r.entry.clone()).collect();
-        let open_decisions_count = swarm.open_decisions().len();
+            let (truncated, dropped_last_seq) = if let Some(lim) = limit {
+                if filtered_resolved.len() > lim {
+                    let drop_count = filtered_resolved.len() - lim;
+                    let last_dropped = filtered_resolved[drop_count - 1].entry.seq;
+                    filtered_resolved.drain(..drop_count);
+                    (true, Some(last_dropped))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            };
 
-        Ok(json!({
-            "swarm_id": params.swarm_id,
-            "last_seq": swarm.last_board_seq(),
-            "messages": filtered_entries,
-            "entries": filtered_resolved,
-            "open_decisions_count": open_decisions_count,
-        }))
+            let open_decisions_count = swarm.open_decisions().len();
+            let payload = if include_legacy_messages_array {
+                let filtered_entries: Vec<BoardEntry> =
+                    filtered_resolved.iter().map(|r| r.entry.clone()).collect();
+                json!({
+                    "swarm_id": params.swarm_id,
+                    "last_seq": last_seq,
+                    "messages": filtered_entries,
+                    "entries": filtered_resolved,
+                    "open_decisions_count": open_decisions_count,
+                })
+            } else {
+                json!({
+                    "swarm_id": params.swarm_id,
+                    "last_seq": last_seq,
+                    "entries": filtered_resolved,
+                    "open_decisions_count": open_decisions_count,
+                })
+            };
+
+            // Enforce bounded `<= 4 MiB` response frame guard BEFORE mutating any member cursor
+            // (`[Q-BOARD-TAIL-CAUSAL-FRAME]`, `PR-08`).
+            let encoded_len = serde_json::to_vec(&payload)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if encoded_len > epsilon_proto::MAX_BOARD_READ_FRAME_BYTES {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "board.read response ({encoded_len} bytes) exceeded maximum frame budget ({} bytes); narrow query with 'since_seq', 'limit', or 'thread_id'",
+                        epsilon_proto::MAX_BOARD_READ_FRAME_BYTES
+                    ),
+                ));
+            }
+
+            let is_unfiltered_tail = !include_legacy_messages_array
+                && !open_only
+                && canonical_kind_filter.is_none()
+                && params.kind.is_none()
+                && filter_thread.is_none();
+            let caller_cursor_update = if is_unfiltered_tail {
+                let caller_member = match &caller {
+                    crate::state::CallerKind::Agent(identity)
+                        if identity.swarm_id.as_ref() == Some(&params.swarm_id) =>
+                    {
+                        identity.member_name.as_deref().and_then(|member_name| {
+                            swarm
+                                .member(member_name)
+                                .filter(|m| {
+                                    m.session_id == identity.session_id
+                                        && m.state != epsilon_proto::MemberState::Killed
+                                        && m.host_peer.is_none()
+                                })
+                                .map(|_| (member_name.to_owned(), identity.session_id.clone()))
+                        })
+                    }
+                    _ => None,
+                };
+                let contiguous_read_since = if limit == Some(0) || (canonical && truncated) {
+                    None
+                } else {
+                    Some(dropped_last_seq.unwrap_or(since_seq))
+                };
+                if let Some((member_name, session_id)) = caller_member {
+                    if let Some(effective_since_seq) = contiguous_read_since {
+                        swarm
+                            .advance_member_board_cursor(
+                                &member_name,
+                                &session_id,
+                                effective_since_seq,
+                                last_seq,
+                            )
+                            .await
+                            .map_err(map_core_err)?;
+                    }
+                    let returned_seqs: std::collections::BTreeSet<u64> =
+                        filtered_resolved.iter().map(|r| r.entry.seq).collect();
+                    Some((session_id, contiguous_read_since, last_seq, returned_seqs))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            (payload, caller_cursor_update)
+        };
+
+        if let Some((session_id, contiguous_read_since, last_seq, returned_seqs)) =
+            caller_cursor_update
+        {
+            self.record_board_tail_read(
+                &session_id,
+                &params.swarm_id,
+                contiguous_read_since,
+                last_seq,
+                &returned_seqs,
+            )
+            .await;
+        }
+
+        Ok(payload)
     }
 
     pub(crate) async fn rpc_board_resolve(

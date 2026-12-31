@@ -57,8 +57,7 @@ pub use bus::{
     ALPN_FILE_TRANSFER, ALPN_MESH_CTRL, ALPN_RENDEZVOUS, ALPN_RPC_STREAM, ALPN_SWARM_SYNC,
     CausalClock, EPSILON_PAIR_ALPN, EPSILON_RPC_ALPN, FileTransferChunk, FileTransferHeader,
     JoinCertClaims, MAX_PEER_ID_LEN, PeerId, PeerRole, RPC_PROTOCOL_VERSION_CURRENT,
-    RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert, SyncEnvelope, SyncOpKind,
-    TransportLayer,
+    RPC_PROTOCOL_VERSION_MIN, RendezvousEnvelope, SignedJoinCert, TransportLayer,
 };
 pub use card::{
     Card, CardAnswerDeliveryStatus, CardChoice, CardKind, CardLifecycleState, CardPayload,
@@ -144,7 +143,9 @@ pub use rendezvous_v2::{
 pub use rpc::{
     EventEnvelope, EventScope, RpcError, RpcId, RpcOutcome, RpcRequest, RpcResponse, ServerFrame,
 };
-pub use scope::{MAX_SCOPE_ID_LEN, ScopeId, ScopeKind, ScopeNode, ScopePolicy};
+pub use scope::{
+    LOCAL_APPROVALS_SCOPE_ID, MAX_SCOPE_ID_LEN, ScopeId, ScopeKind, ScopeNode, ScopePolicy,
+};
 pub use session::{
     AssistantPart, BranchOutcome, EntryId, EntryKind, SessionEntry, SessionId, SessionMeta,
     SessionState, SystemNoticeKind, render_code_execution_result_display,
@@ -155,10 +156,10 @@ pub use skill::{
     StructuralHopKey,
 };
 pub use swarm::{
-    AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardMessage, BoardPayload,
-    BoardResolution, BoardResolutionStatus, BoardThreadSummary, MemberFaultCounters, MemberState,
-    ResolvedBoardEntry, ReviewOutcome, SwarmId, SwarmMember, SwarmRoster, SwarmTreeNode,
-    WorkspaceMode,
+    AlertSeverity, BoardEntry, BoardEntryKind, BoardEventKind, BoardPayload, BoardReadView,
+    BoardResolution, BoardResolutionStatus, BoardThreadSummary, MAX_BOARD_READ_FRAME_BYTES,
+    MemberFaultCounters, MemberState, ResolvedBoardEntry, ReviewOutcome, SwarmId, SwarmMember,
+    SwarmRoster, SwarmTreeNode, WorkspaceMode,
 };
 pub use task::{ScheduleId, ScheduleInfo, ScheduleKind, TaskId, TaskInfo, TaskState};
 pub use tool::{

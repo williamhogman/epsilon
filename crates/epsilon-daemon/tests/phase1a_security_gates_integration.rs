@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use epsilon_bus::Ed25519KeyPair;
 use epsilon_core::{
-    ApprovalQueueStore, AuthorizedNode, Clock, PeerStore, issue_root_node_cert,
+    AuthorizedNode, Clock, LocalApprovalScope, PeerStore, issue_root_node_cert,
     sign_approval_card_response, sign_mobile_approval_decision,
 };
 use epsilon_daemon::{
@@ -379,15 +379,20 @@ impl MeshFixture {
             signature_hex: "1".repeat(128),
         };
 
-        let path = self.home_dir.join("mesh").join("approvals.jsonl");
+        let scopes_dir = self
+            .home_dir
+            .join("scopes")
+            .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID);
+        std::fs::create_dir_all(&scopes_dir).expect("create local approvals scope dir");
+        let path = scopes_dir.join("sync.jsonl");
         let os_fs = OsWorkspaceFs::new();
         let path_str = path.to_str().expect("utf8 path");
         let mut store = if path.exists() {
-            ApprovalQueueStore::load(&os_fs, path_str)
+            LocalApprovalScope::load(&os_fs, path_str)
                 .await
                 .expect("load approvals")
         } else {
-            ApprovalQueueStore::new(path_str)
+            LocalApprovalScope::new(path_str)
         };
         store
             .enqueue_pending(
@@ -397,6 +402,8 @@ impl MeshFixture {
                 NodeTrustTier::DevServer,
                 request,
                 now_ms,
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .expect("enqueue_pending");
@@ -429,9 +436,13 @@ impl MeshFixture {
     }
 
     async fn approval_status(&self, approval_id: &str) -> ApprovalStatus {
-        let path = self.home_dir.join("mesh").join("approvals.jsonl");
+        let path = self
+            .home_dir
+            .join("scopes")
+            .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+            .join("sync.jsonl");
         let os_fs = OsWorkspaceFs::new();
-        let store = ApprovalQueueStore::load(&os_fs, path.to_str().expect("utf8 path"))
+        let store = LocalApprovalScope::load(&os_fs, path.to_str().expect("utf8 path"))
             .await
             .expect("load approvals");
         let rec: &ApprovalRecord = store.get(approval_id).expect("approval record");
@@ -1046,4 +1057,14 @@ async fn serve_stream_with_caller_none_revocation_rx_auto_subscribes_and_termina
         next.is_none(),
         "auto-subscribed revoked stream must emit zero further frames, got: {next:?}"
     );
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

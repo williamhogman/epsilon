@@ -441,12 +441,18 @@ async fn live_two_daemon_dispatch_approval_dedup_pr09_policy_and_ephemeral_pivot
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(laptop.home_dir.join("mesh/approvals.jsonl"))
-            .unwrap()
-            .permissions()
-            .mode()
+        let mode = std::fs::metadata(
+            laptop
+                .home_dir
+                .join("scopes")
+                .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+                .join("sync.jsonl"),
+        )
+        .unwrap()
+        .permissions()
+        .mode()
             & 0o777;
-        assert_eq!(mode, 0o600, "approvals.jsonl must be 0600");
+        assert_eq!(mode, 0o600, "local approvals sync.jsonl must be 0600");
     }
 
     // 3. Re-delivering the EXACT same `dispatch_id` while pending MUST NOT create a duplicate inbox row!
@@ -1665,11 +1671,15 @@ async fn background_iroh_supervisor_delivers_dispatch_and_wakes_ack_without_manu
     // Verify proxy member state was reconciled BEFORE `wait_for_dispatch_ack` returned!
     assert_eq!(add_res["members"][0]["state"], json!("waiting"));
 
-    // Verify approval landed durably in `approvals.jsonl` on `laptop` automatically!
-    let approvals_path = laptop.home_dir.join("mesh").join("approvals.jsonl");
+    // Verify approval landed durably in `scopes/__local_approvals/sync.jsonl` on `laptop` automatically!
+    let approvals_path = laptop
+        .home_dir
+        .join("scopes")
+        .join(epsilon_proto::LOCAL_APPROVALS_SCOPE_ID)
+        .join("sync.jsonl");
     assert!(
         approvals_path.exists(),
-        "approvals.jsonl must be written automatically by background supervisor"
+        "local approvals sync.jsonl must be written automatically by background supervisor"
     );
     let inbox = rpc_laptop
         .call("inbox.list", json!({ "pending_only": true }))

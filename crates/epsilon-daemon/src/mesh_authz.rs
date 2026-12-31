@@ -2080,7 +2080,9 @@ impl DaemonState {
                 }
             },
             RpcScopeExtractor::CardScope => match method {
-                DaemonRpcMethod::CardAsk | DaemonRpcMethod::CardPost => {
+                DaemonRpcMethod::CardAsk
+                | DaemonRpcMethod::CardPost
+                | DaemonRpcMethod::CardCreate => {
                     let scope_proj = self.require_card_scope_project_param(params, tier).await?;
                     self.check_optional_attach_to_session(caller_peer, tier, params, allowed)
                         .await?;
@@ -3300,8 +3302,17 @@ impl DaemonState {
         value: &Value,
         verified_remote_cos: Option<&VerifiedRemoteCosCaller>,
     ) -> Result<(), RpcError> {
-        if !matches!(method, DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet) {
-            return Ok(());
+        match method {
+            DaemonRpcMethod::CardShow | DaemonRpcMethod::CardGet => {}
+            DaemonRpcMethod::CardRead => {
+                // `card.read` returns either a single `{ "card": ... }` or list `{ "cards": [...] }`.
+                // List responses are filtered per-item by `RpcResponseFilter::CardsArray`;
+                // single-card responses fall through to fail-closed CoS/Sealed inspection below.
+                if value.get("card").is_none() && value.get("cards").is_some() {
+                    return Ok(());
+                }
+            }
+            _ => return Ok(()),
         }
         let cos_sids = self.all_cos_session_ids().await;
         let is_cos_sid = |s: &str| cos_sids.contains(&SessionId::from(s));
@@ -4211,7 +4222,10 @@ impl DaemonState {
                 }
             }
             RpcScopeExtractor::CardScope => {
-                if method == DaemonRpcMethod::CardList {
+                let is_card_list_mode = method == DaemonRpcMethod::CardList
+                    || (method == DaemonRpcMethod::CardRead
+                        && params.get("card_id").and_then(Value::as_str).is_none());
+                if is_card_list_mode {
                     check_optional_project_param(params, spec.name, tier, allowed)?;
                     if let Some(swarm_val) = params.get("swarm_id")
                         && !swarm_val.is_null()

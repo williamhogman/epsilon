@@ -98,6 +98,10 @@ fn sim_f2_01_multi_peer_dedup_key_anti_entropy_convergence() {
         summary: Some("ci green".to_owned()),
         metadata: BTreeMap::new(),
         provenance: None,
+        from: Some("sim".to_owned()),
+        mentions: Vec::new(),
+        thread_id: None,
+        reply_to: None,
     };
     let card_payload = ScopeBoardEventPayload {
         kind: BoardEventKind::CardUpdated,
@@ -112,6 +116,10 @@ fn sim_f2_01_multi_peer_dedup_key_anti_entropy_convergence() {
         summary: Some("card expired".to_owned()),
         metadata: BTreeMap::new(),
         provenance: None,
+        from: Some("sim".to_owned()),
+        mentions: Vec::new(),
+        thread_id: None,
+        reply_to: None,
     };
 
     // P1 authors at lamport=7,8; P2 concurrently authors at lamport=3,9.
@@ -209,6 +217,10 @@ fn sim_f2_02_concurrent_remote_low_lamport_completion_wakes_parent() {
             summary: None,
             metadata: BTreeMap::new(),
             provenance: None,
+            from: Some("sim".to_owned()),
+            mentions: Vec::new(),
+            thread_id: None,
+            reply_to: None,
         },
         &sig_a,
     );
@@ -266,6 +278,10 @@ fn sim_f2_02_concurrent_remote_low_lamport_completion_wakes_parent() {
             summary: None,
             metadata: BTreeMap::new(),
             provenance: None,
+            from: Some("sim".to_owned()),
+            mentions: Vec::new(),
+            thread_id: None,
+            reply_to: None,
         },
         &sig_b,
     );
@@ -389,6 +405,10 @@ fn sim_f2_03_multi_turn_dispatch_epoch_isolation() {
                 summary: None,
                 metadata: BTreeMap::new(),
                 provenance: None,
+                from: Some("sim".to_owned()),
+                mentions: Vec::new(),
+                thread_id: None,
+                reply_to: None,
             },
             &sig,
         );
@@ -472,6 +492,10 @@ fn sim_f2_04_dead_peer_failover_replicated_session_append_exactly_once_wake() {
             summary: None,
             metadata: BTreeMap::new(),
             provenance: None,
+            from: Some("sim".to_owned()),
+            mentions: Vec::new(),
+            thread_id: None,
+            reply_to: None,
         },
         &sig1,
     );

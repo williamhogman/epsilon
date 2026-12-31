@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use epsilon_core::{
-    ApprovalQueueStore, Clock, CoreResult, ModelClient, ModelEventStream, ModelRequest,
+    Clock, CoreResult, LocalApprovalScope, ModelClient, ModelEventStream, ModelRequest,
     ModelStreamEvent, USER_AGENT_SCOPE_ID,
 };
 use epsilon_crypto::AuthorizedNode;
@@ -874,7 +874,7 @@ async fn fail_closed_cross_project_approval_and_mid_tunnel_revocation() {
         .await
         .expect("swarm.add beta-worker on B");
 
-    // Seed a real pending receiver ApprovalQueueStore record on Peer B, then post its Approval card.
+    // Seed a real pending receiver LocalApprovalScope record on Peer B, then post its Approval card.
     let approval_id = "appr-deploy-v2".to_owned();
     let dispatch_id = "disp-deploy-v2".to_owned();
     let approval_expires = clock.now_ms() + 600_000;
@@ -902,7 +902,7 @@ async fn fail_closed_cross_project_approval_and_mid_tunnel_revocation() {
         };
         let approvals_path = peer_b.home_dir.join("mesh/approvals.jsonl");
         std::fs::create_dir_all(approvals_path.parent().unwrap()).unwrap();
-        let mut store = ApprovalQueueStore::new(approvals_path.to_str().unwrap());
+        let mut store = LocalApprovalScope::new(approvals_path.to_str().unwrap());
         let os_fs = OsWorkspaceFs::new();
         let rec = store
             .enqueue_pending(
@@ -912,6 +912,8 @@ async fn fail_closed_cross_project_approval_and_mid_tunnel_revocation() {
                 NodeTrustTier::OwnerDevice,
                 req,
                 clock.now_ms(),
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .expect("enqueue pending approval");
@@ -2418,4 +2420,14 @@ async fn must_fix_security_regressions_pep_proxy_oracles_solo_and_cold_start() {
     peer_b.shutdown().await;
     peer_dev.shutdown().await;
     peer_eph.shutdown().await;
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

@@ -1531,9 +1531,11 @@ impl BlobStore {
                     .collect();
                 dirs.sort();
                 for sub in dirs {
-                    let board_path = sub.join("board.jsonl");
-                    if board_path.exists() {
-                        scan_jsonl_for_digests(&board_path, &mut reachable)?;
+                    for filename in ["board.jsonl", "sync.jsonl", "sync_log.jsonl"] {
+                        let log_path = sub.join(filename);
+                        if log_path.exists() {
+                            scan_jsonl_for_digests(&log_path, &mut reachable)?;
+                        }
                     }
                 }
             }

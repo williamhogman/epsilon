@@ -426,6 +426,7 @@ struct ResolveContactParams {
 
 #[derive(Default)]
 struct RendezvousMetrics {
+    contact_publish_lock: tokio::sync::Mutex<()>,
     last_contact_publish_ms: AtomicU64,
     last_note_seq: AtomicU64,
     contacts_published: AtomicU64,
@@ -837,6 +838,7 @@ impl DaemonState {
         let (cfg, mesh_key, client, ca_pubkey) = self.active_rendezvous_runtime().await?;
         let origin = redact_rendezvous_url_origin(&cfg.url);
         let metrics = self.rendezvous_metrics();
+        let _publish_guard = metrics.contact_publish_lock.lock().await;
 
         let transport = self
             .iroh_transport()

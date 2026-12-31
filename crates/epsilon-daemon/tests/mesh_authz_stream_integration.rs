@@ -1896,3 +1896,334 @@ async fn review_fix_round1_authz_containment_projection_and_antiloop_regressions
     scoped_dev.shutdown().await;
     target.shutdown().await;
 }
+
+#[tokio::test]
+async fn w1_3_fix_round1_must1_card_read_card_create_board_read_pep_enforcement() {
+    let clock = Arc::new(ManualClock::new(1_770_030_000_000));
+
+    let target = TestNode::start(Arc::clone(&clock), "target-ack").await;
+    let unscoped_dev = TestNode::start(Arc::clone(&clock), "unscoped-dev-ack").await;
+    let scoped_dev = TestNode::start(Arc::clone(&clock), "scoped-dev-ack").await;
+
+    let rpc_target = target.client().await;
+    let rpc_unscoped_dev = unscoped_dev.client().await;
+    let rpc_scoped_dev = scoped_dev.client().await;
+
+    let init = rpc_target
+        .call("mesh.init", json!({ "label": "target-node" }))
+        .await
+        .expect("mesh.init target");
+
+    let _peer_unscoped_dev = pair_node(
+        &rpc_target,
+        &init,
+        &rpc_unscoped_dev,
+        "unscoped-dev",
+        "dev_server",
+        vec![],
+        None,
+    )
+    .await;
+
+    let _peer_scoped_dev = pair_node(
+        &rpc_target,
+        &init,
+        &rpc_scoped_dev,
+        "scoped-dev",
+        "dev_server",
+        vec!["alpha"],
+        None,
+    )
+    .await;
+
+    // Create Standard projects `alpha` and `beta`, plus Sealed project `vault`.
+    for (slug, boundary, repl) in [
+        ("alpha", "standard", "mesh_wide"),
+        ("beta", "standard", "mesh_wide"),
+        ("vault", "sealed", "owner_devices_only"),
+    ] {
+        rpc_target
+            .call(
+                "project.create",
+                json!({
+                    "slug": slug,
+                    "title": format!("Project {slug}"),
+                    "repo_path": target.repo_dir.to_string_lossy(),
+                    "inherit_global_mcp": false,
+                    "cos": {
+                        "enabled": false,
+                        "boundary": boundary,
+                        "replication_scope": repl,
+                    },
+                }),
+            )
+            .await
+            .expect("project.create");
+    }
+
+    // Create swarms in alpha, beta, and vault.
+    for (sw, proj) in [
+        ("sw-alpha", "alpha"),
+        ("sw-beta", "beta"),
+        ("sw-vault", "vault"),
+    ] {
+        rpc_target
+            .call(
+                "swarm.create",
+                json!({
+                    "swarm_id": sw,
+                    "title": sw,
+                    "base_repo_path": target.repo_dir.to_string_lossy(),
+                    "project": proj,
+                }),
+            )
+            .await
+            .expect("swarm.create");
+    }
+
+    // Seed cards in alpha, beta, vault (Sealed), and user-agent (CoS).
+    let alpha_card_id = rpc_target
+        .call(
+            "card.create",
+            json!({
+                "swarm_id": "sw-alpha",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Alpha question?",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("card.create alpha")["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let beta_card_id = rpc_target
+        .call(
+            "card.create",
+            json!({
+                "swarm_id": "sw-beta",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Beta question?",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("card.create beta")["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let vault_card_id = rpc_target
+        .call(
+            "card.create",
+            json!({
+                "swarm_id": "sw-vault",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Vault sealed secret?",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("card.create vault")["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let cos_card_id = rpc_target
+        .call(
+            "card.create",
+            json!({
+                "scope_id": "user-agent",
+                "from": "user-agent",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Global CoS private question?",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("card.create user-agent")["card_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let (unscoped_dev_tunnel, _) = open_tunnel(&unscoped_dev.socket_path, "target-node").await;
+    let (scoped_dev_tunnel, _) = open_tunnel(&scoped_dev.socket_path, "target-node").await;
+
+    // 1. Unscoped DevServer `card.read` (list mode) MUST redact CoS (`user-agent`) AND `Sealed` (`vault`) cards!
+    let dev_list = unscoped_dev_tunnel
+        .call("card.read", json!({}))
+        .await
+        .expect("unscoped DevServer card.read list");
+    let dev_list_ids: Vec<&str> = dev_list["cards"]
+        .as_array()
+        .expect("cards array")
+        .iter()
+        .filter_map(|c| c["card_id"].as_str())
+        .collect();
+    assert!(dev_list_ids.contains(&alpha_card_id.as_str()));
+    assert!(
+        !dev_list_ids.contains(&cos_card_id.as_str()),
+        "unscoped DevServer card.read MUST redact CoS user-agent cards: {dev_list_ids:?}"
+    );
+    assert!(
+        !dev_list_ids.contains(&vault_card_id.as_str()),
+        "unscoped DevServer card.read MUST redact Sealed vault cards: {dev_list_ids:?}"
+    );
+
+    // 2. Unscoped DevServer `card.read` (single-card mode) MUST fail closed on CoS and Sealed cards!
+    let err_dev_cos = unscoped_dev_tunnel
+        .call("card.read", json!({ "card_id": cos_card_id }))
+        .await
+        .expect_err("unscoped DevServer card.read single CoS card must fail closed");
+    assert_rpc_code(
+        &err_dev_cos,
+        MeshErrorKind::AuthDenied,
+        "unscoped DevServer card.read CoS",
+    );
+
+    let err_dev_vault = unscoped_dev_tunnel
+        .call("card.read", json!({ "card_id": vault_card_id }))
+        .await
+        .expect_err("unscoped DevServer card.read single Sealed card must fail closed");
+    assert_rpc_code(
+        &err_dev_vault,
+        MeshErrorKind::AuthDenied,
+        "unscoped DevServer card.read Sealed",
+    );
+
+    // 3. Scoped peer (`allowed_projects = ["alpha"]`):
+    //    `card.read`, `board.read`, `card.create` SUCCEED on `alpha` and FAIL CLOSED on `beta`!
+    let scoped_alpha_single = scoped_dev_tunnel
+        .call(
+            "card.read",
+            json!({ "swarm_id": "sw-alpha", "card_id": alpha_card_id }),
+        )
+        .await
+        .expect("scoped peer card.read single on allowed project alpha");
+    assert_eq!(scoped_alpha_single["card"]["card_id"], json!(alpha_card_id));
+
+    let scoped_alpha_list = scoped_dev_tunnel
+        .call("card.read", json!({}))
+        .await
+        .expect("scoped peer card.read list");
+    let scoped_list_ids: Vec<&str> = scoped_alpha_list["cards"]
+        .as_array()
+        .expect("scoped cards")
+        .iter()
+        .filter_map(|c| c["card_id"].as_str())
+        .collect();
+    assert!(scoped_list_ids.contains(&alpha_card_id.as_str()));
+    assert!(!scoped_list_ids.contains(&beta_card_id.as_str()));
+    assert!(!scoped_list_ids.contains(&vault_card_id.as_str()));
+    assert!(!scoped_list_ids.contains(&cos_card_id.as_str()));
+
+    let err_scoped_beta_card = scoped_dev_tunnel
+        .call(
+            "card.read",
+            json!({ "swarm_id": "sw-beta", "card_id": beta_card_id }),
+        )
+        .await
+        .expect_err("scoped peer card.read on disallowed project beta must fail closed");
+    assert_rpc_code(
+        &err_scoped_beta_card,
+        MeshErrorKind::AuthDenied,
+        "scoped peer card.read beta",
+    );
+
+    let scoped_board_alpha = scoped_dev_tunnel
+        .call("board.read", json!({ "swarm_id": "sw-alpha" }))
+        .await
+        .expect("scoped peer board.read on allowed project alpha");
+    assert!(scoped_board_alpha["entries"].is_array());
+    assert!(scoped_board_alpha.get("messages").is_none());
+
+    let err_scoped_board_beta = scoped_dev_tunnel
+        .call("board.read", json!({ "swarm_id": "sw-beta" }))
+        .await
+        .expect_err("scoped peer board.read on disallowed project beta must fail closed");
+    assert_rpc_code(
+        &err_scoped_board_beta,
+        MeshErrorKind::AuthDenied,
+        "scoped peer board.read beta",
+    );
+
+    // Enable inbound `auto` policy for dev_server so project-scoped `card.create` tests
+    // specifically exercise `allowed_projects` PEP enforcement on `alpha` (allow) vs `beta` (deny).
+    rpc_target
+        .call("policy.set", json!({ "default_dev_server": "auto" }))
+        .await
+        .expect("policy.set default_dev_server=auto");
+
+    scoped_dev_tunnel
+        .call(
+            "card.create",
+            json!({
+                "swarm_id": "sw-alpha",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Scoped create on alpha",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect("scoped peer card.create on allowed project alpha");
+
+    let err_scoped_create_beta = scoped_dev_tunnel
+        .call(
+            "card.create",
+            json!({
+                "swarm_id": "sw-beta",
+                "from": "coordinator",
+                "to": ["user"],
+                "kind": {
+                    "card_kind": "question",
+                    "prompt": "Scoped create on beta",
+                    "choices": [],
+                    "allow_freeform": true,
+                    "multi_select": false
+                }
+            }),
+        )
+        .await
+        .expect_err("scoped peer card.create on disallowed project beta must fail closed");
+    assert_rpc_code(
+        &err_scoped_create_beta,
+        MeshErrorKind::AuthDenied,
+        "scoped peer card.create beta",
+    );
+
+    drop(unscoped_dev_tunnel);
+    drop(scoped_dev_tunnel);
+    unscoped_dev.shutdown().await;
+    scoped_dev.shutdown().await;
+    target.shutdown().await;
+}

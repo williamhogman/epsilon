@@ -2747,10 +2747,10 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
     assert!(cli.json);
     match cli.command {
         Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
-            InboxCommands::Approve {
+            Some(InboxCommands::Approve {
                 approval_id,
                 for_swarm,
-            } => {
+            }) => {
                 assert_eq!(approval_id, "appr-1");
                 assert!(for_swarm);
             }
@@ -2773,10 +2773,10 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
     assert!(cli.json);
     match cli.command {
         Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
-            InboxCommands::Deny {
+            Some(InboxCommands::Deny {
                 approval_id,
                 reason,
-            } => {
+            }) => {
                 assert_eq!(approval_id, "appr-1");
                 assert_eq!(reason.as_deref(), Some("--injected-flag"));
             }
@@ -2787,36 +2787,22 @@ fn remote_ssh_command_shapes_parse_cleanly_with_post_subcommand_json_and_inline_
 }
 
 #[test]
-fn cli_parses_inbox_pair_mobile_and_rejects_retired_mobile_bridge() {
-    use crate::policy_inbox::InboxCommands;
-
-    // 1. Retired `epsilon inbox mobile-bridge` is rejected cleanly.
+fn cli_rejects_retired_inbox_mobile_bridge_and_pair_mobile() {
+    // Both retired `epsilon inbox mobile-bridge` and `epsilon inbox pair-mobile` are rejected cleanly.
     assert!(parse_cli_from(["epsilon", "inbox", "mobile-bridge", "status"]).is_err());
-
-    // 2. `epsilon inbox pair-mobile ... --json` parses cleanly without retired `--start-bridge`.
-    let cli = parse_cli_from([
-        "epsilon",
-        "inbox",
-        "pair-mobile",
-        "--url",
-        "https://rendezvous.example.invalid",
-        "--swarm",
-        "sw-mobile",
-        "--generate-key",
-        "--json",
-    ])
-    .expect("parse pair-mobile");
-    assert!(cli.json);
-    match cli.command {
-        Some(Commands::Inbox(inbox_args)) => match inbox_args.command {
-            InboxCommands::PairMobile(args) => {
-                assert!(args.generate_key);
-                assert_eq!(args.swarm, "sw-mobile");
-            }
-            other => panic!("expected PairMobile, got {other:?}"),
-        },
-        other => panic!("expected Commands::Inbox, got {other:?}"),
-    }
+    assert!(
+        parse_cli_from([
+            "epsilon",
+            "inbox",
+            "pair-mobile",
+            "--url",
+            "https://rendezvous.example.invalid",
+            "--swarm",
+            "sw-mobile",
+            "--generate-key",
+        ])
+        .is_err()
+    );
 }
 
 #[test]

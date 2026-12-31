@@ -14,16 +14,15 @@ use std::sync::Arc;
 
 use epsilon_core::{
     AddWorkerRequest, BusTransport, COORDINATOR_NAME, Clock, CreateProjectRequest,
-    CreateSwarmConfig, JoinCertAuthorizer, ProjectStore, RngSource, SignatureSigner, SwarmDeps,
-    SwarmManager, UserAgentStore, WorkspaceFs, issue_join_cert, normalize_git_remote,
-    resolve_cross_node_project_slug, sign_backup_snapshot, sign_epoch_fence,
-    verify_backup_snapshot, verify_epoch_fence,
+    CreateSwarmConfig, JoinCertAuthorizer, ProjectStore, RngSource, ScopeSyncEnvelope,
+    ScopeSyncOpKind, SignatureSigner, SwarmDeps, SwarmManager, UserAgentStore, WorkspaceFs,
+    issue_join_cert, normalize_git_remote, resolve_cross_node_project_slug, sign_backup_snapshot,
+    sign_epoch_fence, verify_backup_snapshot, verify_epoch_fence,
 };
 use epsilon_proto::{
     ALPN_MESH_CTRL, ALPN_SWARM_SYNC, EntryId, EntryKind, JoinCertClaims, MemberState, ModelConfig,
     PeerId, PeerRole, ProjectSlug, ProjectSlugResolution, PromptMode, RemoteProjectSummary,
-    SessionEntry, SignedJoinCert, SwarmId, SyncEnvelope, SyncOpKind, TransportLayer,
-    UserAgentPlacement, WorkspaceMode,
+    SessionEntry, SignedJoinCert, SwarmId, TransportLayer, UserAgentPlacement, WorkspaceMode,
 };
 use epsilon_sim::{
     FakeBusNetwork, FakeBusTransport, FakeEd25519Signer, FakeEd25519Verifier, FakeFs,
@@ -326,7 +325,7 @@ async fn three_node_partition_offline_posts_converge_canonically_with_monotonic_
     for node in &mut nodes {
         while let Some((_from, alpn, bytes)) = node.transport.recv_frame().await.expect("recv") {
             assert_eq!(alpn, ALPN_SWARM_SYNC);
-            let env: SyncEnvelope = serde_json::from_slice(&bytes).expect("parse env");
+            let env: ScopeSyncEnvelope = serde_json::from_slice(&bytes).expect("parse env");
             let outcome = node
                 .manager
                 .apply_remote_sync_envelope(env, now_ms, Some(&authz), &verifier)
@@ -486,14 +485,19 @@ async fn duplicate_replays_and_restart_never_double_wake_and_tampering_or_revoca
         "op-wrong-swarm",
         owner.peer_id(),
         now_ms,
-        SyncOpKind::BoardPost {
+        ScopeSyncOpKind::Message {
             from: "coordinator".to_owned(),
             mentions: vec![],
             body: "wrong".to_owned(),
+
+            thread_id: None,
+            reply_to: None,
+            delegated_by: None,
         },
         &owner.signer,
     );
-    wrong_swarm.swarm_id = SwarmId::from("sw-other");
+    wrong_swarm.scope_id = epsilon_proto::ScopeId::new("sw-other").unwrap();
+    wrong_swarm.swarm_id = Some(SwarmId::from("sw-other"));
     wrong_swarm.signature_hex = owner.signer.sign(&wrong_swarm.canonical_bytes());
     assert!(
         worker_node
@@ -505,10 +509,14 @@ async fn duplicate_replays_and_restart_never_double_wake_and_tampering_or_revoca
 
     // Forged op_id digest (reusing env1.op_id with different body, validly signed!).
     let mut equivocation = env1.clone();
-    equivocation.kind = SyncOpKind::BoardPost {
+    equivocation.kind = ScopeSyncOpKind::Message {
         from: "coordinator".to_owned(),
         mentions: vec!["worker-dev-server".to_owned()],
         body: "@worker-dev-server FORGED BODY".to_owned(),
+
+        thread_id: None,
+        reply_to: None,
+        delegated_by: None,
     };
     equivocation.signature_hex = owner.signer.sign(&equivocation.canonical_bytes());
     assert!(
@@ -525,7 +533,7 @@ async fn duplicate_replays_and_restart_never_double_wake_and_tampering_or_revoca
         "op-revoke-worker",
         owner.peer_id(),
         now_ms + 10,
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: worker_node.cert.claims.cert_id.clone(),
         },
         &owner.signer,
@@ -967,7 +975,7 @@ async fn must3_apply_peer_signed_rejects_unprivileged_revoke_cert_fail_closed() 
         "op-unprivileged-revoke",
         worker.peer_id(),
         clock.now_ms(),
-        SyncOpKind::RevokeCert {
+        ScopeSyncOpKind::RevokeCert {
             cert_id: "cert-laptop".to_owned(),
         },
         &worker.signer,
@@ -980,7 +988,7 @@ async fn must3_apply_peer_signed_rejects_unprivileged_revoke_cert_fail_closed() 
             .apply_remote_sync_envelope(forged_revoke, clock.now_ms(), None, &verifier)
             .await
             .is_err(),
-        "apply_peer_signed must reject SyncOpKind::RevokeCert fail-closed"
+        "apply_peer_signed must reject ScopeSyncOpKind::RevokeCert fail-closed"
     );
     assert!(worker.manager.sync_state().revoked_certs().is_empty());
 }

@@ -615,12 +615,12 @@ async fn generalized_scope_cards_card_ref_events_promote_and_cite() {
     let card_id = posted["card_id"].as_str().unwrap().to_owned();
     assert!(posted["card_ref_entry_id"].is_string());
 
-    // Persisted at `<home>/scopes/<scope_id>/board.jsonl`.
+    // Persisted at `<home>/scopes/<scope_id>/sync.jsonl` (unified ScopeSyncLog).
     assert!(
         h.home_dir
             .join("scopes")
             .join(scope_id.as_str())
-            .join("board.jsonl")
+            .join("sync.jsonl")
             .exists()
     );
 

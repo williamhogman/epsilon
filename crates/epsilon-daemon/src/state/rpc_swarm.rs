@@ -2092,7 +2092,10 @@ impl DaemonState {
                 .collect();
             if !approval_ids.is_empty() {
                 let _guard = self.dispatch_lock().lock().await;
-                if let Ok(mut approvals) = self.load_approval_store().await {
+                if let Ok(mut approvals) = self.load_approval_store().await
+                    && let Ok(bus_kp) = self.load_or_generate_bus_identity_key().await
+                {
+                    let local_peer = bus_kp.peer_id();
                     for aid in approval_ids {
                         if approvals
                             .get(&aid)
@@ -2105,6 +2108,8 @@ impl DaemonState {
                                     ApprovalDecisionKind::Deny,
                                     "daemon:swarm_kill",
                                     now_ms,
+                                    &local_peer,
+                                    &bus_kp,
                                 )
                                 .await;
                         }
@@ -3335,6 +3340,26 @@ impl DaemonState {
             } else {
                 Some(dropped_last_seq.unwrap_or(since_seq))
             };
+
+            // Enforce `<= 4 MiB` response frame guard BEFORE mutating the member's board cursor
+            // (`[Q-BOARD-TAIL-CAUSAL-FRAME]`, `PR-08`).
+            let candidate_payload = json!({
+                "swarm_id": params.swarm_id,
+                "last_seq": last_seq,
+                "messages": &messages,
+            });
+            let encoded_len = serde_json::to_vec(&candidate_payload)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if encoded_len > epsilon_proto::MAX_BOARD_READ_FRAME_BYTES {
+                return Err(RpcError::new(
+                    RpcError::INVALID_PARAMS,
+                    format!(
+                        "board.tail response ({encoded_len} bytes) exceeded maximum frame budget ({} bytes); narrow query with 'since_seq' or 'limit'",
+                        epsilon_proto::MAX_BOARD_READ_FRAME_BYTES
+                    ),
+                ));
+            }
 
             let caller_session_id = if let Some((member_name, session_id)) = caller_member {
                 if let Some(effective_since_seq) = contiguous_read_since {

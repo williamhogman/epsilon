@@ -12,7 +12,7 @@ use epsilon_iui::{HostAction, HostBridgeValidator};
 use epsilon_proto::artifact::{EpsilonUri, parse_epsilon_uri};
 use epsilon_proto::card::CardKind;
 use epsilon_proto::{
-    AgentDisposition, AgentId, AgentNode, ApprovalDecisionKind, BoardMessage, CosBoundaryPolicy,
+    AgentDisposition, AgentId, AgentNode, ApprovalDecisionKind, BoardEntry, CosBoundaryPolicy,
     CrossNodeBudgetSummary, DaemonEvent, EventScope, InboxItemKind, InboxProjectionItem,
     InboxProjectionSnapshot, InboxTier, InboxTierCounts, MESH_COS_SCOPE_ID, ModelConfig, PeerId,
     PrivacyBoundary, ProjectKind, ProjectRecord, ProjectSlug, PromptMode, RpcId, RpcOutcome,
@@ -917,7 +917,7 @@ pub struct SlashMenuView {
 pub struct BoardView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swarm_key: Option<SwarmKey>,
-    pub messages: Vec<BoardMessage>,
+    pub messages: Vec<BoardEntry>,
     pub message_views: BTreeMap<u64, BoardMessageView>,
     pub visible_limit: usize,
     pub cards: Vec<WebCardView>,

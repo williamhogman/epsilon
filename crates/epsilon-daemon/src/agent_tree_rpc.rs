@@ -2107,33 +2107,46 @@ impl DaemonState {
     ) -> Result<(String, u64), RpcError> {
         let now_ms = self.clock().now_ms();
         let _lock = self.scope_board_lock().lock().await;
-        let existing = self.load_scope_board_entries(board_scope_id).await?;
-        let seq = existing.last().map_or(1, |e| e.seq.saturating_add(1));
-        let op_id = format!("op-{}-{seq}", self.next_short_hex());
-        let entry = BoardEntry {
-            seq,
-            swarm_id: SwarmId::from(board_scope_id.as_str()),
-            from: from_handle.to_owned(),
-            delegated_by,
-            mentions: vec![target_handle.to_owned()],
-            body: body.to_owned(),
-            ts_ms: now_ms,
-            op_id: Some(op_id.clone()),
-            origin_peer: None,
-            lamport_ts: Some(seq),
-            kind: if urgent {
-                BoardEntryKind::SystemAlert
-            } else {
-                BoardEntryKind::Message
-            },
-            thread_id: None,
-            reply_to: None,
-            payload: None,
-            resolves_op_id: None,
-            resolution: None,
+        let mut log = self.load_scope_sync_log(board_scope_id).await?;
+        let op_id = format!("op-{}-{}", self.next_short_hex(), log.next_lamport_ts());
+        let kind = if urgent {
+            epsilon_core::ScopeSyncOpKind::Card {
+                from: from_handle.to_owned(),
+                mentions: vec![target_handle.to_owned()],
+                body: body.to_owned(),
+                thread_id: None,
+                reply_to: None,
+                payload: epsilon_proto::CardPayload {
+                    title: Some("Alert".to_owned()),
+                    parent_card_id: None,
+                    to: vec![target_handle.to_owned()],
+                    expires_at_ms: None,
+                    dedup_key: None,
+                    reply_to_member: None,
+                    kind: epsilon_proto::CardKind::Alert {
+                        severity: epsilon_proto::AlertSeverity::Warning,
+                        code: "URGENT_AGENT_SEND".to_owned(),
+                        summary: body.to_owned(),
+                        details: BTreeMap::new(),
+                    },
+                },
+                delegated_by,
+                local_approval_meta: None,
+            }
+        } else {
+            epsilon_core::ScopeSyncOpKind::Message {
+                from: from_handle.to_owned(),
+                mentions: vec![target_handle.to_owned()],
+                body: body.to_owned(),
+                thread_id: None,
+                reply_to: None,
+                delegated_by,
+            }
         };
-        self.append_scope_board_entry_unlocked(board_scope_id, &entry)
+        let (_env, entry) = self
+            .append_scope_sync_op_unlocked(board_scope_id, &mut log, op_id.clone(), kind, now_ms)
             .await?;
+        let seq = entry.map_or(1, |e| e.seq);
         Ok((op_id, seq))
     }
 
@@ -2256,16 +2269,11 @@ impl DaemonState {
         let mut open_questions = 0usize;
         let mut open_alerts = 0usize;
         for board_id in &visible_boards {
-            let swarm_id = SwarmId::from(board_id.as_str());
-            let entries: Vec<BoardEntry> =
-                if let Some(arc) = self.swarms_map().lock().await.get(&swarm_id).cloned() {
-                    let sw = arc.lock().await;
-                    sw.board_entries(0)
-                } else {
-                    self.load_scope_board_entries(board_id)
-                        .await
-                        .unwrap_or_default()
-                };
+            let entries: Vec<BoardEntry> = self
+                .project_scope_stream_for_id(board_id, now_ms)
+                .await
+                .map(|p| p.entries)
+                .unwrap_or_default();
             let resolved_ops: BTreeSet<&str> = entries
                 .iter()
                 .filter_map(|e| e.resolves_op_id.as_deref())

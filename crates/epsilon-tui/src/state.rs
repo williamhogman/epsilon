@@ -10,7 +10,7 @@ use std::str::FromStr;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use epsilon_proto::{
     AgentDisposition, AgentId, AgentKind, AgentNode, AgentRecord, AgentTreeNode, ApprovalRecord,
-    ApprovalStatus, BoardBinding, BoardMessage, BoardThreadSummary, Card, CardKind,
+    ApprovalStatus, BoardBinding, BoardEntry, BoardThreadSummary, Card, CardKind,
     CardLifecycleState, CrossNodeBudgetSummary, DaemonEvent, EntryId, EntryKind, EpsilonUri,
     EventEnvelope, EventScope, FileAnchor, FilePresentationRef, GatewayNodeSnapshot,
     InboxProjectionItem, InboxProjectionSnapshot, InboxTier, MESH_COS_SCOPE_ID,
@@ -269,7 +269,7 @@ impl TryFrom<SessionSnapshotWire> for SessionSnapshot {
 pub struct SwarmSnapshot {
     pub roster: SwarmRoster,
     #[serde(default)]
-    pub board: Vec<BoardMessage>,
+    pub board: Vec<BoardEntry>,
     #[serde(default)]
     pub last_seq: u64,
 }
@@ -1162,7 +1162,7 @@ pub const DEFAULT_SNOOZE_DURATION_MS: u64 = 60 * 60 * 1000;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SwarmOverlayState {
     pub roster: Option<SwarmRoster>,
-    pub board: Vec<BoardMessage>,
+    pub board: Vec<BoardEntry>,
     pub threads: Vec<BoardThreadSummary>,
     pub entries: Vec<ResolvedBoardEntry>,
     pub cards: Vec<Card>,
@@ -1255,7 +1255,7 @@ impl SwarmOverlayState {
     }
 
     /// Append or deduplicate a board message while maintaining total `seq` order (`PR-06`).
-    pub fn push_board_message(&mut self, msg: BoardMessage) {
+    pub fn push_board_message(&mut self, msg: BoardEntry) {
         if self.board.iter().any(|existing| existing.seq == msg.seq) {
             return;
         }

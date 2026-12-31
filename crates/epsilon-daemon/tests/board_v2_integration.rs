@@ -17,7 +17,7 @@ use epsilon_daemon::{DaemonConfig, DaemonServer, RpcClient, RpcClientError, erro
 use epsilon_proto::{
     AlertSeverity, BoardEntry, BoardEntryKind, BoardPayload, BoardResolution,
     BoardResolutionStatus, BoardThreadSummary, ModelConfig, ResolvedBoardEntry, ReviewOutcome,
-    RpcError, SwarmId, SyncOpKind, TokenUsage, WorkspaceMode,
+    RpcError, SwarmId, TokenUsage, WorkspaceMode,
 };
 use futures::stream;
 use serde_json::json;
@@ -218,9 +218,9 @@ async fn legacy_v1_board_jsonl_reloads_losslessly_and_coexists_with_v2() {
         .await
         .expect("post v2 after legacy reload");
     assert_eq!(posted["entry"]["seq"], 3);
-    assert_eq!(posted["entry"]["kind"], "task_card");
+    assert_eq!(posted["entry"]["kind"], "card");
 
-    // Restart once more and verify all 3 entries reload cleanly.
+    // Restart once more and verify all 3 entries reload cleanly (TaskCard upcasted to Card).
     node.restart(Arc::clone(&clock)).await;
     let rpc = node.client().await;
     let list_after = rpc
@@ -231,7 +231,7 @@ async fn legacy_v1_board_jsonl_reloads_losslessly_and_coexists_with_v2() {
         serde_json::from_value(list_after["entries"].clone()).expect("parse reloaded");
     assert_eq!(reloaded.len(), 3);
     assert_eq!(reloaded[0].entry.kind, BoardEntryKind::Message);
-    assert_eq!(reloaded[2].entry.kind, BoardEntryKind::TaskCard);
+    assert_eq!(reloaded[2].entry.kind, BoardEntryKind::Card);
     assert_eq!(reloaded[2].entry.thread_id.as_deref(), Some("thr-upgrade"));
 
     node.shutdown().await;
@@ -445,20 +445,25 @@ async fn all_six_entry_kinds_payload_validation_threading_filtering_and_resoluti
         matches!(not_found_err, RpcClientError::Rpc { code, .. } if code == error_codes::NOT_FOUND)
     );
 
-    // Verify open system alerts are visible via `board.list` before resolution.
+    // Verify open system alerts & decisions are visible via `board.list` (upcasted to `card`).
     let open_alerts_before = rpc
         .call(
             "board.list",
             json!({
                 "swarm_id": swarm_id,
-                "kind": "system_alert",
+                "kind": "card",
                 "open_only": true,
             }),
         )
         .await
-        .expect("board.list open alerts");
-    assert_eq!(open_alerts_before["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(open_alerts_before["entries"][0]["op_id"], a1_op);
+        .expect("board.list open cards");
+    assert!(
+        open_alerts_before["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["op_id"] == a1_op)
+    );
 
     // Filter `board.list` by kind, thread_id, and open_only.
     let decisions_list = rpc
@@ -466,15 +471,20 @@ async fn all_six_entry_kinds_payload_validation_threading_filtering_and_resoluti
             "board.list",
             json!({
                 "swarm_id": swarm_id,
-                "kind": "decision_request",
+                "kind": "card",
                 "open_only": true,
             }),
         )
         .await
         .expect("board.list open decisions");
     assert_eq!(decisions_list["open_decisions_count"], 1);
-    assert_eq!(decisions_list["entries"].as_array().unwrap().len(), 1);
-    assert_eq!(decisions_list["entries"][0]["op_id"], d1_op);
+    assert!(
+        decisions_list["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["op_id"] == d1_op)
+    );
 
     let thread_list = rpc
         .call(
@@ -718,9 +728,9 @@ async fn two_daemons_sync_threaded_board_v2_decision_reply_and_resolution_conver
     let pulled_entries: Vec<BoardEntry> =
         serde_json::from_value(pull_b["new_entries"].clone()).expect("parse new_entries");
     assert_eq!(pulled_entries.len(), 2);
-    assert_eq!(pulled_entries[0].kind, BoardEntryKind::DecisionRequest);
+    assert_eq!(pulled_entries[0].kind, BoardEntryKind::Card);
     assert_eq!(pulled_entries[0].thread_id.as_deref(), Some("thr-release"));
-    assert_eq!(pulled_entries[1].kind, BoardEntryKind::Handoff);
+    assert_eq!(pulled_entries[1].kind, BoardEntryKind::Card);
 
     let status_b_before = rpc_b
         .call("swarm.sync.status", json!({ "swarm_id": swarm_id }))
@@ -1020,7 +1030,10 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
         )
         .await
         .expect("peer A post decision");
-    assert!(matches!(env_decision.kind, SyncOpKind::BoardPostV2 { .. }));
+    assert!(matches!(
+        env_decision.kind,
+        epsilon_core::ScopeSyncOpKind::Card { .. }
+    ));
     let target_op_id = dec_entry.op_id.clone().expect("decision op_id");
 
     // Peer B resolves concurrently (lamport_ts = 1, before even seeing env_decision!)
@@ -1043,7 +1056,10 @@ async fn out_of_order_and_concurrent_causal_resolutions_converge_deterministical
         )
         .await
         .expect("peer B resolve");
-    assert!(matches!(env_res_b.kind, SyncOpKind::BoardResolve { .. }));
+    assert!(matches!(
+        env_res_b.kind,
+        epsilon_core::ScopeSyncOpKind::Resolve { .. }
+    ));
 
     // Peer C sees env_decision first (bumping its lamport_ts to 2) and resolves Approved!
     peer_c

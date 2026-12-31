@@ -56,7 +56,7 @@ only after measuring the individual effects.
 
 **Scoring suggestions (proposed).** Record routing, observed wake, direct
 answer, adoption in a commit and independent verification separately.
-[Board routing](../../crates/epsilon-cli/src/commands/board_routing.rs)
+[Board causal projection](../../crates/epsilon-core/src/scope_stream.rs)
 links a response via `reply_to` or `resolves_op_id` to the exact `op_id`.
 A refusal is a response. Shared threads cannot prove a reply, and Board
 history lacks wake receipts.

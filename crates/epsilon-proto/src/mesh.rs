@@ -444,6 +444,7 @@ define_rpc_methods! {
     BoardPost                    => "board.post"                      { access: ProjectMutate, cos: Default, mp: BoardPost,   hop: None,                   scope: SwarmId,       ua: None, filter: None },
     BoardResolve                 => "board.resolve"                   { access: ProjectMutate, cos: Default, mp: BoardPost,   hop: None,                   scope: SwarmId,       ua: None, filter: None },
     CardAsk                      => "card.ask"                        { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
+    CardCreate                   => "card.create"                     { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
     CardPost                     => "card.post"                       { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
     CardRespond                  => "card.respond"                    { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
     CardResolve                  => "card.resolve"                    { access: ProjectMutate, cos: Default, mp: CardRespond, hop: None,                   scope: CardScope,     ua: None, filter: None },
@@ -501,8 +502,10 @@ define_rpc_methods! {
     AgentDigest                  => "agent.digest"                    { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: AgentId,               ua: DenyCosAgentParam,     filter: AgentDigestNodes },
     AgentBranches                => "agent.branches"                  { access: ScopedRead, cos: Default, mp: Denied,    hop: None,             scope: AgentId,               ua: DenyCosAgentParam,     filter: None },
     BoardTail                    => "board.tail"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    BoardRead                    => "board.read"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
     BoardList                    => "board.list"                      { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
     BoardThreads                 => "board.threads"                   { access: ScopedRead, cos: Default, mp: BoardRead, hop: None,             scope: SwarmId,               ua: None,                  filter: None },
+    CardRead                     => "card.read"                       { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: CardsArray },
     CardList                     => "card.list"                       { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: CardsArray },
     CardShow                     => "card.show"                       { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: None },
     CardGet                      => "card.get"                        { access: ScopedRead, cos: Default, mp: CardRead,  hop: None,             scope: CardScope,             ua: DenyCosCardOrArtifact, filter: None },
@@ -747,7 +750,7 @@ mod tests {
 
     #[test]
     fn daemon_rpc_method_bijection_access_classes_and_fail_closed() {
-        assert_eq!(DaemonRpcMethod::ALL.len(), 169);
+        assert_eq!(DaemonRpcMethod::ALL.len(), 172);
 
         let mut seen = std::collections::BTreeSet::new();
         let mut counts = std::collections::BTreeMap::new();
@@ -781,8 +784,8 @@ mod tests {
 
         assert_eq!(counts[&RpcAccessClass::LocalOnly], 31);
         assert_eq!(counts[&RpcAccessClass::OwnerAdmin], 39);
-        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 50);
-        assert_eq!(counts[&RpcAccessClass::ScopedRead], 35);
+        assert_eq!(counts[&RpcAccessClass::ProjectMutate], 51);
+        assert_eq!(counts[&RpcAccessClass::ScopedRead], 37);
         assert_eq!(counts[&RpcAccessClass::NodeRead], 13);
         assert_eq!(counts[&RpcAccessClass::EventStream], 1);
 

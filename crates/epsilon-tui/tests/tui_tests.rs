@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use epsilon_proto::{
-    ApprovalRecord, ApprovalStatus, AssistantPart, BoardMessage, CoreTool, CrossNodeBudgetSummary,
+    ApprovalRecord, ApprovalStatus, AssistantPart, BoardEntry, CoreTool, CrossNodeBudgetSummary,
     DaemonEvent, EntryId, EntryKind, EventEnvelope, EventScope, GatewayNodeSnapshot,
     ImageAttachment, MemberState, MeshGatewaySnapshot, ModelConfig, NodeCapabilities,
     NodeTrustTier, PeerId, ProjectRecord, ProjectSlug, ProjectSpendReport, PromptMode,
@@ -164,7 +164,7 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
             archived_at_ms: None,
         },
         board: vec![
-            BoardMessage {
+            BoardEntry {
                 seq: 1,
                 swarm_id: swarm_id.clone(),
                 from: "coordinator".to_owned(),
@@ -175,8 +175,14 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
-            BoardMessage {
+            BoardEntry {
                 seq: 2,
                 swarm_id,
                 from: "worker-a".to_owned(),
@@ -187,6 +193,12 @@ fn sample_swarm_snapshot() -> SwarmSnapshot {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
         ],
         last_seq: 10,
@@ -876,7 +888,7 @@ fn swarm_view_roster_board_worker_jump_and_return() {
         seq: 12,
         scope: EventScope::Swarm(SwarmId::from("sw-42")),
         event: DaemonEvent::BoardPosted {
-            message: BoardMessage {
+            message: BoardEntry {
                 seq: 3,
                 swarm_id: SwarmId::from("sw-42"),
                 from: "worker-b".to_owned(),
@@ -887,6 +899,12 @@ fn swarm_view_roster_board_worker_jump_and_return() {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
         },
     }));
@@ -1371,7 +1389,7 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
         seq: 20,
         scope: sw_other.clone(),
         event: DaemonEvent::BoardPosted {
-            message: BoardMessage {
+            message: BoardEntry {
                 seq: 1,
                 swarm_id: SwarmId::from("sw-99"),
                 from: "worker-x".to_owned(),
@@ -1382,6 +1400,12 @@ fn cross_session_and_swarm_cursor_isolation_and_fail_closed_catchup() {
                 op_id: None,
                 origin_peer: None,
                 lamport_ts: None,
+                kind: epsilon_proto::BoardEntryKind::Message,
+                thread_id: None,
+                reply_to: None,
+                payload: None,
+                resolves_op_id: None,
+                resolution: None,
             },
         },
     }));

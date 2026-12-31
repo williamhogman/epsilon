@@ -36,7 +36,7 @@ use epsilon_core::{
 
 use epsilon_mcp::{McpConfig, McpPool};
 use epsilon_proto::{
-    AgentDisposition, BoardMessage, CardRefRole, CausalProvenance, CosBoundaryPolicy, CosRecord,
+    AgentDisposition, BoardEntry, CardRefRole, CausalProvenance, CosBoundaryPolicy, CosRecord,
     DEFAULT_MAX_ARTIFACT_BYTES, DaemonEvent, DaemonRpcMethod, DirenvMode, EntryId, EntryKind,
     EventEnvelope, EventScope, FaultClass, GatewayNodeSnapshot, MESH_COS_PROVENANCE_PARAM_KEY,
     McpServerInfo, MemberState, MeshCosCallerProvenance, ModelConfig, PeerId, ProjectRecord,
@@ -416,7 +416,7 @@ pub(crate) enum PendingSessionWork {
         swarm_id: SwarmId,
         from: String,
         board_seq: u64,
-        unread_messages: Vec<BoardMessage>,
+        unread_messages: Vec<BoardEntry>,
         idempotency_key: Option<String>,
     },
     TaskCompleted {
@@ -2876,18 +2876,12 @@ impl DaemonState {
             return Ok(card_opt.map(|c| (c, true)));
         }
 
-        // Non-swarm scope board fallback.
-        let author_peer = self
-            .load_or_generate_bus_identity_key()
-            .await
-            .ok()
-            .map(|kp| kp.peer_id());
+        // Non-swarm scope ScopeSyncLog fallback.
         let card = {
             let _lock = self.scope_board_lock().lock().await;
-            let mut entries = self.load_scope_board_entries(scope_id).await?;
-            let (existing_cards, _) =
-                crate::card_rpc::project_scope_cards(scope_id, &entries, now_ms);
-            if let Some(existing) = existing_cards.into_iter().find(|c| {
+            let mut log = self.load_scope_sync_log(scope_id).await?;
+            let existing_proj = epsilon_core::project_scope_stream(&log, now_ms);
+            if let Some(existing) = existing_proj.cards.into_iter().find(|c| {
                 epsilon_core::card_matches_scoped_dedup(
                     c,
                     dedup_key,
@@ -2898,36 +2892,23 @@ impl DaemonState {
             }) {
                 return Ok(Some((existing, false)));
             }
-            let next_seq = entries
-                .iter()
-                .map(|e| e.seq)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1);
             let op_id = self.rng.next_id("card");
-            let entry = epsilon_proto::BoardEntry {
-                seq: next_seq,
-                swarm_id: SwarmId::default(),
+            let kind = epsilon_core::ScopeSyncOpKind::Card {
                 from: epsilon_core::SYSTEM_ACTOR_NAME.to_owned(),
-                delegated_by: None,
                 mentions: vec!["user".to_owned()],
                 body,
-                ts_ms: now_ms,
-                op_id: Some(op_id.clone()),
-                origin_peer: author_peer,
-                lamport_ts: Some(next_seq),
-                kind: epsilon_proto::BoardEntryKind::Card,
                 thread_id: Some(op_id.clone()),
                 reply_to: None,
-                payload: Some(epsilon_proto::BoardPayload::Card(Box::new(payload))),
-                resolves_op_id: None,
-                resolution: None,
+                payload,
+                delegated_by: None,
+                local_approval_meta: None,
             };
-            self.append_scope_board_entry_unlocked(scope_id, &entry)
+            let _ = self
+                .append_scope_sync_op_unlocked(scope_id, &mut log, op_id.clone(), kind, now_ms)
                 .await?;
-            entries.push(entry);
-            let (cards, _) = crate::card_rpc::project_scope_cards(scope_id, &entries, now_ms);
-            cards.into_iter().find(|c| c.card_id == op_id)
+            epsilon_core::project_scope_stream(&log, now_ms)
+                .card(&op_id)
+                .cloned()
         };
         if let Some(ref c) = card {
             self.events.publish(
@@ -4564,11 +4545,14 @@ impl DaemonState {
             DaemonRpcMethod::SwarmSyncStatus => pin_rpc(|| self.rpc_swarm_sync_status(params)),
             DaemonRpcMethod::BoardPost => pin_rpc(|| self.rpc_board_post_v2(params)),
             DaemonRpcMethod::BoardTail => pin_rpc(|| self.rpc_board_tail(params)),
+            DaemonRpcMethod::BoardRead => pin_rpc(|| self.rpc_board_read(params)),
             DaemonRpcMethod::BoardList => pin_rpc(|| self.rpc_board_list(params)),
             DaemonRpcMethod::BoardResolve => pin_rpc(|| self.rpc_board_resolve(params)),
             DaemonRpcMethod::BoardThreads => pin_rpc(|| self.rpc_board_threads(params)),
             DaemonRpcMethod::CardAsk => pin_rpc(|| self.rpc_card_ask(params)),
-            DaemonRpcMethod::CardPost => pin_rpc(|| self.rpc_card_post(params)),
+            DaemonRpcMethod::CardCreate | DaemonRpcMethod::CardPost => {
+                pin_rpc(|| self.rpc_card_post(params))
+            }
             DaemonRpcMethod::CardRespond => pin_rpc(|| self.rpc_card_respond(caller, params)),
             DaemonRpcMethod::CardResolve => pin_rpc(|| self.rpc_card_resolve(params)),
             DaemonRpcMethod::CardCancel => pin_rpc(|| self.rpc_card_cancel(params)),
@@ -4599,6 +4583,13 @@ impl DaemonState {
                     }
                 } else {
                     Box::pin(self.rpc_inbox_triage(params)).await
+                }
+            }),
+            DaemonRpcMethod::CardRead => pin_rpc(|| async move {
+                if params.get("card_id").and_then(Value::as_str).is_some() {
+                    Box::pin(self.rpc_card_show(params)).await
+                } else {
+                    Box::pin(self.rpc_card_list(params)).await
                 }
             }),
             DaemonRpcMethod::CardList => pin_rpc(|| self.rpc_card_list(params)),

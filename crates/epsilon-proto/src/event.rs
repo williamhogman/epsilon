@@ -11,7 +11,7 @@ use crate::model::TokenUsage;
 use crate::rpc::EventScope;
 use crate::scope::ScopeId;
 use crate::session::{EntryId, SessionEntry, SessionId, SessionState};
-use crate::swarm::{BoardMessage, MemberState, SwarmId};
+use crate::swarm::{BoardEntry, MemberState, SwarmId};
 use crate::task::{ScheduleId, TaskId, TaskInfo};
 use crate::tool::{ToolCall, ToolResult};
 
@@ -100,7 +100,7 @@ pub enum DaemonEvent {
         prompt: String,
     },
     BoardPosted {
-        message: BoardMessage,
+        message: BoardEntry,
     },
     MemberStateChanged {
         swarm_id: SwarmId,
@@ -222,7 +222,7 @@ enum KnownDaemonEventRef<'a> {
         prompt: &'a String,
     },
     BoardPosted {
-        message: &'a BoardMessage,
+        message: &'a BoardEntry,
     },
     MemberStateChanged {
         swarm_id: &'a SwarmId,
@@ -346,7 +346,7 @@ enum KnownDaemonEvent {
         prompt: String,
     },
     BoardPosted {
-        message: BoardMessage,
+        message: BoardEntry,
     },
     MemberStateChanged {
         swarm_id: SwarmId,

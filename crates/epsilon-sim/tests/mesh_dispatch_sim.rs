@@ -4,16 +4,16 @@
 //! - Signed dispatch TTL & clock-window expiry (laptop wake safety)
 //! - Workspace escape (`WorkspaceMode::Inherit`, unregistered project, concurrency cap)
 //! - Attention Inbox `ask` approval lifecycle (`ApproveOnce`, `ApproveForSwarm`, `Deny`, expiry)
-//! - Idempotent `DispatchDedupLog` + `ApprovalQueueStore` across duplicate deliveries & restarts
+//! - Idempotent `DispatchDedupLog` + `LocalApprovalScope` across duplicate deliveries & restarts
 //! - Remote `PR-09` dirty-worktree guard & remote proxy member roster invariants (`[D68]`, `[D70]`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use epsilon_core::{
-    AddWorkerRequest, ApprovalQueueStore, Clock, CoreError, CreateSwarmConfig, DirtyStatus,
-    DispatchDedupLog, InboundDecision, InboundEvalContext, InboundPolicyEngine,
-    InboundRequesterInfo, SignatureSigner, SwarmDeps, SwarmManager, WorkspaceFs, sign_dispatch_ack,
+    AddWorkerRequest, Clock, CoreError, CreateSwarmConfig, DirtyStatus, DispatchDedupLog,
+    InboundDecision, InboundEvalContext, InboundPolicyEngine, InboundRequesterInfo,
+    LocalApprovalScope, SignatureSigner, SwarmDeps, SwarmManager, WorkspaceFs, sign_dispatch_ack,
     sign_dispatch_request, validate_policy_config, verify_dispatch_ack, verify_dispatch_request,
 };
 use epsilon_proto::{
@@ -500,7 +500,7 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
     };
 
     let approvals_path = "/home/mesh/approvals.jsonl";
-    let mut store = ApprovalQueueStore::load(&fs, approvals_path)
+    let mut store = LocalApprovalScope::load(&fs, approvals_path)
         .await
         .expect("load empty store");
 
@@ -541,6 +541,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             NodeTrustTier::DevServer,
             req1.clone(),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue 1");
@@ -551,6 +553,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             ApprovalDecisionKind::ApproveOnce,
             "owner",
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("approve once");
@@ -564,6 +568,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
                 ApprovalDecisionKind::ApproveOnce,
                 "owner",
                 clock.now_ms(),
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .is_err()
@@ -609,6 +615,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             NodeTrustTier::DevServer,
             req2,
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue 2");
@@ -619,13 +627,15 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             ApprovalDecisionKind::ApproveForSwarm,
             "owner",
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("approve for swarm");
     assert_eq!(decided2.status, ApprovalStatus::ApprovedForSwarm);
 
-    // Simulate daemon restart by reloading ApprovalQueueStore from JSONL.
-    let mut reloaded = ApprovalQueueStore::load(&fs, approvals_path)
+    // Simulate daemon restart by reloading LocalApprovalScope from JSONL.
+    let mut reloaded = LocalApprovalScope::load(&fs, approvals_path)
         .await
         .expect("reload approvals");
     clock.advance(5_000);
@@ -685,6 +695,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             NodeTrustTier::DevServer,
             req4,
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue 4");
@@ -695,6 +707,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             ApprovalDecisionKind::Deny,
             "owner",
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("deny 4");
@@ -719,6 +733,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
             NodeTrustTier::DevServer,
             req5,
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue 5");
@@ -731,6 +747,8 @@ async fn sim_ask_approval_lifecycle_once_swarm_deny_and_expiry() {
                 ApprovalDecisionKind::ApproveOnce,
                 "owner",
                 clock.now_ms(),
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .is_err()
@@ -753,7 +771,7 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
 
     // 1. Duplicate dispatch_id while pending returns identical approval_id and never duplicates inbox row.
     let peer_c = FakeEd25519Signer::from_label("peer-c");
-    let mut approvals = ApprovalQueueStore::load(&fs, approvals_path).await.unwrap();
+    let mut approvals = LocalApprovalScope::load(&fs, approvals_path).await.unwrap();
     let req = build_spawn_req(
         "disp-dup-1",
         &dev,
@@ -773,6 +791,8 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
             NodeTrustTier::DevServer,
             req.clone(),
             1_500,
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .unwrap();
@@ -784,6 +804,8 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
             NodeTrustTier::DevServer,
             req.clone(),
             1_600,
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .unwrap();
@@ -815,6 +837,8 @@ async fn sim_idempotent_dedup_across_duplicate_paths_and_restart() {
                 NodeTrustTier::DevServer,
                 req_diff_payload.clone(),
                 1_700,
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .is_err()
@@ -1146,4 +1170,14 @@ async fn sim_remote_pr09_dirty_worktree_guard_and_proxy_member_invariants() {
     let mut dummy = BTreeMap::new();
     dummy.insert("proxy-1", killed_proxy.state);
     assert_eq!(dummy.get("proxy-1"), Some(&MemberState::Killed));
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

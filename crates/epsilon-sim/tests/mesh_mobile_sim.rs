@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use epsilon_core::{
-    ApprovalQueueStore, Clock, MeshNodeAuthorizer, PeerStore, SignatureSigner,
+    Clock, LocalApprovalScope, MeshNodeAuthorizer, PeerStore, SignatureSigner,
     issue_delegated_ephemeral_cert, issue_root_node_cert, sign_dispatch_request,
     sign_mobile_approval_decision, verify_mobile_approval_decision,
 };
@@ -252,7 +252,7 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
     assert!(!authorized.contains(&dev_server.public_key_hex()));
     assert!(!authorized.contains(&ephemeral_vm.public_key_hex()));
 
-    let mut queue = ApprovalQueueStore::new("/mesh/approvals.jsonl");
+    let mut queue = LocalApprovalScope::new("/mesh/approvals.jsonl");
 
     // 1. OwnerDevice signs ApproveOnce -> verified & applied cleanly.
     let pending_1 = make_pending_approval(
@@ -271,6 +271,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             NodeTrustTier::DevServer,
             pending_1.request.clone(),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue appr-1");
@@ -310,6 +312,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             dec_once.decision,
             format!("mobile-owner:{}", &dec_once.owner_public_key_hex[..12]),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("decide appr-1");
@@ -335,6 +339,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
                 dec_once.decision,
                 "mobile-owner:replay",
                 clock.now_ms(),
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .is_err()
@@ -357,6 +363,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             NodeTrustTier::DevServer,
             pending_2.request.clone(),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue appr-2");
@@ -395,6 +403,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             dec_swarm.decision,
             format!("mobile-owner:{}", &dec_swarm.owner_public_key_hex[..12]),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("decide appr-2");
@@ -423,6 +433,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             NodeTrustTier::DevServer,
             pending_3.request.clone(),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("enqueue appr-3");
@@ -461,6 +473,8 @@ async fn sim_valid_owner_device_and_root_ca_approve_once_swarm_and_deny() {
             dec_deny.decision,
             format!("mobile-owner:{}", &dec_deny.owner_public_key_hex[..12]),
             clock.now_ms(),
+            &epsilon_proto::PeerId::from("local-approval-test-peer"),
+            &LocalApprovalTestSigner,
         )
         .await
         .expect("decide appr-3");
@@ -756,4 +770,14 @@ fn sim_adversarial_mobile_approvals_all_fail_closed() {
         )
         .is_err()
     );
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }

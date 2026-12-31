@@ -14,8 +14,7 @@ use epsilon_proto::{
     ScopeId, SwarmId,
 };
 
-use crate::error::{CoreError, CoreResult};
-use crate::seams::WorkspaceFs;
+use crate::bus::CardTriageState;
 
 /// Locked `InboxProjectionItem.metadata` keys for advisory CoS pre-triage recommendations.
 pub const META_COS_TRIAGE_BY: &str = "cos_triage_by";
@@ -48,6 +47,10 @@ pub struct InboxProjectionInput {
     pub open_decisions: Vec<BoardEntry>,
     pub open_alerts: Vec<BoardEntry>,
     pub triage_ops: Vec<CardTriageOp>,
+    /// Canonical causal triage projections from [`crate::project_scope_stream`] keyed by
+    /// `card_id` (`[Q-INBOX-ORDERED-WAKES]`). When present for an item, overrides wall-clock
+    /// `triage_ops` comparison so wake-on-activity follows exact `(lamport_ts, author_peer, op_id)` order.
+    pub triage_states: BTreeMap<String, CardTriageState>,
     /// Optional `SwarmId -> ProjectSlug` lookup for enriching Cards and legacy Board entries.
     pub swarm_projects: BTreeMap<SwarmId, ProjectSlug>,
     /// Optional `ScopeId -> ProjectSlug` lookup for standalone non-swarm scoped Cards.
@@ -146,7 +149,13 @@ pub fn project_inbox(input: InboxProjectionInput) -> InboxProjectionSnapshot {
             .copied();
 
         let mut item = project_approval_record(record, matched_card, &input);
-        apply_triage_to_item(&mut item, &triage_map, &recommend_map, input.now_ms);
+        apply_triage_to_item(
+            &mut item,
+            &input.triage_states,
+            &triage_map,
+            &recommend_map,
+            input.now_ms,
+        );
         items.push(item);
     }
 
@@ -176,25 +185,61 @@ pub fn project_inbox(input: InboxProjectionInput) -> InboxProjectionSnapshot {
             .or_insert(card);
     }
 
+    let mut seen_card_ids: BTreeSet<String> = BTreeSet::new();
     for card in deduped_cards.into_values() {
         let Some(mut item) = project_card(card, &input) else {
             continue;
         };
-        apply_triage_to_item(&mut item, &triage_map, &recommend_map, input.now_ms);
+        seen_card_ids.insert(card.card_id.clone());
+        apply_triage_to_item(
+            &mut item,
+            &input.triage_states,
+            &triage_map,
+            &recommend_map,
+            input.now_ms,
+        );
         items.push(item);
     }
 
-    // 3. Legacy open Board v2 DecisionRequests -> Tier 2 (`AlertsAndUpdates`).
+    // 3. Legacy open Board v2 DecisionRequests -> Tier 2 (`AlertsAndUpdates`), skipping any
+    //    entry already upcasted and projected as a first-class Card (`PR-02` anti-duplication).
     for entry in &input.open_decisions {
+        if entry
+            .op_id
+            .as_deref()
+            .is_some_and(|id| seen_card_ids.contains(id))
+        {
+            continue;
+        }
         let mut item = project_legacy_decision(entry, &input);
-        apply_triage_to_item(&mut item, &triage_map, &recommend_map, input.now_ms);
+        apply_triage_to_item(
+            &mut item,
+            &input.triage_states,
+            &triage_map,
+            &recommend_map,
+            input.now_ms,
+        );
         items.push(item);
     }
 
-    // 4. Legacy open Board v2 SystemAlerts -> Tier 2 (`AlertsAndUpdates`).
+    // 4. Legacy open Board v2 SystemAlerts -> Tier 2 (`AlertsAndUpdates`), skipping any
+    //    entry already upcasted and projected as a first-class Card (`PR-02` anti-duplication).
     for entry in &input.open_alerts {
+        if entry
+            .op_id
+            .as_deref()
+            .is_some_and(|id| seen_card_ids.contains(id))
+        {
+            continue;
+        }
         let mut item = project_legacy_alert(entry, &input);
-        apply_triage_to_item(&mut item, &triage_map, &recommend_map, input.now_ms);
+        apply_triage_to_item(
+            &mut item,
+            &input.triage_states,
+            &triage_map,
+            &recommend_map,
+            input.now_ms,
+        );
         items.push(item);
     }
 
@@ -264,7 +309,14 @@ pub fn merge_inbox_snapshots(
         }
 
         // Apply durable triage ops (local overrides / unsnooze / wake-on-activity / recommendations).
-        apply_triage_to_item(&mut item, &triage_map, &recommend_map, now_ms);
+        let empty_states = BTreeMap::new();
+        apply_triage_to_item(
+            &mut item,
+            &empty_states,
+            &triage_map,
+            &recommend_map,
+            now_ms,
+        );
 
         let keep = match item.tier {
             InboxTier::Snoozed => include_snoozed,
@@ -278,118 +330,6 @@ pub fn merge_inbox_snapshots(
 
     items.sort_by(cmp_inbox_projection_items);
     InboxProjectionSnapshot::from_items(items, now_ms, revision, None)
-}
-
-// -----------------------------------------------------------------------------
-// Durable Append-Only `CardTriageStore` (`OPP-06`, `[D83]`, `PR-01`, ADR 0021)
-// -----------------------------------------------------------------------------
-
-/// Durable append-only JSONL store for [`CardTriageOp`] snooze / unsnooze records backed by
-/// [`WorkspaceFs`] (`0600` + `O_NOFOLLOW` + `sync_data()` + parent-dir `fsync` on OS fs).
-#[derive(Debug, Clone)]
-pub struct CardTriageStore {
-    path: String,
-    ops: Vec<CardTriageOp>,
-    latest_by_card: BTreeMap<String, CardTriageOp>,
-    latest_recommend_by_card: BTreeMap<String, CardTriageOp>,
-}
-
-impl CardTriageStore {
-    pub fn new(path: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            ops: Vec::new(),
-            latest_by_card: BTreeMap::new(),
-            latest_recommend_by_card: BTreeMap::new(),
-        }
-    }
-
-    /// Load and replay all valid [`CardTriageOp`] entries from `path`.
-    pub async fn load(fs: &dyn WorkspaceFs, path: impl Into<String>) -> CoreResult<Self> {
-        let path = path.into();
-        let mut store = Self::new(path.clone());
-        if !fs.exists(&path).await? {
-            return Ok(store);
-        }
-        let raw = fs.read_to_string(&path).await?;
-        for (line_idx, line) in raw.lines().enumerate() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let op: CardTriageOp = serde_json::from_str(trimmed).map_err(|err| {
-                CoreError::InvalidEntry(format!(
-                    "corrupt card triage entry at line {} of '{path}': {err}",
-                    line_idx + 1
-                ))
-            })?;
-            op.validate().map_err(|msg| {
-                CoreError::InvalidEntry(format!(
-                    "invalid card triage entry at line {} of '{path}': {msg}",
-                    line_idx + 1
-                ))
-            })?;
-            store.apply_in_memory(op);
-        }
-        Ok(store)
-    }
-
-    /// Validate and durably append one [`CardTriageOp`] to the JSONL log.
-    pub async fn record(
-        &mut self,
-        fs: &dyn WorkspaceFs,
-        op: CardTriageOp,
-    ) -> CoreResult<CardTriageOp> {
-        op.validate().map_err(CoreError::InvalidEntry)?;
-        let line = serde_json::to_string(&op).map_err(|err| {
-            CoreError::InvalidEntry(format!("serialize card triage op failed: {err}"))
-        })?;
-        fs.append_line(&self.path, &line).await?;
-        self.apply_in_memory(op.clone());
-        Ok(op)
-    }
-
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    pub fn all_ops(&self) -> &[CardTriageOp] {
-        &self.ops
-    }
-
-    /// Deterministic slice of latest LWW snooze AND recommendation [`CardTriageOp`]s per `card_id`.
-    pub fn latest_ops(&self) -> Vec<CardTriageOp> {
-        let mut out: Vec<CardTriageOp> =
-            Vec::with_capacity(self.latest_by_card.len() + self.latest_recommend_by_card.len());
-        out.extend(self.latest_by_card.values().cloned());
-        out.extend(self.latest_recommend_by_card.values().cloned());
-        out
-    }
-
-    pub fn get(&self, card_id: &str) -> Option<&CardTriageOp> {
-        self.latest_by_card.get(card_id)
-    }
-
-    pub fn get_recommendation(&self, card_id: &str) -> Option<&CardTriageOp> {
-        self.latest_recommend_by_card.get(card_id)
-    }
-
-    fn apply_in_memory(&mut self, op: CardTriageOp) {
-        let target = if op.is_recommend() {
-            &mut self.latest_recommend_by_card
-        } else {
-            &mut self.latest_by_card
-        };
-        target
-            .entry(op.card_id.clone())
-            .and_modify(|existing| {
-                if cmp_triage_op_lww(&op, existing) == Ordering::Greater {
-                    *existing = op.clone();
-                }
-            })
-            .or_insert_with(|| op.clone());
-        self.ops.push(op);
-    }
 }
 
 // -----------------------------------------------------------------------------
@@ -494,6 +434,7 @@ fn active_base_tier(item: &InboxProjectionItem) -> InboxTier {
 /// Resolved items (`InboxTier::Resolved`) are never demoted back into `Snoozed`.
 fn apply_triage_to_item(
     item: &mut InboxProjectionItem,
+    triage_states: &BTreeMap<String, CardTriageState>,
     triage_map: &BTreeMap<&str, &CardTriageOp>,
     recommend_map: &BTreeMap<&str, &CardTriageOp>,
     now_ms: u64,
@@ -523,6 +464,32 @@ fn apply_triage_to_item(
     if item.tier == InboxTier::Resolved {
         item.snoozed_until_ms = None;
         item.wake_on_activity = false;
+        return;
+    }
+
+    // Prefer canonical causal `CardTriageState` computed by `project_scope_stream` in exact
+    // `(lamport_ts, author_peer, op_id)` order (`[Q-INBOX-ORDERED-WAKES]`).
+    let causal_state = [
+        item.card_id.as_deref(),
+        item.approval_id.as_deref(),
+        item.target_op_id.as_deref(),
+        Some(item.id.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|id| triage_states.get(id));
+
+    if let Some(state) = causal_state {
+        let woken_by_ts = state.wake_on_activity && item.updated_at_ms > state.updated_at_ms;
+        if state.is_snoozed && !woken_by_ts {
+            item.tier = InboxTier::Snoozed;
+            item.snoozed_until_ms = state.snoozed_until_ms;
+            item.wake_on_activity = state.wake_on_activity;
+        } else {
+            item.tier = active_base_tier(item);
+            item.snoozed_until_ms = None;
+            item.wake_on_activity = false;
+        }
         return;
     }
 
@@ -1163,6 +1130,8 @@ fn review_outcome_str(verdict: ReviewOutcome) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::{CoreError, CoreResult};
+    use crate::seams::WorkspaceFs;
     use async_trait::async_trait;
     use epsilon_proto::{
         BoardEntryKind, CardChoice, CardResponse, NodeTrustTier, RemoteDispatchOp,
@@ -1511,6 +1480,7 @@ mod tests {
                     recommendation: None,
                 },
             ],
+            triage_states: BTreeMap::new(),
             swarm_projects: BTreeMap::from([(
                 SwarmId::from("sw-alpha"),
                 ProjectSlug::from("epsilon"),
@@ -1989,55 +1959,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn card_triage_store_persists_reloads_and_fails_closed() {
-        futures::executor::block_on(async {
-            let fs = MemFs::default();
-            let path = "/mesh/card_triage.jsonl";
-
-            let mut store = CardTriageStore::load(&fs, path).await.expect("empty load");
-            assert!(store.latest_ops().is_empty());
-
-            // Empty card_id fails closed.
-            let bad = CardTriageOp {
-                card_id: "   ".to_owned(),
-                actor: "user".to_owned(),
-                snoozed_until_ms: Some(50_000),
-                wake_on_activity: true,
-                updated_at_ms: 1_000,
-
-                recommendation: None,
-            };
-            assert!(store.record(&fs, bad).await.is_err());
-
-            // Record snooze, then later unsnooze -> LWW reload picks unsnooze.
-            let op1 = CardTriageOp {
-                card_id: "card-1".to_owned(),
-                actor: "user".to_owned(),
-                snoozed_until_ms: Some(50_000),
-                wake_on_activity: true,
-                updated_at_ms: 1_000,
-
-                recommendation: None,
-            };
-            let op2 = CardTriageOp {
-                card_id: "card-1".to_owned(),
-                actor: "user".to_owned(),
-                snoozed_until_ms: None,
-                wake_on_activity: true,
-                updated_at_ms: 2_000,
-
-                recommendation: None,
-            };
-            store.record(&fs, op1).await.expect("record op1");
-            store.record(&fs, op2.clone()).await.expect("record op2");
-
-            let reloaded = CardTriageStore::load(&fs, path).await.expect("reload");
-            assert_eq!(reloaded.all_ops().len(), 2);
-            assert_eq!(reloaded.get("card-1"), Some(&op2));
-        });
-    }
-
     fn make_artifact_card(
         card_id: &str,
         swarm_id: &str,
@@ -2244,27 +2165,56 @@ mod tests {
             Some("Approve Option A — CI green and diff minimal.")
         );
 
-        // CardTriageStore keeps snooze and recommend independently across reload.
+        // ScopeSyncLog keeps snooze and recommend independently across reload.
         futures::executor::block_on(async {
+            use crate::bus::{ScopeSyncLog, ScopeSyncOpKind, SignatureSigner};
+            struct TestSigner;
+            impl SignatureSigner for TestSigner {
+                fn public_key_hex(&self) -> String {
+                    "peer-a".to_owned()
+                }
+                fn sign(&self, _payload: &[u8]) -> String {
+                    "sig-test".to_owned()
+                }
+            }
             let fs = MemFs::default();
-            let path = "/home/mesh/card_triage.jsonl";
-            let mut store = CardTriageStore::load(&fs, path).await.unwrap();
-            store.record(&fs, snooze_op).await.unwrap();
-            store.record(&fs, rec_new).await.unwrap();
-            let reloaded = CardTriageStore::load(&fs, path).await.unwrap();
+            let path = "/home/scopes/sw-alpha/sync.jsonl";
+            let peer = PeerId::from("peer-a");
+            let mut log = ScopeSyncLog::new(ScopeId::new("sw-alpha").unwrap());
+            let env1 = log.create_signed_author_envelope(
+                peer.clone(),
+                2_000,
+                ScopeSyncOpKind::CardTriage(snooze_op),
+                &TestSigner,
+            );
+            log.apply_verified_local_envelope(env1.clone()).unwrap();
+            ScopeSyncLog::append_jsonl(&fs, path, &env1).await.unwrap();
+
+            let env2 = log.create_signed_author_envelope(
+                peer,
+                3_000,
+                ScopeSyncOpKind::CardTriage(rec_new),
+                &TestSigner,
+            );
+            log.apply_verified_local_envelope(env2.clone()).unwrap();
+            ScopeSyncLog::append_jsonl(&fs, path, &env2).await.unwrap();
+
+            let reloaded = ScopeSyncLog::load_jsonl(&fs, path, ScopeId::new("sw-alpha").unwrap())
+                .await
+                .unwrap();
+            let proj = crate::scope_stream::project_scope_stream(&reloaded, 4_000);
             assert_eq!(
-                reloaded.get("card-q1").unwrap().snoozed_until_ms,
+                proj.triage.get("card-q1").unwrap().snoozed_until_ms,
                 Some(9_000)
             );
             assert_eq!(
-                reloaded
-                    .get_recommendation("card-q1")
+                proj.recommendations
+                    .get("card-q1")
                     .unwrap()
                     .recommendation
                     .as_deref(),
                 Some("Approve Option A — CI green and diff minimal.")
             );
-            assert_eq!(reloaded.latest_ops().len(), 2);
         });
     }
 

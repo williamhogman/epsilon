@@ -511,13 +511,13 @@ async fn agent_send_routing_single_voice_and_sealed_anti_oracle() {
     assert_eq!(peer["status"].as_str(), Some("board_posted"));
     assert_eq!(peer["handle"].as_str(), Some("worker-b"));
 
-    // Verify durable scope board JSONL has both entries.
+    // Verify durable scope ScopeSyncLog JSONL has both entries.
     let board_file = node
         .home_dir
         .join("scopes")
         .join(&board_scope_id)
-        .join("board.jsonl");
-    let raw_board = fs::read_to_string(&board_file).expect("read scope board.jsonl");
+        .join("sync.jsonl");
+    let raw_board = fs::read_to_string(&board_file).expect("read scope sync.jsonl");
     assert_eq!(raw_board.lines().count(), 2);
 
     // 6. `single_voice` enforcement: Root CoS CANNOT directly send downward past `cos.open-proj` to `worker-a`!

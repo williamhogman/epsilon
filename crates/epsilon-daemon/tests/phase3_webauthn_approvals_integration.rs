@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use epsilon_bus::Ed25519KeyPair;
 use epsilon_core::{
-    ApprovalQueueStore, AuthorizedNode, Clock, PeerStore, issue_root_node_cert,
+    AuthorizedNode, Clock, LocalApprovalScope, PeerStore, issue_root_node_cert,
     sign_approval_card_response, sign_mobile_approval_decision,
 };
 use epsilon_crypto::{
@@ -361,9 +361,9 @@ impl WebAuthnFixture {
         let os_fs = OsWorkspaceFs::new();
         let path_str = path.to_str().unwrap();
         let mut store = if path.exists() {
-            ApprovalQueueStore::load(&os_fs, path_str).await.unwrap()
+            LocalApprovalScope::load(&os_fs, path_str).await.unwrap()
         } else {
-            ApprovalQueueStore::new(path_str)
+            LocalApprovalScope::new(path_str)
         };
         store
             .enqueue_pending(
@@ -373,6 +373,8 @@ impl WebAuthnFixture {
                 NodeTrustTier::DevServer,
                 request,
                 self.now_ms,
+                &epsilon_proto::PeerId::from("local-approval-test-peer"),
+                &LocalApprovalTestSigner,
             )
             .await
             .unwrap();
@@ -1022,4 +1024,14 @@ async fn browser_peer_mandatory_uv1_webauthn_gate_adversarial_matrix_and_native_
         .expect("browser peer signed_decision + valid UV=1 assertion MUST succeed");
     assert_eq!(ok_signed["card"]["state"], "resolved");
     assert_eq!(fx.read_browser_sign_count(), 12);
+}
+
+struct LocalApprovalTestSigner;
+impl epsilon_core::SignatureSigner for LocalApprovalTestSigner {
+    fn public_key_hex(&self) -> String {
+        "local-approval-test-peer".to_owned()
+    }
+    fn sign(&self, _payload: &[u8]) -> String {
+        "sig-local-approval-test".to_owned()
+    }
 }
