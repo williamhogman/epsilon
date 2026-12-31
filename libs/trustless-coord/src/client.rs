@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue};
 
 use crate::auth::{CoordAuth, build_auth_headers_with_brand};
+use crate::blobs::{DeleteBlobResponse, PutBlobChunkResponse, validate_blob_slot_id};
 use crate::brand::CoordBrandConfig;
 use crate::config::CoordServerInfo;
 use crate::directory::{
@@ -36,8 +37,9 @@ use crate::mailbox::{
 };
 use crate::pairing::{
     CreatePairSlotRequest, CreatePairSlotResponse, PairConfirmAction, PairIdentityProof, PairRole,
-    PairSlotPollResponse, Spake2Host, Spake2Joiner, SubmitPairAttemptRequest,
-    SubmitPairAttemptResponse, SubmitPairConfirmRequest, open_pair_confirm_frame_with_domain,
+    PairSlotPollResponse, ShortPairCodeBinding, Spake2Host, Spake2Joiner, SubmitPairAttemptRequest,
+    SubmitPairAttemptResponse, SubmitPairConfirmRequest,
+    derive_short_pair_code_binding_with_domain, open_pair_confirm_frame_with_domain,
     seal_pair_confirm_frame_with_domain,
 };
 use crate::push::{
@@ -216,6 +218,62 @@ impl CoordClient {
             return Ok((status, Vec::new()));
         }
         let bytes = read_bounded_response_body(resp, COORD_JSON_MAX_BODY_BYTES).await?;
+        Ok((status, bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_request_with_headers_and_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        query: Option<&str>,
+        body_bytes: Vec<u8>,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        timeout: Duration,
+        max_resp_bytes: usize,
+    ) -> CoordResult<(StatusCode, Vec<u8>)> {
+        let url = match query {
+            Some(q) if !q.is_empty() => format!("{}{path}?{q}", self.base_url),
+            _ => format!("{}{path}", self.base_url),
+        };
+        validate_http_target_url(&url, true, self.allow_loopback)?;
+
+        let now_ms = self.clock.now_ms();
+        let auth_headers = build_auth_headers_with_brand(
+            &self.auth,
+            &self.brand,
+            method.as_str(),
+            path,
+            &body_bytes,
+            now_ms,
+        )?;
+        let reqwest_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
+            .map_err(|e| CoordError::Transport(e.to_string()))?;
+        let mut builder = self.http.request(reqwest_method, &url).timeout(timeout);
+        if !body_bytes.is_empty() {
+            builder = builder
+                .header("content-type", content_type)
+                .body(body_bytes);
+        }
+        for (k, v) in auth_headers {
+            builder = builder.header(k, v);
+        }
+        for (k, v) in extra_headers {
+            builder = builder.header(*k, *v);
+        }
+        let resp = builder
+            .send()
+            .await
+            .map_err(|e| CoordError::Transport(e.to_string()))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            return Err(CoordError::Transport(format!(
+                "HTTP redirect ({status}) from '{}' rejected without following (fail-closed)",
+                self.base_url
+            )));
+        }
+        let bytes = read_bounded_response_body(resp, max_resp_bytes).await?;
         Ok((status, bytes))
     }
 
@@ -1099,6 +1157,141 @@ impl CoordClient {
         }
         serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
     }
+
+    /// Create a short-code SPAKE2 pairing slot (`POST /v1/pair/slots`) from a human-typable
+    /// short code (e.g. `K7M-4P2` or `ABCD-1234`). The coordinator ONLY receives the
+    /// prefix-derived `slot_id` and NEVER sees the PIN half (`ADR 0029`).
+    pub async fn create_short_code_pair_slot(
+        &self,
+        short_code: &str,
+        ttl_ms: Option<u64>,
+        rng: &mut impl RngCore,
+    ) -> CoordResult<(ShortPairCodeBinding, Spake2Host, CreatePairSlotResponse)> {
+        let binding =
+            derive_short_pair_code_binding_with_domain(self.brand.crypto_domain, short_code)
+                .map_err(|e| CoordError::InvalidPin(e.to_string()))?;
+        let (host, p_a) = Spake2Host::start_with_domain(
+            self.brand.crypto_domain,
+            &binding.slot_id,
+            &binding.spake2_pin,
+            rng,
+        )?;
+        let resp = self
+            .create_pair_slot(&CreatePairSlotRequest {
+                slot_id: Some(binding.slot_id.clone()),
+                host_p_a_b64: encode_base64(&p_a),
+                ttl_ms,
+            })
+            .await?;
+        Ok((binding, host, resp))
+    }
+
+    /// Complete one joiner-side SPAKE2 pairing attempt using a human-typable short pair code
+    /// (`K7M-4P2` / `ABCD-1234`) without ever exposing the PIN half to the coordinator.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn join_short_code_pair_attempt(
+        &self,
+        short_code: &str,
+        joiner_node_id: PeerId,
+        joiner_keypair: &Ed25519KeyPair,
+        joiner_x25519_pubkey_hex: &str,
+        wait_ms: u64,
+        rng: &mut impl RngCore,
+    ) -> CoordResult<(String, crate::pairing::Spake2DerivedKeys, CompletedPairing)> {
+        let binding =
+            derive_short_pair_code_binding_with_domain(self.brand.crypto_domain, short_code)
+                .map_err(|e| CoordError::InvalidPin(e.to_string()))?;
+        self.join_pair_attempt(
+            &binding.slot_id,
+            &binding.spake2_pin,
+            joiner_node_id,
+            joiner_keypair,
+            joiner_x25519_pubkey_hex,
+            wait_ms,
+            rng,
+        )
+        .await
+    }
+
+    /// Upload one encrypted STREAM blob chunk (`PUT /v1/blobs/{blob_slot_id}/chunks/{index}`).
+    pub async fn put_blob_chunk(
+        &self,
+        blob_slot_id: &str,
+        index: u32,
+        total_chunks: u32,
+        expires_at_ms: u64,
+        claim_token: &str,
+        ciphertext_chunk: Vec<u8>,
+    ) -> CoordResult<PutBlobChunkResponse> {
+        validate_blob_slot_id(blob_slot_id)?;
+        let path = format!("/v1/blobs/{blob_slot_id}/chunks/{index}");
+        let query = format!("total_chunks={total_chunks}&expires_at_ms={expires_at_ms}");
+        let extra = [(self.brand.header_blob_claim, claim_token)];
+        let (status, bytes) = self
+            .send_raw_request_with_headers_and_timeout(
+                Method::PUT,
+                &path,
+                Some(&query),
+                ciphertext_chunk,
+                "application/octet-stream",
+                &extra,
+                self.default_timeout,
+                COORD_JSON_MAX_BODY_BYTES,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
+
+    /// Fetch one encrypted STREAM blob chunk (`GET /v1/blobs/{blob_slot_id}/chunks/{index}`).
+    pub async fn get_blob_chunk(&self, blob_slot_id: &str, index: u32) -> CoordResult<Vec<u8>> {
+        validate_blob_slot_id(blob_slot_id)?;
+        let path = format!("/v1/blobs/{blob_slot_id}/chunks/{index}");
+        let max_chunk_resp = COORD_JSON_MAX_BODY_BYTES.max(256 * 1024 + 1024);
+        let (status, bytes) = self
+            .send_raw_request_with_headers_and_timeout(
+                Method::GET,
+                &path,
+                None,
+                Vec::new(),
+                "application/octet-stream",
+                &[],
+                self.default_timeout,
+                max_chunk_resp,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        Ok(bytes)
+    }
+
+    /// Delete a staged blob (`DELETE /v1/blobs/{blob_slot_id}`) presenting its pinned claim token.
+    pub async fn delete_blob(
+        &self,
+        blob_slot_id: &str,
+        claim_token: &str,
+    ) -> CoordResult<DeleteBlobResponse> {
+        validate_blob_slot_id(blob_slot_id)?;
+        let path = format!("/v1/blobs/{blob_slot_id}");
+        let extra = [(self.brand.header_blob_claim, claim_token)];
+        let (status, bytes) = self
+            .send_json_request_with_headers_and_timeout(
+                Method::DELETE,
+                &path,
+                None,
+                Vec::new(),
+                &extra,
+                self.default_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            return Err(Self::map_http_error(status, &bytes));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| CoordError::Serialization(e.to_string()))
+    }
 }
 
 // ============================================================================
@@ -1715,5 +1908,73 @@ impl MultiCoordClient {
             }
         }
         Err(CoordError::AllCoordinatorsFailed(errors))
+    }
+
+    /// Replicate an encrypted STREAM blob chunk across healthy coordinators.
+    pub async fn put_blob_chunk(
+        &self,
+        blob_slot_id: &str,
+        index: u32,
+        total_chunks: u32,
+        expires_at_ms: u64,
+        claim_token: &str,
+        ciphertext_chunk: &[u8],
+    ) -> CoordResult<PutBlobChunkResponse> {
+        let mut last_ok: Option<PutBlobChunkResponse> = None;
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client
+                .put_blob_chunk(
+                    blob_slot_id,
+                    index,
+                    total_chunks,
+                    expires_at_ms,
+                    claim_token,
+                    ciphertext_chunk.to_vec(),
+                )
+                .await
+            {
+                Ok(resp) => last_ok = Some(resp),
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        last_ok.ok_or(CoordError::AllCoordinatorsFailed(errors))
+    }
+
+    /// Fetch an encrypted STREAM blob chunk from the first coordinator holding it.
+    pub async fn get_blob_chunk(&self, blob_slot_id: &str, index: u32) -> CoordResult<Vec<u8>> {
+        let mut errors = Vec::new();
+        let mut saw_not_found = false;
+        for client in &self.clients {
+            match client.get_blob_chunk(blob_slot_id, index).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(CoordError::NotFound) => {
+                    saw_not_found = true;
+                    errors.push(format!("{}: not found", client.base_url()));
+                }
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        if saw_not_found && errors.len() == self.clients.len() {
+            return Err(CoordError::NotFound);
+        }
+        Err(CoordError::AllCoordinatorsFailed(errors))
+    }
+
+    /// Delete a staged blob across coordinators presenting its pinned claim token.
+    pub async fn delete_blob(
+        &self,
+        blob_slot_id: &str,
+        claim_token: &str,
+    ) -> CoordResult<DeleteBlobResponse> {
+        let mut last_ok: Option<DeleteBlobResponse> = None;
+        let mut errors = Vec::new();
+        for client in &self.clients {
+            match client.delete_blob(blob_slot_id, claim_token).await {
+                Ok(resp) => last_ok = Some(resp),
+                Err(e) => errors.push(format!("{}: {e}", client.base_url())),
+            }
+        }
+        last_ok.ok_or(CoordError::AllCoordinatorsFailed(errors))
     }
 }

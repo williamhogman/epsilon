@@ -12,8 +12,8 @@ pub mod multiplayer;
 pub mod relay_ux;
 
 pub use trustless_coord::{
-    brand, client, config, directory, discovery, error, http_hardening, mailbox, pairing, push,
-    relay, snapshot, ui_static,
+    blobs, brand, client, config, directory, discovery, error, http_hardening, mailbox, pairing,
+    push, relay, snapshot, ui_static,
 };
 
 /// Epsilon-specialized coordinator authentication module enforcing strict

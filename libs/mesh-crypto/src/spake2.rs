@@ -843,6 +843,265 @@ pub fn open_pair_confirm_frame_with_domain(
     Ok(proof)
 }
 
+// ============================================================================
+// Short Pair Codes & AEAD-Sealed SPAKE2 Fleet Roster Bundles (ADR 0029)
+// ============================================================================
+
+/// Unambiguous 32-character uppercase Crockford-style alphabet for generating
+/// human-typable short pair codes (omits `0`/`O`, `1`/`I`/`L`).
+pub const SHORT_PAIR_CODE_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+
+/// Zero-knowledge deterministic binding from a human-typable short pair code
+/// (e.g. `K7M-4P2` or `ABCD-1234`) to:
+/// - `slot_id`: 32 lowercase hex chars derived **strictly** from the public lookup prefix
+///   (`K7M` / `ABCD`) so the coordinator NEVER learns the secret PIN half!
+/// - `spake2_pin`: 64 lowercase hex chars derived from BOTH halves, passed into SPAKE2.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ShortPairCodeBinding {
+    pub canonical_code: Zeroizing<String>,
+    pub lookup_prefix: String,
+    pub slot_id: String,
+    pub spake2_pin: Zeroizing<String>,
+}
+
+impl fmt::Debug for ShortPairCodeBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShortPairCodeBinding")
+            .field("canonical_code", &"[REDACTED]")
+            .field("lookup_prefix", &self.lookup_prefix)
+            .field("slot_id", &self.slot_id)
+            .field("spake2_pin", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Strictly validate and canonicalize a human-typable short pair code:
+/// - 6 alphanumeric chars -> `XXX-XXX` (e.g. `K7M-4P2`)
+/// - 8 alphanumeric chars -> `XXXX-XXXX` (e.g. `ABCD-1234`)
+pub fn canonicalize_short_pair_code(raw: &str) -> CryptoResult<Zeroizing<String>> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if !cleaned.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(CryptoError::InvalidInput(
+            "short pair code must contain only ASCII letters and digits".to_owned(),
+        ));
+    }
+    match cleaned.len() {
+        6 => Ok(Zeroizing::new(format!(
+            "{}-{}",
+            &cleaned[..3],
+            &cleaned[3..]
+        ))),
+        8 => Ok(Zeroizing::new(format!(
+            "{}-{}",
+            &cleaned[..4],
+            &cleaned[4..]
+        ))),
+        other => Err(CryptoError::InvalidInput(format!(
+            "short pair code must be 6 (XXX-XXX) or 8 (XXXX-XXXX) characters, got {other}"
+        ))),
+    }
+}
+
+/// Deterministically derive a zero-knowledge [`ShortPairCodeBinding`] from `raw_code` under
+/// [`ProtocolDomain::EPSILON_DEFAULT`].
+pub fn derive_short_pair_code_binding(raw_code: &str) -> CryptoResult<ShortPairCodeBinding> {
+    derive_short_pair_code_binding_with_domain(ProtocolDomain::EPSILON_DEFAULT, raw_code)
+}
+
+/// Deterministically derive a zero-knowledge [`ShortPairCodeBinding`] from `raw_code` under an
+/// explicit [`ProtocolDomain`].
+///
+/// Crucially, `slot_id` depends ONLY on the lookup prefix (`left` half) while `spake2_pin` binds
+/// the secret suffix (`right` half), so a blind coordinator observing `slot_id` can NEVER compute
+/// or offline-brute-force the SPAKE2 PIN.
+pub fn derive_short_pair_code_binding_with_domain(
+    domain: ProtocolDomain,
+    raw_code: &str,
+) -> CryptoResult<ShortPairCodeBinding> {
+    let canonical_code = canonicalize_short_pair_code(raw_code)?;
+    let (left, right) = canonical_code
+        .split_once('-')
+        .ok_or_else(|| CryptoError::InvalidInput("invalid canonical short pair code".to_owned()))?;
+
+    let mut slot_preimage = Vec::with_capacity(domain.spake2_pw_domain.len() + 24 + left.len());
+    slot_preimage.extend_from_slice(domain.spake2_pw_domain);
+    slot_preimage.extend_from_slice(b"\0short-code-slot-v1\0");
+    slot_preimage.extend_from_slice(left.as_bytes());
+    let slot_digest = sha256(&slot_preimage);
+    let slot_id = hex::encode(&slot_digest[..16]);
+
+    let mut pin_preimage = Zeroizing::new(Vec::with_capacity(
+        domain.spake2_pw_domain.len() + 24 + left.len() + 1 + right.len(),
+    ));
+    pin_preimage.extend_from_slice(domain.spake2_pw_domain);
+    pin_preimage.extend_from_slice(b"\0short-code-pin-v1\0");
+    pin_preimage.extend_from_slice(left.as_bytes());
+    pin_preimage.push(0x00);
+    pin_preimage.extend_from_slice(right.as_bytes());
+    let pin_digest = sha256(&pin_preimage);
+    let spake2_pin = Zeroizing::new(hex::encode(pin_digest));
+    let lookup_prefix = left.to_owned();
+
+    Ok(ShortPairCodeBinding {
+        canonical_code,
+        lookup_prefix,
+        slot_id,
+        spake2_pin,
+    })
+}
+
+/// AEAD-sealed payload carried strictly inside a verified SPAKE2 session (e.g.
+/// `FleetRosterBundleV1`) with AAD binding `(slot_id, sas_code, joiner_pubkey_hex)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedSpake2Bundle {
+    pub nonce_b64: String,
+    pub ciphertext_b64: String,
+}
+
+fn canonicalize_sas_6(sas_code: &str) -> CryptoResult<String> {
+    let digits: String = sas_code
+        .trim()
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect();
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CryptoError::InvalidInput(
+            "sas_code must contain exactly 6 decimal digits".to_owned(),
+        ));
+    }
+    Ok(digits)
+}
+
+fn derive_spake2_bundle_key(
+    domain: ProtocolDomain,
+    keys: &Spake2DerivedKeys,
+) -> Zeroizing<[u8; 32]> {
+    let mut preimage = Zeroizing::new(Vec::with_capacity(domain.spake2_sk_domain.len() + 24 + 64));
+    preimage.extend_from_slice(domain.spake2_sk_domain);
+    preimage.extend_from_slice(b"\0spake2-bundle-key-v1\0");
+    preimage.extend_from_slice(&keys.session_key[..]);
+    preimage.extend_from_slice(&keys.transcript_hash[..]);
+    Zeroizing::new(sha256(&preimage))
+}
+
+fn spake2_bundle_aad(
+    domain: ProtocolDomain,
+    slot_id: &str,
+    sas_6: &str,
+    joiner_pubkey_hex: &str,
+) -> CryptoResult<Vec<u8>> {
+    validate_slot_id(slot_id)?;
+    if joiner_pubkey_hex.len() != 64
+        || !joiner_pubkey_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(CryptoError::InvalidInput(
+            "joiner_pubkey_hex must be 64 lowercase hex characters".to_owned(),
+        ));
+    }
+    let mut aad = Vec::with_capacity(
+        domain.spake2_sk_domain.len() + 24 + slot_id.len() + sas_6.len() + 64 + 12,
+    );
+    aad.extend_from_slice(domain.spake2_sk_domain);
+    aad.extend_from_slice(b"\0spake2-bundle-aad-v1\0");
+    for field in [
+        slot_id.as_bytes(),
+        sas_6.as_bytes(),
+        joiner_pubkey_hex.as_bytes(),
+    ] {
+        aad.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        aad.extend_from_slice(field);
+    }
+    Ok(aad)
+}
+
+/// Seal `plaintext` inside a SPAKE2 session key with AEAD AAD binding
+/// `(slot_id, sas_code, joiner_pubkey_hex)` under [`ProtocolDomain::EPSILON_DEFAULT`].
+pub fn seal_spake2_bundle_with_nonce(
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    keys: &Spake2DerivedKeys,
+    plaintext: &[u8],
+    nonce: [u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> CryptoResult<SealedSpake2Bundle> {
+    seal_spake2_bundle_with_nonce_and_domain(
+        ProtocolDomain::EPSILON_DEFAULT,
+        slot_id,
+        sas_code,
+        joiner_pubkey_hex,
+        keys,
+        plaintext,
+        nonce,
+    )
+}
+
+/// Seal `plaintext` inside a SPAKE2 session key with AEAD AAD binding
+/// `(slot_id, sas_code, joiner_pubkey_hex)` under an explicit [`ProtocolDomain`].
+#[allow(clippy::too_many_arguments)]
+pub fn seal_spake2_bundle_with_nonce_and_domain(
+    domain: ProtocolDomain,
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    keys: &Spake2DerivedKeys,
+    plaintext: &[u8],
+    nonce: [u8; CHACHA20_POLY1305_NONCE_LEN],
+) -> CryptoResult<SealedSpake2Bundle> {
+    let sas_6 = canonicalize_sas_6(sas_code)?;
+    let aad = spake2_bundle_aad(domain, slot_id, &sas_6, joiner_pubkey_hex)?;
+    let key = derive_spake2_bundle_key(domain, keys);
+    let ciphertext = ChaCha20Poly1305Cipher.encrypt(&key, &nonce, &aad, plaintext)?;
+    Ok(SealedSpake2Bundle {
+        nonce_b64: encode_base64(&nonce),
+        ciphertext_b64: encode_base64(&ciphertext),
+    })
+}
+
+/// Open and authenticate a [`SealedSpake2Bundle`] under [`ProtocolDomain::EPSILON_DEFAULT`].
+pub fn open_spake2_bundle(
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    keys: &Spake2DerivedKeys,
+    sealed: &SealedSpake2Bundle,
+) -> CryptoResult<Zeroizing<Vec<u8>>> {
+    open_spake2_bundle_with_domain(
+        ProtocolDomain::EPSILON_DEFAULT,
+        slot_id,
+        sas_code,
+        joiner_pubkey_hex,
+        keys,
+        sealed,
+    )
+}
+
+/// Open and authenticate a [`SealedSpake2Bundle`] under an explicit [`ProtocolDomain`], failing
+/// closed on any AAD (`slot_id`, `sas_code`, `joiner_pubkey_hex`), key, or tag mismatch.
+pub fn open_spake2_bundle_with_domain(
+    domain: ProtocolDomain,
+    slot_id: &str,
+    sas_code: &str,
+    joiner_pubkey_hex: &str,
+    keys: &Spake2DerivedKeys,
+    sealed: &SealedSpake2Bundle,
+) -> CryptoResult<Zeroizing<Vec<u8>>> {
+    let sas_6 = canonicalize_sas_6(sas_code)?;
+    let aad = spake2_bundle_aad(domain, slot_id, &sas_6, joiner_pubkey_hex)?;
+    let nonce = decode_base64(&sealed.nonce_b64)?;
+    let ciphertext = decode_base64(&sealed.ciphertext_b64)?;
+    let key = derive_spake2_bundle_key(domain, keys);
+    let plaintext = ChaCha20Poly1305Cipher.decrypt(&key, &nonce, &aad, &ciphertext)?;
+    Ok(Zeroizing::new(plaintext))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -958,5 +1217,49 @@ mod tests {
         let hk = host.derive_keys(&p_b).expect("hk");
         let jk = joiner.finish(&p_a).expect("jk");
         assert_eq!(*hk.session_key, *jk.session_key);
+    }
+
+    #[test]
+    fn short_pair_code_binding_hides_pin_half_from_slot_id_and_seals_bundle_with_aad() {
+        let b1 = derive_short_pair_code_binding("k7m-4p2").expect("6-char short code");
+        let b2 = derive_short_pair_code_binding("K7M4P2").expect("canonical match");
+        let b3 = derive_short_pair_code_binding("K7M-9Q8").expect("same prefix, different pin");
+        let b8 = derive_short_pair_code_binding("abcd-1234").expect("8-char short code");
+
+        assert_eq!(b1.canonical_code.as_str(), "K7M-4P2");
+        assert_eq!(b1.slot_id, b2.slot_id);
+        assert_eq!(b1.spake2_pin.as_str(), b2.spake2_pin.as_str());
+        // Coordinator only sees slot_id (derived from lookup_prefix), NEVER the secret pin half!
+        assert_eq!(b1.slot_id, b3.slot_id);
+        assert_ne!(b1.spake2_pin.as_str(), b3.spake2_pin.as_str());
+        assert_eq!(b8.canonical_code.as_str(), "ABCD-1234");
+        assert_eq!(b8.slot_id.len(), 32);
+
+        // Full SPAKE2 handshake + AEAD bundle bound to (slot_id, sas_code, joiner_pubkey_hex).
+        let (host, p_a) =
+            Spake2Host::start_with_entropy(&b1.slot_id, &b1.spake2_pin, [0x41; 64]).unwrap();
+        let (joiner, p_b) =
+            Spake2Joiner::start_with_entropy(&b1.slot_id, &b1.spake2_pin, [0x42; 64]).unwrap();
+        let hk = host.derive_keys(&p_b).unwrap();
+        let jk = joiner.finish(&p_a).unwrap();
+        let sas = derive_pair_sas(&hk.transcript_hash);
+        let joiner_pk = "ab".repeat(32);
+
+        let sealed = seal_spake2_bundle_with_nonce(
+            &b1.slot_id,
+            &sas,
+            &joiner_pk,
+            &hk,
+            b"secret-fleet-roster",
+            [0x77; 12],
+        )
+        .unwrap();
+        let opened = open_spake2_bundle(&b1.slot_id, &sas, &joiner_pk, &jk, &sealed).unwrap();
+        assert_eq!(opened.as_slice(), b"secret-fleet-roster");
+
+        // Tampered SAS, slot_id, or joiner_pubkey_hex MUST fail closed!
+        assert!(open_spake2_bundle(&b1.slot_id, "000-000", &joiner_pk, &jk, &sealed).is_err());
+        assert!(open_spake2_bundle(&b8.slot_id, &sas, &joiner_pk, &jk, &sealed).is_err());
+        assert!(open_spake2_bundle(&b1.slot_id, &sas, &"cd".repeat(32), &jk, &sealed).is_err());
     }
 }

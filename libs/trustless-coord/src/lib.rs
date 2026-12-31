@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod blobs;
 pub mod brand;
 #[cfg(feature = "client")]
 pub mod client;
@@ -39,11 +40,14 @@ pub use auth::{
     verify_pow_header_and_spend_with_brand, verify_pow_header_with_brand, verify_private_auth,
     verify_private_auth_with,
 };
+pub use blobs::{
+    BlobStore, DeleteBlobResponse, HEADER_BLOB_CLAIM, PutBlobChunkResponse, validate_blob_slot_id,
+};
 pub use brand::CoordBrandConfig;
 #[cfg(feature = "client")]
 pub use client::{CompletedPairing, CoordClient, MultiCoordClient};
 pub use config::{
-    COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, DEFAULT_MAX_BODY_BYTES,
+    BlobLimits, COORD_PROTOCOL_VERSION, CoordServerConfig, CoordServerInfo, DEFAULT_MAX_BODY_BYTES,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_RELAY_FRAME_BYTES, DEFAULT_MAX_RELAY_SLOTS,
     DEFAULT_MAX_STREAMS_PER_CLIENT, DEFAULT_MAX_STREAMS_PER_DAEMON,
     DEFAULT_MAX_WATCHED_SLOTS_PER_CLIENT, DEFAULT_PAIR_TTL_MS, DEFAULT_RELAY_AUTH_TIMEOUT_MS,
@@ -226,6 +230,7 @@ mod tests {
         header_slot_claim: "x-acme-slot-claim",
         header_push_claim: "x-acme-push-claim",
         header_push_trigger: "x-acme-push-trigger",
+        header_blob_claim: "x-acme-blob-claim",
         auth_domain: b"acme-coord-auth-v1",
         pow_domain: b"acme-pow-v1",
         wasm_asset_filename: "acme_web_ui.wasm",

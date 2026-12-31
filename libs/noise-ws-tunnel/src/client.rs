@@ -21,7 +21,7 @@ use mesh_crypto::{
     decode_base64, derive_pair_sas, encode_base64, format_sas_display, hkdf_sha256,
     open_pair_confirm_frame, seal_pair_confirm_frame_with_nonce, validate_slot_id,
 };
-use mesh_wire::{PeerId, SignedNodeCert, TransportPath};
+use mesh_wire::{MuxUiState, NoiseRouteMux, PeerId, RouteKind, SignedNodeCert, TransportPath};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -226,6 +226,13 @@ impl PeerRouteKind {
         match self {
             Self::LoopbackWs => TransportPath::Local,
             Self::RelayWss => TransportPath::Relay,
+        }
+    }
+
+    pub const fn to_route_kind(self) -> RouteKind {
+        match self {
+            Self::LoopbackWs => RouteKind::LocalLoopback,
+            Self::RelayWss => RouteKind::RelayWss { coord_index: 0 },
         }
     }
 }
@@ -448,6 +455,8 @@ pub struct NoisePeerTransportState<Scope = String> {
     promoted_transport: Option<NoiseTransport>,
     in_flight_relay_rpc_ids: BTreeSet<u64>,
     last_seen_seq: BTreeMap<String, u64>,
+    pub route_mux: NoiseRouteMux,
+    demotion_requested: bool,
     relay_ndjson_buf: Vec<u8>,
     loopback_ndjson_buf: Vec<u8>,
 }
@@ -528,7 +537,26 @@ impl<Scope> NoiseClientManager<Scope> {
             if seq > *entry {
                 *entry = seq;
             }
+            let _ = peer.route_mux.record_scope_watermark(scope_key, seq);
         }
+    }
+
+    /// Initiate silent make-before-break demotion (`LoopbackWs -> RelayWss`) so the subsequent
+    /// `RelayWss` handshake promotes cleanly into the active route without flashing `Disconnected`.
+    pub fn begin_demotion_to_relay(&mut self, peer_id: &PeerId, now_ms: u64) {
+        if let Some(peer) = self.peers.get_mut(peer_id) {
+            peer.demotion_requested = true;
+            peer.route_mux
+                .begin_candidate(PeerRouteKind::RelayWss.to_route_kind(), now_ms);
+        }
+    }
+
+    /// Project the peer's UI connection state (`Connected`, `Migrating` within grace window, or
+    /// `Disconnected`) from its embedded [`NoiseRouteMux`].
+    pub fn peer_ui_state(&self, peer_id: &PeerId, now_ms: u64) -> MuxUiState {
+        self.peers
+            .get(peer_id)
+            .map_or(MuxUiState::Disconnected, |p| p.route_mux.ui_state(now_ms))
     }
 
     /// Begin a `Noise_IK` initiator handshake to `req.peer_id` on `req.route` (`LoopbackWs` or `RelayWss`).
@@ -581,9 +609,14 @@ impl<Scope> NoiseClientManager<Scope> {
                 existing.relay_slot_id = req.relay_slot_id;
             }
             existing.pending_initiators.insert(req.route, initiator);
+            existing
+                .route_mux
+                .begin_candidate(req.route.to_route_kind(), req.now_ms);
         } else {
             let mut pending_initiators = BTreeMap::new();
             pending_initiators.insert(req.route, initiator);
+            let mut route_mux = NoiseRouteMux::new();
+            route_mux.begin_candidate(req.route.to_route_kind(), req.now_ms);
             self.peers.insert(
                 req.peer_id.clone(),
                 NoisePeerTransportState {
@@ -601,6 +634,8 @@ impl<Scope> NoiseClientManager<Scope> {
                     promoted_transport: None,
                     in_flight_relay_rpc_ids: BTreeSet::new(),
                     last_seen_seq: BTreeMap::new(),
+                    route_mux,
+                    demotion_requested: false,
                     relay_ndjson_buf: Vec::new(),
                     loopback_ndjson_buf: Vec::new(),
                 },
@@ -702,24 +737,37 @@ impl<Scope> NoiseClientManager<Scope> {
         let is_promotion_from_relay = route == PeerRouteKind::LoopbackWs
             && peer.active_route == PeerRouteKind::RelayWss
             && peer.transport.is_some();
+        let is_demotion_to_relay = route == PeerRouteKind::RelayWss
+            && peer.active_route == PeerRouteKind::LoopbackWs
+            && peer.transport.is_some()
+            && peer.demotion_requested;
         let is_superseded_late_relay = route == PeerRouteKind::RelayWss
             && peer.active_route == PeerRouteKind::LoopbackWs
-            && peer.transport.is_some();
+            && peer.transport.is_some()
+            && !peer.demotion_requested;
 
         let resubscribe_scopes: Vec<PromotionScopeWatermark> = peer
-            .last_seen_seq
-            .iter()
-            .map(|(scope_key, &after_seq)| PromotionScopeWatermark {
-                scope_key: scope_key.clone(),
-                after_seq,
+            .route_mux
+            .all_scope_watermarks()
+            .into_iter()
+            .map(|w| PromotionScopeWatermark {
+                scope_key: w.scope_key,
+                after_seq: w.after_seq,
             })
             .collect();
 
         let (effective_route, relay_stream_can_close, pending_relay_rpcs) =
             if is_promotion_from_relay {
+                peer.demotion_requested = false;
                 peer.preferred_route = PeerRouteKind::LoopbackWs;
                 peer.loopback_ndjson_buf.clear();
-                let pending = peer.in_flight_relay_rpc_ids.len();
+                let outcome = peer
+                    .route_mux
+                    .activate_route(PeerRouteKind::LoopbackWs.to_route_kind(), req.now_ms);
+                let pending = peer
+                    .in_flight_relay_rpc_ids
+                    .len()
+                    .max(outcome.pending_retiring_rpcs);
                 if pending == 0 {
                     // Zero in-flight relay RPCs -> promote immediately and release old relay stream!
                     peer.transport = Some(noise);
@@ -732,6 +780,18 @@ impl<Scope> NoiseClientManager<Scope> {
                     peer.promoted_transport = Some(noise);
                     (PeerRouteKind::LoopbackWs, false, pending)
                 }
+            } else if is_demotion_to_relay {
+                // Silent make-before-break reverse demotion `LoopbackWs -> RelayWss` (ADR 0029).
+                peer.demotion_requested = false;
+                peer.transport = Some(noise);
+                peer.promoted_transport = None;
+                peer.active_route = PeerRouteKind::RelayWss;
+                peer.preferred_route = PeerRouteKind::RelayWss;
+                peer.loopback_ndjson_buf.clear();
+                peer.relay_ndjson_buf.clear();
+                peer.route_mux
+                    .activate_route(PeerRouteKind::RelayWss.to_route_kind(), req.now_ms);
+                (PeerRouteKind::RelayWss, false, 0)
             } else if is_superseded_late_relay {
                 // LoopbackWs already won the concurrent dial race: keep the faster direct transport
                 // active, report the effective active LoopbackWs/Local path so UiModel never
@@ -739,6 +799,7 @@ impl<Scope> NoiseClientManager<Scope> {
                 peer.relay_ndjson_buf.clear();
                 (PeerRouteKind::LoopbackWs, true, 0)
             } else {
+                peer.demotion_requested = false;
                 peer.transport = Some(noise);
                 peer.promoted_transport = None;
                 peer.active_route = route;
@@ -748,6 +809,8 @@ impl<Scope> NoiseClientManager<Scope> {
                     PeerRouteKind::LoopbackWs => peer.loopback_ndjson_buf.clear(),
                     PeerRouteKind::RelayWss => peer.relay_ndjson_buf.clear(),
                 }
+                peer.route_mux
+                    .activate_route(route.to_route_kind(), req.now_ms);
                 (route, false, 0)
             };
 
@@ -768,6 +831,12 @@ impl<Scope> NoiseClientManager<Scope> {
     /// Clear active/promoted transport state when a peer route disconnects or enters reconnecting,
     /// allowing clean fallback (e.g. `LoopbackWs` drop -> `RelayWss` reconnect).
     pub fn drop_route(&mut self, peer_id: &PeerId, route: Option<PeerRouteKind>) {
+        self.drop_route_at(peer_id, route, 0);
+    }
+
+    /// Timestamp-aware route drop updating the embedded [`NoiseRouteMux`] so callers observe
+    /// `MuxUiState::Migrating` during the grace window rather than flickering `Disconnected`.
+    pub fn drop_route_at(&mut self, peer_id: &PeerId, route: Option<PeerRouteKind>, now_ms: u64) {
         let Some(peer) = self.peers.get_mut(peer_id) else {
             return;
         };
@@ -775,9 +844,12 @@ impl<Scope> NoiseClientManager<Scope> {
             None => {
                 peer.transport = None;
                 peer.promoted_transport = None;
+                peer.demotion_requested = false;
                 peer.in_flight_relay_rpc_ids.clear();
                 peer.relay_ndjson_buf.clear();
                 peer.loopback_ndjson_buf.clear();
+                let active_kind = peer.active_route.to_route_kind();
+                peer.route_mux.on_route_lost(active_kind, now_ms);
             }
             Some(PeerRouteKind::LoopbackWs) => {
                 peer.promoted_transport = None;
@@ -785,6 +857,8 @@ impl<Scope> NoiseClientManager<Scope> {
                 if peer.active_route == PeerRouteKind::LoopbackWs {
                     peer.transport = None;
                 }
+                peer.route_mux
+                    .on_route_lost(PeerRouteKind::LoopbackWs.to_route_kind(), now_ms);
             }
             Some(PeerRouteKind::RelayWss) => {
                 peer.in_flight_relay_rpc_ids.clear();
@@ -794,9 +868,16 @@ impl<Scope> NoiseClientManager<Scope> {
                         peer.transport = Some(promoted);
                         peer.active_route = PeerRouteKind::LoopbackWs;
                         peer.preferred_route = PeerRouteKind::LoopbackWs;
+                        peer.route_mux
+                            .activate_route(PeerRouteKind::LoopbackWs.to_route_kind(), now_ms);
                     } else {
                         peer.transport = None;
+                        peer.route_mux
+                            .on_route_lost(PeerRouteKind::RelayWss.to_route_kind(), now_ms);
                     }
+                } else {
+                    peer.route_mux
+                        .on_route_lost(PeerRouteKind::RelayWss.to_route_kind(), now_ms);
                 }
             }
         }
@@ -843,10 +924,13 @@ impl<Scope> NoiseClientManager<Scope> {
             frames_b64.push(encode_base64(&ct));
         }
 
-        if route == PeerRouteKind::RelayWss
-            && let Some(rpc_id) = req.rpc_id
-        {
-            peer.in_flight_relay_rpc_ids.insert(rpc_id);
+        if let Some(rpc_id) = req.rpc_id {
+            let _ = peer
+                .route_mux
+                .track_in_flight_rpc(rpc_id.to_string(), route.to_route_kind());
+            if route == PeerRouteKind::RelayWss {
+                peer.in_flight_relay_rpc_ids.insert(rpc_id);
+            }
         }
 
         Ok(NoiseEncryptRpcResponse {
@@ -979,15 +1063,17 @@ impl<Scope> NoiseClientManager<Scope> {
                 for line in &rpc_frames {
                     match inspector.inspect_line(line) {
                         Some(InspectedFrame::RpcResponseId(id)) => {
+                            peer.route_mux.complete_in_flight_rpc(&id.to_string());
                             if route == PeerRouteKind::RelayWss {
                                 peer.in_flight_relay_rpc_ids.remove(&id);
                             }
                         }
                         Some(InspectedFrame::EventWatermark { scope_key, seq }) if seq > 0 => {
-                            let entry = peer.last_seen_seq.entry(scope_key).or_insert(0);
+                            let entry = peer.last_seen_seq.entry(scope_key.clone()).or_insert(0);
                             if seq > *entry {
                                 *entry = seq;
                             }
+                            let _ = peer.route_mux.record_scope_watermark(scope_key, seq);
                         }
                         _ => {}
                     }
@@ -1807,6 +1893,117 @@ mod tests {
         assert_eq!(
             mgr.peer(&daemon_peer).unwrap().active_route,
             PeerRouteKind::RelayWss
+        );
+    }
+
+    #[test]
+    fn bidirectional_silent_demotion_loopback_to_relay_preserves_scope_watermarks_and_grace() {
+        let now_ms = 60_000u64;
+        let ca = Ed25519KeyPair::from_secret_bytes(&[90u8; 32]);
+        let daemon_ed = Ed25519KeyPair::from_secret_bytes(&[91u8; 32]);
+        let client_ed = Ed25519KeyPair::from_secret_bytes(&[92u8; 32]);
+        let daemon_static = X25519KeyPair::from_secret_bytes([93u8; 32]);
+        let client_static_secret = [94u8; 32];
+
+        let daemon_peer = daemon_ed.peer_id();
+        let daemon_cert = make_cert(&ca, &daemon_ed, "d-demote", "daemon");
+        let client_cert = make_cert(&ca, &client_ed, "c-demote", "browser");
+
+        let mut mgr = NoiseClientManager::new();
+        mgr.push_ephemeral_seed(&[95u8; 32]).unwrap();
+        let begin_lb = mgr
+            .begin_handshake(NoiseBeginHandshakeRequest {
+                peer_id: daemon_peer.clone(),
+                client_static_secret_hex: hex_encode_32(&client_static_secret),
+                client_ed25519_secret_hex: hex_encode_32(&[92u8; 32]),
+                client_cert: client_cert.clone(),
+                root_ca_pubkey_hex: ca.public_key_hex(),
+                daemon_static_pub_hex: daemon_static.public_key_hex(),
+                relay_slot_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                route: PeerRouteKind::LoopbackWs,
+                now_ms,
+                client_version: Some("web-test".to_owned()),
+            })
+            .unwrap();
+        let (f2_lb, _) = responder_complete(
+            &daemon_static,
+            &daemon_ed,
+            &daemon_cert,
+            &begin_lb.flight1_b64,
+            [96u8; 32],
+            now_ms + 1,
+        );
+        mgr.finish_handshake(NoiseFinishHandshakeRequest {
+            peer_id: daemon_peer.clone(),
+            flight2_b64: f2_lb,
+            now_ms: now_ms + 2,
+            route: Some(PeerRouteKind::LoopbackWs),
+        })
+        .unwrap();
+
+        // Record distinct watermarks across two scopes.
+        mgr.record_scope_seq(&daemon_peer, "session:s1", 19);
+        mgr.record_scope_seq(&daemon_peer, "swarm:w1", 7);
+
+        // Request silent make-before-break demotion while LoopbackWs is still up.
+        mgr.begin_demotion_to_relay(&daemon_peer, now_ms + 10);
+        assert_eq!(
+            mgr.peer_ui_state(&daemon_peer, now_ms + 10),
+            MuxUiState::Connected {
+                route: RouteKind::LocalLoopback
+            }
+        );
+
+        mgr.push_ephemeral_seed(&[97u8; 32]).unwrap();
+        let begin_relay = mgr
+            .begin_handshake(NoiseBeginHandshakeRequest {
+                peer_id: daemon_peer.clone(),
+                client_static_secret_hex: hex_encode_32(&client_static_secret),
+                client_ed25519_secret_hex: hex_encode_32(&[92u8; 32]),
+                client_cert,
+                root_ca_pubkey_hex: ca.public_key_hex(),
+                daemon_static_pub_hex: daemon_static.public_key_hex(),
+                relay_slot_id: "0123456789abcdef0123456789abcdef".to_owned(),
+                route: PeerRouteKind::RelayWss,
+                now_ms: now_ms + 12,
+                client_version: Some("web-test".to_owned()),
+            })
+            .unwrap();
+        let (f2_relay, _) = responder_complete(
+            &daemon_static,
+            &daemon_ed,
+            &daemon_cert,
+            &begin_relay.flight1_b64,
+            [98u8; 32],
+            now_ms + 13,
+        );
+        let fin = mgr
+            .finish_handshake(NoiseFinishHandshakeRequest {
+                peer_id: daemon_peer.clone(),
+                flight2_b64: f2_relay,
+                now_ms: now_ms + 14,
+                route: Some(PeerRouteKind::RelayWss),
+            })
+            .unwrap();
+        assert_eq!(fin.route, PeerRouteKind::RelayWss);
+        assert!(!fin.relay_stream_can_close);
+        assert_eq!(fin.resubscribe_scopes.len(), 2);
+        assert_eq!(
+            mgr.peer_ui_state(&daemon_peer, now_ms + 14),
+            MuxUiState::Connected {
+                route: RouteKind::RelayWss { coord_index: 0 }
+            }
+        );
+
+        // Now drop relay route at now_ms + 20 -> UI enters Migrating (not Disconnected) during grace!
+        mgr.drop_route_at(&daemon_peer, Some(PeerRouteKind::RelayWss), now_ms + 20);
+        assert!(matches!(
+            mgr.peer_ui_state(&daemon_peer, now_ms + 500),
+            MuxUiState::Migrating { .. }
+        ));
+        assert_eq!(
+            mgr.peer_ui_state(&daemon_peer, now_ms + 3_000),
+            MuxUiState::Disconnected
         );
     }
 }

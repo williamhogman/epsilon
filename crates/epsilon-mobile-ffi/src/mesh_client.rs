@@ -35,10 +35,10 @@ use epsilon_crypto::{
 };
 use epsilon_proto::{
     DEFAULT_PAIR_V3_TTL_MS, EventScope, MAX_CONTACT_DIRECT_ADDRS, MAX_OFFLINE_NOTE_TTL_MS,
-    MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS, NodeCapabilities, NodeTrustTier, OfflineNote,
-    OfflineNotePayload, PAIR_V3_NONCE_BYTES, PAIRING_V3_VERSION, PairV3Completion,
+    MAX_PAIR_V3_FRAME_BYTES, MAX_PAIR_V3_TTL_MS, NodeCapabilities, NodeTrustTier, NoiseRouteMux,
+    OfflineNote, OfflineNotePayload, PAIR_V3_NONCE_BYTES, PAIRING_V3_VERSION, PairV3Completion,
     PairV3HostChallengeAck, PairV3IssuedBundle, PairV3JoinRequest, PeerId, PeerRecord, ProjectSlug,
-    RENDEZVOUS_V2_VERSION, RpcOutcome, ServerFrame, SignedNodeCert, is_strict_lower_hex,
+    RENDEZVOUS_V2_VERSION, RouteKind, RpcOutcome, ServerFrame, SignedNodeCert, is_strict_lower_hex,
     validate_pair_direct_addr, validate_pair_node_label, validate_pair_relay_hint,
 };
 use iroh::endpoint::{RecvStream, SendStream, VarInt};
@@ -338,6 +338,8 @@ pub struct PeerTelemetrySnapshot {
     pub active_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_seen_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scope_watermarks: BTreeMap<String, u64>,
     pub subscribed: bool,
     pub endpoint_epoch_ms: u64,
     pub direct_addrs: Vec<String>,
@@ -419,9 +421,51 @@ struct ActiveRendezvousCredentials {
     rendezvous: Option<RendezvousHandle>,
 }
 
+fn event_scope_key(scope: &EventScope) -> String {
+    match scope {
+        EventScope::Global => "global".to_owned(),
+        EventScope::Session(id) => format!("session:{id}"),
+        EventScope::Swarm(id) => format!("swarm:{id}"),
+        EventScope::Scope(id) => format!("scope:{id}"),
+    }
+}
+
+fn transport_path_to_route_kind(path: TransportPath) -> Option<RouteKind> {
+    match path {
+        TransportPath::Local => Some(RouteKind::LocalLoopback),
+        TransportPath::DirectQuic => Some(RouteKind::DirectQuic),
+        TransportPath::Relay => Some(RouteKind::RelayWss { coord_index: 0 }),
+        TransportPath::Unknown | TransportPath::Unreachable => None,
+    }
+}
+
 struct PeerEventCursor {
-    last_seen_seq: Option<u64>,
+    route_mux: NoiseRouteMux,
+    legacy_last_seen_seq: Option<u64>,
     subscribed: bool,
+}
+
+impl PeerEventCursor {
+    fn new(legacy_last_seen_seq: Option<u64>, subscribed: bool) -> Self {
+        Self {
+            route_mux: NoiseRouteMux::new(),
+            legacy_last_seen_seq,
+            subscribed,
+        }
+    }
+
+    fn effective_last_seen_seq(&self) -> Option<u64> {
+        self.route_mux
+            .max_scope_watermark()
+            .or(self.legacy_last_seen_seq)
+    }
+
+    fn after_seq_for_scope(&self, scope: &EventScope) -> Option<u64> {
+        let key = event_scope_key(scope);
+        self.route_mux
+            .scope_watermark(&key)
+            .or(self.legacy_last_seen_seq)
+    }
 }
 
 struct MeshSharedState {
@@ -551,13 +595,18 @@ impl MeshInner {
                     true
                 };
                 if delivered {
+                    let scope_key = event_scope_key(&env.scope);
                     if let Some(latest_seq) = catch_up_latest_seq {
-                        // Unconditionally reset cursor on SnapshotCatchUp (supports daemon
-                        // restarts where sequence numbers reset below the previous cursor).
-                        peer.last_seen_seq = Some(latest_seq);
+                        // Unconditionally reset per-scope watermark on SnapshotCatchUp (supports
+                        // daemon restarts where sequence numbers reset below the previous cursor).
+                        let _ = peer.route_mux.reset_scope_watermark(scope_key, latest_seq);
+                        peer.legacy_last_seen_seq = Some(latest_seq);
                     } else {
-                        peer.last_seen_seq =
-                            Some(peer.last_seen_seq.map_or(env.seq, |prev| prev.max(env.seq)));
+                        let _ = peer.route_mux.record_scope_watermark(scope_key, env.seq);
+                        peer.legacy_last_seen_seq = Some(
+                            peer.legacy_last_seen_seq
+                                .map_or(env.seq, |prev| prev.max(env.seq)),
+                        );
                     }
                 }
                 subscribed
@@ -588,11 +637,34 @@ impl MeshInner {
                 cert_expires_at_ms,
                 error,
             } => {
-                if state == MobilePeerConnectionStatus::Revoked
-                    && let Ok(mut guard) = self.state.lock()
+                if let Ok(mut guard) = self.state.lock()
                     && let Some(cursor) = guard.peers.get_mut(&peer_id)
                 {
-                    cursor.subscribed = false;
+                    let now_ms = current_unix_ms();
+                    match state {
+                        MobilePeerConnectionStatus::Revoked => {
+                            cursor.subscribed = false;
+                            if let Some(active) = cursor.route_mux.active_route {
+                                cursor.route_mux.on_route_lost(active, now_ms);
+                            }
+                        }
+                        MobilePeerConnectionStatus::Connected => {
+                            if let Some(rk) = transport_path_to_route_kind(transport_path) {
+                                cursor.route_mux.activate_route(rk, now_ms);
+                            }
+                        }
+                        MobilePeerConnectionStatus::Disconnected
+                        | MobilePeerConnectionStatus::OfflineNote => {
+                            if let Some(active) = cursor.route_mux.active_route {
+                                cursor.route_mux.on_route_lost(active, now_ms);
+                            }
+                        }
+                        MobilePeerConnectionStatus::Connecting => {
+                            if let Some(rk) = transport_path_to_route_kind(transport_path) {
+                                cursor.route_mux.begin_candidate(rk, now_ms);
+                            }
+                        }
+                    }
                 }
                 self.emit_event(MeshCallbackEvent::ConnectionState {
                     peer_id: peer_id.as_str().to_owned(),
@@ -871,24 +943,22 @@ impl MobileMeshClient {
                 FfiError::InternalState("mesh client state lock poisoned".to_owned())
             })?;
 
-            // Preserve last_seen_seq for peers that remain configured across credential rotation.
-            let mut prev_seq: BTreeMap<PeerId, u64> = BTreeMap::new();
+            // Preserve per-scope watermarks and legacy cursor for peers across credential rotation.
+            let mut prev_cursors: BTreeMap<PeerId, (BTreeMap<String, u64>, Option<u64>)> =
+                BTreeMap::new();
             for (pid, ps) in std::mem::take(&mut state.peers) {
-                if let Some(seq) = ps.last_seen_seq {
-                    prev_seq.insert(pid, seq);
-                }
+                prev_cursors.insert(
+                    pid,
+                    (ps.route_mux.scope_watermarks, ps.legacy_last_seen_seq),
+                );
             }
 
             let mut new_peers = BTreeMap::new();
             for pid in peer_ids {
-                let last_seen_seq = prev_seq.remove(&pid);
-                new_peers.insert(
-                    pid,
-                    PeerEventCursor {
-                        last_seen_seq,
-                        subscribed: false,
-                    },
-                );
+                let (watermarks, legacy_seq) = prev_cursors.remove(&pid).unwrap_or_default();
+                let mut cursor = PeerEventCursor::new(legacy_seq, false);
+                cursor.route_mux.scope_watermarks = watermarks;
+                new_peers.insert(pid, cursor);
             }
 
             state.credentials = Some(active_rv_creds);
@@ -1039,7 +1109,7 @@ impl MobileMeshClient {
                 )));
             };
             peer.subscribed = true;
-            after_seq.or(peer.last_seen_seq)
+            after_seq.or_else(|| peer.after_seq_for_scope(&scope))
         };
 
         let mut params = json!({ "scope": scope });
@@ -1084,7 +1154,7 @@ impl MobileMeshClient {
         Ok(UnsubscribeEventsResponse {
             peer_id: peer_id.as_str().to_owned(),
             unsubscribed: true,
-            last_seen_seq: peer.last_seen_seq,
+            last_seen_seq: peer.effective_last_seen_seq(),
         })
     }
 
@@ -1094,15 +1164,21 @@ impl MobileMeshClient {
         let peer_id = PeerId::parse(peer_id_raw)
             .map_err(|err| FfiError::InvalidInput(format!("invalid peer_id: {err}")))?;
         let telemetry = self.inner.peer.peer_telemetry(&peer_id)?;
-        let (last_seen_seq, subscribed) = {
+        let (last_seen_seq, scope_watermarks, subscribed) = {
             let state = self.inner.state.lock().map_err(|_| {
                 FfiError::InternalState("mesh client state lock poisoned".to_owned())
             })?;
             state
                 .peers
                 .get(&peer_id)
-                .map(|p| (p.last_seen_seq, p.subscribed))
-                .unwrap_or((None, false))
+                .map(|p| {
+                    (
+                        p.effective_last_seen_seq(),
+                        p.route_mux.scope_watermarks.clone(),
+                        p.subscribed,
+                    )
+                })
+                .unwrap_or((None, BTreeMap::new(), false))
         };
         Ok(PeerTelemetrySnapshot {
             peer_id: telemetry.peer_id.as_str().to_owned(),
@@ -1111,6 +1187,7 @@ impl MobileMeshClient {
             rtt_ms: telemetry.rtt_ms,
             active_addr: telemetry.active_addr,
             last_seen_seq,
+            scope_watermarks,
             subscribed,
             endpoint_epoch_ms: telemetry.endpoint_epoch_ms,
             direct_addrs: telemetry.direct_addrs,
@@ -2270,10 +2347,7 @@ mod tests {
         let mut peers = BTreeMap::new();
         peers.insert(
             peer_id.clone(),
-            PeerEventCursor {
-                last_seen_seq: initial_last_seen_seq,
-                subscribed: true,
-            },
+            PeerEventCursor::new(initial_last_seen_seq, true),
         );
 
         let peer = MobileIrohPeer::<ProjectSlug>::new(
@@ -2328,7 +2402,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
+            inner.state.lock().unwrap().peers[&peer_id].effective_last_seen_seq(),
             Some(12)
         );
 
@@ -2346,7 +2420,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
+            inner.state.lock().unwrap().peers[&peer_id].effective_last_seen_seq(),
             Some(13)
         );
 
@@ -2363,7 +2437,7 @@ mod tests {
             }),
         );
         assert_eq!(
-            inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
+            inner.state.lock().unwrap().peers[&peer_id].effective_last_seen_seq(),
             Some(13),
             "dropped event on full callback channel must not advance peer.last_seen_seq"
         );
@@ -2383,8 +2457,8 @@ mod tests {
                 match ev {
                     MeshCallbackEvent::DaemonEvent { seq, .. } => {
                         assert_eq!(seq, expected_seq);
-                        let observed =
-                            inner_reader.state.lock().unwrap().peers[&peer_id_reader].last_seen_seq;
+                        let observed = inner_reader.state.lock().unwrap().peers[&peer_id_reader]
+                            .effective_last_seen_seq();
                         assert_eq!(
                             observed,
                             Some(seq),
@@ -2420,8 +2494,49 @@ mod tests {
 
         reader.join().expect("reader thread clean");
         assert_eq!(
-            inner.state.lock().unwrap().peers[&peer_id].last_seen_seq,
+            inner.state.lock().unwrap().peers[&peer_id].effective_last_seen_seq(),
             Some(TOTAL_EVENTS)
         );
+    }
+
+    #[test]
+    fn per_scope_watermarks_isolate_concurrent_session_and_swarm_subscriptions() {
+        let (inner, peer_id, cb_rx) = make_test_mesh_inner(None, 16);
+
+        let sid = SessionId::from("sess-concurrent");
+        let session_scope = EventScope::Session(sid.clone());
+        let swarm_scope = EventScope::Swarm(epsilon_proto::SwarmId::from("swarm-concurrent"));
+
+        // Deliver seq=100 on session scope and seq=7 on swarm scope.
+        inner.handle_incoming_event(
+            &peer_id,
+            Box::new(EventEnvelope {
+                seq: 100,
+                scope: session_scope.clone(),
+                event: DaemonEvent::SessionStateChanged {
+                    session_id: sid.clone(),
+                    state: SessionState::Streaming,
+                },
+            }),
+        );
+        inner.handle_incoming_event(
+            &peer_id,
+            Box::new(EventEnvelope {
+                seq: 7,
+                scope: swarm_scope.clone(),
+                event: DaemonEvent::SessionStateChanged {
+                    session_id: sid.clone(),
+                    state: SessionState::Idle,
+                },
+            }),
+        );
+        let _ = cb_rx.try_recv().unwrap();
+        let _ = cb_rx.try_recv().unwrap();
+
+        let state = inner.state.lock().unwrap();
+        let cursor = &state.peers[&peer_id];
+        assert_eq!(cursor.after_seq_for_scope(&session_scope), Some(100));
+        assert_eq!(cursor.after_seq_for_scope(&swarm_scope), Some(7));
+        assert_eq!(cursor.effective_last_seen_seq(), Some(100));
     }
 }

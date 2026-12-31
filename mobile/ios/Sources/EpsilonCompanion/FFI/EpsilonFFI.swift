@@ -1327,6 +1327,18 @@ enum EventScopePayload: Equatable, Hashable, Sendable, Encodable {
     case session(String)
     case swarm(String)
 
+    /// Canonical per-scope watermark key matching Rust `mesh_wire::NoiseRouteMux` (`ADR 0029`).
+    var scopeKey: String {
+        switch self {
+        case .global:
+            return "global"
+        case .session(let id):
+            return "session:\(id)"
+        case .swarm(let id):
+            return "swarm:\(id)"
+        }
+    }
+
     private enum CodingKeys: String, CodingKey {
         case kind
         case id

@@ -15,6 +15,11 @@ pub use mesh_wire::identity::{
     DEFAULT_PEER_ENDPOINT_DOMAIN, MAX_NODE_LABEL_LEN, MESH_INVITE_TOKEN_VERSION, MeshErrorKind,
     NodeCapabilities, NodeHealthState, SignedPeerEndpointRecord, TransportPath, TunnelOpenResponse,
 };
+pub use mesh_wire::route_mux::{
+    DEFAULT_MIGRATING_GRACE_MS, IdempotentRpcIntent, MAX_IDEMPOTENT_RPCS, MAX_IN_FLIGHT_RPCS,
+    MAX_SCOPE_WATERMARKS, MuxUiState, NoiseRouteMux, RouteKind, RouteTransitionOutcome,
+    ScopeWatermark, is_strict_128_bit_hex,
+};
 
 use crate::bus::PeerId;
 use crate::project::{CosBoundaryPolicy, ProjectRecord, ProjectSlug, ReplicationScope};

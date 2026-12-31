@@ -224,6 +224,16 @@ pub struct PairWebArgs {
     #[arg(long = "relay-url", value_name = "URL")]
     pub relay_url: Option<String>,
 
+    /// Optional bare domain (resolved via `/.well-known/epsilon.json`) or explicit `https://`
+    /// coordinator URL for universal `/v1/pair` SPAKE2 pairing (ADR 0029).
+    #[arg(long = "coord", value_name = "DOMAIN_OR_URL")]
+    pub coord: Option<String>,
+
+    /// Also emit a human-typable universal `/v1/pair` SPAKE2 short pair code (`XXX-XXX`) and
+    /// prefix-derived `slot_id` alongside the existing QR/URI output (ADR 0029).
+    #[arg(long = "short-code")]
+    pub short_code: bool,
+
     /// Optional Hosted PWA origin (`https://...`) for emitting a stock-camera universal
     /// `https://<origin>/#pair=<base64url>` invite QR/URL.
     #[arg(long = "pwa-url", value_name = "ORIGIN")]
@@ -659,8 +669,20 @@ where
         let ttl_ms = parse_duration_ms(ttl_str)?;
         start_params.insert("ttl_ms".to_owned(), Value::Number(ttl_ms.into()));
     }
-    if let Some(ref relay_url) = args.relay_url {
-        start_params.insert("relay_url".to_owned(), Value::String(relay_url.clone()));
+    let resolved_coord_url = if let Some(ref raw_coord) = args.coord {
+        let discovered = resolve_pair_coord_origin(
+            raw_coord,
+            &epsilon_coord::discovery::DiscoveryConfig::default(),
+        )
+        .await?;
+        Some(discovered)
+    } else {
+        None
+    };
+
+    let effective_relay_url = args.relay_url.as_deref().or(resolved_coord_url.as_deref());
+    if let Some(relay_url) = effective_relay_url {
+        start_params.insert("relay_url".to_owned(), Value::String(relay_url.to_owned()));
     }
     if let Some(ref pwa_url) = args.pwa_url {
         start_params.insert("pwa_url".to_owned(), Value::String(pwa_url.clone()));
@@ -691,11 +713,20 @@ where
     let invite_uri = started["invite_uri"].as_str().unwrap_or("");
     let pwa_url_active = started["pwa_url"].as_str();
     let relay_url_active = started["relay_url"].as_str().filter(|s| !s.is_empty());
+    let universal_short_code = if args.short_code {
+        let mut rng = rand::rng();
+        Some(generate_universal_short_code_output(
+            relay_url_active.map(ToOwned::to_owned),
+            &mut rng,
+        )?)
+    } else {
+        None
+    };
 
     // Async `--json` start-only mode (matches `mesh pair --qr --json`): return immediately without
     // deadlocking on stdin/browser join so scripts can poll status and confirm/cancel separately.
     if json_out && args.confirm_origin.is_none() && args.confirm_sas.is_none() {
-        let payload = json!({
+        let mut payload = json!({
             "session_id": session_id,
             "slot_id": slot_id,
             "pin": pin,
@@ -711,6 +742,24 @@ where
                 format!("epsilon pair cancel {session_id}"),
             ],
         });
+        if let Some(ref sc) = universal_short_code
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "short_code".to_owned(),
+                Value::String(sc.short_code.clone()),
+            );
+            obj.insert(
+                "short_code_slot_id".to_owned(),
+                Value::String(sc.slot_id.clone()),
+            );
+            if let Some(ref endpoint) = sc.pair_endpoint {
+                obj.insert(
+                    "universal_pair_endpoint".to_owned(),
+                    Value::String(endpoint.clone()),
+                );
+            }
+        }
         writeln!(out, "{}", serde_json::to_string_pretty(&payload).unwrap())?;
         out.flush()?;
         return Ok(());
@@ -747,6 +796,13 @@ where
                 out,
                 "  Reachability: none (no loopback WS or relay configured; pass --relay-url <URL> or run 'epsilon mesh relay set <domain>')"
             )?,
+        }
+        if let Some(ref sc) = universal_short_code {
+            writeln!(out, "  Short Code:  {}", sc.short_code)?;
+            writeln!(out, "  Short Slot:  {}", sc.slot_id)?;
+            if let Some(ref endpoint) = sc.pair_endpoint {
+                writeln!(out, "  Pair Broker: {endpoint}")?;
+            }
         }
         writeln!(out, "  Invite URI:  {invite_uri}")?;
         if !args.no_qr
@@ -987,6 +1043,8 @@ mod tests {
             trust_tier: None,
             ttl: None,
             relay_url: None,
+            coord: None,
+            short_code: false,
             pwa_url: None,
             no_qr: false,
             confirm_origin: None,
@@ -1060,4 +1118,105 @@ mod tests {
             .expect_err("whitespace --expected-origin must fail closed");
         assert!(matches!(err, CliError::Usage(_)), "got {err:?}");
     }
+
+    #[test]
+    fn universal_short_code_output_binds_slot_and_endpoint() {
+        let mut rng = rand::rng();
+        let out = generate_universal_short_code_output(
+            Some("https://coord.example.com/".to_owned()),
+            &mut rng,
+        )
+        .expect("generate universal short code");
+        assert_eq!(out.short_code.len(), 7); // XXX-XXX
+        assert_eq!(out.slot_id.len(), 32);
+        assert_eq!(
+            out.pair_endpoint.as_deref(),
+            Some("https://coord.example.com/v1/pair/slots")
+        );
+        // Re-deriving binding from emitted short code produces identical slot_id.
+        let binding = epsilon_coord::pairing::derive_short_pair_code_binding(&out.short_code)
+            .expect("derive binding");
+        assert_eq!(binding.slot_id, out.slot_id);
+    }
+
+    #[tokio::test]
+    async fn resolve_pair_coord_origin_accepts_explicit_https_and_rejects_invalid() {
+        let cfg = epsilon_coord::discovery::DiscoveryConfig::default();
+        let explicit = resolve_pair_coord_origin("https://relay.example.com/", &cfg)
+            .await
+            .expect("explicit https origin");
+        assert_eq!(explicit, "https://relay.example.com");
+
+        assert!(resolve_pair_coord_origin("   ", &cfg).await.is_err());
+        assert!(
+            resolve_pair_coord_origin("ftp://bad.example.com", &cfg)
+                .await
+                .is_err()
+        );
+    }
+}
+
+/// Human-typable universal `/v1/pair` SPAKE2 short-code descriptor emitted by `epsilon pair`
+/// alongside QR/URI output (ADR 0029).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UniversalShortCodeOutput {
+    pub short_code: String,
+    pub slot_id: String,
+    pub pair_endpoint: Option<String>,
+}
+
+/// Resolve a `--coord <DOMAIN_OR_URL>` argument:
+/// - Explicit `https://...` (or loopback `http://127.0.0.1...`) URL is validated and normalized.
+/// - Bare domain (e.g. `example.com`) is resolved via `/.well-known/epsilon.json` (and DNS TXT
+///   fallback) using `epsilon_coord::discovery::discover_domain` (ADR 0027, ADR 0029).
+pub async fn resolve_pair_coord_origin(
+    raw: &str,
+    cfg: &epsilon_coord::discovery::DiscoveryConfig,
+) -> CliResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Usage("`--coord` must not be empty".to_owned()));
+    }
+    if trimmed.contains("://") {
+        let normalized = trimmed.trim_end_matches('/');
+        let allow_http = normalized.starts_with("http://127.0.0.1")
+            || normalized.starts_with("http://[::1]")
+            || normalized.starts_with("http://localhost");
+        return epsilon_coord::discovery::validate_discovered_coord_origin(normalized, allow_http)
+            .map_err(|e| CliError::Usage(format!("invalid --coord URL '{trimmed}': {e}")));
+    }
+    let domain = epsilon_coord::discovery::validate_bare_domain(trimmed)
+        .map_err(|e| CliError::Usage(format!("invalid --coord domain '{trimmed}': {e}")))?;
+    let discovered = epsilon_coord::discovery::discover_domain(&domain, cfg)
+        .await
+        .map_err(|e| {
+            CliError::Mesh(format!(
+                "failed to discover coordinator for domain '{domain}' via /.well-known/epsilon.json: {e}"
+            ))
+        })?;
+    discovered.coords.into_iter().next().ok_or_else(|| {
+        CliError::Mesh(format!(
+            "no coordinator origins found for domain '{domain}'"
+        ))
+    })
+}
+
+/// Generate a human-typable `XXX-XXX` universal `/v1/pair` SPAKE2 short pair code and derive its
+/// zero-knowledge prefix-only `slot_id` (coordinator NEVER sees the PIN half, ADR 0029).
+pub fn generate_universal_short_code_output(
+    coord_url: Option<String>,
+    rng: &mut impl rand::RngCore,
+) -> CliResult<UniversalShortCodeOutput> {
+    let code = epsilon_coord::pairing::generate_mobile_pin(
+        epsilon_coord::pairing::PinFormat::ShortCode6,
+        rng,
+    );
+    let binding = epsilon_coord::pairing::derive_short_pair_code_binding(&code)
+        .map_err(|e| CliError::Mesh(format!("failed to derive short pair code binding: {e}")))?;
+    let pair_endpoint = coord_url.map(|u| format!("{}/v1/pair/slots", u.trim_end_matches('/')));
+    Ok(UniversalShortCodeOutput {
+        short_code: binding.canonical_code.as_str().to_owned(),
+        slot_id: binding.slot_id,
+        pair_endpoint,
+    })
 }

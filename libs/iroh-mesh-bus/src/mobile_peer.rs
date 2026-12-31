@@ -1020,6 +1020,185 @@ struct DialedStream<CertScope> {
     meta: NegotiatedRpcStreamMeta<CertScope>,
 }
 
+/// Happy-Eyeballs stagger before launching the concurrent relay dial alongside direct UDP
+/// (150ms: fast LAN direct connects win before relay fires; restrictive 5G NATs connect via
+/// relay immediately without stalling through sequential multi-stage timeouts, ADR 0029).
+pub const HAPPY_EYEBALLS_RELAY_STAGGER: Duration = Duration::from_millis(150);
+
+/// Race a direct dial future against a relay dial future (staggered by `relay_stagger`).
+///
+/// - If direct succeeds first, cancels the relay branch and returns `Ok((val, false))`.
+/// - If relay succeeds first (e.g. direct UDP black-holed on 5G NAT), cancels the direct branch
+///   and returns `Ok((val, true))`.
+/// - If one branch fails with a retryable error, waits for the other branch to finish.
+/// - If either branch signals a terminal security error (`is_terminal(&err) == true`, such as
+///   `Revoked` or `UntrustedServer`), fails closed immediately without waiting for the peer branch.
+pub async fn happy_eyeballs_race<T, E, FD, FR, Term>(
+    direct: FD,
+    relay: FR,
+    relay_stagger: Duration,
+    is_terminal: Term,
+) -> Result<(T, bool), E>
+where
+    FD: std::future::Future<Output = Result<T, E>>,
+    FR: std::future::Future<Output = Result<T, E>>,
+    Term: Fn(&E) -> bool,
+{
+    tokio::pin!(direct);
+    let staggered_relay = async move {
+        if !relay_stagger.is_zero() {
+            tokio::time::sleep(relay_stagger).await;
+        }
+        relay.await
+    };
+    tokio::pin!(staggered_relay);
+
+    let mut direct_done = false;
+    let mut relay_done = false;
+    let mut last_err: Option<E> = None;
+
+    loop {
+        if direct_done && relay_done {
+            return Err(last_err.expect("at least one branch failed"));
+        }
+        tokio::select! {
+            biased;
+            res = &mut direct, if !direct_done => {
+                direct_done = true;
+                match res {
+                    Ok(v) => return Ok((v, false)),
+                    Err(e) => {
+                        if is_terminal(&e) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+            res = &mut staggered_relay, if !relay_done => {
+                relay_done = true;
+                match res {
+                    Ok(v) => return Ok((v, true)),
+                    Err(e) => {
+                        if is_terminal(&e) {
+                            return Err(e);
+                        }
+                        last_err = Some(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn dial_happy_eyeballs<CertScope>(
+    endpoint: &Endpoint,
+    rpc_alpn: &[u8],
+    iroh_pk: IrohPublicKey,
+    direct_addrs: &[String],
+    relay_url: Option<&str>,
+    relay_allowed: bool,
+    expected_peer_id: &PeerId,
+    local_cert: &SignedNodeCert<CertScope>,
+    authorizer: &MeshNodeAuthorizer<CertScope>,
+    scope_validator: MobileScopeValidator<CertScope>,
+    direct_timeout: Duration,
+    relay_timeout: Duration,
+    handshake_timeout: Duration,
+) -> DialOutcome<CertScope>
+where
+    CertScope: Clone + AsRef<str> + Serialize + DeserializeOwned,
+{
+    let effective_relay = if relay_allowed { relay_url } else { None };
+    match (!direct_addrs.is_empty(), effective_relay) {
+        (true, Some(relay)) => {
+            let direct_addr = build_endpoint_addr(iroh_pk, direct_addrs, None);
+            let relay_addr = build_endpoint_addr(iroh_pk, &[], Some(relay));
+            let map_outcome = |out: DialOutcome<CertScope>| -> Result<Box<DialedStream<CertScope>>, DialOutcome<CertScope>> {
+                match out {
+                    DialOutcome::Connected(d) => Ok(d),
+                    other => Err(other),
+                }
+            };
+            let direct_fut = async {
+                map_outcome(
+                    dial_and_handshake(
+                        endpoint,
+                        rpc_alpn,
+                        direct_addr,
+                        expected_peer_id,
+                        local_cert,
+                        authorizer,
+                        scope_validator,
+                        direct_timeout,
+                        handshake_timeout,
+                    )
+                    .await,
+                )
+            };
+            let relay_fut = async {
+                map_outcome(
+                    dial_and_handshake(
+                        endpoint,
+                        rpc_alpn,
+                        relay_addr,
+                        expected_peer_id,
+                        local_cert,
+                        authorizer,
+                        scope_validator,
+                        relay_timeout,
+                        handshake_timeout,
+                    )
+                    .await,
+                )
+            };
+            match happy_eyeballs_race(direct_fut, relay_fut, HAPPY_EYEBALLS_RELAY_STAGGER, |err| {
+                matches!(
+                    err,
+                    DialOutcome::Revoked(_) | DialOutcome::UntrustedServer(_)
+                )
+            })
+            .await
+            {
+                Ok((dialed, _via_relay)) => DialOutcome::Connected(dialed),
+                Err(err_outcome) => err_outcome,
+            }
+        }
+        (true, None) => {
+            let addr = build_endpoint_addr(iroh_pk, direct_addrs, None);
+            dial_and_handshake(
+                endpoint,
+                rpc_alpn,
+                addr,
+                expected_peer_id,
+                local_cert,
+                authorizer,
+                scope_validator,
+                direct_timeout,
+                handshake_timeout,
+            )
+            .await
+        }
+        (false, Some(relay)) => {
+            let addr = build_endpoint_addr(iroh_pk, &[], Some(relay));
+            dial_and_handshake(
+                endpoint,
+                rpc_alpn,
+                addr,
+                expected_peer_id,
+                local_cert,
+                authorizer,
+                scope_validator,
+                relay_timeout,
+                handshake_timeout,
+            )
+            .await
+        }
+        (false, None) => DialOutcome::Failed("no reachable endpoints for peer".to_owned()),
+    }
+}
+
 async fn connect_peer_inner<CertScope>(
     inner: Arc<MobilePeerInner<CertScope>>,
     peer_id: PeerId,
@@ -1042,6 +1221,7 @@ where
         cached_epoch,
         cert_expires_at_ms,
         stale_conn,
+        existing_relay_info,
     ) = {
         let mut state = inner.state.lock().map_err(|_| {
             MobilePeerError::InternalState("mesh client state lock poisoned".to_owned())
@@ -1079,11 +1259,11 @@ where
             )));
         }
 
-        if let Some(ref active) = peer.active
+        let existing_relay_info = if let Some(ref active) = peer.active
             && active.is_healthy()
         {
             let telemetry = inspect_connection_telemetry(&active.conn);
-            return Ok(MobilePeerConnectionInfo {
+            let info = MobilePeerConnectionInfo {
                 peer_id: peer_id.clone(),
                 transport_path: telemetry.transport_path,
                 rtt_ms: telemetry.rtt_ms,
@@ -1091,12 +1271,25 @@ where
                 protocol_version: active.meta.protocol_version,
                 daemon_version: active.meta.daemon_version.clone(),
                 cert_expires_at_ms: peer.cert_expires_at_ms,
-            });
-        }
+            };
+            // Already healthy on direct QUIC/local OR no direct endpoints to promote -> warm reuse!
+            if telemetry.transport_path != TransportPath::Relay || peer.direct_addrs.is_empty() {
+                return Ok(info);
+            }
+            // Healthy on Relay with direct endpoints available -> attempt make-before-break direct
+            // promotion WITHOUT tearing down `peer.active` first (ADR 0029)!
+            Some(info)
+        } else {
+            None
+        };
 
-        // Evict zombie/broken stream unconditionally.
-        let stale_conn = peer.active.take();
-        peer.status = MobilePeerConnectionStatus::Connecting;
+        // Evict zombie/broken stream unconditionally; preserve healthy relay during make-before-break!
+        let stale_conn = if existing_relay_info.is_none() {
+            peer.status = MobilePeerConnectionStatus::Connecting;
+            peer.active.take()
+        } else {
+            None
+        };
         (
             endpoint,
             local_cert,
@@ -1108,6 +1301,7 @@ where
             peer.endpoint_epoch_ms,
             peer.cert_expires_at_ms,
             stale_conn,
+            existing_relay_info,
         )
     };
 
@@ -1123,15 +1317,58 @@ where
     let relay_allowed = !matches!(inner.relay_config, RelayConfig::DisabledLocalOnly);
     let scope_validator = inner.scope_validator();
     let iroh_pk = peer_id_to_iroh_pk(&peer_id)?;
+
+    // Make-before-break direct promotion path: we already have a healthy Relay stream, so probe
+    // direct endpoints ONLY without disconnecting the live Relay stream first.
+    if let Some(relay_info) = existing_relay_info {
+        let direct_addr = build_endpoint_addr(iroh_pk, &cached_addrs, None);
+        match dial_and_handshake(
+            &endpoint,
+            &inner.rpc_alpn,
+            direct_addr,
+            &peer_id,
+            &local_cert,
+            &authorizer,
+            scope_validator,
+            inner.timeouts.stage1,
+            inner.timeouts.handshake,
+        )
+        .await
+        {
+            DialOutcome::Connected(dialed) => {
+                return install_connected_stream(inner, peer_id, *dialed, cert_expires_at_ms);
+            }
+            DialOutcome::Revoked(msg) => {
+                mark_peer_revoked(&inner, &peer_id, cert_expires_at_ms, &msg);
+                return Err(MobilePeerError::Revoked(msg));
+            }
+            DialOutcome::UntrustedServer(msg) => {
+                // Make-before-break safety: preserve the already-authenticated live Relay stream
+                // instead of marking `peer.status = Disconnected` when an unauthenticated direct
+                // probe fails verification (ADR 0029).
+                warn!(
+                    peer = %peer_id,
+                    error = %msg,
+                    "direct promotion probe rejected untrusted endpoint; preserving live relay stream"
+                );
+                return Ok(relay_info);
+            }
+            DialOutcome::Failed(_) => {
+                // Direct promotion probe failed: keep existing healthy Relay stream untouched!
+                return Ok(relay_info);
+            }
+        }
+    }
+
     let mut last_error = String::from("no reachable endpoints for peer");
     let mut latest_relay = cached_relay.clone();
 
-    // Stage 1: Direct + cached relay QUIC dial.
+    // Stage 1: Happy-Eyeballs concurrent direct + cached relay race (ADR 0029).
     if !cached_addrs.is_empty() || (relay_allowed && cached_relay.is_some()) {
         inner.emit_event(MobilePeerEvent::ConnectionState {
             peer_id: peer_id.clone(),
             state: MobilePeerConnectionStatus::Connecting,
-            phase: Some("direct_dial".to_owned()),
+            phase: Some("happy_eyeballs_dial".to_owned()),
             transport_path: TransportPath::Unknown,
             rtt_ms: None,
             active_addr: None,
@@ -1139,24 +1376,19 @@ where
             error: None,
         });
 
-        let addr = build_endpoint_addr(
-            iroh_pk,
-            &cached_addrs,
-            if relay_allowed {
-                cached_relay.as_deref()
-            } else {
-                None
-            },
-        );
-        match dial_and_handshake(
+        match dial_happy_eyeballs(
             &endpoint,
             &inner.rpc_alpn,
-            addr,
+            iroh_pk,
+            &cached_addrs,
+            cached_relay.as_deref(),
+            relay_allowed,
             &peer_id,
             &local_cert,
             &authorizer,
             scope_validator,
             inner.timeouts.stage1,
+            inner.timeouts.stage3.max(inner.timeouts.stage1),
             inner.timeouts.handshake,
         )
         .await
@@ -1209,24 +1441,19 @@ where
                             error: None,
                         });
 
-                        let addr = build_endpoint_addr(
-                            iroh_pk,
-                            &card.direct_addrs,
-                            if relay_allowed {
-                                card.relay_url.as_deref()
-                            } else {
-                                None
-                            },
-                        );
-                        match dial_and_handshake(
+                        match dial_happy_eyeballs(
                             &endpoint,
                             &inner.rpc_alpn,
-                            addr,
+                            iroh_pk,
+                            &card.direct_addrs,
+                            card.relay_url.as_deref(),
+                            relay_allowed,
                             &peer_id,
                             &local_cert,
                             &authorizer,
                             scope_validator,
                             inner.timeouts.stage2,
+                            inner.timeouts.stage3.max(inner.timeouts.stage2),
                             inner.timeouts.handshake,
                         )
                         .await
@@ -1523,77 +1750,129 @@ where
         .filter(|u| validate_http_relay_url(u).is_ok())
         .map(ToOwned::to_owned);
 
-    let (request_tx, request_rx) = tokio_mpsc::channel::<RpcRequest>(OUTBOUND_RPC_QUEUE_CAPACITY);
-    let pending = Arc::new(StdMutex::new(PendingRpcMap::new()));
-    let alive = Arc::new(AtomicBool::new(true));
-    let in_flight = Arc::new(AtomicUsize::new(0));
-
-    let writer_alive = Arc::clone(&alive);
-    let writer_conn = conn.clone();
-    let writer_handle = tokio::spawn(async move {
-        run_rpc_writer(send, request_rx, writer_alive, writer_conn).await;
-    });
-
-    let reader_inner = Arc::clone(&inner);
-    let reader_peer_id = peer_id.clone();
-    let reader_conn = conn.clone();
-    let reader_pending = Arc::clone(&pending);
-    let reader_alive = Arc::clone(&alive);
-    let reader_handle = tokio::spawn(async move {
-        run_rpc_reader(
-            reader_inner,
-            reader_peer_id,
-            recv,
-            reader_conn,
-            reader_pending,
-            reader_alive,
-            cert_expires_at_ms,
-        )
-        .await;
-    });
-
     let mut endpoints_event: Option<MobilePeerEvent> = None;
-    {
+    let install_result: Result<Option<ActivePeerConnection<CertScope>>, MobilePeerError> = {
         let mut state = inner.state.lock().map_err(|_| {
+            conn.close(VarInt::from_u32(0), b"state lock poisoned");
             MobilePeerError::InternalState("mesh client state lock poisoned".to_owned())
         })?;
-        let Some(peer) = state.peers.get_mut(&peer_id) else {
-            return Err(MobilePeerError::InvalidInput(format!(
+        match state.peers.get_mut(&peer_id) {
+            None => Err(MobilePeerError::InvalidInput(format!(
                 "peer '{peer_id}' removed during connect"
-            )));
-        };
+            ))),
+            Some(peer) if peer.status == MobilePeerConnectionStatus::Revoked => {
+                // `SEC-07`: NEVER resurrect a peer that was revoked concurrently while dialing!
+                Err(MobilePeerError::Revoked(format!(
+                    "peer '{peer_id}' revoked this device; re-pairing required"
+                )))
+            }
+            Some(peer) => {
+                let (request_tx, request_rx) =
+                    tokio_mpsc::channel::<RpcRequest>(OUTBOUND_RPC_QUEUE_CAPACITY);
+                let pending = Arc::new(StdMutex::new(PendingRpcMap::new()));
+                let alive = Arc::new(AtomicBool::new(true));
+                let in_flight = Arc::new(AtomicUsize::new(0));
 
-        let mut updated = false;
-        if !valid_adv_addrs.is_empty() && valid_adv_addrs != peer.direct_addrs {
-            peer.direct_addrs = valid_adv_addrs;
-            updated = true;
+                let writer_alive = Arc::clone(&alive);
+                let writer_conn = conn.clone();
+                let writer_handle = tokio::spawn(async move {
+                    run_rpc_writer(send, request_rx, writer_alive, writer_conn).await;
+                });
+
+                let reader_inner = Arc::clone(&inner);
+                let reader_peer_id = peer_id.clone();
+                let reader_conn = conn.clone();
+                let reader_pending = Arc::clone(&pending);
+                let reader_alive = Arc::clone(&alive);
+                let reader_handle = tokio::spawn(async move {
+                    run_rpc_reader(
+                        reader_inner,
+                        reader_peer_id,
+                        recv,
+                        reader_conn,
+                        reader_pending,
+                        reader_alive,
+                        cert_expires_at_ms,
+                    )
+                    .await;
+                });
+
+                let mut updated = false;
+                if !valid_adv_addrs.is_empty() && valid_adv_addrs != peer.direct_addrs {
+                    peer.direct_addrs = valid_adv_addrs;
+                    updated = true;
+                }
+                if valid_adv_relay.is_some() && valid_adv_relay != peer.relay_url {
+                    peer.relay_url = valid_adv_relay;
+                    updated = true;
+                }
+                if updated {
+                    let now_ms = current_unix_ms();
+                    peer.endpoint_epoch_ms = peer.endpoint_epoch_ms.max(now_ms);
+                    endpoints_event = Some(MobilePeerEvent::PeerEndpointsUpdated {
+                        peer_id: peer_id.clone(),
+                        direct_addrs: peer.direct_addrs.clone(),
+                        relay_url: peer.relay_url.clone(),
+                        endpoint_epoch_ms: peer.endpoint_epoch_ms,
+                    });
+                }
+
+                peer.status = MobilePeerConnectionStatus::Connected;
+                Ok(peer.active.replace(ActivePeerConnection {
+                    conn: conn.clone(),
+                    meta,
+                    request_tx,
+                    pending,
+                    writer_handle,
+                    reader_handle,
+                    alive,
+                    in_flight,
+                }))
+            }
         }
-        if valid_adv_relay.is_some() && valid_adv_relay != peer.relay_url {
-            peer.relay_url = valid_adv_relay;
-            updated = true;
+    };
+
+    let superseded_active = match install_result {
+        Ok(superseded) => superseded,
+        Err(err) => {
+            // Immediately close un-installed conn without leaking reader/writer tasks.
+            let close_code = if matches!(err, MobilePeerError::Revoked(_)) {
+                IROH_ERR_UNAUTHORIZED
+            } else {
+                VarInt::from_u32(0)
+            };
+            conn.close(close_code, b"install aborted");
+            return Err(err);
         }
-        if updated {
-            let now_ms = current_unix_ms();
-            peer.endpoint_epoch_ms = peer.endpoint_epoch_ms.max(now_ms);
-            endpoints_event = Some(MobilePeerEvent::PeerEndpointsUpdated {
-                peer_id: peer_id.clone(),
-                direct_addrs: peer.direct_addrs.clone(),
-                relay_url: peer.relay_url.clone(),
-                endpoint_epoch_ms: peer.endpoint_epoch_ms,
+    };
+
+    // Make-before-break: retire any superseded route strictly AFTER the new stream is live,
+    // draining any in-flight RPCs on the old stream up to a bounded timeout before closing!
+    if let Some(old_active) = superseded_active {
+        if old_active.in_flight.load(Ordering::Acquire) == 0 {
+            old_active.close_and_abort(
+                VarInt::from_u32(0),
+                b"superseded by promoted route",
+                "superseded by promoted route",
+                false,
+            );
+        } else {
+            let drain_timeout = inner.timeouts.suspend_drain.min(Duration::from_secs(2));
+            tokio::spawn(async move {
+                let deadline = tokio::time::Instant::now() + drain_timeout;
+                while old_active.in_flight.load(Ordering::Acquire) > 0
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                old_active.close_and_abort(
+                    VarInt::from_u32(0),
+                    b"superseded by promoted route",
+                    "superseded by promoted route",
+                    false,
+                );
             });
         }
-
-        peer.status = MobilePeerConnectionStatus::Connected;
-        peer.active = Some(ActivePeerConnection {
-            conn,
-            meta,
-            request_tx,
-            pending,
-            writer_handle,
-            reader_handle,
-            alive,
-            in_flight,
-        });
     }
 
     if let Some(ev) = endpoints_event {
@@ -2641,5 +2920,339 @@ mod tests {
             telem.relay_url.as_deref(),
             Some("https://relay.example.com")
         );
+    }
+
+    #[tokio::test]
+    async fn happy_eyeballs_race_prefers_fast_direct_and_beats_blackholed_nat_via_relay() {
+        // 1. Fast direct (10ms) beats staggered relay (150ms stagger + 10ms).
+        let (winner, via_relay) = happy_eyeballs_race(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<&str, &str>("direct")
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok::<&str, &str>("relay")
+            },
+            Duration::from_millis(100),
+            |_| false,
+        )
+        .await
+        .expect("direct wins");
+        assert_eq!(winner, "direct");
+        assert!(!via_relay);
+
+        // 2. Black-holed 5G NAT direct (3s timeout) loses immediately to fast relay!
+        let start = std::time::Instant::now();
+        let (winner, via_relay) = happy_eyeballs_race(
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Err::<&str, &str>("direct_timeout")
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                Ok::<&str, &str>("relay_fast")
+            },
+            Duration::from_millis(40),
+            |_| false,
+        )
+        .await
+        .expect("relay wins");
+        assert_eq!(winner, "relay_fast");
+        assert!(via_relay);
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "Happy-Eyeballs must NOT wait for full 3s direct timeout"
+        );
+
+        // 3. Terminal revocation fails closed immediately without waiting for slow sibling.
+        let start_rev = std::time::Instant::now();
+        let err = happy_eyeballs_race(
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Err::<&str, &str>("revoked")
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok::<&str, &str>("relay")
+            },
+            Duration::from_millis(10),
+            |e| *e == "revoked",
+        )
+        .await
+        .expect_err("revoked must fail closed immediately");
+        assert_eq!(err, "revoked");
+        assert!(start_rev.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn install_connected_stream_never_resurrects_revoked_peer_and_drains_inflight_rpc_on_promotion()
+     {
+        let now_ms = current_unix_ms();
+        let ca = Ed25519KeyPair::from_secret_bytes(&[71u8; 32]);
+        let server_kp = Ed25519KeyPair::from_secret_bytes(&[72u8; 32]);
+        let client_seed = [73u8; 32];
+        let client_kp = Ed25519KeyPair::from_secret_bytes(&client_seed);
+
+        let server_peer_id = server_kp.peer_id();
+        let client_peer_id = client_kp.peer_id();
+
+        let server_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: "cert-srv-promo".to_owned(),
+                peer_id: server_peer_id.clone(),
+                label: "server".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec!["demo".to_owned()],
+                delegation_depth: 0,
+                issuer_cert_id: None,
+                issued_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: now_ms + 3_600_000,
+            },
+            &ca,
+        )
+        .expect("issue server cert");
+
+        let client_cert = issue_root_node_cert(
+            NodeCertClaims {
+                cert_id: "cert-cli-promo".to_owned(),
+                peer_id: client_peer_id.clone(),
+                label: "mobile".to_owned(),
+                trust_tier: NodeTrustTier::OwnerDevice,
+                can_enroll_ephemeral: false,
+                allowed_projects: vec!["demo".to_owned()],
+                delegation_depth: 0,
+                issuer_cert_id: None,
+                issued_at_ms: now_ms.saturating_sub(1_000),
+                expires_at_ms: now_ms + 3_600_000,
+            },
+            &ca,
+        )
+        .expect("issue client cert");
+
+        let server_authz = MeshNodeAuthorizer::<String>::new(ca.public_key_hex());
+        let server_transport = IrohBusTransport::bind(
+            IrohBusConfig::local_only(KeySource::InMemory(server_kp))
+                .with_mesh_authorizer(server_authz)
+                .with_node_cert(server_cert),
+        )
+        .await
+        .expect("bind server transport");
+
+        let mut rpc_rx = server_transport
+            .take_rpc_stream_rx()
+            .await
+            .expect("take server rpc stream rx");
+        let server_addrs: Vec<String> = server_transport
+            .local_endpoint_addr()
+            .ip_addrs()
+            .map(ToString::to_string)
+            .collect();
+
+        let (slow_received_tx, slow_received_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_slow_tx, release_slow_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            // Stream 1 (superseded with an in-flight RPC).
+            if let Some(mut s1) = rpc_rx.recv().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(Some(n)) = s1.recv.read(&mut buf).await {
+                        let line = trim_ndjson_line(&buf[..n]);
+                        let req: RpcRequest = serde_json::from_slice(line).unwrap();
+                        let _ = slow_received_tx.send(());
+                        let _ = release_slow_rx.await;
+                        let resp = RpcResponse::ok(req.id, json!({"stream": "superseded_drained"}));
+                        let mut bytes = serde_json::to_vec(&resp).unwrap();
+                        bytes.push(b'\n');
+                        let _ = s1.send.write_all(&bytes).await;
+                    }
+                });
+            }
+            // Stream 2 (promoted stream).
+            if let Some(mut s2) = rpc_rx.recv().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(Some(n)) = s2.recv.read(&mut buf).await {
+                        let line = trim_ndjson_line(&buf[..n]);
+                        let req: RpcRequest = serde_json::from_slice(line).unwrap();
+                        let resp = RpcResponse::ok(req.id, json!({"stream": "promoted_fast"}));
+                        let mut bytes = serde_json::to_vec(&resp).unwrap();
+                        bytes.push(b'\n');
+                        let _ = s2.send.write_all(&bytes).await;
+                    }
+                });
+            }
+            // Stream 3 (dialed before concurrent revocation).
+            let _s3 = rpc_rx.recv().await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let client_authz = MeshNodeAuthorizer::<String>::new(ca.public_key_hex());
+        let peer = MobileIrohPeer::<String>::new(
+            MobilePeerConfig {
+                seed_hex: Some(hex::encode(client_seed)),
+                relay_config: RelayConfig::DisabledLocalOnly,
+                timeouts: MobilePeerTimeouts {
+                    stage1: Duration::from_secs(3),
+                    stage2: Duration::from_secs(3),
+                    stage3: Duration::from_secs(3),
+                    handshake: Duration::from_secs(3),
+                    suspend_drain: Duration::from_secs(2),
+                },
+                rpc_alpn: EPSILON_RPC_ALPN.to_vec(),
+                request_id_prefix: "promo-test".to_owned(),
+            },
+            None,
+        )
+        .expect("construct MobileIrohPeer");
+        peer.set_credentials(MobilePeerCredentials {
+            local_cert: client_cert.clone(),
+            local_cert_expires_at_ms: client_cert.claims.expires_at_ms,
+            authorizer: client_authz.clone(),
+            peers: vec![MobilePeerEntry {
+                peer_id: server_peer_id.clone(),
+                direct_addrs: server_addrs.clone(),
+                relay_url: None,
+                endpoint_epoch_ms: now_ms,
+                cert_expires_at_ms: client_cert.claims.expires_at_ms,
+            }],
+            contact_card_resolver: None,
+            has_offline_fallback: false,
+        })
+        .expect("set_credentials");
+        assert!(peer.resume().await.expect("resume"));
+
+        // 1. Connect stream 1 and kick off a slow in-flight RPC.
+        let _info1 = peer
+            .connect_peer(&server_peer_id)
+            .await
+            .expect("connect stream 1");
+        let slow_peer = peer.clone();
+        let slow_target = server_peer_id.clone();
+        let slow_rpc = tokio::spawn(async move {
+            slow_peer
+                .rpc_call(
+                    &slow_target,
+                    "slow.op".to_owned(),
+                    json!({}),
+                    Duration::from_secs(3),
+                )
+                .await
+        });
+        slow_received_rx
+            .await
+            .expect("server received slow RPC on stream 1");
+
+        // 2. Dial stream 2 and install it while stream 1 still has `in_flight == 1`!
+        let endpoint = peer
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .endpoint
+            .clone()
+            .expect("endpoint");
+        let iroh_pk = peer_id_to_iroh_pk(&server_peer_id).unwrap();
+        let direct_addr = build_endpoint_addr(iroh_pk, &server_addrs, None);
+        let DialOutcome::Connected(dialed2) = dial_and_handshake(
+            &endpoint,
+            &peer.inner.rpc_alpn,
+            direct_addr.clone(),
+            &server_peer_id,
+            &client_cert,
+            &client_authz,
+            peer.inner.scope_validator(),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .await
+        else {
+            panic!("expected stream 2 Connected");
+        };
+        install_connected_stream(
+            Arc::clone(&peer.inner),
+            server_peer_id.clone(),
+            *dialed2,
+            client_cert.claims.expires_at_ms,
+        )
+        .expect("install promoted stream 2");
+
+        // New RPC immediately uses promoted stream 2!
+        let fast_resp = peer
+            .rpc_call(
+                &server_peer_id,
+                "fast.op".to_owned(),
+                json!({}),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("fast RPC on promoted stream 2");
+        assert_eq!(
+            fast_resp.outcome,
+            RpcOutcome::Ok(json!({"stream": "promoted_fast"}))
+        );
+
+        // Release slow RPC on superseded stream 1 -> MUST drain cleanly without premature abort!
+        let _ = release_slow_tx.send(());
+        let slow_resp = slow_rpc
+            .await
+            .expect("join slow rpc")
+            .expect("superseded in-flight RPC must drain cleanly");
+        assert_eq!(
+            slow_resp.outcome,
+            RpcOutcome::Ok(json!({"stream": "superseded_drained"}))
+        );
+
+        // 3. `SEC-07`: Dial stream 3, concurrently revoke peer, then call `install_connected_stream`
+        //    -> MUST return `Err(Revoked)` and NEVER resurrect `peer.status` or install `peer.active`!
+        let DialOutcome::Connected(dialed3) = dial_and_handshake(
+            &endpoint,
+            &peer.inner.rpc_alpn,
+            direct_addr,
+            &server_peer_id,
+            &client_cert,
+            &client_authz,
+            peer.inner.scope_validator(),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .await
+        else {
+            panic!("expected stream 3 Connected");
+        };
+        let dialed3_conn = dialed3.conn.clone();
+        mark_peer_revoked(
+            &peer.inner,
+            &server_peer_id,
+            client_cert.claims.expires_at_ms,
+            "concurrent live revocation",
+        );
+
+        let install_err = install_connected_stream(
+            Arc::clone(&peer.inner),
+            server_peer_id.clone(),
+            *dialed3,
+            client_cert.claims.expires_at_ms,
+        )
+        .expect_err("revoked peer MUST reject late stream install");
+        assert!(matches!(install_err, MobilePeerError::Revoked(_)));
+
+        // Verify peer stayed Revoked with no active connection AND dialed3_conn was closed!
+        {
+            let state = peer.inner.state.lock().unwrap();
+            let entry = state.peers.get(&server_peer_id).unwrap();
+            assert_eq!(entry.status, MobilePeerConnectionStatus::Revoked);
+            assert!(entry.active.is_none());
+        }
+        assert!(
+            dialed3_conn.close_reason().is_some(),
+            "rejected late connection must be closed immediately"
+        );
+
+        assert!(!peer.suspend().await.expect("suspend"));
+        let _ = server_task.await;
+        server_transport.shutdown().await.expect("shutdown server");
     }
 }
